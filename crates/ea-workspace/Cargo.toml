@@ -1,0 +1,22 @@
+[package]
+name = "ea-workspace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Safe workspace FS tools, 3-pass apply_patch engine, and Shadow Git checkpoints"
+
+[dependencies]
+anyhow = { workspace = true }
+chrono = { workspace = true }
+dunce = { workspace = true }
+ea-protocol = { path = "../ea-protocol" }
+ignore = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+similar = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

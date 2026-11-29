@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.enterprise.agentd</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/ea-daemon</string>
+    <string>serve</string>
+    <string>--host</string>
+    <string>0.0.0.0</string>
+    <string>--port</string>
+    <string>9800</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>EA_DATA_DIR</key>
+    <string>/var/lib/enterprise-agent</string>
+    <!-- Set a strong token in /usr/local/etc/enterprise-agent.env or launchctl setenv EA_AUTH_TOKEN ... -->
+    <key>RUST_LOG</key>
+    <string>info,tower_http=warn</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>/tmp/enterprise-agentd.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/enterprise-agentd.err.log</string>
+</dict>
+</plist>

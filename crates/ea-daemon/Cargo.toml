@@ -1,0 +1,19 @@
+[package]
+name = "ea-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "EnterpriseAgent headless daemon binary (MacBook Pro local sidecar & Mac mini 24/7 LAN server)"
+
+[[bin]]
+name = "ea-daemon"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true }
+clap = { workspace = true }
+ea-gateway = { path = "../ea-gateway" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

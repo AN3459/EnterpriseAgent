@@ -1,0 +1,33 @@
+pub mod egress;
+pub mod seatbelt;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct ShellExecRequest {
+    pub call_id: String,
+    pub command: String,
+    pub workspace_cwd: PathBuf,
+    pub data_dir: PathBuf,
+    pub timeout: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShellExecResult {
+    pub exit_code: i32,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub llm_output: String,
+    pub sandbox_mode: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SandboxError {
+    #[error("sandbox spawn failed: {0}")]
+    Spawn(String),
+    #[error("egress proxy error: {0}")]
+    Proxy(String),
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+}

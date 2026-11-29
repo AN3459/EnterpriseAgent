@@ -1,0 +1,16 @@
+[package]
+name = "ea-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Enterprise Sentinel policy engine (Allow/Ask/Deny) and SQLite audit ledger"
+
+[dependencies]
+anyhow = { workspace = true }
+dashmap = { workspace = true }
+ea-protocol = { path = "../ea-protocol" }
+parking_lot = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+shlex = { workspace = true }
+thiserror = { workspace = true }

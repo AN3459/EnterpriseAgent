@@ -1,0 +1,22 @@
+Apache-2.0 Attribution Notice
+
+This directory contains selectively vendored and adapted crates from
+xai-org/grok-build (https://github.com/xai-org/grok-build),
+upstream commit 2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8,
+licensed under the Apache License, Version 2.0.
+
+Summary of modifications for EnterpriseAgent:
+1. xai-token-estimation, xai-interjection-core, xai-grok-compaction, xai-tool-types:
+   Copied from upstream crates without functional changes.
+2. xai-sandbox-net:
+   Extracted `network_policy.rs` and minimal call-attribution/clock/host-split
+   types from `crates/codegen/xai-grok-sandbox` to decouple from CLI-only
+   config/TUI crates.
+3. xai-grok-egress-proxy:
+   - Pointed `xai_grok_sandbox` dependency alias at `xai-sandbox-net`.
+   - Added `allow_private_ips` option in `EgressProxyOptions` to support
+     configured Enterprise LAN endpoints (e.g., Mac Studio local inference or
+     private Git servers) while keeping private-IP rejection as the default.
+   - Added `HeaderInjector` hook in `EgressProxyOptions` / `http.rs` so
+     credential headers can be injected inside the host-side proxy without
+     exposing secrets in sandboxed child environments.

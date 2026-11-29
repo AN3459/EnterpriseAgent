@@ -1,0 +1,353 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+/// Execution mode for a session. In `Plan` mode, all mutating tools are blocked
+/// in code while preserving the static prompt/tool prefix for KV cache hits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMode {
+    Plan,
+    #[default]
+    Execute,
+}
+
+/// Enterprise Sentinel security preset controlling approval gates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SecurityPreset {
+    /// Read tools and workspace edits are allowed; mutating/network shell commands
+    /// and unknown network origins pause for approval.
+    #[default]
+    AutoSafe,
+    /// Every file edit, patch, shell command, and network origin pauses for approval.
+    StrictAsk,
+    /// All workspace-sandboxed actions run automatically; catastrophic patterns remain denied.
+    FullAuto,
+}
+
+/// Supported model provider backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// DeepSeek API (`deepseek-reasoner` / `deepseek-chat`) with mandatory
+    /// `reasoning_content` multi-turn preservation.
+    #[default]
+    DeepSeek,
+    /// OpenAI-compatible LAN/local endpoint (e.g. Mac Studio running Qwen 3.8 Next via MLX/vLLM/SGLang).
+    OpenAiCompat,
+    /// Offline deterministic mock provider for E2E verification & zero-key UI testing.
+    Mock,
+}
+
+/// Runtime model provider configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    pub kind: ProviderKind,
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    pub model: String,
+    pub context_window: u64,
+    pub max_output_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+}
+
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        Self::deepseek_default()
+    }
+}
+
+impl ProviderConfig {
+    /// Default DeepSeek cloud configuration (`deepseek-reasoner` with 128K context).
+    pub fn deepseek_default() -> Self {
+        Self {
+            kind: ProviderKind::DeepSeek,
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            api_key: std::env::var("DEEPSEEK_API_KEY")
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
+            model: "deepseek-reasoner".to_string(),
+            context_window: 128_000,
+            max_output_tokens: 8_192,
+            temperature: None,
+        }
+    }
+
+    /// Template for Mac Studio mother-ship running Qwen 3.8 Next locally over LAN.
+    pub fn mac_studio_qwen_template() -> Self {
+        Self {
+            kind: ProviderKind::OpenAiCompat,
+            base_url: "http://mac-studio.local:8000/v1".to_string(),
+            api_key: None,
+            model: "qwen3.8-next".to_string(),
+            context_window: 262_144,
+            max_output_tokens: 8_192,
+            temperature: Some(0.2),
+        }
+    }
+
+    /// Offline deterministic mock provider.
+    pub fn mock_default() -> Self {
+        Self {
+            kind: ProviderKind::Mock,
+            base_url: "mock://local".to_string(),
+            api_key: None,
+            model: "ea-mock-coder".to_string(),
+            context_window: 128_000,
+            max_output_tokens: 4_096,
+            temperature: Some(0.0),
+        }
+    }
+
+    /// Returns a redacted copy safe to expose to UI/API clients (masks raw API key).
+    pub fn redacted(&self) -> Self {
+        let mut copy = self.clone();
+        copy.api_key = self.api_key.as_ref().map(|k| {
+            let trimmed = k.trim();
+            if trimmed.len() <= 8 {
+                "***".to_string()
+            } else {
+                format!("{}...{}", &trimmed[..4], &trimmed[trimmed.len() - 4..])
+            }
+        });
+        copy
+    }
+}
+
+/// Global daemon configuration persisted to `<data_dir>/config.toml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonConfig {
+    pub provider: ProviderConfig,
+    pub security: SecurityPreset,
+    #[serde(default)]
+    pub allowed_egress_hosts: Vec<String>,
+    #[serde(default)]
+    pub allow_private_egress_ips: bool,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            provider: ProviderConfig::deepseek_default(),
+            security: SecurityPreset::AutoSafe,
+            allowed_egress_hosts: vec![
+                "github.com".to_string(),
+                "api.github.com".to_string(),
+                "crates.io".to_string(),
+                "static.crates.io".to_string(),
+                "index.crates.io".to_string(),
+                "registry.npmjs.org".to_string(),
+                "pypi.org".to_string(),
+            ],
+            allow_private_egress_ips: false,
+        }
+    }
+}
+
+/// Metadata describing an agent session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionMeta {
+    pub session_id: String,
+    pub title: String,
+    pub cwd: PathBuf,
+    pub mode: AgentMode,
+    pub security: SecurityPreset,
+    pub provider: ProviderConfig,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub last_seq: u64,
+}
+
+/// Checkpoints produced by the Shadow Git engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointRecord {
+    pub checkpoint_id: String,
+    pub session_id: String,
+    pub label: String,
+    pub files_changed: Vec<String>,
+    pub created_at_ms: i64,
+}
+
+/// Audit event persisted by Enterprise Sentinel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditRecord {
+    pub id: i64,
+    pub timestamp_ms: i64,
+    pub session_id: String,
+    pub actor: String,
+    pub category: String,
+    pub target: String,
+    pub decision: String,
+    pub reason: String,
+}
+
+/// Outbound command envelope from any GUI / Bot / CLI into the Daemon (Submission Queue).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Submission {
+    pub id: String,
+    pub session_id: String,
+    pub op: Op,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Op {
+    CreateSession {
+        title: Option<String>,
+        cwd: PathBuf,
+        mode: AgentMode,
+    },
+    ConfigureSession {
+        mode: Option<AgentMode>,
+        security: Option<SecurityPreset>,
+        provider: Option<ProviderConfig>,
+    },
+    UserTurn {
+        prompt: String,
+    },
+    Steer {
+        message: String,
+    },
+    ApprovalDecision {
+        approval_id: String,
+        decision: DecisionKind,
+    },
+    Interrupt,
+    UndoToCheckpoint {
+        checkpoint_id: String,
+    },
+    CompactNow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DecisionKind {
+    ApproveOnce,
+    AllowForSession,
+    Deny {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalCategory {
+    ShellCommand,
+    FileWrite,
+    NetworkEgress,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub estimated_context_pct: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TurnEndStatus {
+    Completed,
+    Interrupted,
+    Failed { error: String },
+}
+
+/// Inbound reactive event emitted by the Daemon to all subscribed clients (Event Queue).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    pub seq: u64,
+    pub timestamp_ms: i64,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    pub msg: EventMsg,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EventMsg {
+    SessionConfigured {
+        session: SessionMeta,
+    },
+    TurnStarted {
+        turn_id: String,
+        user_prompt: String,
+        mode: AgentMode,
+    },
+    SteerApplied {
+        message: String,
+    },
+    ReasoningDelta {
+        delta: String,
+    },
+    TextDelta {
+        delta: String,
+    },
+    ToolCallStarted {
+        call_id: String,
+        tool_name: String,
+        args_summary: String,
+        is_mutating: bool,
+    },
+    ToolOutputDelta {
+        call_id: String,
+        stream: String,
+        chunk: String,
+    },
+    FileDiffApplied {
+        call_id: String,
+        path: String,
+        unified_diff: String,
+    },
+    ApprovalRequired {
+        approval_id: String,
+        category: ApprovalCategory,
+        title: String,
+        detail: String,
+        command_or_origin: String,
+    },
+    ApprovalResolved {
+        approval_id: String,
+        decision: DecisionKind,
+    },
+    CheckpointCreated {
+        checkpoint_id: String,
+        label: String,
+        files_changed: Vec<String>,
+        created_at_ms: i64,
+    },
+    CheckpointRestored {
+        checkpoint_id: String,
+        files_restored: usize,
+    },
+    ContextCompacted {
+        before_tokens: u64,
+        after_tokens: u64,
+        summary: String,
+    },
+    SubagentUpdate {
+        subagent_id: String,
+        role: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+    TurnCompleted {
+        turn_id: String,
+        usage: TurnUsage,
+        #[serde(flatten)]
+        end: TurnEndStatus,
+    },
+    Error {
+        message: String,
+    },
+}
+
+pub fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}

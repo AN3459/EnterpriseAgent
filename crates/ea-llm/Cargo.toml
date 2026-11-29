@@ -1,0 +1,21 @@
+[package]
+name = "ea-llm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Multi-provider streaming LLM client (DeepSeek reasoner, Mac Studio Qwen local, Mock)"
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+ea-protocol = { path = "../ea-protocol" }
+eventsource-stream = { workspace = true }
+futures = { workspace = true }
+futures-util = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }

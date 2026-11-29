@@ -1,0 +1,30 @@
+[package]
+name = "ea-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless Agent Runtime: Session Actor, SQ/EQ event sourcing, RwLock tool scheduler, Plan/Execute gating, Compaction, and Subagents"
+
+[dependencies]
+anyhow = { workspace = true }
+dashmap = { workspace = true }
+ea-llm = { path = "../ea-llm" }
+ea-policy = { path = "../ea-policy" }
+ea-protocol = { path = "../ea-protocol" }
+ea-sandbox = { path = "../ea-sandbox" }
+ea-workspace = { path = "../ea-workspace" }
+futures = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+xai-grok-compaction = { path = "../../vendor/grok-build/xai-grok-compaction" }
+xai-interjection-core = { path = "../../vendor/grok-build/xai-interjection-core" }
+xai-token-estimation = { path = "../../vendor/grok-build/xai-token-estimation" }
+
+[dev-dependencies]
+tempfile = { workspace = true }

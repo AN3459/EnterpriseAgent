@@ -1,0 +1,14 @@
+{
+  "name": "enterprise-agent-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Minimalist verification desktop client for EnterpriseAgent (Muse / Grok Bot Enterprise)",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "smoke": "electron . --smoke-test"
+  },
+  "devDependencies": {
+    "electron": "^35.1.5"
+  }
+}

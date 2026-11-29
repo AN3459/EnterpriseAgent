@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' http://*:* https://*:* ws://*:* wss://*:*; style-src 'self' 'unsafe-inline'; script-src 'self';" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EnterpriseAgent</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar">
+      <div class="sidebar-top">
+        <div class="brand-row">
+          <svg class="brand-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+            <rect x="2.5" y="2.5" width="15" height="15" rx="3" />
+            <path d="M6.5 7.5L9.5 10L6.5 12.5" stroke-linecap="round" stroke-linejoin="round" />
+            <line x1="10.5" y1="12.5" x2="13.5" y2="12.5" stroke-linecap="round" />
+          </svg>
+          <div>
+            <div class="brand-title">EnterpriseAgent</div>
+            <div class="brand-sub">Daemon Sidecar &amp; LAN Control</div>
+          </div>
+        </div>
+
+        <button id="btn-daemon-target" class="endpoint-pill" title="Configure Daemon Endpoint">
+          <span id="daemon-dot" class="status-dot dot-amber"></span>
+          <span id="daemon-label" class="endpoint-text">Connecting...</span>
+          <svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <path d="M4 6l4 4 4-4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+
+        <button id="btn-new-session" class="btn-primary full-width">
+          <svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+            <line x1="8" y1="3" x2="8" y2="13" stroke-linecap="round" />
+            <line x1="3" y1="8" x2="13" y2="8" stroke-linecap="round" />
+          </svg>
+          <span>New Workspace Session</span>
+        </button>
+      </div>
+
+      <div class="sidebar-section-label">Sessions</div>
+      <div id="session-list" class="session-list"></div>
+
+      <div class="sidebar-footer">
+        <button id="btn-open-settings" class="btn-ghost full-width">
+          <svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <circle cx="8" cy="8" r="2.2" />
+            <path d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1" stroke-linecap="round" />
+          </svg>
+          <span>Provider &amp; Sentinel</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Center Main Canvas -->
+    <main class="main-pane">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div id="active-session-title" class="session-title">No Session Selected</div>
+          <div id="active-session-cwd" class="session-cwd mono">Select or create a workspace session to begin</div>
+        </div>
+
+        <div class="topbar-controls">
+          <div class="segmented" id="mode-switch" role="group" aria-label="Agent Mode">
+            <button class="seg-btn" data-mode="plan">Plan</button>
+            <button class="seg-btn active" data-mode="execute">Execute</button>
+          </div>
+
+          <span id="provider-badge" class="badge badge-neutral mono">--</span>
+          <span id="usage-badge" class="badge badge-blue mono" title="Context window usage and KV cache hit rate">CTX 0% | CACHE 0%</span>
+
+          <button id="btn-compact" class="btn-outline" title="Compact older history">Compact</button>
+          <button id="btn-stop" class="btn-danger-outline hidden" title="Interrupt active turn">Stop</button>
+        </div>
+      </header>
+
+      <section id="timeline" class="timeline">
+        <div class="empty-state" id="empty-state">
+          <div class="empty-heading">Autonomous Engineering Harness</div>
+          <p class="empty-copy">
+            Create a session pointing at a local repository. Configure DeepSeek Reasoner, your Mac Studio Qwen 3.8 Next LAN server, or run immediately with the Offline Mock provider.
+          </p>
+          <div class="empty-actions">
+            <button id="btn-empty-new" class="btn-primary">Select Workspace Folder</button>
+            <button id="btn-empty-settings" class="btn-outline">Configure Model Provider</button>
+          </div>
+        </div>
+      </section>
+
+      <footer class="composer-wrap">
+        <div id="steer-banner" class="steer-banner hidden">
+          <span class="badge badge-amber">ACTIVE TURN</span>
+          <span>Sending a message now injects a live Steer interjection between tool steps.</span>
+        </div>
+        <div class="composer-box">
+          <textarea id="prompt-input" rows="2" placeholder="Describe a coding task... (Cmd+Enter to send)"></textarea>
+          <div class="composer-actions">
+            <span id="composer-hint" class="composer-hint mono">Mode: Execute | Sandbox: Seatbelt</span>
+            <button id="btn-send" class="btn-primary">Send</button>
+          </div>
+        </div>
+      </footer>
+    </main>
+
+    <!-- Right Inspector Drawer -->
+    <aside class="inspector">
+      <div class="inspector-tabs">
+        <button class="tab-btn active" data-tab="checkpoints">Checkpoints</button>
+        <button class="tab-btn" data-tab="audit">Audit Log</button>
+      </div>
+
+      <div id="panel-checkpoints" class="inspector-panel">
+        <div class="panel-note">Shadow Git snapshots capture workspace state before/after edits without touching your repo .git/index.</div>
+        <div id="checkpoint-list" class="inspector-list"></div>
+      </div>
+
+      <div id="panel-audit" class="inspector-panel hidden">
+        <div class="panel-note">Sentinel policy verdicts and human approval history persisted in SQLite.</div>
+        <div id="audit-list" class="inspector-list"></div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Provider & Sentinel Settings Modal -->
+  <div id="settings-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <div class="modal-title">Provider, Daemon &amp; Sentinel Settings</div>
+          <div class="modal-sub">Hot-switch between DeepSeek Cloud, Mac Studio Qwen LAN, and Mock verification</div>
+        </div>
+        <button id="btn-close-settings" class="btn-ghost-icon" aria-label="Close">
+          <svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+            <line x1="3" y1="3" x2="13" y2="13" stroke-linecap="round" />
+            <line x1="13" y1="3" x2="3" y2="13" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div class="field-group">
+          <label class="field-label">Daemon Endpoint (Local Sidecar or Remote Mac mini)</label>
+          <div class="row-2">
+            <input id="cfg-daemon-url" class="input mono" type="text" value="http://127.0.0.1:9800" />
+            <input id="cfg-daemon-token" class="input mono" type="password" placeholder="Optional Bearer Token" />
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label">1-Click Model Presets</label>
+          <div class="preset-grid">
+            <button type="button" class="preset-btn" data-preset="deepseek_reasoner">DeepSeek Reasoner</button>
+            <button type="button" class="preset-btn" data-preset="deepseek_chat">DeepSeek Chat V3</button>
+            <button type="button" class="preset-btn" data-preset="mac_studio_qwen">Mac Studio Qwen 3.8 Next</button>
+            <button type="button" class="preset-btn" data-preset="mock">Offline Mock Demo</button>
+          </div>
+        </div>
+
+        <div class="row-2">
+          <div class="field-group">
+            <label class="field-label">Provider Kind</label>
+            <select id="cfg-kind" class="input mono">
+              <option value="deep_seek">deep_seek</option>
+              <option value="open_ai_compat">open_ai_compat (LAN / MLX / vLLM)</option>
+              <option value="mock">mock</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label">Model ID</label>
+            <input id="cfg-model" class="input mono" type="text" />
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label">Base URL</label>
+          <input id="cfg-base-url" class="input mono" type="text" />
+        </div>
+
+        <div class="row-2">
+          <div class="field-group">
+            <label class="field-label">API Key (leave blank or masked to keep existing)</label>
+            <input id="cfg-api-key" class="input mono" type="password" placeholder="sk-..." />
+          </div>
+          <div class="field-group">
+            <label class="field-label">Context Window (Tokens)</label>
+            <input id="cfg-context" class="input mono" type="number" />
+          </div>
+        </div>
+
+        <div class="row-2">
+          <div class="field-group">
+            <label class="field-label">Sentinel Security Preset</label>
+            <select id="cfg-security" class="input mono">
+              <option value="auto_safe">auto_safe (Recommended)</option>
+              <option value="strict_ask">strict_ask (Approve All Writes &amp; Shell)</option>
+              <option value="full_auto">full_auto (Workspace Sandboxed)</option>
+            </select>
+          </div>
+          <div class="field-group checkbox-wrap">
+            <label class="checkbox-label">
+              <input id="cfg-private-ip" type="checkbox" />
+              <span>Allow Private LAN IPs in Egress Proxy</span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="btn-cancel-settings" class="btn-outline">Cancel</button>
+        <button id="btn-save-settings" class="btn-primary">Save &amp; Apply</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,74 @@
+[workspace]
+resolver = "2"
+members = [
+    "vendor/grok-build/xai-token-estimation",
+    "vendor/grok-build/xai-interjection-core",
+    "vendor/grok-build/xai-grok-compaction",
+    "vendor/grok-build/xai-tool-types",
+    "vendor/grok-build/xai-sandbox-net",
+    "vendor/grok-build/xai-grok-egress-proxy",
+    "crates/ea-protocol",
+    "crates/ea-llm",
+    "crates/ea-policy",
+    "crates/ea-workspace",
+    "crates/ea-sandbox",
+    "crates/ea-core",
+    "crates/ea-gateway",
+    "crates/ea-daemon",
+]
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+version = "0.1.0"
+
+[workspace.lints.clippy]
+doc_lazy_continuation = "allow"
+doc_overindented_list_items = "allow"
+needless_lifetimes = "allow"
+single_range_in_vec_init = "allow"
+too_many_arguments = "allow"
+uninlined_format_args = "allow"
+useless_format = "allow"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["macros", "ws"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+dashmap = "6"
+dunce = "1"
+eventsource-stream = "0.2"
+futures = "0.3"
+futures-util = "0.3"
+httparse = "1"
+ignore = "0.4"
+libc = "0.2"
+minijinja = "2.9"
+parking_lot = "0.12"
+rand = "0.9"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+shlex = "1"
+similar = "2.7"
+strip-ansi-escapes = "0.2"
+subtle = "2"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["rt", "io"] }
+toml = "0.8"
+tower-http = { version = "0.6", features = ["cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }

@@ -1,0 +1,78 @@
+pub mod mock;
+pub mod openai_compat;
+pub mod think_split;
+pub mod types;
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use ea_protocol::{ProviderConfig, ProviderKind};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+pub use types::{
+    LlmError, LlmMessage, LlmResponse, LlmUsage, StreamChunk, ToolCallSpec, ToolDefinition,
+};
+
+/// Provider-agnostic streaming completion interface.
+#[async_trait]
+pub trait LlmClient: Send + Sync {
+    async fn complete_streaming(
+        &self,
+        config: &ProviderConfig,
+        messages: &[LlmMessage],
+        tools: &[ToolDefinition],
+        chunk_tx: mpsc::UnboundedSender<StreamChunk>,
+        cancel: CancellationToken,
+    ) -> Result<LlmResponse, LlmError>;
+}
+
+/// Dispatches to DeepSeek/OpenAI-compatible HTTP SSE or deterministic Mock provider.
+pub struct RouterLlmClient {
+    http: openai_compat::OpenAiCompatClient,
+    mock: mock::MockLlmClient,
+}
+
+impl Default for RouterLlmClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RouterLlmClient {
+    pub fn new() -> Self {
+        Self {
+            http: openai_compat::OpenAiCompatClient::new(),
+            mock: mock::MockLlmClient::new(),
+        }
+    }
+
+    pub fn arc() -> Arc<dyn LlmClient> {
+        Arc::new(Self::new())
+    }
+}
+
+#[async_trait]
+impl LlmClient for RouterLlmClient {
+    async fn complete_streaming(
+        &self,
+        config: &ProviderConfig,
+        messages: &[LlmMessage],
+        tools: &[ToolDefinition],
+        chunk_tx: mpsc::UnboundedSender<StreamChunk>,
+        cancel: CancellationToken,
+    ) -> Result<LlmResponse, LlmError> {
+        match config.kind {
+            ProviderKind::Mock => {
+                self.mock
+                    .complete_streaming(config, messages, tools, chunk_tx, cancel)
+                    .await
+            }
+            ProviderKind::DeepSeek | ProviderKind::OpenAiCompat => {
+                self.http
+                    .complete_streaming(config, messages, tools, chunk_tx, cancel)
+                    .await
+            }
+        }
+    }
+}
