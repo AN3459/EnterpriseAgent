@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <div class="app-shell">
+  <div id="app-shell" class="app-shell">
     <!-- Left Sidebar -->
     <aside class="sidebar">
       <div class="sidebar-top">
@@ -31,6 +31,39 @@
             <path d="M4 6l4 4 4-4" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
         </button>
+
+        <nav class="nav-stack" aria-label="Primary Views">
+          <button class="nav-btn active" data-view="sessions">
+            <svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+              <rect x="2" y="2.5" width="12" height="11" rx="2" />
+              <line x1="5" y1="6" x2="11" y2="6" stroke-linecap="round" />
+              <line x1="5" y1="9.5" x2="9" y2="9.5" stroke-linecap="round" />
+            </svg>
+            <span>Workspace Sessions</span>
+          </button>
+          <button class="nav-btn" data-view="routines">
+            <svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+              <circle cx="8" cy="8" r="5.5" />
+              <path d="M8 5v3.2l2.2 1.3" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>Routines &amp; Webhooks</span>
+          </button>
+          <button class="nav-btn" data-view="mcp">
+            <svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+              <path d="M6 3v4M10 3v4M4 7h8v2a4 4 0 0 1-8 0V7zM8 13v1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>MCP Connectors</span>
+          </button>
+          <button class="nav-btn" data-view="extensions">
+            <svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+              <rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1" />
+              <rect x="9" y="2.5" width="4.5" height="4.5" rx="1" />
+              <rect x="2.5" y="9" width="4.5" height="4.5" rx="1" />
+              <rect x="9" y="9" width="4.5" height="4.5" rx="1" />
+            </svg>
+            <span>Memory, Skills &amp; Hooks</span>
+          </button>
+        </nav>
 
         <button id="btn-new-session" class="btn-primary full-width">
           <svg class="icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
@@ -55,8 +88,8 @@
       </div>
     </aside>
 
-    <!-- Center Main Canvas -->
-    <main class="main-pane">
+    <!-- Center Main View: Workspace Sessions -->
+    <main id="view-sessions" class="main-pane">
       <header class="topbar">
         <div class="topbar-left">
           <div id="active-session-title" class="session-title">No Session Selected</div>
@@ -105,8 +138,171 @@
       </footer>
     </main>
 
-    <!-- Right Inspector Drawer -->
-    <aside class="inspector">
+    <!-- Center View: Routines & Webhooks -->
+    <main id="view-routines" class="main-pane hidden">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="session-title">Scheduled Routines &amp; Inbound Webhooks</div>
+          <div class="session-cwd">Automated 5-field Cron schedules, periodic intervals, and authenticated HTTP webhook triggers</div>
+        </div>
+      </header>
+      <div class="mgmt-scroll">
+        <section class="bento-card">
+          <div class="card-title">Create Background Routine</div>
+          <div class="form-grid">
+            <div class="row-2">
+              <div class="field-group">
+                <label class="field-label">Routine Name</label>
+                <input id="rtn-name" class="input" type="text" placeholder="Morning Repo Health Check" />
+              </div>
+              <div class="field-group">
+                <label class="field-label">Workspace Directory</label>
+                <div class="row-pick">
+                  <input id="rtn-cwd" class="input mono" type="text" placeholder="/path/to/repo" />
+                  <button id="btn-rtn-pick" class="btn-outline">Browse</button>
+                </div>
+              </div>
+            </div>
+            <div class="row-3">
+              <div class="field-group">
+                <label class="field-label">Trigger Kind</label>
+                <select id="rtn-trigger-kind" class="input mono">
+                  <option value="cron">cron (5-field POSIX)</option>
+                  <option value="interval">interval (seconds)</option>
+                  <option value="webhook">webhook (HTTP POST)</option>
+                </select>
+              </div>
+              <div class="field-group" id="rtn-expr-wrap">
+                <label class="field-label">Cron Expr / Interval Seconds</label>
+                <input id="rtn-trigger-val" class="input mono" type="text" value="0 9 * * 1-5" />
+              </div>
+              <div class="field-group">
+                <label class="field-label">Execution Mode</label>
+                <select id="rtn-mode" class="input mono">
+                  <option value="execute">execute</option>
+                  <option value="plan">plan (read-only)</option>
+                </select>
+              </div>
+            </div>
+            <div class="field-group">
+              <label class="field-label">Prompt Instructions</label>
+              <textarea id="rtn-prompt" class="input" rows="2" placeholder="Run tests, inspect recent commits, and summarize anomalies."></textarea>
+            </div>
+            <div class="form-actions">
+              <button id="btn-create-routine" class="btn-primary">Create Routine</button>
+            </div>
+          </div>
+        </section>
+
+        <div id="routines-list" class="card-stack"></div>
+      </div>
+    </main>
+
+    <!-- Center View: MCP Connectors -->
+    <main id="view-mcp" class="main-pane hidden">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="session-title">MCP Connectors (Model Context Protocol)</div>
+          <div class="session-cwd">Connect local stdio tools or remote Streamable HTTP MCP servers into every agent turn</div>
+        </div>
+        <button id="btn-mcp-refresh-all" class="btn-outline">Refresh All</button>
+      </header>
+      <div class="mgmt-scroll">
+        <section class="bento-card">
+          <div class="card-title">Register MCP Server</div>
+          <div class="form-grid">
+            <div class="row-3">
+              <div class="field-group">
+                <label class="field-label">Server Name</label>
+                <input id="mcp-name" class="input mono" type="text" placeholder="filesystem" />
+              </div>
+              <div class="field-group">
+                <label class="field-label">Transport</label>
+                <select id="mcp-transport" class="input mono">
+                  <option value="stdio">stdio (local process)</option>
+                  <option value="http">http (Streamable HTTP / JSON-RPC)</option>
+                </select>
+              </div>
+              <div class="field-group" id="mcp-cmd-wrap">
+                <label class="field-label">Command / Endpoint URL</label>
+                <input id="mcp-target" class="input mono" type="text" placeholder="npx" />
+              </div>
+            </div>
+            <div class="field-group" id="mcp-args-wrap">
+              <label class="field-label">Arguments (space-separated for stdio) or HTTP Headers JSON</label>
+              <input id="mcp-extra" class="input mono" type="text" placeholder="-y @modelcontextprotocol/server-filesystem /tmp" />
+            </div>
+            <div class="form-actions">
+              <button id="btn-create-mcp" class="btn-primary">Connect &amp; Discover Tools</button>
+            </div>
+          </div>
+        </section>
+
+        <div id="mcp-list" class="card-stack"></div>
+      </div>
+    </main>
+
+    <!-- Center View: Active Memory, Skills & Lifecycle Hooks -->
+    <main id="view-extensions" class="main-pane hidden">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="session-title">Active Memory, Skills &amp; Lifecycle Hooks</div>
+          <div class="session-cwd">Persistent cross-session knowledge, SKILL.md playbooks, and PreToolUse / PostToolUse / Stop hooks</div>
+        </div>
+      </header>
+      <div class="mgmt-scroll">
+        <section class="bento-card">
+          <div class="card-title">Active Memory</div>
+          <div class="row-3">
+            <input id="mem-key" class="input mono" type="text" placeholder="Key (e.g. build_cmd)" />
+            <select id="mem-scope" class="input mono">
+              <option value="global">global</option>
+              <option value="workspace">workspace</option>
+            </select>
+            <input id="mem-tags" class="input mono" type="text" placeholder="Tags (comma separated)" />
+          </div>
+          <div class="row-pick" style="margin-top: 8px;">
+            <input id="mem-content" class="input" type="text" placeholder="Durable preference, architecture rule, or environment note..." />
+            <button id="btn-save-memory" class="btn-primary">Save Memory</button>
+          </div>
+          <div id="memory-list" class="card-stack" style="margin-top: 12px;"></div>
+        </section>
+
+        <section class="bento-card">
+          <div class="card-title">Skills Registry (SKILL.md)</div>
+          <div class="row-2">
+            <input id="skill-name" class="input mono" type="text" placeholder="Skill slug (e.g. release-audit)" />
+            <input id="skill-desc" class="input" type="text" placeholder="Short description of when to apply" />
+          </div>
+          <div class="row-pick" style="margin-top: 8px;">
+            <textarea id="skill-inst" class="input" rows="2" placeholder="Step-by-step instructions..."></textarea>
+            <button id="btn-save-skill" class="btn-primary">Save Skill</button>
+          </div>
+          <div id="skills-list" class="card-stack" style="margin-top: 12px;"></div>
+        </section>
+
+        <section class="bento-card">
+          <div class="card-title">Lifecycle Hooks</div>
+          <div class="row-3">
+            <input id="hook-name" class="input" type="text" placeholder="Hook name" />
+            <select id="hook-event" class="input mono">
+              <option value="pre_tool_use">pre_tool_use (exit 2 blocks)</option>
+              <option value="post_tool_use">post_tool_use</option>
+              <option value="stop">stop (turn end)</option>
+            </select>
+            <input id="hook-matcher" class="input mono" type="text" placeholder="Tool regex (optional, e.g. ^run_shell$)" />
+          </div>
+          <div class="row-pick" style="margin-top: 8px;">
+            <input id="hook-command" class="input mono" type="text" placeholder="Shell command (receives event JSON on stdin)" />
+            <button id="btn-save-hook" class="btn-primary">Add Hook</button>
+          </div>
+          <div id="hooks-list" class="card-stack" style="margin-top: 12px;"></div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Right Inspector Drawer (Sessions View) -->
+    <aside id="inspector-drawer" class="inspector">
       <div class="inspector-tabs">
         <button class="tab-btn active" data-tab="checkpoints">Checkpoints</button>
         <button class="tab-btn" data-tab="audit">Audit Log</button>
@@ -188,6 +384,11 @@
             <label class="field-label">Context Window (Tokens)</label>
             <input id="cfg-context" class="input mono" type="number" />
           </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label">Outbound Notification Webhook URL (Feishu / Slack / WeCom alerts)</label>
+          <input id="cfg-notify-webhook" class="input mono" type="text" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
         </div>
 
         <div class="row-2">

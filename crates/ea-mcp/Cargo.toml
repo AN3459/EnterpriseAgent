@@ -1,0 +1,26 @@
+[package]
+name = "ea-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Model Context Protocol (MCP) JSON-RPC 2.0 client hub supporting stdio and Streamable HTTP transports"
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+dashmap = { workspace = true }
+ea-llm = { path = "../ea-llm" }
+ea-protocol = { path = "../ea-protocol" }
+parking_lot = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+tempfile = { workspace = true }

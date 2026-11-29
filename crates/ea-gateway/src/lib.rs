@@ -1,22 +1,27 @@
+pub mod routes_ext;
 pub mod store;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Path as AxumPath, Query, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use dashmap::DashMap;
 use ea_core::{SessionHandle, SessionRuntimeConfig, read_rollout_events_after};
+use ea_extensions::{HookManager, MemoryStore};
 use ea_llm::{LlmClient, RouterLlmClient};
+use ea_mcp::McpHub;
 use ea_policy::AuditStore;
 use ea_protocol::{
     AgentMode, AuditRecord, CheckpointRecord, DaemonConfig, Event, Op, ProviderConfig,
-    SecurityPreset, SessionMeta, Submission, now_ms,
+    RoutineRecord, SecurityPreset, SessionMeta, Submission, now_ms,
 };
+use ea_scheduler::{RoutineExecutor, RoutineScheduler};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -32,6 +37,10 @@ pub struct GatewayState {
     pub sessions: DashMap<String, SessionHandle>,
     pub session_store: Arc<SessionStore>,
     pub audit_store: Arc<AuditStore>,
+    pub mcp_hub: Arc<McpHub>,
+    pub memory_store: Arc<MemoryStore>,
+    pub hooks: Arc<HookManager>,
+    pub scheduler: Arc<RoutineScheduler>,
     pub llm: Arc<dyn LlmClient>,
 }
 
@@ -42,6 +51,10 @@ impl GatewayState {
         let db_path = data_dir.join("enterprise_agent.db");
         let session_store = Arc::new(SessionStore::open(&db_path)?);
         let audit_store = Arc::new(AuditStore::open(&db_path)?);
+        let mcp_hub = Arc::new(McpHub::open(&db_path)?);
+        let memory_store = Arc::new(MemoryStore::open(&db_path)?);
+        let hooks = Arc::new(HookManager::open(&db_path)?);
+        let scheduler = Arc::new(RoutineScheduler::open(&db_path)?);
         let llm = RouterLlmClient::arc();
 
         let state = Arc::new(Self {
@@ -51,10 +64,25 @@ impl GatewayState {
             sessions: DashMap::new(),
             session_store,
             audit_store,
+            mcp_hub,
+            memory_store,
+            hooks,
+            scheduler,
             llm,
         });
 
         Ok(state)
+    }
+
+    /// Starts the background Cron/Interval routine loop and connects enabled MCP servers.
+    pub fn start_background_services(self: &Arc<Self>) {
+        let exec: Arc<dyn RoutineExecutor> = self.clone();
+        self.scheduler.clone().start_loop(exec);
+
+        let hub = self.mcp_hub.clone();
+        tokio::spawn(async move {
+            hub.refresh_all_enabled().await;
+        });
     }
 
     pub fn is_authorized(&self, headers: &HeaderMap, query_token: Option<&str>) -> bool {
@@ -76,7 +104,7 @@ impl GatewayState {
     }
 
     pub async fn create_session_internal(
-        self: &Arc<Self>,
+        &self,
         title: Option<String>,
         cwd: PathBuf,
         mode: AgentMode,
@@ -118,6 +146,11 @@ impl GatewayState {
                 allowed_egress_hosts: cfg.allowed_egress_hosts,
                 allow_private_egress_ips: cfg.allow_private_egress_ips,
                 audit_store: Some(self.audit_store.clone()),
+                mcp_hub: Some(self.mcp_hub.clone()),
+                memory_store: Some(self.memory_store.clone()),
+                hooks: Some(self.hooks.clone()),
+                scheduler: Some(self.scheduler.clone()),
+                notification_webhook_url: cfg.notification_webhook_url,
             },
             self.llm.clone(),
             Arc::new(move |updated| {
@@ -152,6 +185,11 @@ impl GatewayState {
                 allowed_egress_hosts: cfg.allowed_egress_hosts,
                 allow_private_egress_ips: cfg.allow_private_egress_ips,
                 audit_store: Some(self.audit_store.clone()),
+                mcp_hub: Some(self.mcp_hub.clone()),
+                memory_store: Some(self.memory_store.clone()),
+                hooks: Some(self.hooks.clone()),
+                scheduler: Some(self.scheduler.clone()),
+                notification_webhook_url: cfg.notification_webhook_url,
             },
             self.llm.clone(),
             Arc::new(move |updated| {
@@ -162,6 +200,37 @@ impl GatewayState {
         .ok()?;
         self.sessions.insert(session_id.to_string(), handle.clone());
         Some(handle)
+    }
+}
+
+#[async_trait]
+impl RoutineExecutor for GatewayState {
+    async fn execute_routine(
+        &self,
+        routine: RoutineRecord,
+        prompt_override: Option<String>,
+        trigger_source: &str,
+    ) -> anyhow::Result<String> {
+        let title = format!("[Routine] {} ({trigger_source})", routine.name);
+        let meta = self
+            .create_session_internal(
+                Some(title),
+                routine.cwd.clone(),
+                routine.mode,
+                None,
+                None,
+            )
+            .await?;
+
+        let prompt = prompt_override.unwrap_or(routine.prompt);
+        if let Some(handle) = self.sessions.get(&meta.session_id) {
+            handle.submit(Submission {
+                id: format!("rtn_sub_{}", Uuid::new_v4()),
+                session_id: meta.session_id.clone(),
+                op: Op::UserTurn { prompt },
+            })?;
+        }
+        Ok(meta.session_id)
     }
 }
 
@@ -178,6 +247,39 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             get(list_checkpoints_handler),
         )
         .route("/api/audit", get(list_audit_handler))
+        .route(
+            "/api/routines",
+            get(routes_ext::list_routines).post(routes_ext::create_routine),
+        )
+        .route(
+            "/api/routines/{id}",
+            patch(routes_ext::patch_routine).delete(routes_ext::delete_routine),
+        )
+        .route("/api/routines/{id}/run", post(routes_ext::run_routine_now))
+        .route("/api/webhooks/{id}", post(routes_ext::inbound_webhook))
+        .route(
+            "/api/mcp/servers",
+            get(routes_ext::list_mcp_servers).post(routes_ext::upsert_mcp_server),
+        )
+        .route("/api/mcp/servers/{id}", delete(routes_ext::delete_mcp_server))
+        .route(
+            "/api/mcp/servers/{id}/refresh",
+            post(routes_ext::refresh_mcp_server),
+        )
+        .route(
+            "/api/memories",
+            get(routes_ext::list_memories).post(routes_ext::upsert_memory),
+        )
+        .route("/api/memories/{id}", delete(routes_ext::delete_memory))
+        .route(
+            "/api/skills",
+            get(routes_ext::list_skills).post(routes_ext::save_skill),
+        )
+        .route(
+            "/api/hooks",
+            get(routes_ext::list_hooks).post(routes_ext::create_hook),
+        )
+        .route("/api/hooks/{id}", delete(routes_ext::delete_hook))
         .route("/ws", get(ws_handler))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -610,5 +712,103 @@ mod tests {
             }
         }
         assert!(!ws_dir.path().join("ea_demo.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn webhook_routine_and_extensions_api_e2e() {
+        let data = tempfile::tempdir().unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws_dir.path().join("README.md"), "# Hooked Repo\n").unwrap();
+
+        let state = GatewayState::initialize(data.path().to_path_buf(), Some("admin-tok".into())).unwrap();
+        // Configure Mock provider so background webhook routine completes deterministically
+        {
+            let mut cfg = state.config.write();
+            cfg.provider = ProviderConfig::mock_default();
+        }
+        state.start_background_services();
+
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+
+        // 1. Save Active Memory via REST
+        let mem_resp = client
+            .post(format!("http://{addr}/api/memories"))
+            .bearer_auth("admin-tok")
+            .json(&serde_json::json!({
+                "scope": "workspace",
+                "workspace_cwd": ws_dir.path(),
+                "key": "ci_rule",
+                "content": "Always run cargo test",
+                "tags": ["ci"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mem_resp.status(), StatusCode::OK);
+
+        // 2. Create Webhook Routine via REST
+        let rtn_resp = client
+            .post(format!("http://{addr}/api/routines"))
+            .bearer_auth("admin-tok")
+            .json(&serde_json::json!({
+                "name": "PR Review Bot",
+                "cwd": ws_dir.path(),
+                "prompt": "Plan Mode review of incoming PR",
+                "mode": "plan",
+                "trigger": { "kind": "webhook" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rtn_resp.status(), StatusCode::OK);
+        let routine: RoutineRecord = rtn_resp.json().await.unwrap();
+
+        // 3. Wrong webhook secret -> 401
+        let unauth_hook = client
+            .post(format!("http://{addr}/api/webhooks/{}", routine.id))
+            .header("X-Webhook-Secret", "wrong-secret")
+            .body("{\"pr\": 42}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_hook.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. Valid webhook secret -> spawns background [Routine] session!
+        let ok_hook = client
+            .post(format!("http://{addr}/api/webhooks/{}", routine.id))
+            .header("X-Webhook-Secret", &routine.webhook_secret)
+            .body("{\"pr\": 42}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_hook.status(), StatusCode::OK);
+        let trig_json: serde_json::Value = ok_hook.json().await.unwrap();
+        let spawned_sid = trig_json["session_id"].as_str().unwrap().to_string();
+
+        // Verify spawned session completes via WebSocket replay
+        let ws_url = format!(
+            "ws://{addr}/ws?session_id={spawned_sid}&after_seq=0&token=admin-tok"
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        let mut completed = false;
+        while let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), socket.next()).await
+        {
+            if let WsMsg::Text(txt) = frame {
+                let ev: Event = serde_json::from_str(&txt).unwrap();
+                if matches!(ev.msg, EventMsg::TurnCompleted { .. }) {
+                    completed = true;
+                    break;
+                }
+            }
+        }
+        assert!(completed, "webhook-triggered routine session must complete");
     }
 }

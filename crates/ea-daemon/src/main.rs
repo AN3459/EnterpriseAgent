@@ -49,6 +49,7 @@ async fn main() -> anyhow::Result<()> {
         } => {
             let resolved_data = data_dir.unwrap_or_else(default_data_dir);
             let state = GatewayState::initialize(resolved_data.clone(), auth_token)?;
+            state.start_background_services();
             let router = build_router(state);
 
             let addr: SocketAddr = format!("{host}:{port}").parse()?;

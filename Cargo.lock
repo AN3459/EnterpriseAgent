@@ -426,13 +426,18 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dashmap",
+ "ea-extensions",
  "ea-llm",
+ "ea-mcp",
  "ea-policy",
  "ea-protocol",
  "ea-sandbox",
+ "ea-scheduler",
  "ea-workspace",
  "futures",
  "parking_lot",
+ "regex",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
@@ -440,6 +445,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "url",
  "uuid",
  "xai-grok-compaction",
  "xai-interjection-core",
@@ -460,20 +466,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "ea-extensions"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dunce",
+ "ea-protocol",
+ "parking_lot",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+ "xai-hooks-plugins-types",
+]
+
+[[package]]
 name = "ea-gateway"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "dashmap",
  "dunce",
  "ea-core",
+ "ea-extensions",
  "ea-llm",
+ "ea-mcp",
  "ea-policy",
  "ea-protocol",
+ "ea-scheduler",
  "futures",
  "futures-util",
  "parking_lot",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
@@ -503,6 +534,28 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "ea-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "dashmap",
+ "ea-llm",
+ "ea-protocol",
+ "parking_lot",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -549,6 +602,25 @@ dependencies = [
  "tracing",
  "xai-grok-egress-proxy",
  "xai-sandbox-net",
+]
+
+[[package]]
+name = "ea-scheduler"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "ea-protocol",
+ "parking_lot",
+ "rand 0.9.5",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -2709,6 +2781,14 @@ dependencies = [
  "thiserror",
  "tokio",
  "xai-sandbox-net",
+]
+
+[[package]]
+name = "xai-hooks-plugins-types"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

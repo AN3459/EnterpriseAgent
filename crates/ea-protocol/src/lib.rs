@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -126,6 +127,8 @@ pub struct DaemonConfig {
     pub allowed_egress_hosts: Vec<String>,
     #[serde(default)]
     pub allow_private_egress_ips: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_webhook_url: Option<String>,
 }
 
 impl Default for DaemonConfig {
@@ -143,6 +146,7 @@ impl Default for DaemonConfig {
                 "pypi.org".to_string(),
             ],
             allow_private_egress_ips: false,
+            notification_webhook_url: None,
         }
     }
 }
@@ -350,4 +354,125 @@ pub enum EventMsg {
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+// ===========================================================================
+// Muse & Grok Bot / Grok Build Extensions (MCP, Routines, Memory, Skills, Hooks)
+// ===========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "transport", rename_all = "snake_case")]
+pub enum McpTransportSpec {
+    Stdio {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+    },
+    Http {
+        url: String,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerRecord {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub spec: McpTransportSpec,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToolBrief {
+    pub name: String,
+    pub qualified_name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerStatus {
+    pub server: McpServerRecord,
+    pub connected: bool,
+    pub tools: Vec<McpToolBrief>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RoutineTrigger {
+    Cron { expr: String },
+    Interval { seconds: u64 },
+    Once { run_at_ms: i64 },
+    Webhook,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutineRecord {
+    pub id: String,
+    pub name: String,
+    pub cwd: PathBuf,
+    pub prompt: String,
+    pub mode: AgentMode,
+    pub trigger: RoutineTrigger,
+    pub webhook_secret: String,
+    pub enabled: bool,
+    pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_status: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryScope {
+    Global,
+    #[default]
+    Workspace,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRecord {
+    pub id: String,
+    pub scope: MemoryScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_cwd: Option<String>,
+    pub key: String,
+    pub content: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillRecord {
+    pub name: String,
+    pub description: String,
+    pub scope: String,
+    pub path: String,
+    pub instructions: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookRuleRecord {
+    pub id: String,
+    pub name: String,
+    pub event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_matcher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_url: Option<String>,
+    pub enabled: bool,
+    pub created_at_ms: i64,
 }

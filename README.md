@@ -16,8 +16,11 @@ EnterpriseAgent is a headless Rust Agent Daemon + minimalist Electron verificati
 - `crates/ea-policy`: Enterprise Sentinel policy engine (`Allow`/`Ask`/`Deny`) + SQLite WAL `audit_events`
 - `crates/ea-workspace`: Path-confined FS tools, 3-pass fuzzy `apply_patch`, Shadow Git non-invasive checkpoints, CoW `WorktreeGuard`
 - `crates/ea-sandbox`: macOS `/usr/bin/sandbox-exec` (Seatbelt) per-call confinement, `killpg` process-group reaper, dual-ring stdout/stderr truncation, and Egress Proxy bridge
-- `crates/ea-core`: `SessionHandle` & `SessionActor`, `RwLock` concurrent-read / exclusive-write tool scheduler, Plan/Execute gating, Compaction, Subagents
-- `crates/ea-gateway`: Axum REST + WebSocket server with `.jsonl` rollout `after_seq` disconnect/reconnect replay
+- `crates/ea-mcp`: Native JSON-RPC 2.0 MCP Client Hub (`stdio` subprocesses & Streamable `http`), dynamically exposing `mcp__<server>__<tool>`
+- `crates/ea-extensions`: Active Memory (`global` & `workspace` SQLite + `.agent/MEMORY.md`), `SKILL.md` discovery & `/skillify`, Lifecycle Hooks (`PreToolUse`/`PostToolUse`/`Stop`), and Outbound IM Notifications (Feishu / Slack / WeCom)
+- `crates/ea-scheduler`: Persistent 5-field POSIX Cron, Interval, One-Shot, and authenticated Inbound Webhook (`POST /api/webhooks/{id}`) routine scheduler
+- `crates/ea-core`: `SessionHandle` & `SessionActor`, `RwLock` concurrent-read / exclusive-write tool scheduler, Plan/Execute gating, Compaction, Subagents, `web_fetch`
+- `crates/ea-gateway`: Axum REST + WebSocket server with `.jsonl` rollout `after_seq` disconnect/reconnect replay plus Routines/Webhooks/MCP/Memory/Skills/Hooks APIs
 - `crates/ea-daemon`: Standalone CLI daemon (`ea-daemon serve`)
 - `apps/desktop`: Minimalist Electron GUI client (`apps/desktop`)
 

@@ -7,13 +7,17 @@ description = "Axum HTTP/WebSocket Gateway with SQLite session indexing and seq-
 
 [dependencies]
 anyhow = { workspace = true }
+async-trait = { workspace = true }
 axum = { workspace = true }
 dashmap = { workspace = true }
 dunce = { workspace = true }
 ea-core = { path = "../ea-core" }
+ea-extensions = { path = "../ea-extensions" }
 ea-llm = { path = "../ea-llm" }
+ea-mcp = { path = "../ea-mcp" }
 ea-policy = { path = "../ea-policy" }
 ea-protocol = { path = "../ea-protocol" }
+ea-scheduler = { path = "../ea-scheduler" }
 futures = { workspace = true }
 futures-util = { workspace = true }
 parking_lot = { workspace = true }
@@ -27,5 +31,6 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+reqwest = { workspace = true }
 tempfile = { workspace = true }
 tokio-tungstenite = "0.26"

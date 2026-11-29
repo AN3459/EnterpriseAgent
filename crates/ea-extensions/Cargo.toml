@@ -1,0 +1,24 @@
+[package]
+name = "ea-extensions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Active Memory store, SKILL.md discovery & /skillify registry, and Lifecycle Hooks + Outbound IM Webhooks"
+
+[dependencies]
+anyhow = { workspace = true }
+dunce = { workspace = true }
+ea-protocol = { path = "../ea-protocol" }
+parking_lot = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+xai-hooks-plugins-types = { path = "../../vendor/grok-build/xai-hooks-plugins-types" }
+
+[dev-dependencies]
+tempfile = { workspace = true }

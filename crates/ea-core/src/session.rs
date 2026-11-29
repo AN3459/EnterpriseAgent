@@ -5,15 +5,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dashmap::DashMap;
+use ea_extensions::{HookEvent, HookManager, MemoryStore, send_outbound_notification};
 use ea_llm::{LlmClient, LlmError, LlmMessage, StreamChunk};
+use ea_mcp::McpHub;
 use ea_policy::{AuditStore, SentinelPolicy};
 use ea_protocol::{
     AgentMode, CheckpointRecord, DecisionKind, Event, EventMsg, Op, SecurityPreset,
     SessionMeta, Submission, TurnEndStatus, TurnUsage, now_ms,
 };
 use ea_sandbox::egress::EgressProxyBridge;
+use ea_scheduler::RoutineScheduler;
 use ea_workspace::checkpoint::ShadowGitCheckpointManager;
 use parking_lot::Mutex;
+use serde_json::json;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -21,8 +25,8 @@ use xai_interjection_core::{InterjectionBuffer, PendingInterjection, drain_forma
 use xai_token_estimation::usage_percentage_truncated_u8;
 
 use crate::context::{
-    assemble_messages_for_call, capture_workspace_bootstrap, estimate_history_tokens,
-    maybe_compact_history, static_tool_definitions,
+    assemble_messages_for_call, capture_workspace_bootstrap_with_ext, estimate_history_tokens,
+    maybe_compact_history, tool_definitions_for_session,
 };
 use crate::tools::{ApprovalWaiterFn, EmitFn, ToolExecEnv, execute_tool_batch};
 
@@ -31,6 +35,11 @@ pub struct SessionRuntimeConfig {
     pub allowed_egress_hosts: Vec<String>,
     pub allow_private_egress_ips: bool,
     pub audit_store: Option<Arc<AuditStore>>,
+    pub mcp_hub: Option<Arc<McpHub>>,
+    pub memory_store: Option<Arc<MemoryStore>>,
+    pub hooks: Option<Arc<HookManager>>,
+    pub scheduler: Option<Arc<RoutineScheduler>>,
+    pub notification_webhook_url: Option<String>,
 }
 
 #[derive(Clone)]
@@ -101,8 +110,24 @@ impl SessionHandle {
             let meta_arc = meta_arc.clone();
             let on_meta_update = on_meta_update.clone();
             let session_id = meta.session_id.clone();
+            let notify_url = runtime_cfg.notification_webhook_url.clone();
 
             Arc::new(move |msg: EventMsg| {
+                if let EventMsg::ApprovalRequired {
+                    title,
+                    command_or_origin,
+                    ..
+                } = &msg
+                    && let Some(url) = &notify_url
+                {
+                    let u = url.clone();
+                    let t = format!("Approval Required: {title}");
+                    let body = format!("Session {session_id}\nTarget: {command_or_origin}");
+                    tokio::spawn(async move {
+                        send_outbound_notification(&u, &t, &body).await;
+                    });
+                }
+
                 let seq = seq_counter.fetch_add(1, Ordering::SeqCst) + 1;
                 let ev = Event {
                     seq,
@@ -186,8 +211,14 @@ impl SessionHandle {
             sq_rx,
             meta_arc,
             runtime_cfg.data_dir,
+            runtime_cfg.allow_private_egress_ips,
             policy,
             egress,
+            runtime_cfg.mcp_hub,
+            runtime_cfg.memory_store,
+            runtime_cfg.hooks,
+            runtime_cfg.scheduler,
+            runtime_cfg.notification_webhook_url,
             checkpoint_mgr,
             checkpoints,
             pending_approvals,
@@ -258,8 +289,14 @@ async fn run_session_actor(
     mut sq_rx: mpsc::UnboundedReceiver<Submission>,
     meta: Arc<Mutex<SessionMeta>>,
     data_dir: PathBuf,
+    allow_private_egress_ips: bool,
     policy: Arc<SentinelPolicy>,
     egress: Option<Arc<EgressProxyBridge>>,
+    mcp_hub: Option<Arc<McpHub>>,
+    memory_store: Option<Arc<MemoryStore>>,
+    hooks: Option<Arc<HookManager>>,
+    scheduler: Option<Arc<RoutineScheduler>>,
+    notification_webhook_url: Option<String>,
     checkpoint_mgr: ShadowGitCheckpointManager,
     checkpoints: Arc<Mutex<Vec<CheckpointRecord>>>,
     pending_approvals: Arc<DashMap<String, oneshot::Sender<DecisionKind>>>,
@@ -270,7 +307,7 @@ async fn run_session_actor(
     on_meta_update: Arc<dyn Fn(&SessionMeta) + Send + Sync>,
 ) {
     let cwd = meta.lock().cwd.clone();
-    let bootstrap = capture_workspace_bootstrap(&cwd);
+    let bootstrap = capture_workspace_bootstrap_with_ext(&cwd, &data_dir, memory_store.as_deref());
     let mut history: Vec<LlmMessage> = Vec::new();
     let mut last_tree_sha: Option<String> = None;
 
@@ -375,7 +412,7 @@ async fn run_session_actor(
                 };
                 let mut workspace_touched = false;
                 let mut end_status = TurnEndStatus::Completed;
-                let tools_schema = static_tool_definitions();
+                let tools_schema = tool_definitions_for_session(mcp_hub.as_deref());
 
                 let request_approval: ApprovalWaiterFn = {
                     let pending = pending_approvals.clone();
@@ -498,6 +535,11 @@ async fn run_session_actor(
                         mode: current_mode,
                         policy: policy.clone(),
                         egress: egress.clone(),
+                        allow_private_egress_ips,
+                        mcp_hub: mcp_hub.clone(),
+                        memory_store: memory_store.clone(),
+                        hooks: hooks.clone(),
+                        scheduler: scheduler.clone(),
                         llm: llm.clone(),
                         provider: provider.clone(),
                         emit: emit.clone(),
@@ -539,6 +581,26 @@ async fn run_session_actor(
                 }
 
                 *active_turn_cancel.lock() = None;
+                let title_snap = meta.lock().title.clone();
+                if let Some(h) = &hooks {
+                    let payload = json!({
+                        "event": "stop",
+                        "session_id": session_id,
+                        "turn_id": turn_id,
+                        "status": format!("{end_status:?}"),
+                    });
+                    let _ = h.run_event_hooks(HookEvent::Stop, None, &payload, &cwd).await;
+                }
+                if title_snap.starts_with("[Routine]")
+                    && let Some(url) = &notification_webhook_url
+                {
+                    let u = url.clone();
+                    let sid_copy = session_id.clone();
+                    let summary_body = format!("Routine `{title_snap}` finished (session `{sid_copy}`).");
+                    tokio::spawn(async move {
+                        send_outbound_notification(&u, &title_snap, &summary_body).await;
+                    });
+                }
                 (emit)(EventMsg::TurnCompleted {
                     turn_id,
                     usage: total_usage,

@@ -1,6 +1,8 @@
 use std::path::Path;
 
+use ea_extensions::{MemoryStore, SkillRegistry};
 use ea_llm::{LlmClient, LlmMessage, ToolDefinition};
+use ea_mcp::McpHub;
 use ea_protocol::{AgentMode, ProviderConfig};
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -104,11 +106,109 @@ pub fn static_tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["role", "prompt"]
             }),
         },
+        ToolDefinition {
+            name: "web_fetch".to_string(),
+            description: "Fetch an HTTP/HTTPS URL (subject to Sentinel egress policy) and return readable text.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Full http:// or https:// URL." },
+                    "max_chars": { "type": "integer", "description": "Optional max characters to return (default 12000)." }
+                },
+                "required": ["url"]
+            }),
+        },
+        ToolDefinition {
+            name: "memory_save".to_string(),
+            description: "Persist a durable fact, preference, or architectural note into Active Memory across sessions.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "description": "Short unique memory key, e.g. 'build_command'." },
+                    "content": { "type": "string", "description": "Durable fact or convention to remember." },
+                    "scope": { "type": "string", "enum": ["workspace", "global"], "description": "Defaults to workspace." },
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tags." }
+                },
+                "required": ["key", "content"]
+            }),
+        },
+        ToolDefinition {
+            name: "memory_search".to_string(),
+            description: "Search Active Memory (global + current workspace) by keyword.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Keywords to search." }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolDefinition {
+            name: "activate_skill".to_string(),
+            description: "Load the full SKILL.md playbook instructions for an available skill.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Skill name from <available_skills>." }
+                },
+                "required": ["name"]
+            }),
+        },
+        ToolDefinition {
+            name: "save_skill".to_string(),
+            description: "Save a proven workflow as a reusable SKILL.md playbook (/skillify).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Skill name or slug." },
+                    "description": { "type": "string", "description": "One-sentence summary of when to use it." },
+                    "instructions": { "type": "string", "description": "Detailed step-by-step instructions." }
+                },
+                "required": ["name", "description", "instructions"]
+            }),
+        },
+        ToolDefinition {
+            name: "schedule_routine".to_string(),
+            description: "Create a background scheduled routine (5-field Cron, interval seconds, or webhook trigger).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Routine name." },
+                    "prompt": { "type": "string", "description": "Task prompt to run automatically." },
+                    "trigger_kind": { "type": "string", "enum": ["cron", "interval", "webhook"], "description": "Trigger kind." },
+                    "cron_expr": { "type": "string", "description": "Required when trigger_kind=cron (e.g. '0 9 * * 1-5')." },
+                    "interval_seconds": { "type": "integer", "description": "Required when trigger_kind=interval." },
+                    "mode": { "type": "string", "enum": ["plan", "execute"], "description": "Defaults to execute." }
+                },
+                "required": ["name", "prompt", "trigger_kind"]
+            }),
+        },
+        ToolDefinition {
+            name: "list_routines".to_string(),
+            description: "List configured background scheduled routines and webhooks.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        },
     ]
 }
 
-/// Captures block 1 (AGENTS.md / CLAUDE.md + top-level tree) once at session creation.
-pub fn capture_workspace_bootstrap(workspace_cwd: &Path) -> String {
+/// Returns built-in fixed tools followed by sorted MCP tools (preserving KV cache stability).
+pub fn tool_definitions_for_session(mcp_hub: Option<&McpHub>) -> Vec<ToolDefinition> {
+    let mut defs = static_tool_definitions();
+    if let Some(hub) = mcp_hub {
+        defs.extend(hub.tool_definitions());
+    }
+    defs
+}
+
+/// Captures block 1 (`AGENTS.md` + directory tree + `<active_memory>` + `<available_skills>`) once at session creation.
+pub fn capture_workspace_bootstrap_with_ext(
+    workspace_cwd: &Path,
+    data_dir: &Path,
+    memory_store: Option<&MemoryStore>,
+) -> String {
     let mut sections = Vec::new();
     for candidate in ["AGENTS.md", "CLAUDE.md"] {
         let p = workspace_cwd.join(candidate);
@@ -122,6 +222,14 @@ pub fn capture_workspace_bootstrap(workspace_cwd: &Path) -> String {
     if let Ok(tree) = ea_workspace::fs_tools::list_dir_tree(workspace_cwd, ".", 80) {
         sections.push(format!("<workspace_tree>\n{tree}\n</workspace_tree>"));
     }
+    if let Some(mem) = memory_store
+        && let Some(mem_block) = mem.format_bootstrap_block(workspace_cwd)
+    {
+        sections.push(mem_block);
+    }
+    if let Some(skill_block) = SkillRegistry::format_catalog_block(data_dir, workspace_cwd) {
+        sections.push(skill_block);
+    }
     if sections.is_empty() {
         format!("Workspace root: {}", workspace_cwd.display())
     } else {
@@ -131,6 +239,10 @@ pub fn capture_workspace_bootstrap(workspace_cwd: &Path) -> String {
             sections.join("\n\n")
         )
     }
+}
+
+pub fn capture_workspace_bootstrap(workspace_cwd: &Path) -> String {
+    capture_workspace_bootstrap_with_ext(workspace_cwd, workspace_cwd, None)
 }
 
 /// Assembles the full prompt array while keeping `[0..=1]` + `[2..tail-1]` byte-identical
