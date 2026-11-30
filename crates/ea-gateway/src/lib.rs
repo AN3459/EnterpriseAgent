@@ -1,6 +1,8 @@
+pub mod agents;
 pub mod routes_ext;
 pub mod store;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,8 +20,8 @@ use ea_llm::{LlmClient, RouterLlmClient};
 use ea_mcp::McpHub;
 use ea_policy::AuditStore;
 use ea_protocol::{
-    AgentMode, AuditRecord, CheckpointRecord, DaemonConfig, Event, Op, ProviderConfig,
-    RoutineRecord, SecurityPreset, SessionMeta, Submission, now_ms,
+    AgentKind, AgentMode, AgentProfile, AuditRecord, CheckpointRecord, DaemonConfig, Event, Op,
+    ProviderConfig, RoutineRecord, SecurityPreset, SessionMeta, Submission, now_ms,
 };
 use ea_scheduler::{RoutineExecutor, RoutineScheduler};
 use futures_util::{SinkExt, StreamExt};
@@ -28,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
+use crate::agents::{AgentStore, resolve_principal, seed_default_agents_and_skills};
 use crate::store::SessionStore;
 
 pub struct GatewayState {
@@ -36,6 +39,7 @@ pub struct GatewayState {
     pub config: RwLock<DaemonConfig>,
     pub sessions: DashMap<String, SessionHandle>,
     pub session_store: Arc<SessionStore>,
+    pub agent_store: Arc<AgentStore>,
     pub audit_store: Arc<AuditStore>,
     pub mcp_hub: Arc<McpHub>,
     pub memory_store: Arc<MemoryStore>,
@@ -50,6 +54,8 @@ impl GatewayState {
         let config = load_or_init_config(&data_dir)?;
         let db_path = data_dir.join("enterprise_agent.db");
         let session_store = Arc::new(SessionStore::open(&db_path)?);
+        let agent_store = Arc::new(AgentStore::open(&db_path)?);
+        seed_default_agents_and_skills(&agent_store, &data_dir)?;
         let audit_store = Arc::new(AuditStore::open(&db_path)?);
         let mcp_hub = Arc::new(McpHub::open(&db_path)?);
         let memory_store = Arc::new(MemoryStore::open(&db_path)?);
@@ -63,6 +69,7 @@ impl GatewayState {
             config: RwLock::new(config),
             sessions: DashMap::new(),
             session_store,
+            agent_store,
             audit_store,
             mcp_hub,
             memory_store,
@@ -111,29 +118,111 @@ impl GatewayState {
         provider_override: Option<ProviderConfig>,
         security_override: Option<SecurityPreset>,
     ) -> anyhow::Result<SessionMeta> {
+        self.create_session_for_agent(
+            title,
+            cwd,
+            Some(mode),
+            provider_override,
+            security_override,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Creates a workspace session, optionally bound to a Personal Bot or Team Bot archetype
+    /// with isolated Git worktree cloning and host-side bot secret egress header injection.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_session_for_agent(
+        &self,
+        title: Option<String>,
+        cwd: PathBuf,
+        mode_override: Option<AgentMode>,
+        provider_override: Option<ProviderConfig>,
+        security_override: Option<SecurityPreset>,
+        agent_id: Option<String>,
+        caller_id: Option<String>,
+        use_worktree_override: Option<bool>,
+    ) -> anyhow::Result<SessionMeta> {
         let canonical_cwd = dunce::canonicalize(&cwd)?;
         if !canonical_cwd.is_dir() {
             anyhow::bail!("workspace cwd is not a directory: {}", canonical_cwd.display());
         }
 
+        let agent_profile: Option<AgentProfile> = match &agent_id {
+            Some(aid) => Some(
+                self.agent_store
+                    .get(aid)?
+                    .ok_or_else(|| anyhow::anyhow!("agent profile not found: {aid}"))?,
+            ),
+            None => None,
+        };
+
+        let caller_str = caller_id.unwrap_or_else(|| "usr_alice".to_string());
+        let caller = resolve_principal(&caller_str);
+        if let Some(ref agent) = agent_profile
+            && !agent.is_visible_to(&caller.id)
+        {
+            anyhow::bail!(
+                "principal `{}` is not permitted to invoke private agent `{}`",
+                caller.id,
+                agent.name
+            );
+        }
+
         let cfg = self.config.read().clone();
         let session_id = format!("sess_{}", &Uuid::new_v4().to_string()[..12]);
         let now = now_ms();
-        let default_title = canonical_cwd
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Workspace".to_string());
+
+        let isolate_wt = use_worktree_override
+            .unwrap_or_else(|| agent_profile.as_ref().is_some_and(|a| a.isolate_worktree));
+        let (effective_cwd, source_repo_cwd) = if isolate_wt {
+            let wt = ea_workspace::checkpoint::create_persistent_session_worktree(
+                &canonical_cwd,
+                &self.data_dir,
+                &session_id,
+            )?;
+            (wt, Some(canonical_cwd.clone()))
+        } else {
+            (canonical_cwd.clone(), None)
+        };
+
+        let effective_mode = mode_override
+            .or_else(|| agent_profile.as_ref().map(|a| a.default_mode))
+            .unwrap_or(AgentMode::Execute);
+        let effective_security = security_override
+            .or_else(|| agent_profile.as_ref().map(|a| a.default_security))
+            .unwrap_or(cfg.security);
+
+        let default_title = match &agent_profile {
+            Some(a) => format!("@{} · {}", a.handle, caller.display_name),
+            None => canonical_cwd
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Workspace".to_string()),
+        };
+
+        let extra_egress_headers: HashMap<String, Vec<(String, String)>> = agent_profile
+            .as_ref()
+            .map(|a| self.agent_store.build_egress_header_map(&a.id))
+            .unwrap_or_default();
 
         let meta = SessionMeta {
             session_id: session_id.clone(),
             title: title.filter(|t| !t.trim().is_empty()).unwrap_or(default_title),
-            cwd: canonical_cwd,
-            mode,
-            security: security_override.unwrap_or(cfg.security),
+            cwd: effective_cwd,
+            mode: effective_mode,
+            security: effective_security,
             provider: provider_override.unwrap_or(cfg.provider),
             created_at_ms: now,
             updated_at_ms: now,
             last_seq: 0,
+            agent_id: agent_profile.as_ref().map(|a| a.id.clone()),
+            agent_kind: agent_profile.as_ref().map(|a| a.kind),
+            caller_id: Some(caller.id),
+            caller_display_name: Some(caller.display_name),
+            source_repo_cwd,
         };
 
         self.session_store.upsert(&meta)?;
@@ -151,6 +240,8 @@ impl GatewayState {
                 hooks: Some(self.hooks.clone()),
                 scheduler: Some(self.scheduler.clone()),
                 notification_webhook_url: cfg.notification_webhook_url,
+                agent_profile,
+                extra_egress_headers,
             },
             self.llm.clone(),
             Arc::new(move |updated| {
@@ -173,10 +264,18 @@ impl GatewayState {
         let list = self.session_store.list().ok()?;
         let mut meta = list.into_iter().find(|s| s.session_id == session_id)?;
         let cfg = self.config.read().clone();
-        // Re-apply active unredacted provider credentials if same kind/model.
         if meta.provider.kind == cfg.provider.kind && cfg.provider.api_key.is_some() {
             meta.provider.api_key = cfg.provider.api_key.clone();
         }
+        let agent_profile = meta
+            .agent_id
+            .as_deref()
+            .and_then(|aid| self.agent_store.get(aid).ok().flatten());
+        let extra_egress_headers = meta
+            .agent_id
+            .as_deref()
+            .map(|aid| self.agent_store.build_egress_header_map(aid))
+            .unwrap_or_default();
         let store_ref = self.session_store.clone();
         let handle = SessionHandle::spawn(
             meta,
@@ -190,6 +289,8 @@ impl GatewayState {
                 hooks: Some(self.hooks.clone()),
                 scheduler: Some(self.scheduler.clone()),
                 notification_webhook_url: cfg.notification_webhook_url,
+                agent_profile,
+                extra_egress_headers,
             },
             self.llm.clone(),
             Arc::new(move |updated| {
@@ -200,6 +301,31 @@ impl GatewayState {
         .ok()?;
         self.sessions.insert(session_id.to_string(), handle.clone());
         Some(handle)
+    }
+
+    /// Validates RBAC before delivering a `Submission` to a session (enforces Team Bot approval escalation).
+    pub fn submit_with_rbac(
+        &self,
+        handle: &SessionHandle,
+        caller_id: &str,
+        sub: Submission,
+    ) -> Result<(), String> {
+        if let Op::ApprovalDecision { .. } = &sub.op {
+            let meta = handle.meta.lock().clone();
+            if let Some(aid) = &meta.agent_id
+                && let Ok(Some(agent)) = self.agent_store.get(aid)
+                && agent.kind == AgentKind::TeamBot
+                && !agent.can_approve(caller_id)
+            {
+                let msg = format!(
+                    "Approval escalation required: principal `{caller_id}` is a Team Bot collaborator. Ask an approver ({}) to approve this step.",
+                    agent.approver_ids.join(", ")
+                );
+                handle.emit_error(msg.clone());
+                return Err(msg);
+            }
+        }
+        handle.submit(sub).map_err(|e| e.to_string())
     }
 }
 
@@ -213,11 +339,14 @@ impl RoutineExecutor for GatewayState {
     ) -> anyhow::Result<String> {
         let title = format!("[Routine] {} ({trigger_source})", routine.name);
         let meta = self
-            .create_session_internal(
+            .create_session_for_agent(
                 Some(title),
                 routine.cwd.clone(),
-                routine.mode,
+                Some(routine.mode),
                 None,
+                None,
+                routine.agent_id.clone(),
+                routine.created_by.clone(),
                 None,
             )
             .await?;
@@ -238,6 +367,30 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
     Router::new()
         .route("/api/health", get(health_handler))
         .route("/api/config", get(get_config_handler).put(put_config_handler))
+        .route("/api/principals", get(routes_ext::list_principals))
+        .route(
+            "/api/agents",
+            get(routes_ext::list_agents).post(routes_ext::create_agent),
+        )
+        .route(
+            "/api/agents/{id}",
+            get(routes_ext::get_agent)
+                .put(routes_ext::update_agent)
+                .delete(routes_ext::delete_agent),
+        )
+        .route("/api/agents/{id}/publish", post(routes_ext::publish_agent))
+        .route(
+            "/api/agents/{id}/secrets",
+            get(routes_ext::list_agent_secrets).post(routes_ext::put_agent_secret),
+        )
+        .route(
+            "/api/agents/{id}/secrets/{name}",
+            delete(routes_ext::delete_agent_secret),
+        )
+        .route(
+            "/api/agents/{id}/sessions",
+            post(routes_ext::create_agent_session),
+        )
         .route(
             "/api/sessions",
             get(list_sessions_handler).post(create_session_handler),
@@ -246,6 +399,11 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/sessions/{id}/checkpoints",
             get(list_checkpoints_handler),
         )
+        .route(
+            "/api/sessions/{id}/worktree-diff",
+            get(routes_ext::get_session_worktree_diff),
+        )
+        .route("/api/sessions/{id}/submit", post(routes_ext::submit_session_op))
         .route("/api/audit", get(list_audit_handler))
         .route(
             "/api/routines",
@@ -271,6 +429,10 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             get(routes_ext::list_memories).post(routes_ext::upsert_memory),
         )
         .route("/api/memories/{id}", delete(routes_ext::delete_memory))
+        .route(
+            "/api/memories/{id}/promote",
+            post(routes_ext::promote_memory),
+        )
         .route(
             "/api/skills",
             get(routes_ext::list_skills).post(routes_ext::save_skill),
@@ -352,23 +514,33 @@ async fn put_config_handler(
 struct CreateSessionRequest {
     title: Option<String>,
     cwd: PathBuf,
-    #[serde(default)]
-    mode: AgentMode,
+    mode: Option<AgentMode>,
     provider: Option<ProviderConfig>,
     security: Option<SecurityPreset>,
+    agent_id: Option<String>,
+    use_worktree: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct SessionListQuery {
+    agent_id: Option<String>,
 }
 
 async fn list_sessions_handler(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
+    Query(q): Query<SessionListQuery>,
 ) -> Result<Json<Vec<SessionMeta>>, StatusCode> {
     if !state.is_authorized(&headers, None) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let list = state
+    let mut list = state
         .session_store
         .list()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if let Some(aid) = q.agent_id.as_deref().filter(|s| !s.is_empty()) {
+        list.retain(|s| s.agent_id.as_deref() == Some(aid));
+    }
     Ok(Json(list))
 }
 
@@ -380,8 +552,18 @@ async fn create_session_handler(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
+    let caller_id = routes_ext::extract_caller_id(&headers);
     let meta = state
-        .create_session_internal(req.title, req.cwd, req.mode, req.provider, req.security)
+        .create_session_for_agent(
+            req.title,
+            req.cwd,
+            req.mode,
+            req.provider,
+            req.security,
+            req.agent_id,
+            Some(caller_id),
+            req.use_worktree,
+        )
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(meta))
@@ -428,6 +610,7 @@ struct WsQuery {
     #[serde(default)]
     after_seq: u64,
     token: Option<String>,
+    principal_id: Option<String>,
 }
 
 async fn ws_handler(
@@ -442,8 +625,12 @@ async fn ws_handler(
     let Some(handle) = state.ensure_session_loaded(&q.session_id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let caller_id = q
+        .principal_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| routes_ext::extract_caller_id(&headers));
     let after_seq = q.after_seq;
-    ws.on_upgrade(move |socket| handle_ws_connection(socket, state, handle, after_seq))
+    ws.on_upgrade(move |socket| handle_ws_connection(socket, state, handle, after_seq, caller_id))
 }
 
 async fn handle_ws_connection(
@@ -451,6 +638,7 @@ async fn handle_ws_connection(
     state: Arc<GatewayState>,
     handle: SessionHandle,
     after_seq: u64,
+    caller_id: String,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
@@ -525,7 +713,7 @@ async fn handle_ws_connection(
                             prov.api_key = cfg_key;
                         }
                     }
-                    let _ = handle.submit(sub);
+                    let _ = state.submit_with_rbac(&handle, &caller_id, sub);
                 }
             }
             Message::Close(_) => break,
@@ -810,5 +998,371 @@ mod tests {
             }
         }
         assert!(completed, "webhook-triggered routine session must complete");
+    }
+
+    #[tokio::test]
+    async fn dual_agent_archetypes_rbac_secrets_and_memory_promotion_e2e() {
+        let data = tempfile::tempdir().unwrap();
+        let state = GatewayState::initialize(data.path().to_path_buf(), None).unwrap();
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // Owner Alice sees Personal @muse AND published Team Bots
+        let alice_agents: Vec<AgentProfile> = client
+            .get(format!("http://{addr}/api/agents"))
+            .header("X-EA-Principal", "usr_alice")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(alice_agents.iter().any(|a| a.id == "agt_personal_muse" && a.kind == AgentKind::Personal));
+        assert!(alice_agents.iter().any(|a| a.id == "agt_team_sec_fixer" && a.kind == AgentKind::TeamBot));
+
+        // Collaborator Bob sees shared Team Bots, NOT Alice's private Personal bot
+        let bob_agents: Vec<AgentProfile> = client
+            .get(format!("http://{addr}/api/agents"))
+            .header("X-EA-Principal", "usr_bob")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!bob_agents.iter().any(|a| a.id == "agt_personal_muse"));
+        assert!(bob_agents.iter().any(|a| a.id == "agt_team_sec_fixer"));
+
+        // Collaborator Bob cannot modify @sec-fixer blueprint or bot secrets (403 Forbidden)
+        let bob_edit = client
+            .put(format!("http://{addr}/api/agents/agt_team_sec_fixer"))
+            .header("X-EA-Principal", "usr_bob")
+            .json(&serde_json::json!({ "description": "Hijacked" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bob_edit.status(), StatusCode::FORBIDDEN);
+
+        let bob_secret = client
+            .post(format!("http://{addr}/api/agents/agt_team_sec_fixer/secrets"))
+            .header("X-EA-Principal", "usr_bob")
+            .json(&serde_json::json!({
+                "name": "NPM_TOKEN",
+                "target_host": "registry.npmjs.org",
+                "header_name": "Authorization",
+                "value": "Bearer npm_secret_999"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bob_secret.status(), StatusCode::FORBIDDEN);
+
+        // Owner Alice writes a Bot Secret and list returns redacted preview only
+        let alice_secret = client
+            .post(format!("http://{addr}/api/agents/agt_team_sec_fixer/secrets"))
+            .header("X-EA-Principal", "usr_alice")
+            .json(&serde_json::json!({
+                "name": "NPM_TOKEN",
+                "description": "Private npm publish token",
+                "target_host": "registry.npmjs.org",
+                "header_name": "Authorization",
+                "value": "Bearer npm_secret_value_9988"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_secret.status(), StatusCode::OK);
+        let secrets_list: Vec<ea_protocol::BotSecretView> = client
+            .get(format!("http://{addr}/api/agents/agt_team_sec_fixer/secrets"))
+            .header("X-EA-Principal", "usr_bob")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let npm = secrets_list.iter().find(|s| s.name == "NPM_TOKEN").unwrap();
+        assert!(!npm.redacted_preview.contains("npm_secret_value_9988"));
+        assert!(npm.redacted_preview.contains("••••"));
+
+        // Promote a Global/Personal memory into shared @sec-fixer Team Bot memory
+        let mem_created: ea_protocol::MemoryRecord = client
+            .post(format!("http://{addr}/api/memories"))
+            .header("X-EA-Principal", "usr_alice")
+            .json(&serde_json::json!({
+                "scope": "global",
+                "key": "patch_policy",
+                "content": "Always run full workspace tests after upgrading lockfiles.",
+                "tags": ["secops"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let promoted: ea_protocol::MemoryRecord = client
+            .post(format!("http://{addr}/api/memories/{}/promote", mem_created.id))
+            .header("X-EA-Principal", "usr_alice")
+            .json(&serde_json::json!({ "agent_id": "agt_team_sec_fixer" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(promoted.scope, ea_protocol::MemoryScope::Agent);
+        assert_eq!(promoted.agent_id.as_deref(), Some("agt_team_sec_fixer"));
+    }
+
+    #[tokio::test]
+    async fn team_bot_isolated_worktree_concurrency_and_oss_vuln_patching_e2e() {
+        let data = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(repo.path())
+                .arg("init")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args(["config", "user.email", "ci@ea.local"])
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args(["config", "user.name", "EA CI"])
+            .output()
+            .unwrap();
+
+        let pkg_json = r#"{
+  "name": "vuln-demo",
+  "version": "1.0.0",
+  "dependencies": {
+    "lodash": "^4.17.15"
+  }
+}"#;
+        std::fs::write(repo.path().join("package.json"), pkg_json).unwrap();
+        std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args(["add", "package.json"])
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args(["commit", "-m", "initial commit"])
+            .output()
+            .unwrap();
+
+        let state = GatewayState::initialize(data.path().to_path_buf(), None).unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.provider = ProviderConfig::mock_default();
+        }
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // Two teammates launch @sec-fixer concurrently against the same repo -> two isolated worktrees!
+        let sess_alice: SessionMeta = client
+            .post(format!("http://{addr}/api/agents/agt_team_sec_fixer/sessions"))
+            .header("X-EA-Principal", "usr_alice")
+            .json(&serde_json::json!({ "cwd": repo.path() }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sess_bob: SessionMeta = client
+            .post(format!("http://{addr}/api/agents/agt_team_sec_fixer/sessions"))
+            .header("X-EA-Principal", "usr_bob")
+            .json(&serde_json::json!({ "cwd": repo.path() }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let canon_repo = dunce::canonicalize(repo.path()).unwrap();
+        assert_ne!(sess_alice.cwd, sess_bob.cwd);
+        assert_ne!(sess_alice.cwd, canon_repo);
+        assert_ne!(sess_bob.cwd, canon_repo);
+        assert_eq!(sess_alice.source_repo_cwd.as_deref(), Some(canon_repo.as_path()));
+
+        // Run OSS vulnerability scan & upgrade in Alice's isolated worktree
+        let ws_url = format!(
+            "ws://{addr}/ws?session_id={}&after_seq=0&principal_id=usr_alice",
+            sess_alice.session_id
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        socket
+            .send(WsMsg::Text(
+                serde_json::to_string(&Submission {
+                    id: "sub_vuln".into(),
+                    session_id: sess_alice.session_id.clone(),
+                    op: Op::UserTurn {
+                        prompt: "Scan for OSS vulnerability CVEs and upgrade package.json".into(),
+                    },
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        let mut patched = false;
+        while let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(std::time::Duration::from_secs(6), socket.next()).await
+        {
+            if let WsMsg::Text(txt) = frame {
+                let ev: Event = serde_json::from_str(&txt).unwrap();
+                if let EventMsg::FileDiffApplied { path, .. } = &ev.msg
+                    && path == "package.json"
+                {
+                    patched = true;
+                }
+                if matches!(ev.msg, EventMsg::TurnCompleted { .. }) {
+                    break;
+                }
+            }
+        }
+        assert!(patched, "@sec-fixer must patch vulnerable lodash inside isolated worktree");
+
+        // Isolated worktree has the fix, while the original repo checkout remains clean!
+        let wt_pkg = std::fs::read_to_string(sess_alice.cwd.join("package.json")).unwrap();
+        let orig_pkg = std::fs::read_to_string(canon_repo.join("package.json")).unwrap();
+        assert!(wt_pkg.contains("4.17.21"));
+        assert!(orig_pkg.contains("4.17.15"));
+
+        // Worktree diff API surfaces the change
+        let diff_resp: serde_json::Value = client
+            .get(format!("http://{addr}/api/sessions/{}/worktree-diff", sess_alice.session_id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(diff_resp["isolated"], true);
+        assert!(diff_resp["diff"].as_str().unwrap().contains("4.17.21"));
+    }
+
+    #[tokio::test]
+    async fn team_bot_approval_escalation_blocks_collaborator_until_approver_signs_off() {
+        let data = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("README.md"), "Escalation Test\n").unwrap();
+
+        let state = GatewayState::initialize(data.path().to_path_buf(), None).unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.provider = ProviderConfig::mock_default();
+        }
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // Bob starts a Team Bot session on @sec-fixer (non-worktree override is fine here)
+        let sess: SessionMeta = client
+            .post(format!("http://{addr}/api/agents/agt_team_sec_fixer/sessions"))
+            .header("X-EA-Principal", "usr_bob")
+            .json(&serde_json::json!({ "cwd": ws.path(), "use_worktree": false }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let ws_url = format!(
+            "ws://{addr}/ws?session_id={}&after_seq=0&principal_id=usr_bob",
+            sess.session_id
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        socket
+            .send(WsMsg::Text(
+                serde_json::to_string(&Submission {
+                    id: "sub_esc".into(),
+                    session_id: sess.session_id.clone(),
+                    op: Op::UserTurn {
+                        prompt: "Create demo file and run shell check".into(),
+                    },
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        let mut finished = false;
+        while let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(std::time::Duration::from_secs(6), socket.next()).await
+        {
+            if let WsMsg::Text(txt) = frame {
+                let ev: Event = serde_json::from_str(&txt).unwrap();
+                match &ev.msg {
+                    EventMsg::ApprovalRequired { approval_id, .. } => {
+                        // Bob (Collaborator) tries to approve -> must get 403 Forbidden!
+                        let bob_apr = client
+                            .post(format!("http://{addr}/api/sessions/{}/submit", sess.session_id))
+                            .header("X-EA-Principal", "usr_bob")
+                            .json(&Submission {
+                                id: "bob_try".into(),
+                                session_id: sess.session_id.clone(),
+                                op: Op::ApprovalDecision {
+                                    approval_id: approval_id.clone(),
+                                    decision: DecisionKind::ApproveOnce,
+                                },
+                            })
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(bob_apr.status(), StatusCode::FORBIDDEN);
+
+                        // Carol (Manager/Approver) signs off -> 200 OK!
+                        let carol_apr = client
+                            .post(format!("http://{addr}/api/sessions/{}/submit", sess.session_id))
+                            .header("X-EA-Principal", "usr_carol")
+                            .json(&Submission {
+                                id: "carol_ok".into(),
+                                session_id: sess.session_id.clone(),
+                                op: Op::ApprovalDecision {
+                                    approval_id: approval_id.clone(),
+                                    decision: DecisionKind::ApproveOnce,
+                                },
+                            })
+                            .send()
+                            .await
+                            .unwrap();
+                        assert_eq!(carol_apr.status(), StatusCode::OK);
+                    }
+                    EventMsg::TurnCompleted { .. } => {
+                        finished = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(finished);
     }
 }

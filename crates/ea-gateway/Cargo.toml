@@ -18,6 +18,7 @@ ea-mcp = { path = "../ea-mcp" }
 ea-policy = { path = "../ea-policy" }
 ea-protocol = { path = "../ea-protocol" }
 ea-scheduler = { path = "../ea-scheduler" }
+ea-workspace = { path = "../ea-workspace" }
 futures = { workspace = true }
 futures-util = { workspace = true }
 parking_lot = { workspace = true }

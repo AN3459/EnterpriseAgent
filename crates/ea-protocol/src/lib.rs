@@ -144,6 +144,7 @@ impl Default for DaemonConfig {
                 "index.crates.io".to_string(),
                 "registry.npmjs.org".to_string(),
                 "pypi.org".to_string(),
+                "api.osv.dev".to_string(),
             ],
             allow_private_egress_ips: false,
             notification_webhook_url: None,
@@ -163,6 +164,21 @@ pub struct SessionMeta {
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub last_seq: u64,
+    /// Bound Agent archetype ID (`None` for legacy raw workspace sessions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Cached archetype classification (`personal` or `team_bot`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<AgentKind>,
+    /// Enterprise principal ID of the user who initiated this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_id: Option<String>,
+    /// Display name of the calling employee.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_display_name: Option<String>,
+    /// Original repository directory when the session runs inside an isolated Team Bot worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_repo_cwd: Option<PathBuf>,
 }
 
 /// Checkpoints produced by the Shadow Git engine.
@@ -430,6 +446,12 @@ pub struct RoutineRecord {
     pub last_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_status: Option<String>,
+    /// Optional agent profile ID owning or running this routine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Enterprise principal who created this routine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -438,6 +460,8 @@ pub enum MemoryScope {
     Global,
     #[default]
     Workspace,
+    /// Shared operational memory scoped to a specific Personal Bot or Team Bot.
+    Agent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,6 +470,12 @@ pub struct MemoryRecord {
     pub scope: MemoryScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_cwd: Option<String>,
+    /// Associated agent ID when `scope == MemoryScope::Agent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Principal ID of the user who wrote or promoted the memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_id: Option<String>,
     pub key: String,
     pub content: String,
     #[serde(default)]
@@ -475,4 +505,112 @@ pub struct HookRuleRecord {
     pub webhook_url: Option<String>,
     pub enabled: bool,
     pub created_at_ms: i64,
+}
+
+
+// ===========================================================================
+// Dual Enterprise Agent Archetypes (Personal Assistant & Team Digital Employee)
+// ===========================================================================
+
+/// Enterprise user/principal identity used for Team Bot ownership, manager RBAC,
+/// and approval escalation routing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrincipalRecord {
+    pub id: String,
+    pub display_name: String,
+    pub email: String,
+    pub role_title: String,
+}
+
+/// Top-level Agent category matching Muse (Personal) vs Grok Team Bot (Digital Employee).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentKind {
+    /// 1:1 personal assistant bound to an owner's private memory and schedules.
+    #[default]
+    Personal,
+    /// Shared organization digital employee with locked blueprint, service credentials,
+    /// per-session worktree isolation, and manager/approver governance.
+    TeamBot,
+}
+
+/// Persistent blueprint defining either a Personal Assistant or a Team Bot digital employee.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentProfile {
+    pub id: String,
+    pub kind: AgentKind,
+    pub name: String,
+    pub handle: String,
+    pub description: String,
+    pub instructions: String,
+    pub avatar_shape: String,
+    pub avatar_color: String,
+    pub owner_id: String,
+    pub owner_display_name: String,
+    #[serde(default)]
+    pub managers: Vec<String>,
+    pub published: bool,
+    #[serde(default)]
+    pub default_mode: AgentMode,
+    #[serde(default)]
+    pub default_security: SecurityPreset,
+    /// When true, each session spawns in its own isolated Git worktree / clone so concurrent
+    /// employees never collide or mutate the shared main checkout directly.
+    #[serde(default)]
+    pub isolate_worktree: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_account_label: Option<String>,
+    #[serde(default)]
+    pub skill_names: Vec<String>,
+    #[serde(default)]
+    pub mcp_server_ids: Vec<String>,
+    #[serde(default)]
+    pub allow_collaborator_routines: bool,
+    #[serde(default)]
+    pub approver_ids: Vec<String>,
+    #[serde(default)]
+    pub suggested_prompts: Vec<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+impl AgentProfile {
+    /// Only the owner or listed managers may modify a Team Bot's blueprint, secrets, or membership.
+    pub fn can_manage(&self, principal_id: &str) -> bool {
+        self.owner_id == principal_id || self.managers.iter().any(|m| m == principal_id)
+    }
+
+    /// Determines whether `principal_id` is authorized to approve gated Sentinel operations.
+    pub fn can_approve(&self, principal_id: &str) -> bool {
+        if self.kind == AgentKind::Personal {
+            return self.owner_id == principal_id;
+        }
+        if self.approver_ids.is_empty() {
+            return self.can_manage(principal_id);
+        }
+        self.owner_id == principal_id
+            || self.managers.iter().any(|m| m == principal_id)
+            || self.approver_ids.iter().any(|a| a == principal_id)
+    }
+
+    /// Personal bots are private to their owner; Team Bots are visible when published or manageable.
+    pub fn is_visible_to(&self, principal_id: &str) -> bool {
+        match self.kind {
+            AgentKind::Personal => self.owner_id == principal_id,
+            AgentKind::TeamBot => self.published || self.can_manage(principal_id),
+        }
+    }
+}
+
+/// Redacted view of a host-side bot secret / service account header (`secret_value` never leaves host).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotSecretView {
+    pub id: String,
+    pub agent_id: String,
+    pub name: String,
+    pub description: String,
+    pub target_host: String,
+    pub header_name: String,
+    pub redacted_preview: String,
+    pub updated_at_ms: i64,
 }

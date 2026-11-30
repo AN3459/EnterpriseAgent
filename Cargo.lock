@@ -501,6 +501,7 @@ dependencies = [
  "ea-policy",
  "ea-protocol",
  "ea-scheduler",
+ "ea-workspace",
  "futures",
  "futures-util",
  "parking_lot",

@@ -3,7 +3,7 @@ use std::path::Path;
 use ea_extensions::{MemoryStore, SkillRegistry};
 use ea_llm::{LlmClient, LlmMessage, ToolDefinition};
 use ea_mcp::McpHub;
-use ea_protocol::{AgentMode, ProviderConfig};
+use ea_protocol::{AgentKind, AgentMode, AgentProfile, ProviderConfig};
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -126,10 +126,21 @@ pub fn static_tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "key": { "type": "string", "description": "Short unique memory key, e.g. 'build_command'." },
                     "content": { "type": "string", "description": "Durable fact or convention to remember." },
-                    "scope": { "type": "string", "enum": ["workspace", "global"], "description": "Defaults to workspace." },
+                    "scope": { "type": "string", "enum": ["workspace", "global", "agent"], "description": "Defaults to workspace (use 'agent' for Team Bot operational memory)." },
                     "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tags." }
                 },
                 "required": ["key", "content"]
+            }),
+        },
+        ToolDefinition {
+            name: "scan_oss_vulnerabilities".to_string(),
+            description: "Scan dependency manifests (Cargo.lock, package-lock.json, package.json, requirements.txt, go.mod) against OSV.dev advisories and the local CVE catalog.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "subpath": { "type": "string", "description": "Optional workspace-relative directory to scan." },
+                    "offline_only": { "type": "boolean", "description": "Skip live api.osv.dev query and use local advisory catalog only." }
+                }
             }),
         },
         ToolDefinition {
@@ -196,9 +207,17 @@ pub fn static_tool_definitions() -> Vec<ToolDefinition> {
 
 /// Returns built-in fixed tools followed by sorted MCP tools (preserving KV cache stability).
 pub fn tool_definitions_for_session(mcp_hub: Option<&McpHub>) -> Vec<ToolDefinition> {
+    tool_definitions_for_session_with_filter(mcp_hub, None)
+}
+
+/// Returns built-in fixed tools followed by filtered MCP tools for a specific Agent profile.
+pub fn tool_definitions_for_session_with_filter(
+    mcp_hub: Option<&McpHub>,
+    allowed_mcp_servers: Option<&[String]>,
+) -> Vec<ToolDefinition> {
     let mut defs = static_tool_definitions();
     if let Some(hub) = mcp_hub {
-        defs.extend(hub.tool_definitions());
+        defs.extend(hub.tool_definitions_filtered(allowed_mcp_servers));
     }
     defs
 }
@@ -209,7 +228,38 @@ pub fn capture_workspace_bootstrap_with_ext(
     data_dir: &Path,
     memory_store: Option<&MemoryStore>,
 ) -> String {
+    capture_workspace_bootstrap_for_agent(workspace_cwd, data_dir, memory_store, None)
+}
+
+/// Captures block 1 including the active Agent archetype (`Personal` vs `TeamBot`), its locked
+/// instructions, bound skills, and agent-scoped Active Memory without mutating immutable `block 0`.
+pub fn capture_workspace_bootstrap_for_agent(
+    workspace_cwd: &Path,
+    data_dir: &Path,
+    memory_store: Option<&MemoryStore>,
+    agent: Option<&AgentProfile>,
+) -> String {
     let mut sections = Vec::new();
+    if let Some(a) = agent {
+        let kind_str = match a.kind {
+            AgentKind::Personal => "personal",
+            AgentKind::TeamBot => "team_bot",
+        };
+        let skills_hint = if a.skill_names.is_empty() {
+            "all available".to_string()
+        } else {
+            a.skill_names.join(", ")
+        };
+        sections.push(format!(
+            "<agent_identity id=\"{}\" kind=\"{kind_str}\" name=\"{}\" handle=\"@{}\" isolated_worktree=\"{}\">\n{}\nPreferred Skills: {}\n</agent_identity>",
+            a.id,
+            a.name,
+            a.handle,
+            a.isolate_worktree,
+            a.instructions.trim(),
+            skills_hint
+        ));
+    }
     for candidate in ["AGENTS.md", "CLAUDE.md"] {
         let p = workspace_cwd.join(candidate);
         if p.is_file()
@@ -222,8 +272,9 @@ pub fn capture_workspace_bootstrap_with_ext(
     if let Ok(tree) = ea_workspace::fs_tools::list_dir_tree(workspace_cwd, ".", 80) {
         sections.push(format!("<workspace_tree>\n{tree}\n</workspace_tree>"));
     }
+    let agent_id_opt = agent.map(|a| a.id.as_str());
     if let Some(mem) = memory_store
-        && let Some(mem_block) = mem.format_bootstrap_block(workspace_cwd)
+        && let Some(mem_block) = mem.format_bootstrap_block_for_agent(workspace_cwd, agent_id_opt)
     {
         sections.push(mem_block);
     }

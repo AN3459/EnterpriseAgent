@@ -1,8 +1,23 @@
 use std::path::{Path, PathBuf};
 
-use ea_protocol::{ProviderConfig, SessionMeta};
+use ea_protocol::{AgentKind, ProviderConfig, SessionMeta};
 use parking_lot::Mutex;
 use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+
+#[derive(Default, Serialize, Deserialize)]
+struct SessionMetaExtra {
+    #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
+    agent_kind: Option<AgentKind>,
+    #[serde(default)]
+    caller_id: Option<String>,
+    #[serde(default)]
+    caller_display_name: Option<String>,
+    #[serde(default)]
+    source_repo_cwd: Option<PathBuf>,
+}
 
 pub struct SessionStore {
     conn: Mutex<Connection>,
@@ -27,9 +42,14 @@ impl SessionStore {
                  provider_json TEXT NOT NULL,
                  created_at_ms INTEGER NOT NULL,
                  updated_at_ms INTEGER NOT NULL,
-                 last_seq INTEGER NOT NULL
+                 last_seq INTEGER NOT NULL,
+                 meta_ext_json TEXT NOT NULL DEFAULT '{}'
              );",
         )?;
+        let _ = conn.execute(
+            "ALTER TABLE sessions ADD COLUMN meta_ext_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -39,17 +59,25 @@ impl SessionStore {
         let mode = serde_json::to_string(&meta.mode)?;
         let sec = serde_json::to_string(&meta.security)?;
         let prov = serde_json::to_string(&meta.provider.redacted())?;
+        let ext = serde_json::to_string(&SessionMetaExtra {
+            agent_id: meta.agent_id.clone(),
+            agent_kind: meta.agent_kind,
+            caller_id: meta.caller_id.clone(),
+            caller_display_name: meta.caller_display_name.clone(),
+            source_repo_cwd: meta.source_repo_cwd.clone(),
+        })?;
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO sessions (session_id, title, cwd, mode, security, provider_json, created_at_ms, updated_at_ms, last_seq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO sessions (session_id, title, cwd, mode, security, provider_json, created_at_ms, updated_at_ms, last_seq, meta_ext_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(session_id) DO UPDATE SET
                title = excluded.title,
                mode = excluded.mode,
                security = excluded.security,
                provider_json = excluded.provider_json,
                updated_at_ms = excluded.updated_at_ms,
-               last_seq = excluded.last_seq",
+               last_seq = excluded.last_seq,
+               meta_ext_json = excluded.meta_ext_json",
             params![
                 meta.session_id,
                 meta.title,
@@ -60,6 +88,7 @@ impl SessionStore {
                 meta.created_at_ms,
                 meta.updated_at_ms,
                 i64::try_from(meta.last_seq).unwrap_or(i64::MAX),
+                ext,
             ],
         )?;
         Ok(())
@@ -68,8 +97,8 @@ impl SessionStore {
     pub fn list(&self) -> anyhow::Result<Vec<SessionMeta>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT session_id, title, cwd, mode, security, provider_json, created_at_ms, updated_at_ms, last_seq
-             FROM sessions ORDER BY updated_at_ms DESC LIMIT 100",
+            "SELECT session_id, title, cwd, mode, security, provider_json, created_at_ms, updated_at_ms, last_seq, meta_ext_json
+             FROM sessions ORDER BY updated_at_ms DESC LIMIT 200",
         )?;
         let rows = stmt.query_map([], |row| {
             let sid: String = row.get(0)?;
@@ -81,6 +110,8 @@ impl SessionStore {
             let created: i64 = row.get(6)?;
             let updated: i64 = row.get(7)?;
             let seq_i64: i64 = row.get(8)?;
+            let ext_str: String = row.get(9).unwrap_or_else(|_| "{}".to_string());
+            let ext: SessionMetaExtra = serde_json::from_str(&ext_str).unwrap_or_default();
 
             Ok(SessionMeta {
                 session_id: sid,
@@ -92,6 +123,11 @@ impl SessionStore {
                 created_at_ms: created,
                 updated_at_ms: updated,
                 last_seq: u64::try_from(seq_i64).unwrap_or(0),
+                agent_id: ext.agent_id,
+                agent_kind: ext.agent_kind,
+                caller_id: ext.caller_id,
+                caller_display_name: ext.caller_display_name,
+                source_repo_cwd: ext.source_repo_cwd,
             })
         })?;
         let mut out = Vec::new();

@@ -23,6 +23,8 @@ impl MemoryStore {
                  id TEXT PRIMARY KEY,
                  scope TEXT NOT NULL,
                  workspace_cwd TEXT NOT NULL DEFAULT '',
+                 agent_id TEXT NOT NULL DEFAULT '',
+                 author_id TEXT NOT NULL DEFAULT '',
                  key TEXT NOT NULL,
                  content TEXT NOT NULL,
                  tags_json TEXT NOT NULL,
@@ -31,6 +33,9 @@ impl MemoryStore {
              );
              CREATE INDEX IF NOT EXISTS idx_memories_scope_ws ON memories(scope, workspace_cwd, updated_at_ms DESC);",
         )?;
+        // Forward-compatible column migrations for existing databases.
+        let _ = conn.execute("ALTER TABLE memories ADD COLUMN agent_id TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE memories ADD COLUMN author_id TEXT NOT NULL DEFAULT ''", []);
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -44,11 +49,29 @@ impl MemoryStore {
         content: &str,
         tags: Vec<String>,
     ) -> anyhow::Result<MemoryRecord> {
+        self.upsert_with_agent(scope, workspace_cwd, None, None, key, content, tags)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_with_agent(
+        &self,
+        scope: MemoryScope,
+        workspace_cwd: Option<&Path>,
+        agent_id: Option<&str>,
+        author_id: Option<&str>,
+        key: &str,
+        content: &str,
+        tags: Vec<String>,
+    ) -> anyhow::Result<MemoryRecord> {
         let scope_str = match scope {
             MemoryScope::Global => "global",
             MemoryScope::Workspace => "workspace",
+            MemoryScope::Agent => "agent",
         };
+        let agent_id_str = agent_id.unwrap_or("").trim().to_string();
+        let author_str = author_id.unwrap_or("").trim().to_string();
         let ws_canon = match (scope, workspace_cwd) {
+            (MemoryScope::Agent, _) => format!("agent:{agent_id_str}"),
             (MemoryScope::Workspace, Some(p)) => dunce::canonicalize(p)
                 .unwrap_or_else(|_| p.to_path_buf())
                 .to_string_lossy()
@@ -61,13 +84,15 @@ impl MemoryStore {
 
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO memories (id, scope, workspace_cwd, key, content, tags_json, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO memories (id, scope, workspace_cwd, agent_id, author_id, key, content, tags_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(scope, workspace_cwd, key) DO UPDATE SET
                content = excluded.content,
                tags_json = excluded.tags_json,
+               agent_id = excluded.agent_id,
+               author_id = excluded.author_id,
                updated_at_ms = excluded.updated_at_ms",
-            params![id, scope_str, ws_canon, key, content, tags_json, now],
+            params![id, scope_str, ws_canon, agent_id_str, author_str, key, content, tags_json, now],
         )?;
 
         let saved_id: String = conn.query_row(
@@ -79,7 +104,13 @@ impl MemoryStore {
         Ok(MemoryRecord {
             id: saved_id,
             scope,
-            workspace_cwd: if ws_canon.is_empty() { None } else { Some(ws_canon) },
+            workspace_cwd: if scope == MemoryScope::Workspace && !ws_canon.is_empty() {
+                Some(ws_canon)
+            } else {
+                None
+            },
+            agent_id: if agent_id_str.is_empty() { None } else { Some(agent_id_str) },
+            author_id: if author_str.is_empty() { None } else { Some(author_str) },
             key: key.to_string(),
             content: content.to_string(),
             tags,
@@ -88,14 +119,48 @@ impl MemoryStore {
     }
 
     pub fn list(&self, workspace_cwd: Option<&Path>, limit: usize) -> anyhow::Result<Vec<MemoryRecord>> {
+        self.list_for_context(workspace_cwd, None, limit)
+    }
+
+    /// Lists global, matching workspace, and optional Team Bot / Personal Bot scoped memories.
+    pub fn list_for_context(
+        &self,
+        workspace_cwd: Option<&Path>,
+        agent_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<MemoryRecord>> {
         let ws_canon = workspace_cwd
             .map(|p| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().to_string());
         let conn = self.conn.lock();
         let limit_i64 = i64::try_from(limit.min(500)).unwrap_or(100);
         let mut out = Vec::new();
-        if let Some(ws) = ws_canon {
+        if let (Some(ws), Some(aid)) = (ws_canon.as_deref(), agent_id.filter(|a| !a.is_empty())) {
             let mut stmt = conn.prepare(
-                "SELECT id, scope, workspace_cwd, key, content, tags_json, updated_at_ms
+                "SELECT id, scope, workspace_cwd, key, content, tags_json, updated_at_ms, agent_id, author_id
+                 FROM memories
+                 WHERE scope = 'global'
+                    OR (scope = 'workspace' AND workspace_cwd = ?1)
+                    OR (scope = 'agent' AND agent_id = ?2)
+                 ORDER BY updated_at_ms DESC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![ws, aid, limit_i64], map_mem_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else if let Some(aid) = agent_id.filter(|a| !a.is_empty()) {
+            let mut stmt = conn.prepare(
+                "SELECT id, scope, workspace_cwd, key, content, tags_json, updated_at_ms, agent_id, author_id
+                 FROM memories
+                 WHERE scope = 'global' OR (scope = 'agent' AND agent_id = ?1)
+                 ORDER BY updated_at_ms DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![aid, limit_i64], map_mem_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else if let Some(ws) = ws_canon {
+            let mut stmt = conn.prepare(
+                "SELECT id, scope, workspace_cwd, key, content, tags_json, updated_at_ms, agent_id, author_id
                  FROM memories
                  WHERE scope = 'global' OR (scope = 'workspace' AND workspace_cwd = ?1)
                  ORDER BY updated_at_ms DESC LIMIT ?2",
@@ -106,7 +171,7 @@ impl MemoryStore {
             }
         } else {
             let mut stmt = conn.prepare(
-                "SELECT id, scope, workspace_cwd, key, content, tags_json, updated_at_ms
+                "SELECT id, scope, workspace_cwd, key, content, tags_json, updated_at_ms, agent_id, author_id
                  FROM memories
                  ORDER BY updated_at_ms DESC LIMIT ?1",
             )?;
@@ -116,6 +181,33 @@ impl MemoryStore {
             }
         }
         Ok(out)
+    }
+
+    /// Promotes a personal or workspace memory into a Team Bot's shared operational memory.
+    pub fn promote_to_agent(
+        &self,
+        memory_id: &str,
+        target_agent_id: &str,
+        promoter_id: Option<&str>,
+    ) -> anyhow::Result<MemoryRecord> {
+        let source = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT id, scope, workspace_cwd, key, content, tags_json, updated_at_ms, agent_id, author_id
+                 FROM memories WHERE id = ?1",
+                params![memory_id],
+                map_mem_row,
+            )?
+        };
+        self.upsert_with_agent(
+            MemoryScope::Agent,
+            None,
+            Some(target_agent_id),
+            promoter_id.or(source.author_id.as_deref()),
+            &source.key,
+            &source.content,
+            source.tags,
+        )
     }
 
     pub fn search(
@@ -167,6 +259,15 @@ impl MemoryStore {
 
     /// Formats up to 20 active memories + `<workspace>/.agent/MEMORY.md` for session bootstrap.
     pub fn format_bootstrap_block(&self, workspace_cwd: &Path) -> Option<String> {
+        self.format_bootstrap_block_for_agent(workspace_cwd, None)
+    }
+
+    /// Formats active memories including any Agent-scoped Team Bot or Personal Assistant memories.
+    pub fn format_bootstrap_block_for_agent(
+        &self,
+        workspace_cwd: &Path,
+        agent_id: Option<&str>,
+    ) -> Option<String> {
         let mut lines = Vec::new();
         let mem_md = workspace_cwd.join(".agent").join("MEMORY.md");
         if mem_md.is_file()
@@ -178,11 +279,12 @@ impl MemoryStore {
             }
         }
 
-        if let Ok(records) = self.list(Some(workspace_cwd), 20) {
+        if let Ok(records) = self.list_for_context(Some(workspace_cwd), agent_id, 20) {
             for rec in records {
                 let scope_tag = match rec.scope {
                     MemoryScope::Global => "global",
                     MemoryScope::Workspace => "workspace",
+                    MemoryScope::Agent => "agent",
                 };
                 lines.push(format!("- [{scope_tag}] `{}`: {}", rec.key, rec.content));
             }
@@ -204,16 +306,24 @@ fn map_mem_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
     let content: String = row.get(4)?;
     let tags_json: String = row.get(5)?;
     let updated_at_ms: i64 = row.get(6)?;
-    let scope = if scope_str == "global" {
-        MemoryScope::Global
-    } else {
-        MemoryScope::Workspace
+    let agent_id_str: String = row.get(7).unwrap_or_default();
+    let author_id_str: String = row.get(8).unwrap_or_default();
+    let scope = match scope_str.as_str() {
+        "global" => MemoryScope::Global,
+        "agent" => MemoryScope::Agent,
+        _ => MemoryScope::Workspace,
     };
     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
     Ok(MemoryRecord {
         id,
         scope,
-        workspace_cwd: if ws.is_empty() { None } else { Some(ws) },
+        workspace_cwd: if scope == MemoryScope::Workspace && !ws.is_empty() {
+            Some(ws)
+        } else {
+            None
+        },
+        agent_id: if agent_id_str.is_empty() { None } else { Some(agent_id_str) },
+        author_id: if author_id_str.is_empty() { None } else { Some(author_id_str) },
         key,
         content,
         tags,

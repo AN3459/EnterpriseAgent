@@ -87,13 +87,13 @@ async function ensureLocalDaemon() {
 
 function createWindow() {
   mainWindow = new BrowserWindow({
-    width: 1320,
-    height: 860,
-    minWidth: 980,
-    minHeight: 680,
+    width: 1400,
+    height: 880,
+    minWidth: 1080,
+    minHeight: 700,
     show: !isSmokeTest,
     titleBarStyle: 'hiddenInset',
-    backgroundColor: '#FBFBFA',
+    backgroundColor: '#141414',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,

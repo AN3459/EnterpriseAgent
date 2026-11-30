@@ -23,15 +23,15 @@ pub type EgressApprovalHook = Arc<
         + Sync,
 >;
 
-/// Injects configured host-side HTTP headers (e.g. from `EA_BROKER_HEADER_<HOST>=Header: Value`)
-/// so child sandboxed processes never receive raw API/Git secrets in their environment.
+/// Combines host environment headers (`EA_BROKER_HEADER_<HOST>=Header: Value`) with
+/// per-agent Service Account / Bot Secret headers injected at proxy boundary.
 #[derive(Default)]
-pub struct EnvHeaderInjector {
+pub struct CompositeHeaderInjector {
     by_host: HashMap<String, Vec<(String, String)>>,
 }
 
-impl EnvHeaderInjector {
-    pub fn from_env() -> Self {
+impl CompositeHeaderInjector {
+    pub fn from_env_and_extra(extra: HashMap<String, Vec<(String, String)>>) -> Self {
         let mut by_host: HashMap<String, Vec<(String, String)>> = HashMap::new();
         for (k, v) in std::env::vars() {
             if let Some(host_key) = k.strip_prefix("EA_BROKER_HEADER_")
@@ -44,11 +44,17 @@ impl EnvHeaderInjector {
                     .push((hdr_name.trim().to_string(), hdr_val.trim().to_string()));
             }
         }
+        for (host, pairs) in extra {
+            by_host
+                .entry(host.to_ascii_lowercase())
+                .or_default()
+                .extend(pairs);
+        }
         Self { by_host }
     }
 }
 
-impl HeaderInjector for EnvHeaderInjector {
+impl HeaderInjector for CompositeHeaderInjector {
     fn extra_headers(&self, origin: &WebsiteOrigin) -> Vec<(String, String)> {
         self.by_host
             .get(&origin.hostname().to_ascii_lowercase())
@@ -116,6 +122,15 @@ impl EgressProxyBridge {
         policy: Arc<SentinelPolicy>,
         allow_private_ips: bool,
     ) -> Result<Self, SandboxError> {
+        Self::start_with_headers(policy, allow_private_ips, HashMap::new()).await
+    }
+
+    /// Starts a host-side egress proxy configured with per-session / per-Team-Bot injected HTTP headers.
+    pub async fn start_with_headers(
+        policy: Arc<SentinelPolicy>,
+        allow_private_ips: bool,
+        extra_headers: HashMap<String, Vec<(String, String)>>,
+    ) -> Result<Self, SandboxError> {
         let decider = Arc::new(SentinelEgressDecider {
             policy,
             approval_hook: Mutex::new(None),
@@ -124,7 +139,7 @@ impl EgressProxyBridge {
 
         let options = EgressProxyOptions {
             allow_private_ips,
-            header_injector: Arc::new(EnvHeaderInjector::from_env()),
+            header_injector: Arc::new(CompositeHeaderInjector::from_env_and_extra(extra_headers)),
             ..EgressProxyOptions::default()
         };
 

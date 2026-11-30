@@ -247,6 +247,75 @@ impl Drop for WorktreeGuard {
     }
 }
 
+/// Creates a persistent isolated workspace checkout (`<data_dir>/agent_worktrees/<session_id>`)
+/// for a Team Bot session so concurrent users never interfere with the main repository checkout.
+pub fn create_persistent_session_worktree(
+    source_repo_cwd: &Path,
+    data_dir: &Path,
+    session_id: &str,
+) -> Result<PathBuf, WorkspaceError> {
+    let canonical = dunce::canonicalize(source_repo_cwd)?;
+    let wt_path = data_dir.join("agent_worktrees").join(session_id);
+    if wt_path.is_dir() {
+        return Ok(wt_path);
+    }
+    if let Some(parent) = wt_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    if canonical.join(".git").exists() {
+        let out = Command::new("git")
+            .current_dir(&canonical)
+            .args(["worktree", "add", "--detach"])
+            .arg(&wt_path)
+            .arg("HEAD")
+            .output()?;
+        if out.status.success() {
+            return Ok(wt_path);
+        }
+    }
+
+    std::fs::create_dir_all(&wt_path)?;
+    let _ = Command::new("cp")
+        .args(["-c", "-R"])
+        .arg(format!("{}/.", canonical.display()))
+        .arg(&wt_path)
+        .output();
+    Ok(wt_path)
+}
+
+/// Returns cumulative `git status --short` + `git diff HEAD` (or non-git indicator) for UI inspection.
+pub fn diff_worktree_status(worktree_cwd: &Path) -> Result<String, WorkspaceError> {
+    if !worktree_cwd.join(".git").exists() {
+        return Ok("Workspace is an isolated non-git copy (use Shadow Git checkpoints to review per-turn changes).".to_string());
+    }
+    let status_out = Command::new("git")
+        .current_dir(worktree_cwd)
+        .args(["status", "--short"])
+        .output()?;
+    let diff_out = Command::new("git")
+        .current_dir(worktree_cwd)
+        .args(["diff", "HEAD"])
+        .output()?;
+    let status_txt = String::from_utf8_lossy(&status_out.stdout);
+    let diff_txt = String::from_utf8_lossy(&diff_out.stdout);
+
+    let mut combined = String::new();
+    if !status_txt.trim().is_empty() {
+        combined.push_str("# Modified / Untracked Files\n");
+        combined.push_str(status_txt.trim());
+        combined.push_str("\n\n");
+    }
+    if !diff_txt.trim().is_empty() {
+        combined.push_str(&diff_txt.chars().take(32_000).collect::<String>());
+    }
+    if combined.trim().is_empty() {
+        Ok("Clean worktree (no uncommitted modifications relative to HEAD).".to_string())
+    } else {
+        Ok(combined)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

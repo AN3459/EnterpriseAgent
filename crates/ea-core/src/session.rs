@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use ea_llm::{LlmClient, LlmError, LlmMessage, StreamChunk};
 use ea_mcp::McpHub;
 use ea_policy::{AuditStore, SentinelPolicy};
 use ea_protocol::{
-    AgentMode, CheckpointRecord, DecisionKind, Event, EventMsg, Op, SecurityPreset,
+    AgentMode, AgentProfile, CheckpointRecord, DecisionKind, Event, EventMsg, Op, SecurityPreset,
     SessionMeta, Submission, TurnEndStatus, TurnUsage, now_ms,
 };
 use ea_sandbox::egress::EgressProxyBridge;
@@ -25,8 +26,8 @@ use xai_interjection_core::{InterjectionBuffer, PendingInterjection, drain_forma
 use xai_token_estimation::usage_percentage_truncated_u8;
 
 use crate::context::{
-    assemble_messages_for_call, capture_workspace_bootstrap_with_ext, estimate_history_tokens,
-    maybe_compact_history, tool_definitions_for_session,
+    assemble_messages_for_call, capture_workspace_bootstrap_for_agent, estimate_history_tokens,
+    maybe_compact_history, tool_definitions_for_session_with_filter,
 };
 use crate::tools::{ApprovalWaiterFn, EmitFn, ToolExecEnv, execute_tool_batch};
 
@@ -40,6 +41,10 @@ pub struct SessionRuntimeConfig {
     pub hooks: Option<Arc<HookManager>>,
     pub scheduler: Option<Arc<RoutineScheduler>>,
     pub notification_webhook_url: Option<String>,
+    /// Bound Personal Bot or Team Bot archetype (controls instructions, skills, MCP filter).
+    pub agent_profile: Option<AgentProfile>,
+    /// Host-side service account HTTP headers injected via EgressProxyBridge.
+    pub extra_egress_headers: HashMap<String, Vec<(String, String)>>,
 }
 
 #[derive(Clone)]
@@ -72,9 +77,10 @@ impl SessionHandle {
             runtime_cfg.audit_store.clone(),
         ));
 
-        let egress = match EgressProxyBridge::start(
+        let egress = match EgressProxyBridge::start_with_headers(
             policy.clone(),
             runtime_cfg.allow_private_egress_ips,
+            runtime_cfg.extra_egress_headers.clone(),
         )
         .await
         {
@@ -219,6 +225,7 @@ impl SessionHandle {
             runtime_cfg.hooks,
             runtime_cfg.scheduler,
             runtime_cfg.notification_webhook_url,
+            runtime_cfg.agent_profile,
             checkpoint_mgr,
             checkpoints,
             pending_approvals,
@@ -242,6 +249,11 @@ impl SessionHandle {
 
     pub fn list_checkpoints(&self) -> Vec<CheckpointRecord> {
         self.checkpoints.lock().clone()
+    }
+
+    /// Emits a gateway/policy error event directly to subscribed clients on this session.
+    pub fn emit_error(&self, message: String) {
+        (self.emit)(EventMsg::Error { message });
     }
 
     /// Submits an operation to the Session Actor.
@@ -297,6 +309,7 @@ async fn run_session_actor(
     hooks: Option<Arc<HookManager>>,
     scheduler: Option<Arc<RoutineScheduler>>,
     notification_webhook_url: Option<String>,
+    agent_profile: Option<AgentProfile>,
     checkpoint_mgr: ShadowGitCheckpointManager,
     checkpoints: Arc<Mutex<Vec<CheckpointRecord>>>,
     pending_approvals: Arc<DashMap<String, oneshot::Sender<DecisionKind>>>,
@@ -307,7 +320,12 @@ async fn run_session_actor(
     on_meta_update: Arc<dyn Fn(&SessionMeta) + Send + Sync>,
 ) {
     let cwd = meta.lock().cwd.clone();
-    let bootstrap = capture_workspace_bootstrap_with_ext(&cwd, &data_dir, memory_store.as_deref());
+    let bootstrap = capture_workspace_bootstrap_for_agent(
+        &cwd,
+        &data_dir,
+        memory_store.as_deref(),
+        agent_profile.as_ref(),
+    );
     let mut history: Vec<LlmMessage> = Vec::new();
     let mut last_tree_sha: Option<String> = None;
 
@@ -412,7 +430,12 @@ async fn run_session_actor(
                 };
                 let mut workspace_touched = false;
                 let mut end_status = TurnEndStatus::Completed;
-                let tools_schema = tool_definitions_for_session(mcp_hub.as_deref());
+                let allowed_mcp = agent_profile
+                    .as_ref()
+                    .filter(|a| !a.mcp_server_ids.is_empty())
+                    .map(|a| a.mcp_server_ids.as_slice());
+                let tools_schema =
+                    tool_definitions_for_session_with_filter(mcp_hub.as_deref(), allowed_mcp);
 
                 let request_approval: ApprovalWaiterFn = {
                     let pending = pending_approvals.clone();
@@ -528,8 +551,14 @@ async fn run_session_actor(
                         break;
                     }
 
+                    let (agent_id, caller_id) = {
+                        let m = meta.lock();
+                        (m.agent_id.clone(), m.caller_id.clone())
+                    };
                     let exec_env = Arc::new(ToolExecEnv {
                         session_id: session_id.clone(),
+                        agent_id,
+                        caller_id,
                         workspace_cwd: cwd.clone(),
                         data_dir: data_dir.clone(),
                         mode: current_mode,

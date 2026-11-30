@@ -52,9 +52,13 @@ impl RoutineScheduler {
                  last_run_ms INTEGER,
                  next_run_ms INTEGER,
                  last_session_id TEXT,
-                 last_status TEXT
+                 last_status TEXT,
+                 agent_id TEXT,
+                 created_by TEXT
              );",
         )?;
+        let _ = conn.execute("ALTER TABLE routines ADD COLUMN agent_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE routines ADD COLUMN created_by TEXT", []);
         Ok(Self {
             conn: Mutex::new(conn),
             wake: Notify::new(),
@@ -69,6 +73,22 @@ impl RoutineScheduler {
         mode: AgentMode,
         trigger: RoutineTrigger,
         enabled: bool,
+    ) -> anyhow::Result<RoutineRecord> {
+        self.create_with_agent(name, cwd, prompt, mode, trigger, enabled, None, None)
+    }
+
+    /// Creates a routine optionally bound to a Personal or Team Bot agent profile and creator principal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_agent(
+        &self,
+        name: String,
+        cwd: PathBuf,
+        prompt: String,
+        mode: AgentMode,
+        trigger: RoutineTrigger,
+        enabled: bool,
+        agent_id: Option<String>,
+        created_by: Option<String>,
     ) -> anyhow::Result<RoutineRecord> {
         let now = now_ms();
         let next_run_ms = if enabled {
@@ -90,6 +110,8 @@ impl RoutineScheduler {
             next_run_ms,
             last_session_id: None,
             last_status: None,
+            agent_id,
+            created_by,
         };
 
         let mode_json = serde_json::to_string(&rec.mode)?;
@@ -97,8 +119,8 @@ impl RoutineScheduler {
         {
             let conn = self.conn.lock();
             conn.execute(
-                "INSERT INTO routines (id, name, cwd, prompt, mode, trigger_json, webhook_secret, enabled, created_at_ms, last_run_ms, next_run_ms, last_session_id, last_status)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, NULL, NULL)",
+                "INSERT INTO routines (id, name, cwd, prompt, mode, trigger_json, webhook_secret, enabled, created_at_ms, last_run_ms, next_run_ms, last_session_id, last_status, agent_id, created_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, NULL, NULL, ?11, ?12)",
                 params![
                     rec.id,
                     rec.name,
@@ -109,7 +131,9 @@ impl RoutineScheduler {
                     rec.webhook_secret,
                     if rec.enabled { 1 } else { 0 },
                     rec.created_at_ms,
-                    rec.next_run_ms
+                    rec.next_run_ms,
+                    rec.agent_id,
+                    rec.created_by
                 ],
             )?;
         }
@@ -118,15 +142,31 @@ impl RoutineScheduler {
     }
 
     pub fn list(&self) -> anyhow::Result<Vec<RoutineRecord>> {
+        self.list_for_agent(None)
+    }
+
+    /// Lists routines, optionally filtered to a specific `agent_id`.
+    pub fn list_for_agent(&self, agent_id: Option<&str>) -> anyhow::Result<Vec<RoutineRecord>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, name, cwd, prompt, mode, trigger_json, webhook_secret, enabled, created_at_ms, last_run_ms, next_run_ms, last_session_id, last_status
-             FROM routines ORDER BY created_at_ms DESC",
-        )?;
-        let rows = stmt.query_map([], map_routine_row)?;
         let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
+        if let Some(aid) = agent_id.filter(|s| !s.is_empty()) {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, cwd, prompt, mode, trigger_json, webhook_secret, enabled, created_at_ms, last_run_ms, next_run_ms, last_session_id, last_status, agent_id, created_by
+                 FROM routines WHERE agent_id = ?1 ORDER BY created_at_ms DESC",
+            )?;
+            let rows = stmt.query_map(params![aid], map_routine_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, cwd, prompt, mode, trigger_json, webhook_secret, enabled, created_at_ms, last_run_ms, next_run_ms, last_session_id, last_status, agent_id, created_by
+                 FROM routines ORDER BY created_at_ms DESC",
+            )?;
+            let rows = stmt.query_map([], map_routine_row)?;
+            for r in rows {
+                out.push(r?);
+            }
         }
         Ok(out)
     }
@@ -311,6 +351,8 @@ fn map_routine_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoutineRecord> {
         next_run_ms: row.get(10)?,
         last_session_id: row.get(11)?,
         last_status: row.get(12)?,
+        agent_id: row.get(13).ok().flatten(),
+        created_by: row.get(14).ok().flatten(),
     })
 }
 

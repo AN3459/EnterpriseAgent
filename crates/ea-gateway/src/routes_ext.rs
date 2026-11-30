@@ -6,17 +6,35 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use ea_extensions::SkillRegistry;
 use ea_protocol::{
-    AgentMode, HookRuleRecord, McpServerStatus, McpTransportSpec, MemoryRecord, MemoryScope,
-    RoutineRecord, RoutineTrigger, SkillRecord,
+    AgentKind, AgentMode, AgentProfile, BotSecretView, HookRuleRecord, McpServerStatus,
+    McpTransportSpec, MemoryRecord, MemoryScope, PrincipalRecord, ProviderConfig, RoutineRecord,
+    RoutineTrigger, SecurityPreset, SessionMeta, SkillRecord, Submission, now_ms,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::GatewayState;
+use crate::agents::{builtin_principals, resolve_principal};
+
+pub fn extract_caller_id(headers: &HeaderMap) -> String {
+    headers
+        .get("x-ea-principal")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("usr_alice")
+        .to_string()
+}
 
 // ===========================================================================
 // Routines & Inbound Webhooks
 // ===========================================================================
+
+#[derive(Deserialize)]
+pub struct RoutineQuery {
+    pub agent_id: Option<String>,
+}
 
 #[derive(Deserialize)]
 pub struct CreateRoutineRequest {
@@ -28,6 +46,7 @@ pub struct CreateRoutineRequest {
     pub trigger: RoutineTrigger,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    pub agent_id: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -48,13 +67,14 @@ pub struct TriggerRoutineResponse {
 pub async fn list_routines(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
+    Query(q): Query<RoutineQuery>,
 ) -> Result<Json<Vec<RoutineRecord>>, StatusCode> {
     if !state.is_authorized(&headers, None) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let list = state
         .scheduler
-        .list()
+        .list_for_agent(q.agent_id.as_deref())
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(list))
 }
@@ -67,9 +87,30 @@ pub async fn create_routine(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
+    let caller_id = extract_caller_id(&headers);
+    if let Some(aid) = &req.agent_id
+        && let Ok(Some(agent)) = state.agent_store.get(aid)
+        && agent.kind == AgentKind::TeamBot
+        && !agent.allow_collaborator_routines
+        && !agent.can_manage(&caller_id)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Collaborator automation creation is disabled for this Team Bot".to_string(),
+        ));
+    }
     let rec = state
         .scheduler
-        .create(req.name, req.cwd, req.prompt, req.mode, req.trigger, req.enabled)
+        .create_with_agent(
+            req.name,
+            req.cwd,
+            req.prompt,
+            req.mode,
+            req.trigger,
+            req.enabled,
+            req.agent_id,
+            Some(caller_id),
+        )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(rec))
 }
@@ -260,6 +301,7 @@ pub async fn delete_mcp_server(
 #[derive(Deserialize)]
 pub struct MemoryQuery {
     pub workspace_cwd: Option<PathBuf>,
+    pub agent_id: Option<String>,
     pub q: Option<String>,
 }
 
@@ -268,6 +310,7 @@ pub struct UpsertMemoryRequest {
     #[serde(default)]
     pub scope: MemoryScope,
     pub workspace_cwd: Option<PathBuf>,
+    pub agent_id: Option<String>,
     pub key: String,
     pub content: String,
     #[serde(default)]
@@ -287,7 +330,9 @@ pub async fn list_memories(
             .memory_store
             .search(query_str, q.workspace_cwd.as_deref(), 100)
     } else {
-        state.memory_store.list(q.workspace_cwd.as_deref(), 100)
+        state
+            .memory_store
+            .list_for_context(q.workspace_cwd.as_deref(), q.agent_id.as_deref(), 100)
     }
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(rows))
@@ -301,15 +346,49 @@ pub async fn upsert_memory(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
+    let caller_id = extract_caller_id(&headers);
     let rec = state
         .memory_store
-        .upsert(
+        .upsert_with_agent(
             req.scope,
             req.workspace_cwd.as_deref(),
+            req.agent_id.as_deref(),
+            Some(&caller_id),
             &req.key,
             &req.content,
             req.tags,
         )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(rec))
+}
+
+#[derive(Deserialize)]
+pub struct PromoteMemoryRequest {
+    pub agent_id: String,
+}
+
+/// Promotes a Personal or Workspace memory entry into a shared Team Bot's operational memory.
+pub async fn promote_memory(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<PromoteMemoryRequest>,
+) -> Result<Json<MemoryRecord>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller_id = extract_caller_id(&headers);
+    let agent = state
+        .agent_store
+        .get(&req.agent_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "target agent not found".to_string()))?;
+    if !agent.is_visible_to(&caller_id) {
+        return Err((StatusCode::FORBIDDEN, "no access to target agent".to_string()));
+    }
+    let rec = state
+        .memory_store
+        .promote_to_agent(&id, &req.agent_id, Some(&caller_id))
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(rec))
 }
@@ -428,4 +507,524 @@ pub async fn delete_hook(
         .delete_rule(&id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({ "deleted": deleted })))
+}
+
+
+// ===========================================================================
+// Dual Agent Archetypes (Personal & Team Bots), RBAC, Secrets & Worktree Diff
+// ===========================================================================
+
+pub async fn list_principals(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<PrincipalRecord>>, StatusCode> {
+    if !state.is_authorized(&headers, None) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(Json(builtin_principals()))
+}
+
+pub async fn list_agents(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<AgentProfile>>, StatusCode> {
+    if !state.is_authorized(&headers, None) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let caller_id = extract_caller_id(&headers);
+    let list = state
+        .agent_store
+        .list_visible_for(&caller_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(list))
+}
+
+#[derive(Deserialize)]
+pub struct CreateAgentRequest {
+    #[serde(default)]
+    pub kind: AgentKind,
+    pub name: String,
+    pub handle: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub instructions: String,
+    pub avatar_shape: Option<String>,
+    pub avatar_color: Option<String>,
+    #[serde(default)]
+    pub managers: Vec<String>,
+    #[serde(default)]
+    pub published: Option<bool>,
+    #[serde(default)]
+    pub default_mode: AgentMode,
+    #[serde(default)]
+    pub default_security: SecurityPreset,
+    #[serde(default)]
+    pub isolate_worktree: bool,
+    pub service_account_label: Option<String>,
+    #[serde(default)]
+    pub skill_names: Vec<String>,
+    #[serde(default)]
+    pub mcp_server_ids: Vec<String>,
+    #[serde(default)]
+    pub allow_collaborator_routines: bool,
+    #[serde(default)]
+    pub approver_ids: Vec<String>,
+    #[serde(default)]
+    pub suggested_prompts: Vec<String>,
+}
+
+pub async fn create_agent(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateAgentRequest>,
+) -> Result<Json<AgentProfile>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_principal(&extract_caller_id(&headers));
+    let now = now_ms();
+    let prefix = match req.kind {
+        AgentKind::Personal => "agt_personal",
+        AgentKind::TeamBot => "agt_team",
+    };
+    let id = format!("{prefix}_{}", &Uuid::new_v4().to_string()[..8]);
+    let handle = req
+        .handle
+        .filter(|h| !h.trim().is_empty())
+        .unwrap_or_else(|| sanitize_handle(&req.name));
+
+    let mut managers = req.managers;
+    if req.kind == AgentKind::TeamBot && !managers.contains(&caller.id) {
+        managers.push(caller.id.clone());
+    }
+    let approver_ids = if req.approver_ids.is_empty() {
+        vec![caller.id.clone()]
+    } else {
+        req.approver_ids
+    };
+
+    let profile = AgentProfile {
+        id,
+        kind: req.kind,
+        name: req.name.trim().to_string(),
+        handle,
+        description: req.description,
+        instructions: req.instructions,
+        avatar_shape: req.avatar_shape.unwrap_or_else(|| {
+            if req.kind == AgentKind::TeamBot {
+                "shield".to_string()
+            } else {
+                "circle".to_string()
+            }
+        }),
+        avatar_color: req.avatar_color.unwrap_or_else(|| {
+            if req.kind == AgentKind::TeamBot {
+                "purple".to_string()
+            } else {
+                "blue".to_string()
+            }
+        }),
+        owner_id: caller.id.clone(),
+        owner_display_name: caller.display_name,
+        managers,
+        published: req.published.unwrap_or(req.kind == AgentKind::TeamBot),
+        default_mode: req.default_mode,
+        default_security: req.default_security,
+        isolate_worktree: req.isolate_worktree,
+        service_account_label: req.service_account_label,
+        skill_names: req.skill_names,
+        mcp_server_ids: req.mcp_server_ids,
+        allow_collaborator_routines: req.allow_collaborator_routines,
+        approver_ids,
+        suggested_prompts: req.suggested_prompts,
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    state
+        .agent_store
+        .upsert(&profile)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(profile))
+}
+
+pub async fn get_agent(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<AgentProfile>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller_id = extract_caller_id(&headers);
+    let agent = state
+        .agent_store
+        .get(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
+    if !agent.is_visible_to(&caller_id) {
+        return Err((StatusCode::FORBIDDEN, "agent is private".to_string()));
+    }
+    Ok(Json(agent))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateAgentRequest {
+    pub name: Option<String>,
+    pub handle: Option<String>,
+    pub description: Option<String>,
+    pub instructions: Option<String>,
+    pub avatar_shape: Option<String>,
+    pub avatar_color: Option<String>,
+    pub managers: Option<Vec<String>>,
+    pub published: Option<bool>,
+    pub default_mode: Option<AgentMode>,
+    pub default_security: Option<SecurityPreset>,
+    pub isolate_worktree: Option<bool>,
+    pub service_account_label: Option<String>,
+    pub skill_names: Option<Vec<String>>,
+    pub mcp_server_ids: Option<Vec<String>>,
+    pub allow_collaborator_routines: Option<bool>,
+    pub approver_ids: Option<Vec<String>>,
+    pub suggested_prompts: Option<Vec<String>>,
+}
+
+pub async fn update_agent(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateAgentRequest>,
+) -> Result<Json<AgentProfile>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller_id = extract_caller_id(&headers);
+    let mut agent = state
+        .agent_store
+        .get(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
+    if !agent.can_manage(&caller_id) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Principal `{caller_id}` is not an owner or manager of `{}`", agent.name),
+        ));
+    }
+
+    if let Some(v) = req.name {
+        agent.name = v;
+    }
+    if let Some(v) = req.handle {
+        agent.handle = sanitize_handle(&v);
+    }
+    if let Some(v) = req.description {
+        agent.description = v;
+    }
+    if let Some(v) = req.instructions {
+        agent.instructions = v;
+    }
+    if let Some(v) = req.avatar_shape {
+        agent.avatar_shape = v;
+    }
+    if let Some(v) = req.avatar_color {
+        agent.avatar_color = v;
+    }
+    if let Some(v) = req.managers {
+        agent.managers = v;
+    }
+    if let Some(v) = req.published {
+        agent.published = v;
+    }
+    if let Some(v) = req.default_mode {
+        agent.default_mode = v;
+    }
+    if let Some(v) = req.default_security {
+        agent.default_security = v;
+    }
+    if let Some(v) = req.isolate_worktree {
+        agent.isolate_worktree = v;
+    }
+    if let Some(v) = req.service_account_label {
+        agent.service_account_label = if v.trim().is_empty() { None } else { Some(v) };
+    }
+    if let Some(v) = req.skill_names {
+        agent.skill_names = v;
+    }
+    if let Some(v) = req.mcp_server_ids {
+        agent.mcp_server_ids = v;
+    }
+    if let Some(v) = req.allow_collaborator_routines {
+        agent.allow_collaborator_routines = v;
+    }
+    if let Some(v) = req.approver_ids {
+        agent.approver_ids = v;
+    }
+    if let Some(v) = req.suggested_prompts {
+        agent.suggested_prompts = v;
+    }
+    agent.updated_at_ms = now_ms();
+    state
+        .agent_store
+        .upsert(&agent)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(agent))
+}
+
+#[derive(Deserialize)]
+pub struct PublishAgentRequest {
+    pub published: bool,
+    pub promote_to_team: Option<bool>,
+}
+
+pub async fn publish_agent(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<PublishAgentRequest>,
+) -> Result<Json<AgentProfile>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller_id = extract_caller_id(&headers);
+    let mut agent = state
+        .agent_store
+        .get(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
+    if !agent.can_manage(&caller_id) {
+        return Err((StatusCode::FORBIDDEN, "Only owner/managers may publish or unpublish".to_string()));
+    }
+    if req.promote_to_team.unwrap_or(false) {
+        agent.kind = AgentKind::TeamBot;
+        if !agent.managers.contains(&agent.owner_id) {
+            agent.managers.push(agent.owner_id.clone());
+        }
+    }
+    agent.published = req.published;
+    agent.updated_at_ms = now_ms();
+    state
+        .agent_store
+        .upsert(&agent)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(agent))
+}
+
+pub async fn delete_agent(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller_id = extract_caller_id(&headers);
+    let agent = state
+        .agent_store
+        .get(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
+    if !agent.can_manage(&caller_id) {
+        return Err((StatusCode::FORBIDDEN, "Only owner/managers may delete this agent".to_string()));
+    }
+    let deleted = state
+        .agent_store
+        .delete(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
+// --- Bot Secrets / Service Accounts ---
+
+#[derive(Deserialize)]
+pub struct PutSecretRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub target_host: String,
+    pub header_name: String,
+    pub value: String,
+}
+
+pub async fn list_agent_secrets(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Vec<BotSecretView>>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller_id = extract_caller_id(&headers);
+    let agent = state
+        .agent_store
+        .get(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
+    if !agent.is_visible_to(&caller_id) {
+        return Err((StatusCode::FORBIDDEN, "forbidden".to_string()));
+    }
+    let rows = state
+        .agent_store
+        .list_secrets_redacted(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(rows))
+}
+
+pub async fn put_agent_secret(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<PutSecretRequest>,
+) -> Result<Json<BotSecretView>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller_id = extract_caller_id(&headers);
+    let agent = state
+        .agent_store
+        .get(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
+    if !agent.can_manage(&caller_id) {
+        return Err((StatusCode::FORBIDDEN, "Only owner/managers may modify Team Bot secrets".to_string()));
+    }
+    let rec = state
+        .agent_store
+        .put_secret(
+            &id,
+            &req.name,
+            &req.description,
+            &req.target_host,
+            &req.header_name,
+            &req.value,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(rec))
+}
+
+pub async fn delete_agent_secret(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath((id, name)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller_id = extract_caller_id(&headers);
+    let agent = state
+        .agent_store
+        .get(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
+    if !agent.can_manage(&caller_id) {
+        return Err((StatusCode::FORBIDDEN, "Only owner/managers may delete Team Bot secrets".to_string()));
+    }
+    let deleted = state
+        .agent_store
+        .delete_secret(&id, &name)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
+// --- Agent Session Spawning, Worktree Diff & Submission RBAC ---
+
+#[derive(Deserialize)]
+pub struct CreateAgentSessionRequest {
+    pub title: Option<String>,
+    pub cwd: PathBuf,
+    pub mode: Option<AgentMode>,
+    pub provider: Option<ProviderConfig>,
+    pub security: Option<SecurityPreset>,
+    pub use_worktree: Option<bool>,
+}
+
+pub async fn create_agent_session(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(agent_id): AxumPath<String>,
+    Json(req): Json<CreateAgentSessionRequest>,
+) -> Result<Json<SessionMeta>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller_id = extract_caller_id(&headers);
+    let meta = state
+        .create_session_for_agent(
+            req.title,
+            req.cwd,
+            req.mode,
+            req.provider,
+            req.security,
+            Some(agent_id),
+            Some(caller_id),
+            req.use_worktree,
+        )
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(meta))
+}
+
+#[derive(Serialize)]
+pub struct WorktreeDiffResponse {
+    pub session_id: String,
+    pub isolated: bool,
+    pub cwd: PathBuf,
+    pub source_repo_cwd: Option<PathBuf>,
+    pub diff: String,
+}
+
+pub async fn get_session_worktree_diff(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<WorktreeDiffResponse>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let Some(handle) = state.ensure_session_loaded(&id).await else {
+        return Err((StatusCode::NOT_FOUND, "session not found".to_string()));
+    };
+    let meta = handle.meta.lock().clone();
+    let diff = ea_workspace::checkpoint::diff_worktree_status(&meta.cwd)
+        .unwrap_or_else(|e| format!("Failed to inspect worktree diff: {e}"));
+    Ok(Json(WorktreeDiffResponse {
+        session_id: meta.session_id,
+        isolated: meta.source_repo_cwd.is_some(),
+        cwd: meta.cwd,
+        source_repo_cwd: meta.source_repo_cwd,
+        diff,
+    }))
+}
+
+pub async fn submit_session_op(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(sub): Json<Submission>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller_id = extract_caller_id(&headers);
+    let Some(handle) = state.ensure_session_loaded(&id).await else {
+        return Err((StatusCode::NOT_FOUND, "session not found".to_string()));
+    };
+    state
+        .submit_with_rbac(&handle, &caller_id, sub)
+        .map_err(|e| (StatusCode::FORBIDDEN, e))?;
+    Ok(Json(json!({ "accepted": true })))
+}
+
+fn sanitize_handle(name: &str) -> String {
+    let s: String = name
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .collect();
+    let trimmed = s.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "bot".to_string()
+    } else {
+        trimmed
+    }
 }

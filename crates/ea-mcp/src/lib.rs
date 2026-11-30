@@ -241,9 +241,20 @@ impl McpHub {
 
     /// Returns deterministic alphabetically sorted tool definitions (preserves KV cache prefix).
     pub fn tool_definitions(&self) -> Vec<ToolDefinition> {
+        self.tool_definitions_filtered(None)
+    }
+
+    /// Returns sorted tool definitions filtered by allowed MCP server IDs (or all when empty/`None`).
+    pub fn tool_definitions_filtered(&self, allowed_server_ids: Option<&[String]>) -> Vec<ToolDefinition> {
         let mut ordered: BTreeMap<String, ToolDefinition> = BTreeMap::new();
         for entry in &self.tool_routes {
             let r = entry.value();
+            if let Some(allowed) = allowed_server_ids
+                && !allowed.is_empty()
+                && !allowed.iter().any(|id| id == &r.server_id)
+            {
+                continue;
+            }
             ordered.insert(
                 entry.key().clone(),
                 ToolDefinition {

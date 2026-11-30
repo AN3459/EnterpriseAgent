@@ -33,6 +33,8 @@ pub type ApprovalWaiterFn = Arc<
 
 pub struct ToolExecEnv {
     pub session_id: String,
+    pub agent_id: Option<String>,
+    pub caller_id: Option<String>,
     pub workspace_cwd: PathBuf,
     pub data_dir: PathBuf,
     pub mode: AgentMode,
@@ -376,6 +378,7 @@ async fn execute_tool_dispatch(
             }
             let scope = match args.get("scope").and_then(|v| v.as_str()) {
                 Some("global") => MemoryScope::Global,
+                Some("agent") => MemoryScope::Agent,
                 _ => MemoryScope::Workspace,
             };
             let tags: Vec<String> = args
@@ -387,7 +390,15 @@ async fn execute_tool_dispatch(
                         .collect()
                 })
                 .unwrap_or_default();
-            match mem.upsert(scope, Some(&env.workspace_cwd), key, content, tags) {
+            match mem.upsert_with_agent(
+                scope,
+                Some(&env.workspace_cwd),
+                env.agent_id.as_deref(),
+                env.caller_id.as_deref(),
+                key,
+                content,
+                tags,
+            ) {
                 Ok(rec) => (format!("Saved memory `{}` (scope={:?}).", rec.key, rec.scope), false),
                 Err(e) => (format!("memory_save error: {e}"), false),
             }
@@ -408,6 +419,31 @@ async fn execute_tool_dispatch(
                     (out, false)
                 }
                 Err(e) => (format!("memory_search error: {e}"), false),
+            }
+        }
+        "scan_oss_vulnerabilities" => {
+            let subpath = args.get("subpath").and_then(|v| v.as_str());
+            let offline_only = args
+                .get("offline_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match crate::vuln_scan::scan_workspace_oss_vulnerabilities(
+                &env.workspace_cwd,
+                subpath,
+                offline_only,
+            )
+            .await
+            {
+                Ok(report) => {
+                    let text = crate::vuln_scan::format_vuln_report_for_llm(&report);
+                    (env.emit)(EventMsg::ToolOutputDelta {
+                        call_id: call.id.clone(),
+                        stream: "stdout".to_string(),
+                        chunk: text.chars().take(2000).collect(),
+                    });
+                    (text, false)
+                }
+                Err(e) => (format!("scan_oss_vulnerabilities error: {e}"), false),
             }
         }
         "activate_skill" => {
@@ -453,7 +489,16 @@ async fn execute_tool_dispatch(
                 }
                 _ => RoutineTrigger::Webhook,
             };
-            match sched.create(name, env.workspace_cwd.clone(), prompt, mode, trigger, true) {
+            match sched.create_with_agent(
+                name,
+                env.workspace_cwd.clone(),
+                prompt,
+                mode,
+                trigger,
+                true,
+                env.agent_id.clone(),
+                env.caller_id.clone(),
+            ) {
                 Ok(rec) => (
                     format!(
                         "Scheduled routine `{}` (id={}, next_run_ms={:?}, webhook_secret={}).",
