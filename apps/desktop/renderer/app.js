@@ -465,6 +465,21 @@
         renderEvent(ev);
       } catch (_) {}
     };
+
+    // Wait until WebSocket open (or fail/timeout) so callers can immediately submit turns without races.
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
+      sock.addEventListener('open', done, { once: true });
+      sock.addEventListener('error', done, { once: true });
+      sock.addEventListener('close', done, { once: true });
+      setTimeout(done, 1500);
+    });
   }
 
   function ensureTurnNode() {
@@ -652,8 +667,8 @@
     if (!state.activeSessionId) return;
     const decision = kind === 'approve_once'
       ? { kind: 'approve_once' }
-      : kind === 'allow_session'
-        ? { kind: 'allow_session' }
+      : (kind === 'allow_session' || kind === 'allow_for_session')
+        ? { kind: 'allow_for_session' }
         : { kind: 'deny', reason: 'Rejected in desktop client' };
     try {
       await apiFetch(`/api/sessions/${encodeURIComponent(state.activeSessionId)}/submit`, {
@@ -692,15 +707,22 @@
       await refreshRosterAndSessions();
     }
 
+    const op = state.turnActive
+      ? { type: 'steer', message: text }
+      : { type: 'user_turn', prompt: text };
+    const submission = {
+      id: `sub_${Date.now()}`,
+      session_id: state.activeSessionId,
+      op,
+    };
+
     if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-      const op = state.turnActive
-        ? { type: 'steer', message: text }
-        : { type: 'user_turn', prompt: text };
-      state.ws.send(JSON.stringify({
-        id: `sub_${Date.now()}`,
-        session_id: state.activeSessionId,
-        op,
-      }));
+      state.ws.send(JSON.stringify(submission));
+    } else {
+      await apiFetch(`/api/sessions/${encodeURIComponent(state.activeSessionId)}/submit`, {
+        method: 'POST',
+        body: JSON.stringify(submission),
+      });
     }
   }
 
