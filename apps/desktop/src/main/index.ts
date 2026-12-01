@@ -1,0 +1,241 @@
+/**
+ * Electron Main Process Entrypoint (`build/app/main/index.cjs`).
+ *
+ * Orchestrates:
+ * - Single-instance lock (disabled under isolated `--smoke-test` harnesses)
+ * - Persistent atomic host settings (`HostSettingsStore`)
+ * - Managed local `ea-daemon` sidecar (`LocalDaemonSupervisor`)
+ * - Coordinator Runtime (`MessageChannelMain` v3 wire bridge via `CoordinatorDataOwner`)
+ * - Verified `main` RPC edge (`serveMainEdge` + `appWindow` sender trust)
+ * - Strict BrowserWindow navigation confinement & window bounds persistence
+ */
+import path from 'node:path';
+import { BrowserWindow, app, ipcMain } from 'electron';
+import { createCoordinatorRuntime } from '../coordinator/orchestration/index.js';
+import { mainEdgeDeclaration } from '../shared/desktop-contracts/edges.js';
+import { rpcEventChannel } from '../shared/ipc/client.js';
+import { parseAppRoute } from '../shared/link-registry/index.js';
+import { CoordinatorDataOwner } from './coordinator-data/owner.js';
+import { serveMainEdge } from './ipc/main-edge.js';
+import { restrictWindowNavigation } from './ipc/sender-trust.js';
+import { buildMainEdgeHandlers } from './ipc-handlers/index.js';
+import { LocalDaemonSupervisor } from './local-exec-health/index.js';
+import { HostSettingsStore } from './settings/index.js';
+
+const isSmokeTest = process.argv.includes('--smoke-test');
+const appBuildRoot = path.resolve(__dirname, '..');
+const desktopRoot = path.resolve(appBuildRoot, '../..');
+const repoRoot = path.resolve(desktopRoot, '../..');
+const rendererEntryFile = path.join(appBuildRoot, 'renderer', 'index.html');
+const preloadEntryFile = path.join(appBuildRoot, 'preload', 'index.cjs');
+
+let mainWindow: BrowserWindow | null = null;
+
+if (!isSmokeTest) {
+  const gotLock = app.requestSingleInstanceLock();
+  if (!gotLock) {
+    app.quit();
+  }
+}
+
+async function bootstrap(): Promise<void> {
+  await app.whenReady();
+
+  const smokePort = Number(process.env.EA_SMOKE_PORT || '19800');
+  const settings = await HostSettingsStore.load(
+    app.getPath('userData'),
+    isSmokeTest ? smokePort : 9800,
+  );
+  if (isSmokeTest) {
+    await settings.update({
+      daemonUrl: `http://127.0.0.1:${smokePort}`,
+      authToken: '',
+      activePrincipalId: 'usr_alice',
+    });
+  }
+
+  const supervisor = new LocalDaemonSupervisor({
+    repoRoot,
+    dataDirOverride: process.env.EA_DATA_DIR || undefined,
+    daemonUrl: settings.get().daemonUrl,
+    authToken: settings.get().authToken,
+  });
+
+  const diag = await supervisor.ensureStarted();
+  if (isSmokeTest && !diag.reachable) {
+    console.error('ELECTRON_SMOKE_FAILED', diag.lastError ?? 'ea-daemon unreachable');
+    supervisor.stop();
+    app.exit(1);
+    return;
+  }
+
+  const coordinator = createCoordinatorRuntime({
+    connection: {
+      getBaseUrl: () => settings.get().daemonUrl,
+      getAuthToken: () => settings.get().authToken,
+      getPrincipalId: () => settings.get().activePrincipalId,
+    },
+  });
+
+  const owner = new CoordinatorDataOwner(coordinator);
+  owner.register(ipcMain, () => mainWindow?.webContents);
+
+  const server = serveMainEdge(
+    mainEdgeDeclaration,
+    {
+      ipcMain,
+      getTrustedContents: () => mainWindow?.webContents,
+      broadcast: (channel, payload) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send(channel, payload);
+        }
+      },
+    },
+    buildMainEdgeHandlers({
+      repoRoot,
+      settings,
+      supervisor,
+      coordinator,
+      getWindow: () => mainWindow,
+      emitMainEvent: (event, payload) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send(rpcEventChannel(mainEdgeDeclaration.edge, event), payload);
+        }
+      },
+    }),
+  );
+
+  const createMainWindow = (): BrowserWindow => {
+    const bounds = settings.get().windowBounds;
+    const win = new BrowserWindow({
+      width: bounds.width,
+      height: bounds.height,
+      ...(bounds.x !== undefined && bounds.y !== undefined ? { x: bounds.x, y: bounds.y } : {}),
+      minWidth: 1080,
+      minHeight: 700,
+      show: !isSmokeTest,
+      titleBarStyle: 'hiddenInset',
+      backgroundColor: settings.get().theme === 'light' ? '#f3f3f1' : '#141414',
+      webPreferences: {
+        preload: preloadEntryFile,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        additionalArguments: isSmokeTest ? ['--ea-smoke-test'] : [],
+      },
+    });
+
+    if (bounds.isMaximized && !isSmokeTest) {
+      win.maximize();
+    }
+
+    restrictWindowNavigation(win.webContents, { file: rendererEntryFile });
+
+    win.on('resized', () => {
+      if (!win.isMaximized()) {
+        const [width, height] = win.getSize();
+        void settings.update({ windowBounds: { width, height, isMaximized: false } });
+      }
+    });
+    win.on('moved', () => {
+      if (!win.isMaximized()) {
+        const [x, y] = win.getPosition();
+        const [width, height] = win.getSize();
+        void settings.update({ windowBounds: { width, height, x, y } });
+      }
+    });
+    win.on('closed', () => {
+      owner.revoke();
+      if (mainWindow === win) mainWindow = null;
+    });
+
+    if (isSmokeTest) {
+      win.webContents.on('console-message', (details) => {
+        if (details.level === 'warning' || details.level === 'error') {
+          console.error(`[renderer:${details.level}] ${details.message}`);
+        }
+      });
+      win.webContents.on('did-fail-load', (_e, code, desc) => {
+        console.error('ELECTRON_SMOKE_LOAD_FAIL', code, desc);
+        owner.dispose();
+        server.dispose();
+        supervisor.stop();
+        app.exit(1);
+      });
+    }
+
+    void win.loadFile(rendererEntryFile);
+    return win;
+  };
+
+  mainWindow = createMainWindow();
+
+  app.on('second-instance', (_event, argv) => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+      const deepLink = argv.find(
+        (a) => a.startsWith('enterprise-agent://') || a.startsWith('grokbot://'),
+      );
+      if (deepLink) {
+        const parsed = parseAppRoute(deepLink);
+        if (parsed) {
+          mainWindow.webContents.send(
+            rpcEventChannel(mainEdgeDeclaration.edge, 'deep-link'),
+            parsed,
+          );
+        }
+      }
+    }
+  });
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      mainWindow = createMainWindow();
+    }
+  });
+
+  ipcMain.on('ea:smoke-ready', (_event, payload: { ok: boolean; error?: string } | undefined) => {
+    if (!isSmokeTest) return;
+    if (payload?.ok) {
+      console.log('ELECTRON_SMOKE_OK');
+      owner.dispose();
+      server.dispose();
+      supervisor.stop();
+      app.exit(0);
+    } else {
+      console.error('ELECTRON_SMOKE_FAILED', payload);
+      owner.dispose();
+      server.dispose();
+      supervisor.stop();
+      app.exit(1);
+    }
+  });
+
+  if (isSmokeTest) {
+    setTimeout(() => {
+      console.error('ELECTRON_SMOKE_TIMEOUT');
+      owner.dispose();
+      server.dispose();
+      supervisor.stop();
+      app.exit(1);
+    }, 15000);
+  }
+
+  app.on('before-quit', () => {
+    owner.dispose();
+    server.dispose();
+    supervisor.stop();
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin' || isSmokeTest) {
+      app.quit();
+    }
+  });
+}
+
+void bootstrap().catch((err) => {
+  console.error('[main] Fatal bootstrap error:', err);
+  process.exit(1);
+});

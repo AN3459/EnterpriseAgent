@@ -94,6 +94,16 @@ impl SessionStore {
         Ok(())
     }
 
+    pub fn get(&self, session_id: &str) -> anyhow::Result<Option<SessionMeta>> {
+        Ok(self.list()?.into_iter().find(|s| s.session_id == session_id))
+    }
+
+    pub fn delete(&self, session_id: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock();
+        let n = conn.execute("DELETE FROM sessions WHERE session_id = ?1", params![session_id])?;
+        Ok(n > 0)
+    }
+
     pub fn list(&self) -> anyhow::Result<Vec<SessionMeta>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(

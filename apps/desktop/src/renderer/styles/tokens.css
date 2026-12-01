@@ -1,0 +1,59 @@
+/* EnterpriseAgent Design Tokens — Derived from Grok Bot 0.75.0 (`--cursor-*` system) */
+:root,
+[data-theme='dark'] {
+  --cursor-chrome: #141414;
+  --cursor-sidebar: #181818;
+  --cursor-pane: #181818;
+  --cursor-elevated: #202020;
+  --cursor-base: #f0f0f0;
+  --cursor-accent: #599ce7;
+  --cursor-green: #3fa266;
+  --cursor-added: #70b489;
+  --cursor-red: #fc6b83;
+  --cursor-modified: #f1b467;
+  --cursor-purple: #9386f2;
+
+  --text-primary: var(--cursor-base);
+  --text-secondary: color-mix(in srgb, var(--cursor-base) 74%, transparent);
+  --text-tertiary: color-mix(in srgb, var(--cursor-base) 52%, transparent);
+  --text-quaternary: color-mix(in srgb, var(--cursor-base) 34%, transparent);
+
+  --bg-card: color-mix(in srgb, var(--cursor-base) 5%, transparent);
+  --bg-card-hover: color-mix(in srgb, var(--cursor-base) 9%, transparent);
+  --bg-input: color-mix(in srgb, var(--cursor-base) 4%, transparent);
+
+  --stroke-primary: color-mix(in srgb, var(--cursor-base) 18%, transparent);
+  --stroke-secondary: color-mix(in srgb, var(--cursor-base) 11%, transparent);
+  --stroke-tertiary: color-mix(in srgb, var(--cursor-base) 7%, transparent);
+
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', sans-serif;
+  --font-mono: 'SF Mono', 'JetBrains Mono', 'Menlo', monospace;
+}
+
+[data-theme='light'] {
+  --cursor-chrome: #f3f3f1;
+  --cursor-sidebar: #f7f7f5;
+  --cursor-pane: #ffffff;
+  --cursor-elevated: #ffffff;
+  --cursor-base: #171716;
+  --cursor-accent: #2c6fd6;
+  --cursor-green: #248a4f;
+  --cursor-added: #2d8a55;
+  --cursor-red: #cf364c;
+  --cursor-modified: #b76f0c;
+  --cursor-purple: #6b5be2;
+
+  --text-primary: #171716;
+  --text-secondary: #4e4e4a;
+  --text-tertiary: #767570;
+  --text-quaternary: #9a9892;
+
+  --bg-card: #f6f6f4;
+  --bg-card-hover: #eeeeeb;
+  --bg-input: #f8f8f6;
+
+  --stroke-primary: rgba(23, 23, 22, 0.16);
+  --stroke-secondary: rgba(23, 23, 22, 0.1);
+  --stroke-tertiary: rgba(23, 23, 22, 0.06);
+}

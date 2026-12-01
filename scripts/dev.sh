@@ -9,9 +9,9 @@ cd "$ROOT_DIR"
 echo "[1/2] Building ea-daemon (release)..."
 cargo build --release -p ea-daemon
 
-echo "[2/2] Launching EnterpriseAgent Desktop..."
+echo "[2/2] Building and launching EnterpriseAgent Desktop..."
 cd "$ROOT_DIR/apps/desktop"
 if [ ! -d node_modules ]; then
   npm install
 fi
-exec npx electron .
+exec npm start

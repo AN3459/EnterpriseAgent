@@ -1,0 +1,74 @@
+/** Global MCP Connectors, SKILL.md Playbooks, Hooks & Sentinel Audit RPC contracts. */
+import { rpcMethod } from '../ipc/declaration.js';
+import {
+  rpcArray,
+  rpcBoolean,
+  rpcLiteral,
+  rpcNullable,
+  rpcNumber,
+  rpcObject,
+  rpcOptional,
+  rpcRecord,
+  rpcString,
+  rpcUnion,
+} from '../ipc/schema.js';
+import type { AuditRecord, HookRuleRecord, McpServerStatus, SkillRecord } from '../ea-types.js';
+import { nonBlankString } from './fields.js';
+
+const mcpSpecField = rpcUnion(
+  rpcObject({
+    transport: rpcLiteral('stdio'),
+    command: nonBlankString,
+    args: rpcArray(rpcString()),
+    env: rpcRecord(rpcString()),
+  }),
+  rpcObject({
+    transport: rpcLiteral('http'),
+    url: nonBlankString,
+    headers: rpcRecord(rpcString()),
+  }),
+);
+
+export function createIntegrationMethods() {
+  return {
+    listMcpServers: rpcMethod<McpServerStatus[]>().noArgs,
+    upsertMcpServer: rpcMethod<McpServerStatus>().args({
+      id: rpcOptional(rpcNullable(rpcString())),
+      name: nonBlankString,
+      enabled: rpcBoolean(),
+      spec: mcpSpecField,
+    }),
+    deleteMcpServer: rpcMethod<{ deleted: boolean }>().args({
+      serverId: nonBlankString,
+    }),
+    refreshMcpServer: rpcMethod<McpServerStatus>().args({
+      serverId: nonBlankString,
+    }),
+    listSkillsCatalog: rpcMethod<SkillRecord[]>().args({
+      workspace_cwd: rpcOptional(rpcString()),
+    }),
+    saveSkillDocument: rpcMethod<SkillRecord>().args({
+      name: nonBlankString,
+      description: rpcString(),
+      instructions: nonBlankString,
+    }),
+    listLifecycleHooks: rpcMethod<HookRuleRecord[]>().noArgs,
+    createLifecycleHook: rpcMethod<HookRuleRecord>().args({
+      name: nonBlankString,
+      event: nonBlankString,
+      tool_matcher: rpcOptional(rpcNullable(rpcString())),
+      command: rpcOptional(rpcNullable(rpcString())),
+      webhook_url: rpcOptional(rpcNullable(rpcString())),
+      enabled: rpcBoolean(),
+    }),
+    deleteLifecycleHook: rpcMethod<{ deleted: boolean }>().args({
+      hookId: nonBlankString,
+    }),
+    listSentinelAudit: rpcMethod<AuditRecord[]>().args({
+      session_id: rpcOptional(rpcString()),
+      limit: rpcOptional(rpcNumber()),
+    }),
+  };
+}
+
+export type IntegrationMethods = ReturnType<typeof createIntegrationMethods>;

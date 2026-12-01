@@ -1,71 +1,14 @@
-/* EnterpriseAgent Desktop Theme — Adapted directly from Grok Bot 0.75.0 Design Tokens (--cursor-*) */
-:root,
-[data-theme="dark"] {
-  --cursor-chrome: #141414;
-  --cursor-sidebar: #181818;
-  --cursor-pane: #181818;
-  --cursor-elevated: #202020;
-  --cursor-base: #f0f0f0;
-  --cursor-accent: #599ce7;
-  --cursor-green: #3fa266;
-  --cursor-added: #70b489;
-  --cursor-red: #fc6b83;
-  --cursor-modified: #f1b467;
-  --cursor-purple: #9386f2;
-
-  --text-primary: var(--cursor-base);
-  --text-secondary: color-mix(in srgb, var(--cursor-base) 74%, transparent);
-  --text-tertiary: color-mix(in srgb, var(--cursor-base) 52%, transparent);
-  --text-quaternary: color-mix(in srgb, var(--cursor-base) 34%, transparent);
-
-  --bg-card: color-mix(in srgb, var(--cursor-base) 5%, transparent);
-  --bg-card-hover: color-mix(in srgb, var(--cursor-base) 9%, transparent);
-  --bg-input: color-mix(in srgb, var(--cursor-base) 4%, transparent);
-
-  --stroke-primary: color-mix(in srgb, var(--cursor-base) 18%, transparent);
-  --stroke-secondary: color-mix(in srgb, var(--cursor-base) 11%, transparent);
-  --stroke-tertiary: color-mix(in srgb, var(--cursor-base) 7%, transparent);
-
-  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', sans-serif;
-  --font-mono: 'SF Mono', 'JetBrains Mono', 'Menlo', monospace;
-}
-
-[data-theme="light"] {
-  --cursor-chrome: #f3f3f1;
-  --cursor-sidebar: #f7f7f5;
-  --cursor-pane: #ffffff;
-  --cursor-elevated: #ffffff;
-  --cursor-base: #171716;
-  --cursor-accent: #2c6fd6;
-  --cursor-green: #248a4f;
-  --cursor-added: #2d8a55;
-  --cursor-red: #cf364c;
-  --cursor-modified: #b76f0c;
-  --cursor-purple: #6b5be2;
-
-  --text-primary: #171716;
-  --text-secondary: #4e4e4a;
-  --text-tertiary: #767570;
-  --text-quaternary: #9a9892;
-
-  --bg-card: #f6f6f4;
-  --bg-card-hover: #eeeeeb;
-  --bg-input: #f8f8f6;
-
-  --stroke-primary: rgba(23, 23, 22, 0.16);
-  --stroke-secondary: rgba(23, 23, 22, 0.10);
-  --stroke-tertiary: rgba(23, 23, 22, 0.06);
-}
-
 * {
   box-sizing: border-box;
 }
 
 html,
-body {
+body,
+#root {
   margin: 0;
   padding: 0;
   height: 100%;
+  width: 100%;
   background: var(--cursor-chrome);
   color: var(--text-primary);
   font-family: var(--font-sans);
@@ -79,28 +22,27 @@ body {
   font-family: var(--font-mono);
 }
 
-.hidden {
-  display: none !important;
-}
-
-/* Shell Layout: 268px Sidebar | Flexible Center Transcript | 400px InfoPane */
 .app-shell {
   display: grid;
-  grid-template-columns: 268px minmax(0, 1fr) 400px;
+  grid-template-columns: 274px minmax(0, 1fr) 416px;
   height: 100vh;
   width: 100vw;
   background: var(--cursor-chrome);
 }
 
+.app-shell.sidebar-collapsed {
+  grid-template-columns: minmax(0, 1fr) 416px;
+}
+
 .app-shell.info-collapsed {
-  grid-template-columns: 268px minmax(0, 1fr);
+  grid-template-columns: 274px minmax(0, 1fr);
 }
 
-.app-shell.info-collapsed .info-pane {
-  display: none;
+.app-shell.sidebar-collapsed.info-collapsed {
+  grid-template-columns: minmax(0, 1fr);
 }
 
-/* Sidebar */
+/* Left Sidebar */
 .sidebar {
   background: var(--cursor-sidebar);
   border-right: 1px solid var(--stroke-secondary);
@@ -110,7 +52,7 @@ body {
 }
 
 .sidebar-top {
-  padding: 36px 12px 10px 12px; /* Clears macOS hiddenInset traffic lights */
+  padding: 36px 12px 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -139,21 +81,19 @@ body {
   width: 24px;
   height: 24px;
   border-radius: 7px;
-  background: color-mix(in srgb, var(--cursor-accent) 22%, transparent);
+  background: color-mix(in srgb, var(--cursor-accent) 20%, transparent);
   color: var(--cursor-accent);
-  border: 1px solid color-mix(in srgb, var(--cursor-accent) 45%, transparent);
+  border: 1px solid color-mix(in srgb, var(--cursor-accent) 44%, transparent);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   font-weight: 700;
   font-size: 11px;
-  letter-spacing: 0.03em;
 }
 
 .brand-title {
   font-size: 13px;
   font-weight: 600;
-  color: var(--text-primary);
 }
 
 .brand-sub {
@@ -222,9 +162,15 @@ body {
   flex-shrink: 0;
 }
 
-.dot-green { background: var(--cursor-green); }
-.dot-amber { background: var(--cursor-modified); }
-.dot-red { background: var(--cursor-red); }
+.dot-green {
+  background: var(--cursor-green);
+}
+.dot-amber {
+  background: var(--cursor-modified);
+}
+.dot-red {
+  background: var(--cursor-red);
+}
 
 .sidebar-scroll {
   flex: 1;
@@ -277,7 +223,7 @@ body {
 .agent-row {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   width: 100%;
   padding: 7px 8px;
   border-radius: 8px;
@@ -286,7 +232,6 @@ body {
   color: var(--text-secondary);
   cursor: pointer;
   text-align: left;
-  transition: background 120ms ease;
 }
 
 .agent-row:hover {
@@ -323,14 +268,22 @@ body {
 .thread-sublist {
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  margin-left: 20px;
+  gap: 2px;
+  margin-left: 18px;
   padding-left: 8px;
   border-left: 1px solid var(--stroke-tertiary);
   margin-bottom: 4px;
 }
 
+.thread-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .thread-row {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -362,6 +315,16 @@ body {
   white-space: nowrap;
 }
 
+.thread-actions {
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+}
+
+.thread-item:hover .thread-actions {
+  opacity: 1;
+}
+
 .wt-mini {
   font-size: 9px;
   padding: 1px 4px;
@@ -379,20 +342,25 @@ body {
   gap: 4px;
 }
 
-/* Geometric Avatar Marks (Grok Bot style) */
+/* Avatars */
 .avatar-badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 10px;
-  font-weight: 600;
   flex-shrink: 0;
   border: 1px solid transparent;
 }
 
-.avatar-sm { width: 28px; height: 28px; font-size: 12px; border-radius: 8px; }
-.avatar-md { width: 32px; height: 32px; font-size: 13px; border-radius: 9px; }
-.avatar-xl { width: 58px; height: 58px; font-size: 24px; border-radius: 16px; }
+.avatar-sm {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+}
+.avatar-xl {
+  width: 60px;
+  height: 60px;
+  border-radius: 16px;
+}
 
 .avatar-blue {
   background: color-mix(in srgb, var(--cursor-accent) 18%, transparent);
@@ -415,7 +383,7 @@ body {
   border-color: color-mix(in srgb, var(--cursor-modified) 36%, transparent);
 }
 
-/* Center Pane */
+/* Center Stage */
 .center-pane {
   background: var(--cursor-pane);
   display: flex;
@@ -461,7 +429,6 @@ body {
 .session-title {
   font-size: 14px;
   font-weight: 600;
-  color: var(--text-primary);
 }
 
 .handle-pill {
@@ -494,23 +461,19 @@ body {
   cursor: pointer;
 }
 
-.worktree-pill:hover {
-  background: color-mix(in srgb, var(--cursor-green) 24%, transparent);
-}
-
 .session-cwd {
   font-size: 11px;
   color: var(--text-tertiary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 520px;
+  max-width: 480px;
 }
 
 .topbar-controls {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   flex-shrink: 0;
 }
 
@@ -536,7 +499,6 @@ body {
 .seg-btn.active {
   background: var(--cursor-elevated);
   color: var(--text-primary);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
 }
 
 .badge {
@@ -563,10 +525,14 @@ body {
   color: var(--cursor-modified);
 }
 
-/* Timeline & TeamBotTeammateIntro */
-.timeline {
+/* Timeline & Intro */
+.scroll-pane {
   flex: 1;
   overflow-y: auto;
+  min-height: 0;
+}
+
+.timeline {
   padding: 22px 26px;
   display: flex;
   flex-direction: column;
@@ -588,7 +554,6 @@ body {
 .intro-title {
   font-size: 22px;
   font-weight: 600;
-  color: var(--text-primary);
   margin: 0;
 }
 
@@ -609,7 +574,6 @@ body {
   flex-wrap: wrap;
   justify-content: center;
   gap: 8px;
-  margin-top: 4px;
 }
 
 .resource-pill-btn {
@@ -636,7 +600,6 @@ body {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 8px;
-  margin-top: 8px;
 }
 
 .suggestion-chip {
@@ -657,13 +620,11 @@ body {
   color: var(--text-primary);
 }
 
-/* Transcript Turn Cards */
 .msg-user {
   align-self: flex-end;
   max-width: 78%;
   background: color-mix(in srgb, var(--cursor-accent) 16%, transparent);
   border: 1px solid color-mix(in srgb, var(--cursor-accent) 30%, transparent);
-  color: var(--text-primary);
   padding: 10px 14px;
   border-radius: 12px;
   white-space: pre-wrap;
@@ -673,7 +634,7 @@ body {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-width: 92%;
+  max-width: 94%;
 }
 
 .reasoning-box {
@@ -698,11 +659,49 @@ body {
   white-space: pre-wrap;
 }
 
-.assistant-prose {
-  color: var(--text-primary);
-  white-space: pre-wrap;
+.markdown-body {
   font-size: 13.5px;
   line-height: 1.6;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.markdown-body h1,
+.markdown-body h2,
+.markdown-body h3 {
+  margin: 4px 0 2px 0;
+  font-weight: 600;
+}
+
+.markdown-body p {
+  margin: 0;
+}
+
+.markdown-body ul {
+  margin: 2px 0;
+  padding-left: 18px;
+}
+
+.markdown-code-block {
+  margin: 2px 0;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--stroke-secondary);
+  background: var(--cursor-chrome);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.inline-code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg-card);
+  border: 1px solid var(--stroke-tertiary);
 }
 
 .tool-card {
@@ -735,7 +734,7 @@ body {
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--text-secondary);
-  max-height: 220px;
+  max-height: 240px;
   overflow-y: auto;
   white-space: pre-wrap;
 }
@@ -767,7 +766,6 @@ body {
   white-space: pre;
 }
 
-/* SettledMessageCard (Recovered from src/renderer/components/settled-message-card.tsx) */
 .settled-card {
   border: 1px solid var(--stroke-secondary);
   background: var(--cursor-elevated);
@@ -808,7 +806,6 @@ body {
   background: currentColor;
 }
 
-/* Approval Escalation Card */
 .approval-card {
   border: 1px solid color-mix(in srgb, var(--cursor-modified) 45%, transparent);
   background: color-mix(in srgb, var(--cursor-modified) 9%, var(--cursor-elevated));
@@ -831,7 +828,6 @@ body {
   background: var(--cursor-chrome);
   font-family: var(--font-mono);
   font-size: 11.5px;
-  color: var(--text-primary);
 }
 
 .approval-actions {
@@ -852,6 +848,15 @@ body {
   border: 1px solid color-mix(in srgb, var(--cursor-red) 40%, transparent);
   background: color-mix(in srgb, var(--cursor-red) 10%, transparent);
   color: var(--cursor-red);
+  font-size: 12px;
+}
+
+.steer-note {
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--stroke-secondary);
+  background: var(--bg-card);
+  color: var(--text-secondary);
   font-size: 12px;
 }
 
@@ -919,7 +924,7 @@ body {
   min-height: 0;
 }
 
-.info-pane-header {
+.pane-header {
   padding: 12px 14px;
   border-bottom: 1px solid var(--stroke-secondary);
   display: flex;
@@ -968,15 +973,12 @@ body {
 }
 
 .info-pane-body {
-  flex: 1;
-  overflow-y: auto;
   padding: 12px;
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
 
-/* CardItems & CardFields (Grok Bot Config Controls) */
 .card-box {
   border: 1px solid var(--stroke-secondary);
   background: var(--cursor-elevated);
@@ -990,7 +992,6 @@ body {
 .card-section-title {
   font-size: 12px;
   font-weight: 600;
-  color: var(--text-primary);
 }
 
 .readonly-banner {
@@ -1021,7 +1022,6 @@ body {
 .card-row-title {
   font-size: 12.5px;
   font-weight: 500;
-  color: var(--text-primary);
 }
 
 .card-row-desc {
@@ -1036,7 +1036,7 @@ body {
   gap: 6px;
 }
 
-/* Form Elements & Buttons */
+/* Forms & Buttons */
 .field-group {
   display: flex;
   flex-direction: column;
@@ -1047,6 +1047,12 @@ body {
   font-size: 11.5px;
   font-weight: 500;
   color: var(--text-secondary);
+}
+
+.field-control {
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .input {
@@ -1114,8 +1120,10 @@ body {
   color: #ffffff;
 }
 
-.btn-primary-sm:hover {
-  filter: brightness(1.08);
+.btn-primary-sm:disabled,
+.btn-outline-sm:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .btn-outline-sm {
@@ -1124,8 +1132,8 @@ body {
   color: var(--text-secondary);
 }
 
-.btn-outline-sm:hover,
-.btn-outline-sm.active {
+.btn-outline-sm.active,
+.btn-outline-sm:hover:not(:disabled) {
   background: var(--bg-card-hover);
   color: var(--text-primary);
   border-color: var(--stroke-primary);
@@ -1154,8 +1162,8 @@ body {
 }
 
 .icon-btn {
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
   border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
@@ -1197,7 +1205,7 @@ body {
 }
 
 .modal-card.modal-wide {
-  max-width: 720px;
+  max-width: 740px;
 }
 
 .modal-head {

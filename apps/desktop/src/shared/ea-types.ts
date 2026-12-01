@@ -1,0 +1,322 @@
+/**
+ * Canonical TypeScript mirror of `crates/ea-protocol` wire structures and daemon REST payloads.
+ */
+
+export type AgentMode = 'plan' | 'execute';
+export type SecurityPreset = 'auto_safe' | 'strict_ask' | 'full_auto';
+export type ProviderKind = 'deep_seek' | 'open_ai_compat' | 'mock';
+
+export interface ProviderConfig {
+  kind: ProviderKind;
+  base_url: string;
+  api_key?: string | null;
+  model: string;
+  context_window: number;
+  max_output_tokens: number;
+  temperature?: number | null;
+}
+
+export interface DaemonConfig {
+  provider: ProviderConfig;
+  security: SecurityPreset;
+  allowed_egress_hosts: string[];
+  allow_private_egress_ips: boolean;
+  notification_webhook_url?: string | null;
+}
+
+export interface PrincipalRecord {
+  id: string;
+  display_name: string;
+  email: string;
+  role_title: string;
+}
+
+export type AgentKind = 'personal' | 'team_bot';
+
+export interface AgentProfile {
+  id: string;
+  kind: AgentKind;
+  name: string;
+  handle: string;
+  description: string;
+  instructions: string;
+  avatar_shape: string;
+  avatar_color: string;
+  owner_id: string;
+  owner_display_name: string;
+  managers: string[];
+  published: boolean;
+  default_mode: AgentMode;
+  default_security: SecurityPreset;
+  isolate_worktree: boolean;
+  service_account_label?: string | null;
+  skill_names: string[];
+  mcp_server_ids: string[];
+  allow_collaborator_routines: boolean;
+  approver_ids: string[];
+  suggested_prompts: string[];
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface BotSecretView {
+  id: string;
+  agent_id: string;
+  name: string;
+  description: string;
+  target_host: string;
+  header_name: string;
+  redacted_preview: string;
+  updated_at_ms: number;
+}
+
+export interface SessionMeta {
+  session_id: string;
+  title: string;
+  cwd: string;
+  mode: AgentMode;
+  security: SecurityPreset;
+  provider: ProviderConfig;
+  created_at_ms: number;
+  updated_at_ms: number;
+  last_seq: number;
+  agent_id?: string | null;
+  agent_kind?: AgentKind | null;
+  caller_id?: string | null;
+  caller_display_name?: string | null;
+  source_repo_cwd?: string | null;
+}
+
+export interface CheckpointRecord {
+  checkpoint_id: string;
+  session_id: string;
+  label: string;
+  files_changed: string[];
+  created_at_ms: number;
+}
+
+export interface WorktreeDiffPayload {
+  session_id: string;
+  isolated: boolean;
+  cwd: string;
+  source_repo_cwd?: string | null;
+  diff: string;
+}
+
+export interface AuditRecord {
+  id: number;
+  timestamp_ms: number;
+  session_id: string;
+  actor: string;
+  category: string;
+  target: string;
+  decision: string;
+  reason: string;
+}
+
+export type DecisionKind =
+  | { kind: 'approve_once' }
+  | { kind: 'allow_for_session' }
+  | { kind: 'deny'; reason?: string | null };
+
+export type ApprovalCategory = 'shell_command' | 'file_write' | 'network_egress';
+
+export type Op =
+  | {
+      type: 'configure_session';
+      mode?: AgentMode | null;
+      security?: SecurityPreset | null;
+      provider?: ProviderConfig | null;
+    }
+  | { type: 'user_turn'; prompt: string }
+  | { type: 'steer'; message: string }
+  | { type: 'approval_decision'; approval_id: string; decision: DecisionKind }
+  | { type: 'interrupt' }
+  | { type: 'undo_to_checkpoint'; checkpoint_id: string }
+  | { type: 'compact_now' };
+
+export interface Submission {
+  id: string;
+  session_id: string;
+  op: Op;
+}
+
+export interface TurnUsage {
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  estimated_context_pct: number;
+}
+
+export type EventMsg =
+  | { type: 'session_configured'; session: SessionMeta }
+  | { type: 'turn_started'; turn_id: string; user_prompt: string; mode: AgentMode }
+  | { type: 'steer_applied'; message: string }
+  | { type: 'reasoning_delta'; delta: string }
+  | { type: 'text_delta'; delta: string }
+  | {
+      type: 'tool_call_started';
+      call_id: string;
+      tool_name: string;
+      args_summary: string;
+      is_mutating: boolean;
+    }
+  | { type: 'tool_output_delta'; call_id: string; stream: string; chunk: string }
+  | { type: 'file_diff_applied'; call_id: string; path: string; unified_diff: string }
+  | {
+      type: 'approval_required';
+      approval_id: string;
+      category: ApprovalCategory;
+      title: string;
+      detail: string;
+      command_or_origin: string;
+    }
+  | { type: 'approval_resolved'; approval_id: string; decision: DecisionKind }
+  | {
+      type: 'checkpoint_created';
+      checkpoint_id: string;
+      label: string;
+      files_changed: string[];
+      created_at_ms: number;
+    }
+  | { type: 'checkpoint_restored'; checkpoint_id: string; files_restored: number }
+  | { type: 'context_compacted'; before_tokens: number; after_tokens: number; summary: string }
+  | {
+      type: 'subagent_update';
+      subagent_id: string;
+      role: string;
+      status: string;
+      summary?: string | null;
+    }
+  | {
+      type: 'turn_completed';
+      turn_id: string;
+      usage: TurnUsage;
+      status: 'completed' | 'interrupted' | 'failed';
+      error?: string;
+    }
+  | { type: 'error'; message: string };
+
+export interface Event {
+  seq: number;
+  timestamp_ms: number;
+  session_id: string;
+  turn_id?: string | null;
+  msg: EventMsg;
+}
+
+export type McpTransportSpec =
+  | {
+      transport: 'stdio';
+      command: string;
+      args: string[];
+      env: Record<string, string>;
+    }
+  | {
+      transport: 'http';
+      url: string;
+      headers: Record<string, string>;
+    };
+
+export interface McpServerRecord {
+  id: string;
+  name: string;
+  enabled: boolean;
+  spec: McpTransportSpec;
+  created_at_ms: number;
+}
+
+export interface McpToolBrief {
+  name: string;
+  qualified_name: string;
+  description: string;
+}
+
+export interface McpServerStatus {
+  server: McpServerRecord;
+  connected: boolean;
+  tools: McpToolBrief[];
+  error?: string | null;
+}
+
+export type RoutineTrigger =
+  | { kind: 'cron'; expr: string }
+  | { kind: 'interval'; seconds: number }
+  | { kind: 'once'; run_at_ms: number }
+  | { kind: 'webhook' };
+
+export interface RoutineRecord {
+  id: string;
+  name: string;
+  cwd: string;
+  prompt: string;
+  mode: AgentMode;
+  trigger: RoutineTrigger;
+  webhook_secret: string;
+  enabled: boolean;
+  created_at_ms: number;
+  last_run_ms?: number | null;
+  next_run_ms?: number | null;
+  last_session_id?: string | null;
+  last_status?: string | null;
+  agent_id?: string | null;
+  created_by?: string | null;
+}
+
+export type MemoryScope = 'global' | 'workspace' | 'agent';
+
+export interface MemoryRecord {
+  id: string;
+  scope: MemoryScope;
+  workspace_cwd?: string | null;
+  agent_id?: string | null;
+  author_id?: string | null;
+  key: string;
+  content: string;
+  tags: string[];
+  updated_at_ms: number;
+}
+
+export interface SkillRecord {
+  name: string;
+  description: string;
+  scope: string;
+  path: string;
+  instructions: string;
+}
+
+export interface HookRuleRecord {
+  id: string;
+  name: string;
+  event: string;
+  tool_matcher?: string | null;
+  command?: string | null;
+  webhook_url?: string | null;
+  enabled: boolean;
+  created_at_ms: number;
+}
+
+export interface HealthStatus {
+  status: string;
+  version: string;
+  active_sessions: number;
+  default_provider: ProviderConfig;
+  auth_required: boolean;
+}
+
+export interface HostDaemonDiagnostics {
+  reachable: boolean;
+  daemonUrl: string;
+  managedByApp: boolean;
+  pid: number | null;
+  binaryPath: string | null;
+  lastError: string | null;
+  health: HealthStatus | null;
+  logs: string[];
+}
+
+export interface SidebarSectionConfig {
+  id: string;
+  name: string;
+  agentIds: string[];
+}

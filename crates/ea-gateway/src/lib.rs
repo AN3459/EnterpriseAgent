@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
-use crate::agents::{AgentStore, resolve_principal, seed_default_agents_and_skills};
+use crate::agents::{AgentStore, seed_default_agents_and_skills};
 use crate::store::SessionStore;
 
 pub struct GatewayState {
@@ -160,7 +160,7 @@ impl GatewayState {
         };
 
         let caller_str = caller_id.unwrap_or_else(|| "usr_alice".to_string());
-        let caller = resolve_principal(&caller_str);
+        let caller = self.agent_store.resolve_principal(&caller_str);
         if let Some(ref agent) = agent_profile
             && !agent.is_visible_to(&caller.id)
         {
@@ -367,7 +367,14 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
     Router::new()
         .route("/api/health", get(health_handler))
         .route("/api/config", get(get_config_handler).put(put_config_handler))
-        .route("/api/principals", get(routes_ext::list_principals))
+        .route(
+            "/api/principals",
+            get(routes_ext::list_principals).post(routes_ext::upsert_principal),
+        )
+        .route(
+            "/api/principals/{id}",
+            delete(routes_ext::delete_principal),
+        )
         .route(
             "/api/agents",
             get(routes_ext::list_agents).post(routes_ext::create_agent),
@@ -394,6 +401,10 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route(
             "/api/sessions",
             get(list_sessions_handler).post(create_session_handler),
+        )
+        .route(
+            "/api/sessions/{id}",
+            patch(routes_ext::rename_session).delete(routes_ext::delete_session),
         )
         .route(
             "/api/sessions/{id}/checkpoints",
@@ -1364,5 +1375,171 @@ mod tests {
             }
         }
         assert!(finished);
+    }
+
+    #[tokio::test]
+    async fn session_history_persistence_rename_delete_and_principal_crud_e2e() {
+        let data = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(repo.path())
+                .arg("init")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args(["config", "user.email", "ci@ea.local"])
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args(["config", "user.name", "EA CI"])
+            .output()
+            .unwrap();
+        std::fs::write(repo.path().join("README.md"), "# Persist Repo\n").unwrap();
+        std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args(["add", "README.md"])
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args(["commit", "-m", "init"])
+            .output()
+            .unwrap();
+
+        let state = GatewayState::initialize(data.path().to_path_buf(), None).unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.provider = ProviderConfig::mock_default();
+        }
+        // Clean seed: no fake placeholder credentials should exist in bot_secrets
+        assert!(
+            state
+                .agent_store
+                .list_secrets_redacted("agt_team_sec_fixer")
+                .unwrap()
+                .is_empty()
+        );
+
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // 1. Principal CRUD
+        let created_p: ea_protocol::PrincipalRecord = client
+            .post(format!("http://{addr}/api/principals"))
+            .json(&serde_json::json!({
+                "id": "usr_dave",
+                "display_name": "Dave Park",
+                "email": "dave@enterprise.local",
+                "role_title": "Staff Security Engineer"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(created_p.id, "usr_dave");
+
+        // 2. Spawn worktree session -> run turn -> verify history.json saved on disk
+        let sess: SessionMeta = client
+            .post(format!("http://{addr}/api/agents/agt_team_sec_fixer/sessions"))
+            .header("X-EA-Principal", "usr_dave")
+            .json(&serde_json::json!({ "cwd": repo.path() }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sess.caller_display_name.as_deref(), Some("Dave Park"));
+        assert!(sess.cwd.exists());
+
+        let ws_url = format!(
+            "ws://{addr}/ws?session_id={}&after_seq=0&principal_id=usr_dave",
+            sess.session_id
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        socket
+            .send(WsMsg::Text(
+                serde_json::to_string(&Submission {
+                    id: "sub_hist".into(),
+                    session_id: sess.session_id.clone(),
+                    op: Op::UserTurn {
+                        prompt: "Plan Mode inspect repository".into(),
+                    },
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        while let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), socket.next()).await
+        {
+            if let WsMsg::Text(txt) = frame {
+                let ev: Event = serde_json::from_str(&txt).unwrap();
+                if matches!(ev.msg, EventMsg::TurnCompleted { .. }) {
+                    break;
+                }
+            }
+        }
+        drop(socket);
+
+        let hist_path = data
+            .path()
+            .join("sessions")
+            .join(&sess.session_id)
+            .join("history.json");
+        assert!(hist_path.is_file(), "history.json must persist LLM history");
+        let hist_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&hist_path).unwrap()).unwrap();
+        assert!(hist_val.as_array().unwrap().len() >= 2);
+
+        // 3. Rename session
+        let renamed: SessionMeta = client
+            .patch(format!("http://{addr}/api/sessions/{}", sess.session_id))
+            .json(&serde_json::json!({ "title": "Renamed Sec Audit" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(renamed.title, "Renamed Sec Audit");
+
+        // 4. Delete session -> cleans up DB, session dir, AND isolated worktree!
+        let del_resp: serde_json::Value = client
+            .delete(format!("http://{addr}/api/sessions/{}", sess.session_id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(del_resp["deleted"], true);
+        assert!(!hist_path.exists());
+        assert!(!sess.cwd.exists());
+
+        // 5. Delete custom principal
+        let del_p: serde_json::Value = client
+            .delete(format!("http://{addr}/api/principals/usr_dave"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(del_p["deleted"], true);
     }
 }

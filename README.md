@@ -1,55 +1,66 @@
 # EnterpriseAgent
 
-EnterpriseAgent is a headless Rust Agent Daemon + minimalist Electron verification desktop client modeled on **Muse / Grok Bot** enterprise architecture, selectively vendoring Apache-2.0 infrastructure from `xai-org/grok-build`.
+EnterpriseAgent is a headless Rust Agent Daemon (`crates/*`) paired with a formal TypeScript + React 19 + esbuild Electron desktop client (`apps/desktop`) modeled on **Muse** (Personal Assistants) and **Grok Bot** (Shared Team Bots / Digital Employees), selectively vendoring Apache-2.0 infrastructure from `xai-org/grok-build`.
 
 ## Workspace Architecture
 
+### Rust Daemon (`crates/*` + `vendor/grok-build/*`)
+
 - `vendor/grok-build/`: Selectively vendored Apache-2.0 crates from `xai-org/grok-build`:
-  - `xai-token-estimation`: context-window & threshold arithmetic
-  - `xai-interjection-core`: mid-turn `Steer` interjection buffer
-  - `xai-grok-compaction`: tool-pair-safe compaction split selector
-  - `xai-tool-types`: canonical tool schema definitions
-  - `xai-sandbox-net`: extracted exact-origin network policy & call-attribution types
-  - `xai-grok-egress-proxy`: host-side HTTP/CONNECT proxy enhanced with `allow_private_ips` (LAN inference) and `HeaderInjector` (Zero-Trust Credential Broker)
+  - `xai-token-estimation`, `xai-interjection-core`, `xai-grok-compaction`, `xai-tool-types`, `xai-sandbox-net`, `xai-grok-egress-proxy` (extended with `allow_private_ips` and host-brokered `HeaderInjector`)
 - `crates/ea-protocol`: `Submission`/`Op` (SQ) and `Event`/`EventMsg` (EQ) wire contracts, `ProviderConfig`, `DaemonConfig`, `SecurityPreset`
-- `crates/ea-llm`: DeepSeek (`deepseek-reasoner` / `deepseek-chat` with mandatory `reasoning_content` multi-turn round-trip & prompt cache metrics), Mac Studio OpenAI-compatible local inference (`Qwen 3.8 Next` with `<think>` stream splitting), and `Mock` provider
+- `crates/ea-llm`: DeepSeek (`deepseek-reasoner` / `deepseek-chat` with multi-turn `reasoning_content` + prompt cache metrics), Mac Studio OpenAI-compatible inference (`Qwen 3.8 Next`), and `Mock` provider
 - `crates/ea-policy`: Enterprise Sentinel policy engine (`Allow`/`Ask`/`Deny`) + SQLite WAL `audit_events`
-- `crates/ea-workspace`: Path-confined FS tools, 3-pass fuzzy `apply_patch`, Shadow Git non-invasive checkpoints, CoW `WorktreeGuard`
-- `crates/ea-sandbox`: macOS `/usr/bin/sandbox-exec` (Seatbelt) per-call confinement, `killpg` process-group reaper, dual-ring stdout/stderr truncation, and Egress Proxy bridge
-- `crates/ea-mcp`: Native JSON-RPC 2.0 MCP Client Hub (`stdio` subprocesses & Streamable `http`), dynamically exposing `mcp__<server>__<tool>`
-- `crates/ea-extensions`: Active Memory (`global` & `workspace` SQLite + `.agent/MEMORY.md`), `SKILL.md` discovery & `/skillify`, Lifecycle Hooks (`PreToolUse`/`PostToolUse`/`Stop`), and Outbound IM Notifications (Feishu / Slack / WeCom)
-- `crates/ea-scheduler`: Persistent 5-field POSIX Cron, Interval, One-Shot, and authenticated Inbound Webhook (`POST /api/webhooks/{id}`) routine scheduler
-- `crates/ea-core`: `SessionHandle` & `SessionActor`, `RwLock` concurrent-read / exclusive-write tool scheduler, Plan/Execute gating, Compaction, Subagents, `web_fetch`
-- `crates/ea-gateway`: Axum REST + WebSocket server with `.jsonl` rollout `after_seq` disconnect/reconnect replay plus Routines/Webhooks/MCP/Memory/Skills/Hooks APIs
+- `crates/ea-workspace`: Path-confined FS tools, 3-pass fuzzy `apply_patch`, Shadow Git checkpoints, and per-session `WorktreeGuard` isolation
+- `crates/ea-sandbox`: macOS `/usr/bin/sandbox-exec` Seatbelt confinement, `killpg` reaper, dual-ring stdout/stderr truncation, and Egress Proxy bridge
+- `crates/ea-mcp`: Native JSON-RPC 2.0 MCP Client Hub (`stdio` subprocesses & Streamable `http`)
+- `crates/ea-extensions`: Active Memory (`global` / `workspace` / `agent`), `SKILL.md` discovery & persistence, Lifecycle Hooks, and Outbound IM Notifications
+- `crates/ea-scheduler`: Persistent Cron, Interval, One-Shot, and authenticated Webhook routine scheduler
+- `crates/ea-core`: `SessionHandle` & `SessionActor`, atomic per-session history persistence (`sessions/<id>/history.json`), concurrent-read / exclusive-write tool scheduler, Plan/Execute gating, Compaction, Subagents, `web_fetch`
+- `crates/ea-gateway`: Axum REST + WebSocket server with Principal directory (`principals` SQLite table), Agent/Team Bot governance & RBAC, session rename/delete with detached worktree cleanup, and `.jsonl` rollout `after_seq` replay
 - `crates/ea-daemon`: Standalone CLI daemon (`ea-daemon serve`)
-- `apps/desktop`: Minimalist Electron GUI client (`apps/desktop`)
 
-## Quickstart (MacBook Pro Local Dev)
+### Desktop Client (`apps/desktop`)
 
-```bash
-# Optional: supply DeepSeek key via env (or enter it in GUI Settings)
-export DEEPSEEK_API_KEY="sk-..."
+Structured as a strict TypeScript + React 19 + esbuild multi-plane Electron application:
 
-./scripts/dev.sh
+```text
+apps/desktop/
+├── tools/                        # esbuild builder, watch dev runner, E2E --smoke-test harness
+├── tests/                        # Node --import tsx --test unit & integration specs
+└── src/
+    ├── shared/                   # Wire contracts: StandardSchema RPC edges, Coordinator WireFrame v3, deep-links
+    ├── preload/                  # Context-isolated window.grokDesktop bridge & Coordinator PortLease
+    ├── coordinator/              # Out-of-band DataEndpoint + REST/WebSocket daemon gateway client
+    ├── main/                     # Main process, LocalDaemonSupervisor, atomic settings, sender-trust guards, RPC handlers
+    └── renderer/                 # React 19 UI: AppRuntime, TranscriptStoreRegistry, Sidebar, Stage, 7-tab Inspector, Modals
 ```
 
-Or run the daemon and Electron client separately:
+Two first-class Agent archetypes are built in:
+
+1. **Personal Assistant (`personal`)**: Private 1:1 copilot (`@muse`) with multi-scope Active Memory (`global` / `workspace` / `agent`), personal routines, and `SKILL.md` playbooks, plus 1-click promotion/cloning into a Team Bot.
+2. **Team Bot / Digital Employee (`team_bot`)**: Shared collaborator bots (`@sec-fixer`, `@release-steward`) with Owner/Manager/Approver RBAC governance, isolated per-thread Git worktrees, host-brokered Service Account HTTP secrets, and Shadow Git rollback / cumulative branch diff inspection.
+
+## Developer Commands (`Makefile`)
 
 ```bash
-cargo build --release -p ea-daemon
-./target/release/ea-daemon serve --host 127.0.0.1 --port 9800
+make build       # Release Rust daemon + desktop typecheck & esbuild bundle
+make dev         # Build ea-daemon and start Electron with watch mode
+make test        # cargo test --workspace + desktop typecheck, unit tests & bundle
+make smoke       # Headless E2E Electron smoke test against live ea-daemon (--smoke-test)
+make format      # Prettier write + rustfmt
+```
 
-cd apps/desktop
-npm install
-npm start
+Or invoke directly:
+
+```bash
+cargo test --workspace
+cargo build --release -p ea-daemon
+cd apps/desktop && npm install && npm test && npm run smoke
 ```
 
 ## Connecting Mac Studio (`Qwen 3.8 Next`) + Migrating Daemon to Mac mini
 
-1. **On Mac Studio (Mother-ship Inference)**:
-   Start your OpenAI-compatible server (MLX / vLLM / SGLang) listening on LAN, e.g. `http://mac-studio.local:8000/v1`.
-2. **On Mac mini (24/7 Agent Daemon Host)**:
-   Run `./deploy/install-mac-mini.sh` (or run `ea-daemon serve --host 0.0.0.0 --port 9800 --auth-token "<secret>"`).
-3. **In Electron GUI (`Provider & Sentinel`)**:
-   - Set **Daemon Endpoint** to `http://<mac-mini-ip>:9800` and paste your Bearer token.
-   - Click **Mac Studio Qwen 3.8 Next**, verify `http://mac-studio.local:8000/v1` and model `qwen3.8-next`, enable **Allow Private LAN IPs in Egress Proxy**, and click **Save & Apply**.
+1. **On Mac Studio (Mother-ship Inference)**: Start your OpenAI-compatible server (MLX / vLLM / SGLang) listening on LAN, e.g. `http://mac-studio.local:8000/v1`.
+2. **On Mac mini (24/7 Daemon Host)**: Run `./deploy/install-mac-mini.sh` or `ea-daemon serve --host 0.0.0.0 --port 9800 --auth-token "<secret>"`.
+3. **In Desktop GUI (`Settings`)**: Point **Daemon URL** to `http://<mac-mini-ip>:9800`, enter the Bearer token, select the **Mac Studio Qwen** preset, and save.

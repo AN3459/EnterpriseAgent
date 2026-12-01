@@ -1,0 +1,869 @@
+/**
+ * Centralized Renderer AppRuntime & React Context modeled on `src/renderer/app-runtime/`.
+ * Coordinates `mainRpc` (`dune-rpc:main:*`), Coordinator `MessagePort` v3 (`WireFrame`),
+ * `TranscriptStoreRegistry`, `SidebarUiState`, theme/shortcut handling, and smoke verification.
+ */
+import React, { createContext, useContext, useEffect, useState } from 'react';
+import type {
+  AgentKind,
+  AgentMode,
+  AgentProfile,
+  AuditRecord,
+  BotSecretView,
+  DaemonConfig,
+  DecisionKind,
+  HookRuleRecord,
+  HostDaemonDiagnostics,
+  McpServerStatus,
+  MemoryRecord,
+  MemoryScope,
+  PrincipalRecord,
+  ProviderConfig,
+  RoutineRecord,
+  RoutineTrigger,
+  SecurityPreset,
+  SessionMeta,
+  SkillRecord,
+  WorktreeDiffPayload,
+} from '../../shared/ea-types.js';
+import type { AppRoute, BotConfigurationTab } from '../../shared/link-registry/index.js';
+import type { GrokDesktopGlobal } from '../../preload/index.js';
+import { createNamedStore, useStore } from '../reactive-store/index.js';
+import type { MutableStore } from '../reactive-store/index.js';
+import { createSidebarUiStore } from '../sidebar-runtime/index.js';
+import type { SidebarUiState } from '../sidebar-runtime/index.js';
+import { createCoordinatorSource, createPortSession } from '../source-transport/index.js';
+import type {
+  CoordinatorPortClient,
+  CoordinatorSource,
+  TransportState,
+} from '../source-transport/index.js';
+import { TranscriptStoreRegistry } from '../transcript-store/index.js';
+
+export type ActiveModalState =
+  | null
+  | { kind: 'create-agent'; defaultKind: AgentKind }
+  | { kind: 'new-session'; agentId: string }
+  | { kind: 'settings' }
+  | { kind: 'infra'; section?: 'mcp' | 'hooks' | 'principals' | 'audit' };
+
+export interface AppStateSnapshot {
+  booting: boolean;
+  errorBanner: string | null;
+  transportState: TransportState;
+  theme: 'dark' | 'light';
+  defaultWorkspace: string;
+  activePrincipalId: string;
+  principals: PrincipalRecord[];
+  daemonStatus: HostDaemonDiagnostics | null;
+  daemonConfig: DaemonConfig | null;
+  endpointSettings: { daemonUrl: string; authToken: string } | null;
+  agents: AgentProfile[];
+  sessions: SessionMeta[];
+  selectedAgentId: string | null;
+  selectedSessionId: string | null;
+  skills: SkillRecord[];
+  mcpServers: McpServerStatus[];
+  memories: MemoryRecord[];
+  routines: RoutineRecord[];
+  secrets: BotSecretView[];
+  hooks: HookRuleRecord[];
+  audits: AuditRecord[];
+  worktreeDiff: WorktreeDiffPayload | null;
+  modal: ActiveModalState;
+}
+
+function getDesktopBridge(): GrokDesktopGlobal {
+  if (!window.grokDesktop) {
+    throw new Error('window.grokDesktop preload bridge is unavailable.');
+  }
+  return window.grokDesktop;
+}
+
+function upsertSessionList(list: SessionMeta[], item: SessionMeta): SessionMeta[] {
+  const idx = list.findIndex((s) => s.session_id === item.session_id);
+  if (idx === -1) return [item, ...list];
+  const next = [...list];
+  next[idx] = item;
+  return next.sort((a, b) => b.updated_at_ms - a.updated_at_ms);
+}
+
+export class AppRuntime {
+  readonly desktop = getDesktopBridge();
+  readonly mainRpc = this.desktop.mainRpc;
+  readonly transcripts = new TranscriptStoreRegistry();
+  readonly sidebarStore: MutableStore<SidebarUiState> = createSidebarUiStore();
+  readonly appStore: MutableStore<AppStateSnapshot> = createNamedStore<AppStateSnapshot>(
+    {
+      booting: true,
+      errorBanner: null,
+      transportState: 'down',
+      theme: 'dark',
+      defaultWorkspace: '',
+      activePrincipalId: 'usr_alice',
+      principals: [],
+      daemonStatus: null,
+      daemonConfig: null,
+      endpointSettings: null,
+      agents: [],
+      sessions: [],
+      selectedAgentId: null,
+      selectedSessionId: null,
+      skills: [],
+      mcpServers: [],
+      memories: [],
+      routines: [],
+      secrets: [],
+      hooks: [],
+      audits: [],
+      worktreeDiff: null,
+      modal: null,
+    },
+    'app-state',
+  );
+
+  private portClient: CoordinatorPortClient | null = null;
+  private coordinator: CoordinatorSource | null = null;
+  private activeTailSessionId: string | null = null;
+  private cleanupFns: Array<() => void> = [];
+  private bootPromise: Promise<void> | null = null;
+
+  boot(): Promise<void> {
+    if (!this.bootPromise) {
+      this.bootPromise = this.runBoot();
+    }
+    return this.bootPromise;
+  }
+
+  private async runBoot(): Promise<void> {
+    try {
+      const [
+        theme,
+        defaultWorkspace,
+        activePrincipalId,
+        principals,
+        pinnedAgentIds,
+        collapsed,
+        endpointSettings,
+        daemonStatus,
+      ] = await Promise.all([
+        this.mainRpc.getThemePreference(),
+        this.mainRpc.getDefaultWorkspace(),
+        this.mainRpc.getActivePrincipal(),
+        this.mainRpc.listEnterprisePrincipals(),
+        this.mainRpc.getHostPinnedAgents(),
+        this.mainRpc.getSidebarCollapsedPref(),
+        this.mainRpc.getEndpointSettings(),
+        this.mainRpc.getHostDaemonStatus(),
+      ]);
+
+      document.documentElement.dataset.theme = theme;
+      this.sidebarStore.update((prev) => ({
+        ...prev,
+        isCollapsed: collapsed,
+        pinnedAgentIds,
+      }));
+      this.appStore.update((prev) => ({
+        ...prev,
+        theme,
+        defaultWorkspace,
+        activePrincipalId,
+        principals,
+        endpointSettings,
+        daemonStatus,
+      }));
+
+      this.subscribeMainEvents();
+      await this.connectCoordinator();
+      await this.refreshAll();
+
+      if (this.desktop.isSmokeTest) {
+        await this.runSmokeSelfCheck(defaultWorkspace);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setError(msg);
+      if (this.desktop.isSmokeTest) {
+        this.desktop.notifySmokeReady({ ok: false, error: msg });
+      }
+    } finally {
+      this.appStore.update((prev) => ({ ...prev, booting: false }));
+    }
+  }
+
+  private subscribeMainEvents(): void {
+    const unsub = this.mainRpc.subscribe?.({
+      'principal-changed': (raw) => {
+        const payload = raw as { principalId?: string } | null;
+        if (payload?.principalId) {
+          const nextPrincipal = payload.principalId;
+          this.appStore.update((prev) => ({ ...prev, activePrincipalId: nextPrincipal }));
+          void this.refreshRosterAndSessions();
+        }
+      },
+      'deep-link': (raw) => {
+        if (raw && typeof raw === 'object' && 'kind' in raw) {
+          void this.applyAppRoute(raw as AppRoute);
+        }
+      },
+    });
+    if (unsub) {
+      this.cleanupFns.push(unsub);
+    }
+  }
+
+  private async connectCoordinator(): Promise<void> {
+    const claimed = await new Promise<CoordinatorPortClient>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error('Timed out waiting for Coordinator MessagePort lease.'));
+      }, 8000);
+      const lease = this.desktop.coordinatorBridge.claim({
+        onPort(port) {
+          clearTimeout(timer);
+          resolve(createPortSession(port));
+        },
+      });
+      if (!lease) {
+        clearTimeout(timer);
+        reject(new Error('Coordinator bridge rejected consumer lease.'));
+        return;
+      }
+      this.cleanupFns.push(() => lease.release());
+      lease.request();
+    });
+
+    this.portClient = claimed;
+    this.coordinator = createCoordinatorSource(claimed);
+
+    const unsub = claimed.subscribe({
+      'coordinator-transport-state': ({ state }) => {
+        this.appStore.update((prev) => ({ ...prev, transportState: state }));
+      },
+      'transcript-event': ({ sessionId, event }) => {
+        this.transcripts.applyEvent(sessionId, event);
+        if (event.msg.type === 'session_configured') {
+          const updatedSession = event.msg.session;
+          this.appStore.update((prev) => ({
+            ...prev,
+            sessions: upsertSessionList(prev.sessions, updatedSession),
+          }));
+        } else if (event.msg.type === 'checkpoint_created') {
+          if (this.appStore.get().selectedSessionId === sessionId) {
+            void this.refreshSelectedSessionArtifacts(sessionId);
+          }
+        }
+      },
+    });
+    this.cleanupFns.push(unsub);
+    await claimed.ready();
+  }
+
+  private async runSmokeSelfCheck(defaultWorkspace: string): Promise<void> {
+    const ping = await this.mainRpc.pingMainEdge();
+    if (!ping.ok) {
+      throw new Error('Main RPC ping returned ok=false');
+    }
+    const coord = this.requireCoordinator();
+    const roster = await coord.getServerAgentRoster();
+    if (!Array.isArray(roster.agents)) {
+      throw new Error('Coordinator roster missing agents array');
+    }
+    const targetAgent = roster.agents[0];
+    const created = await coord.createAgentSession({
+      agentId: targetAgent?.id ?? null,
+      cwd: defaultWorkspace,
+      title: '__smoke__',
+    });
+    await coord.openAgentTail(created.session_id, 0);
+    await coord.deleteSession(created.session_id);
+    this.desktop.notifySmokeReady({ ok: true });
+  }
+
+  private requireCoordinator(): CoordinatorSource {
+    if (!this.coordinator) {
+      throw new Error('Coordinator transport is not ready yet.');
+    }
+    return this.coordinator;
+  }
+
+  dispose(): void {
+    if (this.activeTailSessionId && this.coordinator) {
+      void this.coordinator.closeAgentTail(this.activeTailSessionId).catch(() => {});
+    }
+    for (const fn of this.cleanupFns) fn();
+    this.cleanupFns = [];
+    this.portClient?.dispose();
+    this.portClient = null;
+    this.coordinator = null;
+  }
+
+  setError(message: string | null): void {
+    this.appStore.update((prev) => ({ ...prev, errorBanner: message }));
+  }
+
+  openModal(modal: ActiveModalState): void {
+    this.appStore.update((prev) => ({ ...prev, modal }));
+  }
+
+  setInfoTab(tab: BotConfigurationTab): void {
+    this.sidebarStore.update((prev) => ({ ...prev, infoPaneOpen: true, infoTab: tab }));
+  }
+
+  toggleInfoPane(): void {
+    this.sidebarStore.update((prev) => ({ ...prev, infoPaneOpen: !prev.infoPaneOpen }));
+  }
+
+  async toggleSidebarCollapsed(): Promise<void> {
+    const next = !this.sidebarStore.get().isCollapsed;
+    this.sidebarStore.update((prev) => ({ ...prev, isCollapsed: next }));
+    await this.mainRpc.setSidebarCollapsedPref({ collapsed: next });
+  }
+
+  async toggleTheme(): Promise<void> {
+    const next = this.appStore.get().theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next;
+    this.appStore.update((prev) => ({ ...prev, theme: next }));
+    await this.mainRpc.setThemePreference({ theme: next });
+  }
+
+  async togglePinnedAgent(agentId: string): Promise<void> {
+    const current = this.sidebarStore.get().pinnedAgentIds;
+    const next = current.includes(agentId)
+      ? current.filter((id) => id !== agentId)
+      : [...current, agentId];
+    const saved = await this.mainRpc.setHostPinnedAgents({ pinnedAgentIds: next });
+    this.sidebarStore.update((prev) => ({ ...prev, pinnedAgentIds: saved }));
+  }
+
+  async applyAppRoute(route: AppRoute): Promise<void> {
+    if (route.kind === 'settings') {
+      this.openModal({ kind: 'settings' });
+      return;
+    }
+    if (route.kind === 'infra') {
+      this.openModal({ kind: 'infra', section: 'mcp' });
+      return;
+    }
+    await this.selectAgent(route.agentId, route.sessionId ?? null);
+    if (route.tab) {
+      this.setInfoTab(route.tab);
+    }
+  }
+
+  async refreshAll(): Promise<void> {
+    await Promise.all([this.refreshRosterAndSessions(), this.refreshGlobalIntegrations()]);
+  }
+
+  async refreshRosterAndSessions(): Promise<void> {
+    const coord = this.requireCoordinator();
+    const { agents, sessions } = await coord.getServerAgentRoster();
+    const prev = this.appStore.get();
+    let nextAgentId = prev.selectedAgentId;
+    if (!nextAgentId || !agents.some((a) => a.id === nextAgentId)) {
+      nextAgentId = agents[0]?.id ?? null;
+    }
+    let nextSessionId = prev.selectedSessionId;
+    if (nextSessionId && !sessions.some((s) => s.session_id === nextSessionId)) {
+      nextSessionId = null;
+    }
+    if (!nextSessionId && nextAgentId) {
+      nextSessionId = sessions.find((s) => s.agent_id === nextAgentId)?.session_id ?? null;
+    }
+
+    this.appStore.update((s) => ({
+      ...s,
+      agents,
+      sessions,
+      selectedAgentId: nextAgentId,
+      selectedSessionId: nextSessionId,
+    }));
+
+    if (nextAgentId) {
+      await this.refreshAgentInspectorData(nextAgentId);
+    }
+    if (nextSessionId) {
+      await this.attachSessionTail(nextSessionId);
+    }
+  }
+
+  async refreshGlobalIntegrations(): Promise<void> {
+    const workspaceCwd = this.appStore.get().defaultWorkspace || undefined;
+    const [mcpServers, skills, hooks, daemonConfig, daemonStatus] = await Promise.all([
+      this.mainRpc.listMcpServers(),
+      this.mainRpc.listSkillsCatalog({ workspace_cwd: workspaceCwd }),
+      this.mainRpc.listLifecycleHooks(),
+      this.mainRpc.getDaemonConfig().catch(() => null),
+      this.mainRpc.getHostDaemonStatus(),
+    ]);
+    this.appStore.update((prev) => ({
+      ...prev,
+      mcpServers,
+      skills,
+      hooks,
+      daemonConfig,
+      daemonStatus,
+    }));
+  }
+
+  async refreshAgentInspectorData(agentId: string): Promise<void> {
+    const coord = this.requireCoordinator();
+    const activeSession = this.appStore
+      .get()
+      .sessions.find((s) => s.session_id === this.appStore.get().selectedSessionId);
+    const [routines, memories, secrets] = await Promise.all([
+      coord.getAgentAutomations(agentId),
+      this.mainRpc.listGrokBotMemories({
+        agentId,
+        workspace_cwd: activeSession?.cwd ?? this.appStore.get().defaultWorkspace,
+      }),
+      this.mainRpc.listGrokBotSecrets({ agentId }).catch(() => []),
+    ]);
+    if (this.appStore.get().selectedAgentId === agentId) {
+      this.appStore.update((prev) => ({ ...prev, routines, memories, secrets }));
+    }
+  }
+
+  private async attachSessionTail(sessionId: string): Promise<void> {
+    const coord = this.requireCoordinator();
+    if (this.activeTailSessionId && this.activeTailSessionId !== sessionId) {
+      await coord.closeAgentTail(this.activeTailSessionId).catch(() => {});
+    }
+    this.activeTailSessionId = sessionId;
+    const store = this.transcripts.getOrCreate(sessionId);
+    await coord.openAgentTail(sessionId, store.get().maxSeq);
+    await this.refreshSelectedSessionArtifacts(sessionId);
+  }
+
+  async refreshSelectedSessionArtifacts(sessionId: string): Promise<void> {
+    const coord = this.requireCoordinator();
+    const [checkpoints, diff] = await Promise.all([
+      coord.getSessionCheckpoints(sessionId).catch(() => []),
+      coord.getSessionWorktreeDiff(sessionId).catch(() => null),
+    ]);
+    const store = this.transcripts.getOrCreate(sessionId);
+    store.update((prev) => ({ ...prev, checkpoints }));
+    if (this.appStore.get().selectedSessionId === sessionId) {
+      this.appStore.update((prev) => ({ ...prev, worktreeDiff: diff }));
+    }
+  }
+
+  async selectAgent(agentId: string, preferredSessionId?: string | null): Promise<void> {
+    const sessions = this.appStore.get().sessions;
+    const agentSessions = sessions.filter((s) => s.agent_id === agentId);
+    const nextSessionId =
+      preferredSessionId !== undefined
+        ? preferredSessionId
+        : (agentSessions[0]?.session_id ?? null);
+
+    this.appStore.update((prev) => ({
+      ...prev,
+      selectedAgentId: agentId,
+      selectedSessionId: nextSessionId,
+      worktreeDiff: null,
+    }));
+
+    await this.refreshAgentInspectorData(agentId);
+    if (nextSessionId) {
+      await this.attachSessionTail(nextSessionId);
+    } else if (this.activeTailSessionId && this.coordinator) {
+      await this.coordinator.closeAgentTail(this.activeTailSessionId).catch(() => {});
+      this.activeTailSessionId = null;
+    }
+  }
+
+  async selectSession(sessionId: string): Promise<void> {
+    const session = this.appStore.get().sessions.find((s) => s.session_id === sessionId);
+    const agentId = session?.agent_id ?? this.appStore.get().selectedAgentId;
+    this.appStore.update((prev) => ({
+      ...prev,
+      selectedAgentId: agentId,
+      selectedSessionId: sessionId,
+      worktreeDiff: null,
+    }));
+    await this.attachSessionTail(sessionId);
+    if (agentId) {
+      await this.refreshAgentInspectorData(agentId);
+    }
+  }
+
+  async switchPrincipal(principalId: string): Promise<void> {
+    await this.mainRpc.setActivePrincipal({ principalId });
+    this.appStore.update((prev) => ({ ...prev, activePrincipalId: principalId }));
+    await this.refreshRosterAndSessions();
+  }
+
+  async createSession(input: {
+    agentId: string;
+    cwd: string;
+    title?: string;
+    mode?: AgentMode;
+    security?: SecurityPreset;
+    useWorktree?: boolean;
+  }): Promise<SessionMeta> {
+    const created = await this.requireCoordinator().createAgentSession({
+      agentId: input.agentId,
+      cwd: input.cwd,
+      title: input.title || null,
+      mode: input.mode,
+      security: input.security,
+      useWorktree: input.useWorktree,
+    });
+    this.appStore.update((prev) => ({
+      ...prev,
+      sessions: upsertSessionList(prev.sessions, created),
+      selectedAgentId: input.agentId,
+      selectedSessionId: created.session_id,
+      modal: null,
+    }));
+    await this.attachSessionTail(created.session_id);
+    await this.refreshAgentInspectorData(input.agentId);
+    return created;
+  }
+
+  async renameSession(sessionId: string, title: string): Promise<void> {
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    const updated = await this.requireCoordinator().renameSession(sessionId, trimmed);
+    this.appStore.update((prev) => ({
+      ...prev,
+      sessions: upsertSessionList(prev.sessions, updated),
+    }));
+  }
+
+  async deleteSession(sessionId: string): Promise<void> {
+    await this.requireCoordinator().deleteSession(sessionId);
+    if (this.activeTailSessionId === sessionId) {
+      this.activeTailSessionId = null;
+    }
+    this.transcripts.delete(sessionId);
+    const state = this.appStore.get();
+    const remaining = state.sessions.filter((s) => s.session_id !== sessionId);
+    const nextSessionId =
+      state.selectedSessionId === sessionId
+        ? (remaining.find((s) => s.agent_id === state.selectedAgentId)?.session_id ?? null)
+        : state.selectedSessionId;
+
+    this.appStore.update((prev) => ({
+      ...prev,
+      sessions: remaining,
+      selectedSessionId: nextSessionId,
+      worktreeDiff: nextSessionId ? prev.worktreeDiff : null,
+    }));
+    if (nextSessionId) {
+      await this.attachSessionTail(nextSessionId);
+    }
+  }
+
+  async sendOrCreateAndSend(prompt: string): Promise<void> {
+    const text = prompt.trim();
+    if (!text) return;
+    const state = this.appStore.get();
+    let sessionId = state.selectedSessionId;
+    if (!sessionId) {
+      const agent = state.agents.find((a) => a.id === state.selectedAgentId);
+      if (!agent) {
+        throw new Error('Select or create an agent before starting a conversation.');
+      }
+      const created = await this.createSession({
+        agentId: agent.id,
+        cwd: state.defaultWorkspace,
+        title: text.slice(0, 48),
+        mode: agent.default_mode,
+        security: agent.default_security,
+        useWorktree: agent.isolate_worktree,
+      });
+      sessionId = created.session_id;
+    }
+    await this.requireCoordinator().sendPrompt(sessionId, text);
+  }
+
+  async steerActiveRun(message: string): Promise<void> {
+    const sessionId = this.appStore.get().selectedSessionId;
+    if (!sessionId || !message.trim()) return;
+    await this.requireCoordinator().steerAgentRun(sessionId, message.trim());
+  }
+
+  async interruptActiveRun(): Promise<void> {
+    const sessionId = this.appStore.get().selectedSessionId;
+    if (!sessionId) return;
+    await this.requireCoordinator().interruptAgentRun(sessionId);
+  }
+
+  async configureActiveSession(patch: {
+    mode?: AgentMode | null;
+    security?: SecurityPreset | null;
+    provider?: ProviderConfig | null;
+  }): Promise<void> {
+    const sessionId = this.appStore.get().selectedSessionId;
+    if (!sessionId) return;
+    await this.requireCoordinator().configureSession({ sessionId, ...patch });
+  }
+
+  async resolveApproval(
+    sessionId: string,
+    approvalId: string,
+    decision: DecisionKind,
+  ): Promise<void> {
+    await this.requireCoordinator().resolveLocalToolPermission(sessionId, approvalId, decision);
+  }
+
+  async rollbackToCheckpoint(checkpointId: string): Promise<void> {
+    const sessionId = this.appStore.get().selectedSessionId;
+    if (!sessionId) return;
+    await this.requireCoordinator().rollBackConversation(sessionId, checkpointId);
+    await this.refreshSelectedSessionArtifacts(sessionId);
+  }
+
+  async compactActiveSession(): Promise<void> {
+    const sessionId = this.appStore.get().selectedSessionId;
+    if (!sessionId) return;
+    await this.requireCoordinator().compactConversation(sessionId);
+  }
+
+  async createAgent(input: {
+    kind: AgentKind;
+    name: string;
+    handle?: string;
+    description?: string;
+    instructions?: string;
+    default_mode?: AgentMode;
+    default_security?: SecurityPreset;
+    isolate_worktree?: boolean;
+    service_account_label?: string | null;
+    avatar_shape?: string;
+    avatar_color?: string;
+  }): Promise<AgentProfile> {
+    const created = await this.mainRpc.createGrokBotAgent(input);
+    this.appStore.update((prev) => ({
+      ...prev,
+      agents: [...prev.agents, created],
+      selectedAgentId: created.id,
+      selectedSessionId: null,
+      modal: null,
+    }));
+    await this.refreshAgentInspectorData(created.id);
+    return created;
+  }
+
+  async updateAgent(
+    agentId: string,
+    patch: {
+      name?: string;
+      handle?: string;
+      description?: string;
+      instructions?: string;
+      avatar_shape?: string;
+      avatar_color?: string;
+      managers?: string[];
+      published?: boolean;
+      default_mode?: AgentMode;
+      default_security?: SecurityPreset;
+      isolate_worktree?: boolean;
+      service_account_label?: string;
+      skill_names?: string[];
+      mcp_server_ids?: string[];
+      allow_collaborator_routines?: boolean;
+      approver_ids?: string[];
+      suggested_prompts?: string[];
+    },
+  ): Promise<AgentProfile> {
+    const updated = await this.mainRpc.updateGrokBotAgent({
+      agentId,
+      ...patch,
+    });
+    this.appStore.update((prev) => ({
+      ...prev,
+      agents: prev.agents.map((a) => (a.id === updated.id ? updated : a)),
+    }));
+    return updated;
+  }
+
+  async deleteAgent(agentId: string): Promise<void> {
+    await this.mainRpc.deleteGrokBotAgent({ agentId });
+    await this.refreshRosterAndSessions();
+  }
+
+  async togglePublished(agent: AgentProfile): Promise<AgentProfile> {
+    const updated = agent.published
+      ? await this.mainRpc.unpublishGrokBotAgent({ agentId: agent.id })
+      : await this.mainRpc.publishGrokBotAgent({ agentId: agent.id });
+    this.appStore.update((prev) => ({
+      ...prev,
+      agents: prev.agents.map((a) => (a.id === updated.id ? updated : a)),
+    }));
+    return updated;
+  }
+
+  async clonePersonalToTeam(agentId: string): Promise<AgentProfile> {
+    const cloned = await this.mainRpc.cloneGrokBotAgentToTeam({ agentId });
+    this.appStore.update((prev) => ({
+      ...prev,
+      agents: [...prev.agents, cloned],
+      selectedAgentId: cloned.id,
+      selectedSessionId: null,
+    }));
+    await this.refreshAgentInspectorData(cloned.id);
+    return cloned;
+  }
+
+  async saveSkill(name: string, description: string, instructions: string): Promise<void> {
+    await this.mainRpc.saveSkillDocument({ name, description, instructions });
+    const skills = await this.mainRpc.listSkillsCatalog({
+      workspace_cwd: this.appStore.get().defaultWorkspace || undefined,
+    });
+    this.appStore.update((prev) => ({ ...prev, skills }));
+  }
+
+  async upsertMemory(input: {
+    scope: MemoryScope;
+    workspace_cwd?: string | null;
+    agent_id?: string | null;
+    key: string;
+    content: string;
+    tags?: string[];
+  }): Promise<void> {
+    await this.mainRpc.upsertGrokBotMemory(input);
+    const selectedAgentId = this.appStore.get().selectedAgentId;
+    if (selectedAgentId) {
+      await this.refreshAgentInspectorData(selectedAgentId);
+    }
+  }
+
+  async deleteMemory(memoryId: string): Promise<void> {
+    await this.mainRpc.deleteGrokBotMemory({ memoryId });
+    const selectedAgentId = this.appStore.get().selectedAgentId;
+    if (selectedAgentId) {
+      await this.refreshAgentInspectorData(selectedAgentId);
+    }
+  }
+
+  async promoteMemoryToTeam(memoryId: string, targetAgentId: string): Promise<void> {
+    await this.mainRpc.promoteGrokBotMemoriesToTeam({ memoryId, targetAgentId });
+    const selectedAgentId = this.appStore.get().selectedAgentId;
+    if (selectedAgentId) {
+      await this.refreshAgentInspectorData(selectedAgentId);
+    }
+  }
+
+  async createRoutine(input: {
+    name: string;
+    cwd: string;
+    prompt: string;
+    mode?: AgentMode;
+    trigger: RoutineTrigger;
+    agentId: string;
+  }): Promise<RoutineRecord> {
+    const created = await this.requireCoordinator().createAgentAutomation({
+      ...input,
+      enabled: true,
+    });
+    await this.refreshAgentInspectorData(input.agentId);
+    return created;
+  }
+
+  async toggleRoutineEnabled(routine: RoutineRecord): Promise<void> {
+    await this.requireCoordinator().setAgentAutomationEnabled(routine.id, !routine.enabled);
+    if (routine.agent_id) {
+      await this.refreshAgentInspectorData(routine.agent_id);
+    }
+  }
+
+  async runRoutineNow(routine: RoutineRecord): Promise<void> {
+    await this.requireCoordinator().runAgentAutomationNow(routine.id);
+    await this.refreshRosterAndSessions();
+  }
+
+  async deleteRoutine(routine: RoutineRecord): Promise<void> {
+    await this.requireCoordinator().deleteAgentAutomation(routine.id);
+    if (routine.agent_id) {
+      await this.refreshAgentInspectorData(routine.agent_id);
+    }
+  }
+
+  async putSecret(input: {
+    agentId: string;
+    name: string;
+    description?: string;
+    target_host: string;
+    header_name: string;
+    value: string;
+  }): Promise<void> {
+    await this.mainRpc.putGrokBotSecret(input);
+    await this.refreshAgentInspectorData(input.agentId);
+  }
+
+  async deleteSecret(agentId: string, name: string): Promise<void> {
+    await this.mainRpc.deleteGrokBotSecret({ agentId, name });
+    await this.refreshAgentInspectorData(agentId);
+  }
+
+  async refreshSentinelAudits(sessionId?: string): Promise<void> {
+    const audits = await this.mainRpc.listSentinelAudit({
+      session_id: sessionId,
+      limit: 60,
+    });
+    this.appStore.update((prev) => ({ ...prev, audits }));
+  }
+}
+
+const AppRuntimeContext = createContext<AppRuntime | null>(null);
+
+export const AppRuntimeProvider: React.FC<{
+  runtime: AppRuntime;
+  children: React.ReactNode;
+}> = ({ runtime, children }) => {
+  useEffect(() => {
+    void runtime.boot();
+    return () => {
+      runtime.dispose();
+    };
+  }, [runtime]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key === ',') {
+        event.preventDefault();
+        runtime.openModal({ kind: 'settings' });
+      } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'i') {
+        event.preventDefault();
+        runtime.toggleInfoPane();
+      } else if (event.key === 'Escape') {
+        if (runtime.appStore.get().modal) {
+          runtime.openModal(null);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [runtime]);
+
+  return React.createElement(AppRuntimeContext.Provider, { value: runtime }, children);
+};
+
+export function useAppRuntime(): AppRuntime {
+  const ctx = useContext(AppRuntimeContext);
+  if (!ctx) {
+    throw new Error('useAppRuntime must be used inside <AppRuntimeProvider>.');
+  }
+  return ctx;
+}
+
+export function useAppState(): AppStateSnapshot {
+  return useStore(useAppRuntime().appStore);
+}
+
+export function useSidebarState(): SidebarUiState {
+  return useStore(useAppRuntime().sidebarStore);
+}
+
+export function useSessionTranscript(sessionId: string | null) {
+  const runtime = useAppRuntime();
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    if (!sessionId) return;
+    const store = runtime.transcripts.getOrCreate(sessionId);
+    return store.subscribe(() => setTick((t) => t + 1));
+  }, [runtime, sessionId]);
+  void tick;
+  return sessionId ? runtime.transcripts.getOrCreate(sessionId).get() : null;
+}

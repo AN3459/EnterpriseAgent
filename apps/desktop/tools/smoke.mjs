@@ -1,0 +1,74 @@
+/**
+ * End-to-end Electron smoke runner:
+ * Launches the compiled desktop app in `--smoke-test` mode against an isolated temp profile
+ * and verifies that `ea-daemon`, the `main` RPC edge, the Coordinator `MessagePort` v3 session,
+ * and the React UI mount & roundtrip cleanly.
+ */
+import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const electronBin = require('electron');
+const desktopRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+async function main() {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ea-desktop-smoke-'));
+  const userDataDir = path.join(tempRoot, 'user-data');
+  const dataDir = path.join(tempRoot, 'daemon-data');
+  await fs.mkdir(userDataDir, { recursive: true });
+  await fs.mkdir(dataDir, { recursive: true });
+
+  const child = spawn(
+    electronBin,
+    [desktopRoot, '--smoke-test', `--user-data-dir=${userDataDir}`],
+    {
+      cwd: desktopRoot,
+      env: {
+        ...process.env,
+        EA_DATA_DIR: dataDir,
+        EA_SMOKE_PORT: '19800',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => {
+    const s = chunk.toString();
+    stdout += s;
+    process.stdout.write(s);
+  });
+  child.stderr.on('data', (chunk) => {
+    const s = chunk.toString();
+    stderr += s;
+    process.stderr.write(s);
+  });
+
+  const code = await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      resolve(124);
+    }, 20000);
+    child.on('exit', (exitCode) => {
+      clearTimeout(timer);
+      resolve(exitCode ?? 1);
+    });
+  });
+
+  await fs.rm(tempRoot, { recursive: true, force: true });
+
+  if (code !== 0 || !stdout.includes('ELECTRON_SMOKE_OK')) {
+    console.error(`[smoke] Failed (exit=${code})\n${stderr}`);
+    process.exit(code === 0 ? 1 : code);
+  }
+}
+
+main().catch((error) => {
+  console.error('[smoke] Error:', error);
+  process.exit(1);
+});

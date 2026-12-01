@@ -1,0 +1,110 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import type { Event } from '../src/shared/ea-types.js';
+import {
+  TranscriptStoreRegistry,
+  createEmptyTranscriptState,
+  reduceSessionEvent,
+} from '../src/renderer/transcript-store/index.js';
+
+function ev(seq: number, msg: Event['msg']): Event {
+  return {
+    seq,
+    timestamp_ms: 1700000000000 + seq,
+    session_id: 'ses_test',
+    turn_id: 'turn_1',
+    msg,
+  };
+}
+
+test('reduceSessionEvent deduplicates monotonic seq and builds full turn transcript', () => {
+  let state = createEmptyTranscriptState('ses_test');
+
+  const events: Event[] = [
+    ev(1, { type: 'turn_started', turn_id: 'turn_1', user_prompt: 'Fix CVE', mode: 'execute' }),
+    ev(2, { type: 'reasoning_delta', delta: 'Checking ' }),
+    ev(3, { type: 'reasoning_delta', delta: 'Cargo.lock' }),
+    ev(4, { type: 'text_delta', delta: 'Upgrading crate.' }),
+    ev(5, {
+      type: 'tool_call_started',
+      call_id: 'call_1',
+      tool_name: 'Shell',
+      args_summary: 'cargo audit',
+      is_mutating: false,
+    }),
+    ev(6, { type: 'tool_output_delta', call_id: 'call_1', stream: 'stdout', chunk: '0 vulns\n' }),
+    ev(7, {
+      type: 'file_diff_applied',
+      call_id: 'call_2',
+      path: 'Cargo.toml',
+      unified_diff: '+openssl = "0.10.66"',
+    }),
+    ev(8, {
+      type: 'approval_required',
+      approval_id: 'apr_1',
+      category: 'shell_command',
+      title: 'Run cargo test',
+      detail: 'Execute unit tests',
+      command_or_origin: 'cargo test',
+    }),
+    ev(9, {
+      type: 'approval_resolved',
+      approval_id: 'apr_1',
+      decision: { kind: 'allow_for_session' },
+    }),
+    ev(10, {
+      type: 'checkpoint_created',
+      checkpoint_id: 'cp_1',
+      label: 'after fix',
+      files_changed: ['Cargo.toml'],
+      created_at_ms: 1700000000010,
+    }),
+    ev(11, {
+      type: 'turn_completed',
+      turn_id: 'turn_1',
+      status: 'completed',
+      usage: {
+        prompt_tokens: 100,
+        completion_tokens: 50,
+        cached_tokens: 20,
+        estimated_context_pct: 12.5,
+      },
+    }),
+  ];
+
+  for (const item of events) {
+    state = reduceSessionEvent(state, item);
+  }
+
+  // Replaying duplicate seq must be a no-op
+  const afterReplay = reduceSessionEvent(state, events[3]);
+  assert.equal(afterReplay, state);
+
+  assert.equal(state.maxSeq, 11);
+  assert.equal(state.turnActive, false);
+  assert.equal(state.checkpoints.length, 1);
+
+  assert.equal(state.items[0].kind, 'user');
+  const assistant = state.items[1];
+  assert.equal(assistant.kind, 'assistant-turn');
+  if (assistant.kind === 'assistant-turn') {
+    assert.equal(assistant.reasoning, 'Checking Cargo.lock');
+    assert.equal(assistant.text, 'Upgrading crate.');
+    assert.equal(assistant.tools.length, 1);
+    assert.equal(assistant.tools[0].output, '0 vulns\n');
+    assert.equal(assistant.diffs.length, 1);
+    assert.equal(assistant.status, 'completed');
+  }
+
+  const approval = state.items[2];
+  assert.equal(approval.kind, 'approval');
+  if (approval.kind === 'approval') {
+    assert.deepEqual(approval.approval.resolvedDecision, { kind: 'allow_for_session' });
+  }
+
+  const reg = new TranscriptStoreRegistry();
+  reg.applyEvent('ses_test', events[0]);
+  assert.equal(reg.getOrCreate('ses_test').get().turnActive, true);
+  reg.delete('ses_test');
+  assert.equal(reg.getOrCreate('ses_test').get().turnActive, false);
+});

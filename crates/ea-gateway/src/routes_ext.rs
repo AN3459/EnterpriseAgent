@@ -15,7 +15,6 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::GatewayState;
-use crate::agents::{builtin_principals, resolve_principal};
 
 pub fn extract_caller_id(headers: &HeaderMap) -> String {
     headers
@@ -521,7 +520,61 @@ pub async fn list_principals(
     if !state.is_authorized(&headers, None) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    Ok(Json(builtin_principals()))
+    let list = state
+        .agent_store
+        .list_principals()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(list))
+}
+
+#[derive(Deserialize)]
+pub struct UpsertPrincipalRequest {
+    pub id: String,
+    pub display_name: String,
+    pub email: String,
+    pub role_title: String,
+}
+
+pub async fn upsert_principal(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertPrincipalRequest>,
+) -> Result<Json<PrincipalRecord>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    if req.id.trim().is_empty() || req.display_name.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "principal id and display_name are required".to_string(),
+        ));
+    }
+    let rec = PrincipalRecord {
+        id: req.id.trim().to_string(),
+        display_name: req.display_name.trim().to_string(),
+        email: req.email.trim().to_string(),
+        role_title: req.role_title.trim().to_string(),
+    };
+    state
+        .agent_store
+        .upsert_principal(&rec)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(rec))
+}
+
+pub async fn delete_principal(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let deleted = state
+        .agent_store
+        .delete_principal(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "deleted": deleted })))
 }
 
 pub async fn list_agents(
@@ -582,7 +635,7 @@ pub async fn create_agent(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
-    let caller = resolve_principal(&extract_caller_id(&headers));
+    let caller = state.agent_store.resolve_principal(&extract_caller_id(&headers));
     let now = now_ms();
     let prefix = match req.kind {
         AgentKind::Personal => "agt_personal",
@@ -1012,6 +1065,102 @@ pub async fn submit_session_op(
         .submit_with_rbac(&handle, &caller_id, sub)
         .map_err(|e| (StatusCode::FORBIDDEN, e))?;
     Ok(Json(json!({ "accepted": true })))
+}
+
+#[derive(Deserialize)]
+pub struct RenameSessionRequest {
+    pub title: String,
+}
+
+/// Renames an existing session cleanly in SQLite and broadcasts `SessionConfigured`.
+pub async fn rename_session(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<RenameSessionRequest>,
+) -> Result<Json<SessionMeta>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let title = req.title.trim();
+    if title.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "title cannot be empty".to_string()));
+    }
+    if let Some((_, handle)) = state
+        .sessions
+        .get(&id)
+        .map(|h| (id.clone(), h.clone()))
+    {
+        let mut updated = {
+            let mut m = handle.meta.lock();
+            m.title = title.to_string();
+            m.updated_at_ms = now_ms();
+            m.clone()
+        };
+        state
+            .session_store
+            .upsert(&updated)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        updated.provider = updated.provider.redacted();
+        return Ok(Json(updated));
+    }
+    let mut stored = state
+        .session_store
+        .get(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "session not found".to_string()))?;
+    stored.title = title.to_string();
+    stored.updated_at_ms = now_ms();
+    state
+        .session_store
+        .upsert(&stored)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    stored.provider = stored.provider.redacted();
+    Ok(Json(stored))
+}
+
+/// Terminates any live session actor, deletes persisted state, and cleans up isolated worktrees.
+pub async fn delete_session(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    if let Some((_, handle)) = state.sessions.remove(&id) {
+        handle.shutdown();
+    }
+    let meta_opt = state
+        .session_store
+        .get(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let deleted = state
+        .session_store
+        .delete(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let sess_dir = state.data_dir.join("sessions").join(&id);
+    if sess_dir.exists() {
+        let _ = std::fs::remove_dir_all(&sess_dir);
+    }
+
+    if let Some(meta) = meta_opt
+        && let Some(source_repo) = meta.source_repo_cwd
+    {
+        if source_repo.join(".git").exists() {
+            let _ = std::process::Command::new("git")
+                .current_dir(&source_repo)
+                .args(["worktree", "remove", "--force"])
+                .arg(&meta.cwd)
+                .output();
+        }
+        if meta.cwd.exists() {
+            let _ = std::fs::remove_dir_all(&meta.cwd);
+        }
+    }
+
+    Ok(Json(json!({ "deleted": deleted })))
 }
 
 fn sanitize_handle(name: &str) -> String {

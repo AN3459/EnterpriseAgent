@@ -256,6 +256,13 @@ impl SessionHandle {
         (self.emit)(EventMsg::Error { message });
     }
 
+    /// Cancels any active turn before dropping or removing the session.
+    pub fn shutdown(&self) {
+        if let Some(tok) = self.active_turn_cancel.lock().as_ref() {
+            tok.cancel();
+        }
+    }
+
     /// Submits an operation to the Session Actor.
     /// Control-plane operations (`ApprovalDecision`, `Interrupt`, `Steer`) bypass turn blocking immediately!
     pub fn submit(&self, sub: Submission) -> anyhow::Result<()> {
@@ -319,14 +326,18 @@ async fn run_session_actor(
     emit: EmitFn,
     on_meta_update: Arc<dyn Fn(&SessionMeta) + Send + Sync>,
 ) {
-    let cwd = meta.lock().cwd.clone();
+    let (cwd, session_id) = {
+        let m = meta.lock();
+        (m.cwd.clone(), m.session_id.clone())
+    };
+    let history_path = data_dir.join("sessions").join(&session_id).join("history.json");
     let bootstrap = capture_workspace_bootstrap_for_agent(
         &cwd,
         &data_dir,
         memory_store.as_deref(),
         agent_profile.as_ref(),
     );
-    let mut history: Vec<LlmMessage> = Vec::new();
+    let mut history: Vec<LlmMessage> = load_session_history(&history_path);
     let mut last_tree_sha: Option<String> = None;
 
     // Create initial baseline Shadow Git checkpoint silently so Undo always has a starting point.
@@ -397,6 +408,7 @@ async fn run_session_actor(
                 if let Some((before, after, summary)) =
                     maybe_compact_history(true, &bootstrap, &mut history, &prov, llm.as_ref(), cancel).await
                 {
+                    save_session_history(&history_path, &history);
                     (emit)(EventMsg::ContextCompacted {
                         before_tokens: before,
                         after_tokens: after,
@@ -610,6 +622,7 @@ async fn run_session_actor(
                 }
 
                 *active_turn_cancel.lock() = None;
+                save_session_history(&history_path, &history);
                 let title_snap = meta.lock().title.clone();
                 if let Some(h) = &hooks {
                     let payload = json!({
@@ -679,6 +692,26 @@ pub fn read_rollout_events_after(path: &Path, after_seq: u64) -> Vec<Event> {
         }
     }
     out
+}
+
+fn load_session_history(path: &Path) -> Vec<LlmMessage> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<LlmMessage>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_session_history(path: &Path, history: &[LlmMessage]) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(parent);
+    if let Ok(json) = serde_json::to_string(history) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
 }
 
 #[allow(dead_code)]

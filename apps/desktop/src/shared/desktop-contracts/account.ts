@@ -1,0 +1,58 @@
+/** Enterprise Principal directory & Daemon provider configuration contracts. */
+import { rpcMethod } from '../ipc/declaration.js';
+import {
+  rpcArray,
+  rpcBoolean,
+  rpcEnum,
+  rpcNullable,
+  rpcNumber,
+  rpcObject,
+  rpcOptional,
+  rpcString,
+} from '../ipc/schema.js';
+import type { DaemonConfig, PrincipalRecord } from '../ea-types.js';
+import { nonBlankString, securityPresetField } from './fields.js';
+
+const providerConfigField = rpcObject({
+  kind: rpcEnum('ProviderKind', ['deep_seek', 'open_ai_compat', 'mock'] as const),
+  base_url: rpcString(),
+  api_key: rpcOptional(rpcNullable(rpcString())),
+  model: nonBlankString,
+  context_window: rpcNumber(),
+  max_output_tokens: rpcNumber(),
+  temperature: rpcOptional(rpcNullable(rpcNumber())),
+});
+
+export function createAccountMethods() {
+  return {
+    getActivePrincipal: rpcMethod<string>().noArgs,
+    setActivePrincipal: rpcMethod<string>().args({
+      principalId: nonBlankString,
+    }),
+    listEnterprisePrincipals: rpcMethod<PrincipalRecord[]>().noArgs,
+    upsertEnterprisePrincipal: rpcMethod<PrincipalRecord>().args({
+      id: nonBlankString,
+      display_name: nonBlankString,
+      email: rpcString(),
+      role_title: rpcString(),
+    }),
+    deleteEnterprisePrincipal: rpcMethod<{ deleted: boolean }>().args({
+      principalId: nonBlankString,
+    }),
+    getEndpointSettings: rpcMethod<{ daemonUrl: string; authToken: string }>().noArgs,
+    setEndpointSettings: rpcMethod<{ daemonUrl: string; authToken: string }>().args({
+      daemonUrl: nonBlankString,
+      authToken: rpcString(),
+    }),
+    getDaemonConfig: rpcMethod<DaemonConfig>().noArgs,
+    updateDaemonConfig: rpcMethod<DaemonConfig>().args({
+      provider: providerConfigField,
+      security: securityPresetField,
+      allowed_egress_hosts: rpcArray(rpcString()),
+      allow_private_egress_ips: rpcBoolean(),
+      notification_webhook_url: rpcOptional(rpcNullable(rpcString())),
+    }),
+  };
+}
+
+export type AccountMethods = ReturnType<typeof createAccountMethods>;

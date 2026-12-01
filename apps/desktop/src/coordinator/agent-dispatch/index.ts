@@ -1,0 +1,315 @@
+/**
+ * Coordinator Agent Dispatcher mapping source-transport RPC methods onto `ea-daemon` REST & WebSocket calls.
+ */
+import type {
+  AgentMode,
+  AgentProfile,
+  CheckpointRecord,
+  DecisionKind,
+  ProviderConfig,
+  RoutineRecord,
+  RoutineTrigger,
+  SecurityPreset,
+  SessionMeta,
+  SkillRecord,
+  WorktreeDiffPayload,
+} from '../../shared/ea-types.js';
+import type { CoordinatorCommandHandler } from '../data-endpoint/index.js';
+import type { GatewayHttpClient } from '../transport/gateway-http.js';
+import type { GatewayWsManager } from '../transport/gateway-ws.js';
+
+function reqStr(args: Record<string, unknown>, key: string): string {
+  const val = args[key];
+  if (typeof val !== 'string' || val.trim().length === 0) {
+    throw new Error(`Missing or invalid string argument "${key}"`);
+  }
+  return val;
+}
+
+export function createCoordinatorHandlers(deps: {
+  http: GatewayHttpClient;
+  ws: GatewayWsManager;
+  getPrincipalId(): string;
+}): Record<string, CoordinatorCommandHandler> {
+  const { http, ws } = deps;
+
+  return {
+    getServerAgentRoster: async (_args, signal) => {
+      const [agents, sessions] = await Promise.all([
+        http.get<AgentProfile[]>('/api/agents', signal),
+        http.get<SessionMeta[]>('/api/sessions', signal),
+      ]);
+      return { agents, sessions };
+    },
+
+    listAgents: async (_args, signal) => http.get<AgentProfile[]>('/api/agents', signal),
+
+    listAgentSessions: async (args, signal) => {
+      const agentId = typeof args.agentId === 'string' ? args.agentId : '';
+      const q = agentId ? `?agent_id=${encodeURIComponent(agentId)}` : '';
+      return http.get<SessionMeta[]>(`/api/sessions${q}`, signal);
+    },
+
+    createAgentSession: async (args, signal) => {
+      const cwd = reqStr(args, 'cwd');
+      const agentId = typeof args.agentId === 'string' && args.agentId ? args.agentId : null;
+      const body = {
+        cwd,
+        title: typeof args.title === 'string' ? args.title : null,
+        mode: args.mode as AgentMode | undefined,
+        security: args.security as SecurityPreset | undefined,
+        provider: args.provider as ProviderConfig | undefined,
+        use_worktree: typeof args.useWorktree === 'boolean' ? args.useWorktree : undefined,
+      };
+      const meta = agentId
+        ? await http.post<SessionMeta>(
+            `/api/agents/${encodeURIComponent(agentId)}/sessions`,
+            body,
+            signal,
+          )
+        : await http.post<SessionMeta>('/api/sessions', body, signal);
+      await ws.openSessionStream(meta.session_id, 0);
+      return meta;
+    },
+
+    renameSession: async (args, signal) => {
+      const sessionId = reqStr(args, 'sessionId');
+      const title = reqStr(args, 'title');
+      return http.patch<SessionMeta>(
+        `/api/sessions/${encodeURIComponent(sessionId)}`,
+        { title },
+        signal,
+      );
+    },
+
+    deleteSession: async (args, signal) => {
+      const sessionId = reqStr(args, 'sessionId');
+      ws.closeSessionStream(sessionId);
+      return http.delete<{ deleted: boolean }>(
+        `/api/sessions/${encodeURIComponent(sessionId)}`,
+        signal,
+      );
+    },
+
+    openAgentTail: async (args) => {
+      const sessionId = reqStr(args, 'sessionId');
+      const afterSeq = typeof args.afterSeq === 'number' ? args.afterSeq : 0;
+      await ws.openSessionStream(sessionId, afterSeq);
+      return { subscribed: true, sessionId };
+    },
+
+    closeAgentTail: async (args) => {
+      const sessionId = reqStr(args, 'sessionId');
+      ws.closeSessionStream(sessionId);
+      return { closed: true };
+    },
+
+    sendPrompt: async (args, signal) => {
+      const sessionId = reqStr(args, 'sessionId');
+      const prompt = reqStr(args, 'prompt');
+      const submission = {
+        id: `sub_${Date.now()}`,
+        session_id: sessionId,
+        op: { type: 'user_turn' as const, prompt },
+      };
+      if (!ws.sendSubmission(sessionId, submission)) {
+        await http.post(
+          `/api/sessions/${encodeURIComponent(sessionId)}/submit`,
+          submission,
+          signal,
+        );
+      }
+      return { accepted: true };
+    },
+
+    steerAgentRun: async (args, signal) => {
+      const sessionId = reqStr(args, 'sessionId');
+      const message = reqStr(args, 'message');
+      const submission = {
+        id: `str_${Date.now()}`,
+        session_id: sessionId,
+        op: { type: 'steer' as const, message },
+      };
+      if (!ws.sendSubmission(sessionId, submission)) {
+        await http.post(
+          `/api/sessions/${encodeURIComponent(sessionId)}/submit`,
+          submission,
+          signal,
+        );
+      }
+      return { accepted: true };
+    },
+
+    interruptAgentRun: async (args, signal) => {
+      const sessionId = reqStr(args, 'sessionId');
+      const submission = {
+        id: `int_${Date.now()}`,
+        session_id: sessionId,
+        op: { type: 'interrupt' as const },
+      };
+      if (!ws.sendSubmission(sessionId, submission)) {
+        await http.post(
+          `/api/sessions/${encodeURIComponent(sessionId)}/submit`,
+          submission,
+          signal,
+        );
+      }
+      return { interrupted: true };
+    },
+
+    configureSession: async (args, signal) => {
+      const sessionId = reqStr(args, 'sessionId');
+      const submission = {
+        id: `cfg_${Date.now()}`,
+        session_id: sessionId,
+        op: {
+          type: 'configure_session' as const,
+          mode: (args.mode as AgentMode | null | undefined) ?? null,
+          security: (args.security as SecurityPreset | null | undefined) ?? null,
+          provider: (args.provider as ProviderConfig | null | undefined) ?? null,
+        },
+      };
+      if (!ws.sendSubmission(sessionId, submission)) {
+        await http.post(
+          `/api/sessions/${encodeURIComponent(sessionId)}/submit`,
+          submission,
+          signal,
+        );
+      }
+      return { configured: true };
+    },
+
+    rollBackConversation: async (args, signal) => {
+      const sessionId = reqStr(args, 'sessionId');
+      const checkpointId = reqStr(args, 'checkpointId');
+      const submission = {
+        id: `undo_${Date.now()}`,
+        session_id: sessionId,
+        op: { type: 'undo_to_checkpoint' as const, checkpoint_id: checkpointId },
+      };
+      if (!ws.sendSubmission(sessionId, submission)) {
+        await http.post(
+          `/api/sessions/${encodeURIComponent(sessionId)}/submit`,
+          submission,
+          signal,
+        );
+      }
+      return { restored: true };
+    },
+
+    compactConversation: async (args, signal) => {
+      const sessionId = reqStr(args, 'sessionId');
+      const submission = {
+        id: `cmp_${Date.now()}`,
+        session_id: sessionId,
+        op: { type: 'compact_now' as const },
+      };
+      if (!ws.sendSubmission(sessionId, submission)) {
+        await http.post(
+          `/api/sessions/${encodeURIComponent(sessionId)}/submit`,
+          submission,
+          signal,
+        );
+      }
+      return { compacted: true };
+    },
+
+    resolveLocalToolPermission: async (args, signal) => {
+      const sessionId = reqStr(args, 'sessionId');
+      const approvalId = reqStr(args, 'approvalId');
+      const decision = args.decision as DecisionKind;
+      return http.post(
+        `/api/sessions/${encodeURIComponent(sessionId)}/submit`,
+        {
+          id: `apr_${Date.now()}`,
+          session_id: sessionId,
+          op: { type: 'approval_decision', approval_id: approvalId, decision },
+        },
+        signal,
+      );
+    },
+
+    getSessionCheckpoints: async (args, signal) => {
+      const sessionId = reqStr(args, 'sessionId');
+      return http.get<CheckpointRecord[]>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/checkpoints`,
+        signal,
+      );
+    },
+
+    getSessionWorktreeDiff: async (args, signal) => {
+      const sessionId = reqStr(args, 'sessionId');
+      return http.get<WorktreeDiffPayload>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/worktree-diff`,
+        signal,
+      );
+    },
+
+    getAgentAutomations: async (args, signal) => {
+      const agentId = typeof args.agentId === 'string' ? args.agentId : '';
+      const q = agentId ? `?agent_id=${encodeURIComponent(agentId)}` : '';
+      return http.get<RoutineRecord[]>(`/api/routines${q}`, signal);
+    },
+
+    createAgentAutomation: async (args, signal) =>
+      http.post<RoutineRecord>(
+        '/api/routines',
+        {
+          name: reqStr(args, 'name'),
+          cwd: reqStr(args, 'cwd'),
+          prompt: reqStr(args, 'prompt'),
+          mode: (args.mode as AgentMode) ?? 'execute',
+          trigger: args.trigger as RoutineTrigger,
+          enabled: typeof args.enabled === 'boolean' ? args.enabled : true,
+          agent_id: typeof args.agentId === 'string' ? args.agentId : null,
+        },
+        signal,
+      ),
+
+    setAgentAutomationEnabled: async (args, signal) => {
+      const routineId = reqStr(args, 'routineId');
+      const enabled = Boolean(args.enabled);
+      return http.patch<RoutineRecord>(
+        `/api/routines/${encodeURIComponent(routineId)}`,
+        { enabled },
+        signal,
+      );
+    },
+
+    deleteAgentAutomation: async (args, signal) => {
+      const routineId = reqStr(args, 'routineId');
+      return http.delete<{ deleted: boolean }>(
+        `/api/routines/${encodeURIComponent(routineId)}`,
+        signal,
+      );
+    },
+
+    runAgentAutomationNow: async (args, signal) => {
+      const routineId = reqStr(args, 'routineId');
+      const res = await http.post<{ routine_id: string; session_id: string }>(
+        `/api/routines/${encodeURIComponent(routineId)}/run`,
+        undefined,
+        signal,
+      );
+      await ws.openSessionStream(res.session_id, 0);
+      return res;
+    },
+
+    skillsCatalog: async (args, signal) => {
+      const wsCwd = typeof args.workspaceCwd === 'string' ? args.workspaceCwd : '';
+      const q = wsCwd ? `?workspace_cwd=${encodeURIComponent(wsCwd)}` : '';
+      return http.get<SkillRecord[]>(`/api/skills${q}`, signal);
+    },
+
+    saveSkill: async (args, signal) =>
+      http.post<SkillRecord>(
+        '/api/skills',
+        {
+          name: reqStr(args, 'name'),
+          description: typeof args.description === 'string' ? args.description : '',
+          instructions: reqStr(args, 'instructions'),
+        },
+        signal,
+      ),
+  };
+}

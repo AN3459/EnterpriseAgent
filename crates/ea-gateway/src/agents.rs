@@ -10,8 +10,8 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, params};
 use uuid::Uuid;
 
-/// Built-in enterprise directory principals used for ownership, manager RBAC, and approval escalation.
-pub fn builtin_principals() -> Vec<PrincipalRecord> {
+/// Initial enterprise directory principals seeded into SQLite when `principals` is empty.
+fn default_principals() -> Vec<PrincipalRecord> {
     vec![
         PrincipalRecord {
             id: "usr_alice".to_string(),
@@ -34,18 +34,6 @@ pub fn builtin_principals() -> Vec<PrincipalRecord> {
     ]
 }
 
-pub fn resolve_principal(id: &str) -> PrincipalRecord {
-    builtin_principals()
-        .into_iter()
-        .find(|p| p.id == id)
-        .unwrap_or_else(|| PrincipalRecord {
-            id: id.to_string(),
-            display_name: id.to_string(),
-            email: format!("{id}@enterprise.local"),
-            role_title: "Collaborator".to_string(),
-        })
-}
-
 pub struct AgentStore {
     conn: Mutex<Connection>,
 }
@@ -60,6 +48,13 @@ impl AgentStore {
             "PRAGMA journal_mode = WAL;
              PRAGMA busy_timeout = 5000;
              PRAGMA synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS principals (
+                 id TEXT PRIMARY KEY,
+                 display_name TEXT NOT NULL,
+                 email TEXT NOT NULL,
+                 role_title TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS agents (
                  id TEXT PRIMARY KEY,
                  kind TEXT NOT NULL,
@@ -82,9 +77,95 @@ impl AgentStore {
              );
              CREATE INDEX IF NOT EXISTS idx_bot_secrets_agent ON bot_secrets(agent_id, updated_at_ms DESC);",
         )?;
-        Ok(Self {
+        let store = Self {
             conn: Mutex::new(conn),
-        })
+        };
+        store.seed_default_principals_if_empty()?;
+        Ok(store)
+    }
+
+    fn seed_default_principals_if_empty(&self) -> anyhow::Result<()> {
+        let count: i64 = {
+            let conn = self.conn.lock();
+            conn.query_row("SELECT COUNT(*) FROM principals", [], |r| r.get(0))?
+        };
+        if count > 0 {
+            return Ok(());
+        }
+        for p in default_principals() {
+            self.upsert_principal(&p)?;
+        }
+        Ok(())
+    }
+
+    pub fn list_principals(&self) -> anyhow::Result<Vec<PrincipalRecord>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, display_name, email, role_title FROM principals ORDER BY created_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(PrincipalRecord {
+                id: row.get(0)?,
+                display_name: row.get(1)?,
+                email: row.get(2)?,
+                role_title: row.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn resolve_principal(&self, id: &str) -> PrincipalRecord {
+        let conn = self.conn.lock();
+        if let Ok(rec) = conn.query_row(
+            "SELECT id, display_name, email, role_title FROM principals WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok(PrincipalRecord {
+                    id: row.get(0)?,
+                    display_name: row.get(1)?,
+                    email: row.get(2)?,
+                    role_title: row.get(3)?,
+                })
+            },
+        ) {
+            return rec;
+        }
+        PrincipalRecord {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            email: format!("{id}@enterprise.local"),
+            role_title: "Collaborator".to_string(),
+        }
+    }
+
+    pub fn upsert_principal(&self, principal: &PrincipalRecord) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO principals (id, display_name, email, role_title, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+               display_name = excluded.display_name,
+               email = excluded.email,
+               role_title = excluded.role_title",
+            params![
+                principal.id.trim(),
+                principal.display_name.trim(),
+                principal.email.trim(),
+                principal.role_title.trim(),
+                now_ms(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_principal(&self, id: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock();
+        let n = conn.execute("DELETE FROM principals WHERE id = ?1", params![id])?;
+        Ok(n > 0)
     }
 
     pub fn list_all(&self) -> anyhow::Result<Vec<AgentProfile>> {
@@ -414,17 +495,6 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
     for p in presets {
         store.upsert(&p)?;
     }
-
-    // Seed a sample host-side bot secret placeholder for @sec-fixer so the Service Account UI
-    // immediately demonstrates redacted credential management without exposing raw values.
-    let _ = store.put_secret(
-        "agt_team_sec_fixer",
-        "GITHUB_PR_TOKEN",
-        "Service-account token injected only on api.github.com proxy egress",
-        "api.github.com",
-        "Authorization",
-        "Bearer ghp_secops_demo_placeholder_9941",
-    );
 
     Ok(())
 }
