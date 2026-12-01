@@ -115,7 +115,8 @@ async function bootstrap(): Promise<void> {
       minHeight: 700,
       show: !isSmokeTest,
       titleBarStyle: 'hiddenInset',
-      backgroundColor: settings.get().theme === 'light' ? '#f3f3f1' : '#141414',
+      ...(process.platform === 'darwin' ? { trafficLightPosition: { x: 18, y: 18 } } : {}),
+      backgroundColor: settings.get().theme === 'light' ? '#fcfcfc' : '#121212',
       webPreferences: {
         preload: preloadEntryFile,
         contextIsolation: true,

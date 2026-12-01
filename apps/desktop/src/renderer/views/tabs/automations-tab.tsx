@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import type { AgentProfile, RoutineTrigger } from '../../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import { canCreateAgentRoutine, canManageAgentProfile } from '../../bot-config-navigation/index.js';
-import { CardBox, FieldRow } from '../../components/index.js';
+import { CardField, CardItem, CardItems, IconButton } from '../../components/index.js';
 
 function formatTrigger(trigger: RoutineTrigger): string {
   switch (trigger.kind) {
@@ -59,146 +59,117 @@ export const AutomationsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => 
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-      <CardBox title="Scheduled & Webhook Routines">
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+      <CardItems title="Scheduled & Webhook Routines">
         {agentRoutines.length === 0 ? (
-          <div style={{ fontSize: '12px', color: 'var(--text-faint)' }}>
-            No routines configured for @{agent.handle}.
-          </div>
+          <CardItem
+            title="No routines configured"
+            description={`Add an automated run for @${agent.handle}.`}
+          />
         ) : (
           agentRoutines.map((routine) => (
-            <div key={routine.id} className="card-row-item">
-              <div
-                style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
-              >
-                <div>
-                  <strong>{routine.name}</strong>
-                  <div style={{ fontSize: '11px', color: 'var(--text-faint)', marginTop: '2px' }}>
-                    {formatTrigger(routine.trigger)} · {routine.mode}
+            <div key={routine.id} style={{ display: 'flex', flexDirection: 'column' }}>
+              <CardItem
+                title={routine.name}
+                description={`${formatTrigger(routine.trigger)} · ${routine.mode} · ${routine.enabled ? 'Enabled' : 'Paused'}`}
+                trailing={
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                    <IconButton
+                      icon="play"
+                      label={`Run ${routine.name} now`}
+                      size="sm"
+                      onClick={() => void runtime.runRoutineNow(routine)}
+                    />
+                    <button
+                      type="button"
+                      className="sand-btn"
+                      data-size="sm"
+                      onClick={() => void runtime.toggleRoutineEnabled(routine)}
+                    >
+                      {routine.enabled ? 'Pause' : 'Enable'}
+                    </button>
+                    {canManage && (
+                      <IconButton
+                        icon="trash"
+                        label={`Delete ${routine.name}`}
+                        size="sm"
+                        onClick={() => void runtime.deleteRoutine(routine)}
+                      />
+                    )}
                   </div>
-                </div>
-                <span className={routine.enabled ? 'badge badge-blue' : 'badge badge-neutral'}>
-                  {routine.enabled ? 'Enabled' : 'Paused'}
-                </span>
-              </div>
-              <div style={{ fontSize: '12px', color: 'var(--text-dim)', marginTop: '6px' }}>
-                {routine.prompt}
-              </div>
+                }
+              />
               {routine.trigger.kind === 'webhook' && (
-                <pre
-                  style={{
-                    marginTop: '6px',
-                    padding: '6px 8px',
-                    borderRadius: '6px',
-                    background: 'var(--bg-elevated)',
-                    fontSize: '11px',
-                    fontFamily: 'var(--font-mono)',
-                    overflowX: 'auto',
-                  }}
-                >
-                  {`curl -X POST ${daemonUrl}/api/hooks/${routine.webhook_secret}`}
-                </pre>
+                <div style={{ padding: '0 14px 10px' }}>
+                  <pre className="sand-mono-box">
+                    {`curl -X POST ${daemonUrl}/api/hooks/${routine.webhook_secret}`}
+                  </pre>
+                </div>
               )}
-              <div style={{ display: 'flex', gap: '6px', marginTop: '8px' }}>
-                <button
-                  type="button"
-                  className="btn-outline-sm"
-                  onClick={() => void runtime.runRoutineNow(routine)}
-                >
-                  Run Now
-                </button>
-                <button
-                  type="button"
-                  className="btn-outline-sm"
-                  onClick={() => void runtime.toggleRoutineEnabled(routine)}
-                >
-                  {routine.enabled ? 'Pause' : 'Enable'}
-                </button>
-                {canManage && (
-                  <button
-                    type="button"
-                    className="btn-danger-sm"
-                    onClick={() => void runtime.deleteRoutine(routine)}
-                  >
-                    Delete
-                  </button>
-                )}
-              </div>
             </div>
           ))
         )}
-      </CardBox>
+      </CardItems>
 
-      <CardBox title="Create Automation">
-        {!canCreate ? (
-          <div className="readonly-banner">
-            Collaborator routine creation is disabled by this Team Bot’s policy.
+      {!canCreate ? (
+        <div className="sand-readonly-note">
+          Collaborator routine creation is disabled by this Team Bot’s policy.
+        </div>
+      ) : (
+        <form
+          onSubmit={(e) => void handleCreate(e)}
+          style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
+        >
+          <CardField label="Routine Name">
+            <input
+              placeholder="Daily CVE Lockfile Scan"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
+          </CardField>
+          <div className="sand-row-2">
+            <CardField label="Trigger Type">
+              <select
+                value={triggerKind}
+                onChange={(e) => setTriggerKind(e.target.value as 'interval' | 'cron' | 'webhook')}
+              >
+                <option value="cron">Cron Schedule</option>
+                <option value="interval">Interval (Seconds)</option>
+                <option value="webhook">Incoming Webhook</option>
+              </select>
+            </CardField>
+            {triggerKind === 'cron' && (
+              <CardField label="Cron (6-field sec min hr…)">
+                <input value={cronExpr} onChange={(e) => setCronExpr(e.target.value)} />
+              </CardField>
+            )}
+            {triggerKind === 'interval' && (
+              <CardField label="Interval (Seconds)">
+                <input
+                  type="number"
+                  min={10}
+                  value={intervalSec}
+                  onChange={(e) => setIntervalSec(e.target.value)}
+                />
+              </CardField>
+            )}
           </div>
-        ) : (
-          <form
-            onSubmit={(e) => void handleCreate(e)}
-            style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
-          >
-            <FieldRow label="Routine Name">
-              <input
-                className="input"
-                placeholder="e.g. Daily CVE Lockfile Scan"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-              />
-            </FieldRow>
-            <div className="row-2">
-              <FieldRow label="Trigger Type">
-                <select
-                  className="input"
-                  value={triggerKind}
-                  onChange={(e) =>
-                    setTriggerKind(e.target.value as 'interval' | 'cron' | 'webhook')
-                  }
-                >
-                  <option value="cron">Cron Schedule</option>
-                  <option value="interval">Interval (Seconds)</option>
-                  <option value="webhook">Incoming Webhook</option>
-                </select>
-              </FieldRow>
-              {triggerKind === 'cron' && (
-                <FieldRow label="Cron (6-field sec min hr…)">
-                  <input
-                    className="input"
-                    value={cronExpr}
-                    onChange={(e) => setCronExpr(e.target.value)}
-                  />
-                </FieldRow>
-              )}
-              {triggerKind === 'interval' && (
-                <FieldRow label="Seconds">
-                  <input
-                    className="input"
-                    type="number"
-                    min={10}
-                    value={intervalSec}
-                    onChange={(e) => setIntervalSec(e.target.value)}
-                  />
-                </FieldRow>
-              )}
-            </div>
-            <FieldRow label="Prompt">
-              <textarea
-                className="input"
-                rows={3}
-                placeholder="Prompt executed automatically in an isolated session…"
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-              />
-            </FieldRow>
-            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-              <button type="submit" className="btn-primary-sm">
-                Create Routine
-              </button>
-            </div>
-          </form>
-        )}
-      </CardBox>
+          <CardField label="Automated Prompt" asTextarea>
+            <textarea
+              className="sand-field-textarea"
+              rows={3}
+              placeholder="Prompt executed automatically in an isolated session…"
+              value={prompt}
+              onChange={(e) => setPrompt(e.target.value)}
+            />
+          </CardField>
+          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+            <button type="submit" className="sand-btn" data-variant="primary" data-size="sm">
+              Create Routine
+            </button>
+          </div>
+        </form>
+      )}
     </div>
   );
 };

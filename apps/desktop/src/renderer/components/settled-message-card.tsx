@@ -1,36 +1,30 @@
 import React, { useState } from 'react';
 import type { TurnUsage } from '../../shared/ea-types.js';
 import type { FileDiffEntry, ToolCallEntry } from '../transcript-store/index.js';
+import { Icon } from './icons.js';
 
 export const ToolStreamCard: React.FC<{ tool: ToolCallEntry }> = ({ tool }) => {
   const [expanded, setExpanded] = useState(tool.isMutating || Boolean(tool.stderr));
   const combinedOutput = [tool.output, tool.stderr].filter(Boolean).join('\n');
 
   return (
-    <div className="tool-card">
-      <div
-        className="tool-head"
+    <div className="sand-tool-pill">
+      <button
+        type="button"
+        className="sand-tool-trigger"
         onClick={() => setExpanded((prev) => !prev)}
-        style={{ cursor: 'pointer' }}
-        role="button"
-        tabIndex={0}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            setExpanded((prev) => !prev);
-          }
-        }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
-          <span className={tool.isMutating ? 'badge badge-amber' : 'badge badge-neutral'}>
-            {tool.isMutating ? 'write' : 'read'}
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+          <Icon name={tool.isMutating ? 'file-code' : 'terminal'} size="sm" />
+          <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--sand-text-primary)' }}>
+            {tool.toolName}
           </span>
-          <span className="tool-name">{tool.toolName}</span>
           {tool.argsSummary && (
             <span
               style={{
                 fontSize: '12px',
-                color: 'var(--text-dim)',
+                color: 'var(--sand-text-tertiary)',
+                fontFamily: 'var(--sand-font-mono)',
                 overflow: 'hidden',
                 textOverflow: 'ellipsis',
                 whiteSpace: 'nowrap',
@@ -39,12 +33,12 @@ export const ToolStreamCard: React.FC<{ tool: ToolCallEntry }> = ({ tool }) => {
               {tool.argsSummary}
             </span>
           )}
-        </div>
-        <span style={{ fontSize: '11px', color: 'var(--text-faint)' }}>
-          {expanded ? 'Hide' : 'Output'}
         </span>
-      </div>
-      {expanded && combinedOutput && <pre className="tool-body">{combinedOutput}</pre>}
+        <span style={{ color: 'var(--sand-icon-tertiary)' }}>
+          <Icon name={expanded ? 'chevron-down' : 'chevron-right'} size="sm" />
+        </span>
+      </button>
+      {expanded && combinedOutput && <pre className="sand-tool-body">{combinedOutput}</pre>}
     </div>
   );
 };
@@ -53,34 +47,37 @@ export const FileDiffCard: React.FC<{ diff: FileDiffEntry }> = ({ diff }) => {
   const [expanded, setExpanded] = useState(true);
 
   return (
-    <div className="diff-card">
-      <div
-        className="diff-head"
+    <div className="sand-tool-pill">
+      <button
+        type="button"
+        className="sand-tool-trigger"
         onClick={() => setExpanded((prev) => !prev)}
-        style={{ cursor: 'pointer' }}
-        role="button"
-        tabIndex={0}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            setExpanded((prev) => !prev);
-          }
-        }}
       >
-        <span>Diff · {diff.path}</span>
-        <span style={{ fontSize: '11px', color: 'var(--text-faint)' }}>
-          {expanded ? 'Collapse' : 'Expand'}
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+          <Icon name="git-branch" size="sm" />
+          <span
+            style={{
+              fontSize: '12px',
+              fontFamily: 'var(--sand-font-mono)',
+              color: 'var(--sand-text-primary)',
+            }}
+          >
+            {diff.path}
+          </span>
         </span>
-      </div>
+        <span style={{ color: 'var(--sand-icon-tertiary)' }}>
+          <Icon name={expanded ? 'chevron-down' : 'chevron-right'} size="sm" />
+        </span>
+      </button>
       {expanded && (
-        <pre className="diff-body">
+        <pre className="sand-tool-body" style={{ maxHeight: '280px' }}>
           {diff.unifiedDiff.split('\n').map((line, idx) => {
             const color = line.startsWith('+')
-              ? 'var(--success)'
+              ? 'var(--sand-success-bright)'
               : line.startsWith('-')
-                ? 'var(--danger)'
+                ? 'var(--sand-danger-bright)'
                 : line.startsWith('@@')
-                  ? 'var(--accent)'
+                  ? 'var(--sand-accent-bright)'
                   : undefined;
             return (
               <div key={idx} style={color ? { color } : undefined}>
@@ -103,15 +100,15 @@ export const SettledMessageCard: React.FC<{
   if (status === 'running' || !usage) return null;
 
   return (
-    <div className="settled-card">
+    <div className="sand-settled-card">
+      <span className="sand-status-dot" data-tone={status === 'completed' ? 'success' : 'warn'} />
       <span>
-        {status === 'completed' ? 'Turn settled' : `Turn ${status}`} · {toolCount} tool call
-        {toolCount === 1 ? '' : 's'}
-        {diffCount > 0 ? ` · ${diffCount} file diff${diffCount === 1 ? '' : 's'}` : ''}
+        {status === 'completed' ? 'Completed' : status}
+        {toolCount > 0 ? ` · ${toolCount} tool${toolCount === 1 ? '' : 's'}` : ''}
+        {diffCount > 0 ? ` · ${diffCount} diff${diffCount === 1 ? '' : 's'}` : ''}
       </span>
-      <span>
-        {usage.prompt_tokens.toLocaleString()} in / {usage.completion_tokens.toLocaleString()} out ·
-        ctx {usage.estimated_context_pct.toFixed(0)}%
+      <span style={{ color: 'var(--sand-text-quaternary)' }}>
+        {usage.prompt_tokens.toLocaleString()} in / {usage.completion_tokens.toLocaleString()} out
       </span>
     </div>
   );

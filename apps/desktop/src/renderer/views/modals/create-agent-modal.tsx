@@ -1,7 +1,15 @@
 import React, { useState } from 'react';
 import type { AgentKind, AgentMode, SecurityPreset } from '../../../shared/ea-types.js';
 import { useAppRuntime } from '../../app-runtime/index.js';
-import { AgentAvatar, FieldRow } from '../../components/index.js';
+import {
+  AgentAvatar,
+  CardDialog,
+  CardField,
+  GROK_AVATAR_COLORS,
+  GROK_AVATAR_SHAPES,
+  SegmentedControl,
+} from '../../components/index.js';
+import type { GrokAvatarShape } from '../../components/index.js';
 
 export const CreateAgentModal: React.FC<{ defaultKind: AgentKind }> = ({ defaultKind }) => {
   const runtime = useAppRuntime();
@@ -10,10 +18,10 @@ export const CreateAgentModal: React.FC<{ defaultKind: AgentKind }> = ({ default
   const [handle, setHandle] = useState('');
   const [description, setDescription] = useState('');
   const [instructions, setInstructions] = useState('');
-  const [avatarShape, setAvatarShape] = useState(
-    defaultKind === 'team_bot' ? 'shield' : 'sparkles',
+  const [avatarShape, setAvatarShape] = useState<GrokAvatarShape>(
+    defaultKind === 'team_bot' ? 'shield' : 'sparkle',
   );
-  const [avatarColor, setAvatarColor] = useState(defaultKind === 'team_bot' ? 'purple' : 'blue');
+  const [avatarColor, setAvatarColor] = useState(defaultKind === 'team_bot' ? 'violet' : 'blue');
   const [defaultMode, setDefaultMode] = useState<AgentMode>('plan');
   const [defaultSecurity, setDefaultSecurity] = useState<SecurityPreset>('auto_safe');
   const [isolateWorktree, setIsolateWorktree] = useState(defaultKind === 'team_bot');
@@ -46,160 +54,155 @@ export const CreateAgentModal: React.FC<{ defaultKind: AgentKind }> = ({ default
   };
 
   return (
-    <div className="modal-backdrop" onClick={() => runtime.openModal(null)}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <h3 style={{ margin: 0 }}>Create Agent</h3>
-          <AgentAvatar shape={avatarShape} color={avatarColor} size="md" name={name || 'Preview'} />
+    <CardDialog
+      title={kind === 'team_bot' ? 'New Team Bot' : 'New Personal Assistant'}
+      onClose={() => runtime.openModal(null)}
+    >
+      <form
+        onSubmit={(e) => void handleSubmit(e)}
+        style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
+          <AgentAvatar
+            shape={avatarShape}
+            color={avatarColor}
+            seed={handle || name || 'new-agent'}
+            size="lg"
+            name={name || 'Preview'}
+            followPointer
+          />
+          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            <div className="sand-picker-grid">
+              {GROK_AVATAR_COLORS.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  className="sand-swatch-btn"
+                  data-active={avatarColor === c.id}
+                  title={c.label}
+                  style={{ background: c.value }}
+                  onClick={() => setAvatarColor(c.id)}
+                />
+              ))}
+            </div>
+            <div className="sand-picker-grid">
+              {GROK_AVATAR_SHAPES.map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  className="sand-shape-btn"
+                  data-active={avatarShape === s}
+                  title={s}
+                  onClick={() => setAvatarShape(s)}
+                >
+                  <AgentAvatar shape={s} color={avatarColor} size="sm" />
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
 
-        <form
-          onSubmit={(e) => void handleSubmit(e)}
-          style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '12px' }}
-        >
-          <div className="row-2">
-            <FieldRow label="Archetype">
-              <select
-                className="input"
-                value={kind}
-                onChange={(e) => {
-                  const next = e.target.value as AgentKind;
-                  setKind(next);
-                  setIsolateWorktree(next === 'team_bot');
-                  setAvatarShape(next === 'team_bot' ? 'shield' : 'sparkles');
-                  setAvatarColor(next === 'team_bot' ? 'purple' : 'blue');
-                }}
-              >
-                <option value="personal">Personal Assistant (1:1)</option>
-                <option value="team_bot">Team Bot (Shared Worker)</option>
-              </select>
-            </FieldRow>
-            <FieldRow label="Display Name">
-              <input
-                className="input"
-                required
-                placeholder={kind === 'team_bot' ? 'OSS Security Fixer' : 'Research Copilot'}
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-              />
-            </FieldRow>
-          </div>
+        <SegmentedControl
+          ariaLabel="Agent Archetype"
+          value={kind}
+          options={[
+            { value: 'personal', label: 'Personal Assistant' },
+            { value: 'team_bot', label: 'Team Bot' },
+          ]}
+          onChange={(next) => {
+            setKind(next);
+            setIsolateWorktree(next === 'team_bot');
+            setAvatarShape(next === 'team_bot' ? 'shield' : 'sparkle');
+            setAvatarColor(next === 'team_bot' ? 'violet' : 'blue');
+          }}
+        />
 
-          <div className="row-3">
-            <FieldRow label="Handle">
-              <input
-                className="input"
-                placeholder="sec-fixer"
-                value={handle}
-                onChange={(e) => setHandle(e.target.value)}
-              />
-            </FieldRow>
-            <FieldRow label="Emblem">
-              <select
-                className="input"
-                value={avatarShape}
-                onChange={(e) => setAvatarShape(e.target.value)}
-              >
-                <option value="sparkles">Sparkles</option>
-                <option value="shield">Shield</option>
-                <option value="hex">Hexagon</option>
-                <option value="diamond">Diamond</option>
-                <option value="orb">Orb</option>
-              </select>
-            </FieldRow>
-            <FieldRow label="Color">
-              <select
-                className="input"
-                value={avatarColor}
-                onChange={(e) => setAvatarColor(e.target.value)}
-              >
-                <option value="blue">Blue</option>
-                <option value="purple">Purple</option>
-                <option value="green">Green</option>
-                <option value="amber">Amber</option>
-              </select>
-            </FieldRow>
-          </div>
-
-          <FieldRow label="Summary">
+        <div className="sand-row-2">
+          <CardField label="Display Name">
             <input
-              className="input"
-              placeholder="What this agent specializes in…"
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
+              required
+              placeholder={kind === 'team_bot' ? 'OSS Security Fixer' : 'Research Copilot'}
+              value={name}
+              onChange={(e) => setName(e.target.value)}
             />
-          </FieldRow>
-
-          <div className="row-2">
-            <FieldRow label="Default Mode">
-              <select
-                className="input"
-                value={defaultMode}
-                onChange={(e) => setDefaultMode(e.target.value as AgentMode)}
-              >
-                <option value="plan">Plan</option>
-                <option value="execute">Execute</option>
-              </select>
-            </FieldRow>
-            <FieldRow label="Default Security">
-              <select
-                className="input"
-                value={defaultSecurity}
-                onChange={(e) => setDefaultSecurity(e.target.value as SecurityPreset)}
-              >
-                <option value="auto_safe">Auto Safe</option>
-                <option value="strict_ask">Strict Ask</option>
-                <option value="full_auto">Full Auto</option>
-              </select>
-            </FieldRow>
-          </div>
-
-          {kind === 'team_bot' && (
-            <FieldRow label="Service Account Label">
-              <input
-                className="input"
-                placeholder="e.g. sec-bot@org"
-                value={serviceAccountLabel}
-                onChange={(e) => setServiceAccountLabel(e.target.value)}
-              />
-            </FieldRow>
-          )}
-
-          <label className="checkbox-row">
+          </CardField>
+          <CardField label="Handle">
             <input
-              type="checkbox"
-              checked={isolateWorktree}
-              onChange={(e) => setIsolateWorktree(e.target.checked)}
+              placeholder="sec-fixer"
+              value={handle}
+              onChange={(e) => setHandle(e.target.value)}
             />
-            <span>Run sessions inside isolated Git Worktree branches</span>
-          </label>
+          </CardField>
+        </div>
 
-          <FieldRow label="System Instructions">
-            <textarea
-              className="input"
-              rows={4}
-              placeholder="Operating guardrails, tools to prefer, escalation policy…"
-              value={instructions}
-              onChange={(e) => setInstructions(e.target.value)}
-            />
-          </FieldRow>
+        <CardField label="Summary">
+          <input
+            placeholder="What this teammate specializes in…"
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+          />
+        </CardField>
 
-          <div
-            style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '6px' }}
-          >
-            <button
-              type="button"
-              className="btn-outline-sm"
-              onClick={() => runtime.openModal(null)}
+        <div className="sand-row-2">
+          <CardField label="Default Mode">
+            <select
+              value={defaultMode}
+              onChange={(e) => setDefaultMode(e.target.value as AgentMode)}
             >
-              Cancel
-            </button>
-            <button type="submit" className="btn-primary-sm" disabled={submitting}>
-              {submitting ? 'Creating…' : 'Create Agent'}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
+              <option value="plan">Plan (Read-first)</option>
+              <option value="execute">Execute (Writes enabled)</option>
+            </select>
+          </CardField>
+          <CardField label="Default Security">
+            <select
+              value={defaultSecurity}
+              onChange={(e) => setDefaultSecurity(e.target.value as SecurityPreset)}
+            >
+              <option value="auto_safe">Auto Safe</option>
+              <option value="strict_ask">Strict Ask</option>
+              <option value="full_auto">Full Auto</option>
+            </select>
+          </CardField>
+        </div>
+
+        {kind === 'team_bot' && (
+          <CardField label="Service Account Label" hint="Host-brokered credential identity">
+            <input
+              placeholder="sec-bot@org"
+              value={serviceAccountLabel}
+              onChange={(e) => setServiceAccountLabel(e.target.value)}
+            />
+          </CardField>
+        )}
+
+        <label className="sand-checkbox-row">
+          <input
+            type="checkbox"
+            checked={isolateWorktree}
+            onChange={(e) => setIsolateWorktree(e.target.checked)}
+          />
+          <span>Run threads inside isolated Git Worktree branches</span>
+        </label>
+
+        <CardField label="System Instructions" asTextarea>
+          <textarea
+            className="sand-field-textarea"
+            rows={3}
+            placeholder="Operating guardrails, tools to prefer, escalation policy…"
+            value={instructions}
+            onChange={(e) => setInstructions(e.target.value)}
+          />
+        </CardField>
+
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '4px' }}>
+          <button type="button" className="sand-btn" onClick={() => runtime.openModal(null)}>
+            Cancel
+          </button>
+          <button type="submit" className="sand-btn" data-variant="primary" disabled={submitting}>
+            {submitting ? 'Creating…' : 'Create'}
+          </button>
+        </div>
+      </form>
+    </CardDialog>
   );
 };

@@ -1,9 +1,43 @@
 /**
- * Safe pure-React Markdown renderer (fenced code blocks, headings, lists, inline code/links/emphasis)
- * with zero `dangerouslySetInnerHTML`. External links route through `mainRpc.invoke('openExternal')`.
+ * Safe pure-React Markdown renderer formatted cleanly with Grok Bot `.sand-prose`
+ * and `.sand-code-block` with a copy button (zero `dangerouslySetInnerHTML`).
  */
-import React from 'react';
+import React, { useState } from 'react';
 import { useAppRuntime } from '../app-runtime/index.js';
+import { Icon } from './icons.js';
+
+const CodeBlock: React.FC<{ lang?: string; code: string }> = ({ lang, code }) => {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = () => {
+    void navigator.clipboard.writeText(code).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1400);
+    });
+  };
+
+  return (
+    <div className="sand-code-block">
+      <div className="sand-code-head">
+        <span>{lang || 'text'}</span>
+        <button
+          type="button"
+          className="sand-icon-btn"
+          data-size="sm"
+          title="Copy code"
+          onClick={handleCopy}
+          style={{ width: 'auto', padding: '0 6px', gap: '4px', fontSize: '11px' }}
+        >
+          <Icon name={copied ? 'check' : 'copy'} size="xs" />
+          <span>{copied ? 'Copied' : 'Copy'}</span>
+        </button>
+      </div>
+      <pre>
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+};
 
 function renderInlineNodes(
   line: string,
@@ -80,11 +114,7 @@ export const MarkdownContent: React.FC<{ content: string }> = ({ content }) => {
         i += 1;
       }
       i += 1;
-      blocks.push(
-        <pre key={`b-${keyCounter++}`} data-lang={lang || undefined}>
-          <code>{codeLines.join('\n')}</code>
-        </pre>,
-      );
+      blocks.push(<CodeBlock key={`b-${keyCounter++}`} lang={lang} code={codeLines.join('\n')} />);
       continue;
     }
 
@@ -147,5 +177,5 @@ export const MarkdownContent: React.FC<{ content: string }> = ({ content }) => {
     blocks.push(<p key={pKey}>{renderInlineNodes(paraLines.join(' '), handleExternal, pKey)}</p>);
   }
 
-  return <div className="markdown-body">{blocks}</div>;
+  return <div className="sand-prose">{blocks}</div>;
 };

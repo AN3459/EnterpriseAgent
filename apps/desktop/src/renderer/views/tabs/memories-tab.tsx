@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import type { AgentProfile, MemoryScope } from '../../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
-import { CardBox, FieldRow } from '../../components/index.js';
+import { CardField, CardItem, CardItems, IconButton } from '../../components/index.js';
 
 export const MemoriesTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
   const runtime = useAppRuntime();
@@ -38,107 +38,103 @@ export const MemoriesTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-      <CardBox title="Active Memory Entries">
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+      <CardItems title="Active Memory Entries">
         {state.memories.length === 0 ? (
-          <div style={{ fontSize: '12px', color: 'var(--text-faint)' }}>
-            No active memories recorded for this context.
-          </div>
+          <CardItem
+            title="No memories yet"
+            description="Saved facts are injected into future runs."
+          />
         ) : (
           state.memories.map((mem) => (
-            <div key={mem.id} className="card-row-item">
-              <div
-                style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
-              >
+            <CardItem
+              key={mem.id}
+              title={
+                <span>
+                  {mem.key}{' '}
+                  <span style={{ fontSize: '11px', color: 'var(--sand-text-tertiary)' }}>
+                    ({mem.scope})
+                  </span>
+                </span>
+              }
+              description={mem.content}
+              trailing={
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <span className="badge badge-blue">{mem.scope}</span>
-                  <strong>{mem.key}</strong>
+                  {agent.kind === 'personal' && teamBots.length > 0 && mem.scope !== 'global' && (
+                    <button
+                      type="button"
+                      className="sand-btn"
+                      data-size="sm"
+                      onClick={() =>
+                        void runtime.promoteMemoryToTeam(mem.id, promoteTargetId || teamBots[0].id)
+                      }
+                    >
+                      Promote
+                    </button>
+                  )}
+                  <IconButton
+                    icon="trash"
+                    label={`Delete ${mem.key}`}
+                    size="sm"
+                    onClick={() => void runtime.deleteMemory(mem.id)}
+                  />
                 </div>
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  onClick={() => void runtime.deleteMemory(mem.id)}
-                >
-                  ×
-                </button>
-              </div>
-              <div style={{ fontSize: '12px', color: 'var(--text-dim)', marginTop: '6px' }}>
-                {mem.content}
-              </div>
-              {agent.kind === 'personal' && teamBots.length > 0 && mem.scope !== 'global' && (
-                <div
-                  style={{ display: 'flex', gap: '6px', marginTop: '8px', alignItems: 'center' }}
-                >
-                  <select
-                    className="input"
-                    style={{ fontSize: '11px', padding: '4px 6px' }}
-                    value={promoteTargetId || teamBots[0].id}
-                    onChange={(e) => setPromoteTargetId(e.target.value)}
-                  >
-                    {teamBots.map((tb) => (
-                      <option key={tb.id} value={tb.id}>
-                        Promote to @{tb.handle}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    className="btn-outline-sm"
-                    onClick={() =>
-                      void runtime.promoteMemoryToTeam(mem.id, promoteTargetId || teamBots[0].id)
-                    }
-                  >
-                    Promote
-                  </button>
-                </div>
-              )}
-            </div>
+              }
+            />
           ))
         )}
-      </CardBox>
+      </CardItems>
 
-      <CardBox title="Add Memory">
-        <form
-          onSubmit={(e) => void handleSaveMemory(e)}
-          style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
-        >
-          <div className="row-2">
-            <FieldRow label="Scope">
-              <select
-                className="input"
-                value={scope}
-                onChange={(e) => setScope(e.target.value as MemoryScope)}
-              >
-                <option value="agent">Agent</option>
-                <option value="workspace">Workspace</option>
-                <option value="global">Global</option>
-              </select>
-            </FieldRow>
-            <FieldRow label="Key">
-              <input
-                className="input"
-                placeholder="e.g. repo-conventions"
-                value={memKey}
-                onChange={(e) => setMemKey(e.target.value)}
-              />
-            </FieldRow>
-          </div>
-          <FieldRow label="Memory Fact">
-            <textarea
-              className="input"
-              rows={3}
-              placeholder="Concise fact injected into future system prompts…"
-              value={content}
-              onChange={(e) => setContent(e.target.value)}
+      {agent.kind === 'personal' && teamBots.length > 0 && state.memories.length > 0 && (
+        <CardField label="Promotion Target Team Bot">
+          <select
+            value={promoteTargetId || teamBots[0].id}
+            onChange={(e) => setPromoteTargetId(e.target.value)}
+          >
+            {teamBots.map((tb) => (
+              <option key={tb.id} value={tb.id}>
+                {tb.name} (@{tb.handle})
+              </option>
+            ))}
+          </select>
+        </CardField>
+      )}
+
+      <form
+        onSubmit={(e) => void handleSaveMemory(e)}
+        style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
+      >
+        <div className="sand-row-2">
+          <CardField label="Scope">
+            <select value={scope} onChange={(e) => setScope(e.target.value as MemoryScope)}>
+              <option value="agent">Agent</option>
+              <option value="workspace">Workspace</option>
+              <option value="global">Global</option>
+            </select>
+          </CardField>
+          <CardField label="Key">
+            <input
+              placeholder="repo-conventions"
+              value={memKey}
+              onChange={(e) => setMemKey(e.target.value)}
             />
-          </FieldRow>
-          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-            <button type="submit" className="btn-primary-sm">
-              Save Memory
-            </button>
-          </div>
-        </form>
-      </CardBox>
+          </CardField>
+        </div>
+        <CardField label="Memory Content" asTextarea>
+          <textarea
+            className="sand-field-textarea"
+            rows={3}
+            placeholder="Fact injected into future runs…"
+            value={content}
+            onChange={(e) => setContent(e.target.value)}
+          />
+        </CardField>
+        <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+          <button type="submit" className="sand-btn" data-variant="primary" data-size="sm">
+            Save Memory
+          </button>
+        </div>
+      </form>
     </div>
   );
 };

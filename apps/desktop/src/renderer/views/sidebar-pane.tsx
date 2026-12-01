@@ -1,23 +1,43 @@
+/**
+ * Authentic Grok Bot Sidebar & Collapsed Icon Rail (`sand-agents-sidebar`).
+ */
 import React, { useState } from 'react';
 import type { AgentProfile, SessionMeta } from '../../shared/ea-types.js';
 import { useAppRuntime, useAppState, useSidebarState } from '../app-runtime/index.js';
-import { AgentAvatar } from '../components/index.js';
+import { AgentAvatar, Icon, IconButton } from '../components/index.js';
 
 export const SidebarPane: React.FC = () => {
   const runtime = useAppRuntime();
   const state = useAppState();
   const sidebar = useSidebarState();
 
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [quickMenuOpen, setQuickMenuOpen] = useState(false);
+  const [principalMenuOpen, setPrincipalMenuOpen] = useState(false);
+  const [personalOpen, setPersonalOpen] = useState(true);
+  const [teamOpen, setTeamOpen] = useState(true);
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
 
-  if (sidebar.isCollapsed) {
-    return null;
-  }
+  const collapsed = sidebar.isCollapsed;
+  const query = searchQuery.trim().toLowerCase();
 
-  const personalAgents = state.agents.filter((a) => a.kind === 'personal');
-  const teamBots = state.agents.filter((a) => a.kind === 'team_bot');
+  const filterAgent = (agent: AgentProfile) => {
+    if (!query) return true;
+    return (
+      agent.name.toLowerCase().includes(query) ||
+      agent.handle.toLowerCase().includes(query) ||
+      agent.description.toLowerCase().includes(query)
+    );
+  };
+
+  const personalAgents = state.agents.filter((a) => a.kind === 'personal').filter(filterAgent);
+  const teamBots = state.agents.filter((a) => a.kind === 'team_bot').filter(filterAgent);
   const pinnedAgents = state.agents.filter((a) => sidebar.pinnedAgentIds.includes(a.id));
+
+  const activePrincipal =
+    state.principals.find((p) => p.id === state.activePrincipalId) ?? state.principals[0] ?? null;
 
   const sessionsForAgent = (agentId: string): SessionMeta[] =>
     state.sessions.filter((s) => s.agent_id === agentId);
@@ -29,18 +49,76 @@ export const SidebarPane: React.FC = () => {
     await runtime.renameSession(sessionId, draft);
   };
 
-  const renderAgentItem = (agent: AgentProfile, keyPrefix: string) => {
+  if (collapsed) {
+    return (
+      <aside className="sand-sidebar" data-collapsed="true">
+        <div className="sand-sidebar-titlebar">
+          <IconButton
+            icon="sidebar-left"
+            label="Expand sidebar"
+            className="sand-no-drag"
+            onClick={() => void runtime.toggleSidebarCollapsed()}
+          />
+        </div>
+
+        <div className="sand-sidebar-rail">
+          {state.agents.map((agent) => {
+            const active = state.selectedAgentId === agent.id;
+            return (
+              <button
+                key={agent.id}
+                type="button"
+                className="sand-rail-btn"
+                data-active={active}
+                title={`${agent.name} (@${agent.handle})`}
+                onClick={() => void runtime.selectAgent(agent.id)}
+              >
+                <AgentAvatar
+                  shape={agent.avatar_shape}
+                  color={agent.avatar_color}
+                  seed={agent.id}
+                  size="md"
+                  name={agent.name}
+                />
+              </button>
+            );
+          })}
+          <IconButton
+            icon="plus"
+            label="Create assistant or team bot"
+            shape="circle"
+            variant="secondary"
+            onClick={() => runtime.openModal({ kind: 'create-agent', defaultKind: 'team_bot' })}
+          />
+        </div>
+
+        <div className="sand-sidebar-footer" style={{ justifyContent: 'center' }}>
+          <IconButton
+            icon="settings-gear"
+            label="Settings"
+            onClick={() => runtime.openModal({ kind: 'settings', section: 'models' })}
+          />
+        </div>
+      </aside>
+    );
+  }
+
+  const renderAgentRow = (agent: AgentProfile) => {
     const isAgentActive = state.selectedAgentId === agent.id;
     const isPinned = sidebar.pinnedAgentIds.includes(agent.id);
     const agentSessions = sessionsForAgent(agent.id);
+    const showThreads =
+      (isAgentActive || agentSessions.some((s) => s.session_id === state.selectedSessionId)) &&
+      agentSessions.length > 0;
 
     return (
-      <div key={`${keyPrefix}-${agent.id}`} className="agent-roster">
+      <div key={agent.id} className="sand-agent-wrap">
         <div
-          className={`agent-row ${isAgentActive ? 'active' : ''}`}
-          onClick={() => void runtime.selectAgent(agent.id)}
+          className="sand-agent-row"
+          data-active={isAgentActive}
           role="button"
           tabIndex={0}
+          onClick={() => void runtime.selectAgent(agent.id)}
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
               void runtime.selectAgent(agent.id);
@@ -50,283 +128,368 @@ export const SidebarPane: React.FC = () => {
           <AgentAvatar
             shape={agent.avatar_shape}
             color={agent.avatar_color}
-            size="sm"
+            seed={agent.id}
+            size="md"
             name={agent.name}
           />
-          <div style={{ minWidth: 0, flex: 1 }}>
-            <div
-              style={{ fontSize: '13px', fontWeight: 600, truncate: 'clip' } as React.CSSProperties}
-            >
-              {agent.name}
+          <div className="sand-agent-meta">
+            <div className="sand-agent-title-line">
+              <span className="sand-agent-name">{agent.name}</span>
             </div>
-            <div style={{ fontSize: '11px', color: 'var(--text-faint)' }}>
+            <span className="sand-agent-subtitle">
               @{agent.handle}
-              {agent.kind === 'team_bot' && !agent.published ? ' · draft' : ''}
-            </div>
+              {agent.kind === 'team_bot' && !agent.published ? ' · Draft' : ''}
+            </span>
           </div>
-          <button
-            type="button"
-            className="btn-ghost"
-            style={{ padding: '2px 5px', fontSize: '12px' }}
-            title={isPinned ? 'Unpin agent' : 'Pin agent'}
-            onClick={(e) => {
-              e.stopPropagation();
-              void runtime.togglePinnedAgent(agent.id);
-            }}
-          >
-            {isPinned ? '★' : '☆'}
-          </button>
-          <button
-            type="button"
-            className="btn-ghost"
-            style={{ padding: '2px 6px', fontSize: '13px' }}
-            title={`New conversation with ${agent.name}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              runtime.openModal({ kind: 'new-session', agentId: agent.id });
-            }}
-          >
-            +
-          </button>
+
+          <div className="sand-agent-hover-actions" onClick={(e) => e.stopPropagation()}>
+            <IconButton
+              icon={isPinned ? 'pin-filled' : 'pin'}
+              label={isPinned ? 'Unpin' : 'Pin'}
+              size="sm"
+              onClick={() => void runtime.togglePinnedAgent(agent.id)}
+            />
+            <IconButton
+              icon="plus"
+              label={`New thread with ${agent.name}`}
+              size="sm"
+              onClick={() => runtime.openModal({ kind: 'new-session', agentId: agent.id })}
+            />
+          </div>
         </div>
 
-        {(isAgentActive || agentSessions.some((s) => s.session_id === state.selectedSessionId)) &&
-          agentSessions.length > 0 && (
-            <div className="thread-sublist">
-              {agentSessions.map((session) => {
-                const isSelected = session.session_id === state.selectedSessionId;
-                const isRenaming = renamingSessionId === session.session_id;
-                return (
-                  <div
-                    key={session.session_id}
-                    className={`thread-item ${isSelected ? 'active' : ''}`}
-                    onClick={() => {
-                      if (!isRenaming) {
-                        void runtime.selectSession(session.session_id);
-                      }
-                    }}
-                  >
-                    <div className="thread-row">
-                      {isRenaming ? (
-                        <input
-                          className="input"
-                          style={{ padding: '3px 6px', fontSize: '12px' }}
-                          value={renameDraft}
-                          autoFocus
-                          onChange={(e) => setRenameDraft(e.target.value)}
-                          onClick={(e) => e.stopPropagation()}
-                          onBlur={() => void commitRename(session.session_id)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              void commitRename(session.session_id);
-                            } else if (e.key === 'Escape') {
-                              setRenamingSessionId(null);
-                            }
+        {showThreads && (
+          <div className="sand-thread-tree">
+            {agentSessions.map((session) => {
+              const isSelected = session.session_id === state.selectedSessionId;
+              const isRenaming = renamingSessionId === session.session_id;
+              return (
+                <div
+                  key={session.session_id}
+                  className="sand-thread-row"
+                  data-active={isSelected}
+                  onClick={() => {
+                    if (!isRenaming) {
+                      void runtime.selectSession(session.session_id);
+                    }
+                  }}
+                >
+                  {isRenaming ? (
+                    <input
+                      value={renameDraft}
+                      autoFocus
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        background: 'var(--sand-bg-elevated)',
+                        border: '0.5px solid var(--sand-border-focus-primary)',
+                        borderRadius: '6px',
+                        padding: '2px 6px',
+                        fontSize: '12px',
+                        outline: 'none',
+                      }}
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                      onClick={(e) => e.stopPropagation()}
+                      onBlur={() => void commitRename(session.session_id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void commitRename(session.session_id);
+                        } else if (e.key === 'Escape') {
+                          setRenamingSessionId(null);
+                        }
+                      }}
+                    />
+                  ) : (
+                    <>
+                      {session.source_repo_cwd && (
+                        <span
+                          title="Isolated Git Worktree"
+                          style={{ color: 'var(--sand-accent-bright)', display: 'inline-flex' }}
+                        >
+                          <Icon name="git-branch" size="xs" />
+                        </span>
+                      )}
+                      <span className="sand-thread-title">{session.title}</span>
+                      <div className="sand-thread-actions" onClick={(e) => e.stopPropagation()}>
+                        <IconButton
+                          icon="pencil-square"
+                          label="Rename thread"
+                          size="sm"
+                          onClick={() => {
+                            setRenamingSessionId(session.session_id);
+                            setRenameDraft(session.title);
                           }}
                         />
-                      ) : (
-                        <>
-                          <span
-                            style={{
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                              flex: 1,
-                              minWidth: 0,
-                            }}
-                          >
-                            {session.title}
-                          </span>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                            {session.source_repo_cwd && <span className="wt-mini">WT</span>}
-                            <button
-                              type="button"
-                              className="btn-ghost"
-                              style={{ padding: '1px 4px', fontSize: '11px' }}
-                              title="Rename thread"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setRenamingSessionId(session.session_id);
-                                setRenameDraft(session.title);
-                              }}
-                            >
-                              ✎
-                            </button>
-                            <button
-                              type="button"
-                              className="btn-ghost"
-                              style={{ padding: '1px 4px', fontSize: '11px' }}
-                              title="Delete thread"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void runtime.deleteSession(session.session_id);
-                              }}
-                            >
-                              ×
-                            </button>
-                          </div>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+                        <IconButton
+                          icon="trash"
+                          label="Delete thread"
+                          size="sm"
+                          onClick={() => void runtime.deleteSession(session.session_id)}
+                        />
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     );
   };
 
   return (
-    <aside className="sidebar">
-      <div className="sidebar-top">
-        <div className="brand-row">
-          <div className="brand-mark">
-            <span
-              style={{
-                width: '10px',
-                height: '10px',
-                borderRadius: '3px',
-                background: 'var(--accent)',
-                display: 'inline-block',
-              }}
-            />
-            <span>EnterpriseAgent</span>
-          </div>
-          <div style={{ display: 'flex', gap: '4px' }}>
-            <button
-              type="button"
-              className="btn-ghost"
-              title="Toggle Dark / Light theme"
-              onClick={() => void runtime.toggleTheme()}
-            >
-              {state.theme === 'dark' ? '☀' : '☾'}
-            </button>
-            <button
-              type="button"
-              className="btn-ghost"
-              title="Collapse sidebar"
-              onClick={() => void runtime.toggleSidebarCollapsed()}
-            >
-              ◧
-            </button>
-          </div>
+    <aside className="sand-sidebar" data-collapsed="false">
+      <div className="sand-sidebar-titlebar">
+        <IconButton
+          icon="magnifying-glass"
+          label="Search agents"
+          className="sand-no-drag"
+          onClick={() => {
+            setSearchOpen((prev) => !prev);
+            if (searchOpen) setSearchQuery('');
+          }}
+        />
+        <div style={{ position: 'relative' }} className="sand-no-drag">
+          <IconButton
+            icon="pencil-square"
+            label="New chat or agent"
+            onClick={() => setQuickMenuOpen((prev) => !prev)}
+          />
+          {quickMenuOpen && (
+            <div className="sand-popover-menu" style={{ top: '34px', right: 0 }}>
+              {state.selectedAgentId && (
+                <button
+                  type="button"
+                  className="sand-menu-row"
+                  onClick={() => {
+                    setQuickMenuOpen(false);
+                    runtime.openModal({ kind: 'new-session', agentId: state.selectedAgentId! });
+                  }}
+                >
+                  <Icon name="plus" size="sm" />
+                  <span>New Thread</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="sand-menu-row"
+                onClick={() => {
+                  setQuickMenuOpen(false);
+                  runtime.openModal({ kind: 'create-agent', defaultKind: 'personal' });
+                }}
+              >
+                <Icon name="sparkles" size="sm" />
+                <span>New Personal Assistant</span>
+              </button>
+              <button
+                type="button"
+                className="sand-menu-row"
+                onClick={() => {
+                  setQuickMenuOpen(false);
+                  runtime.openModal({ kind: 'create-agent', defaultKind: 'team_bot' });
+                }}
+              >
+                <Icon name="users" size="sm" />
+                <span>New Team Bot</span>
+              </button>
+            </div>
+          )}
         </div>
-
-        <div className="principal-box">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <label htmlFor="principal-select">Active Principal</label>
-            <button
-              type="button"
-              className="btn-ghost"
-              style={{ padding: '1px 5px', fontSize: '11px' }}
-              onClick={() => runtime.openModal({ kind: 'infra', section: 'principals' })}
-            >
-              Manage
-            </button>
-          </div>
-          <select
-            id="principal-select"
-            value={state.activePrincipalId}
-            onChange={(e) => void runtime.switchPrincipal(e.target.value)}
-          >
-            {state.principals.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.display_name} ({p.role_title})
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <button
-          type="button"
-          className="endpoint-pill"
-          style={{ textAlign: 'left', cursor: 'pointer', width: '100%' }}
-          onClick={() => runtime.openModal({ kind: 'settings' })}
-        >
-          <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-            <span
-              style={{
-                width: '7px',
-                height: '7px',
-                borderRadius: '50%',
-                background:
-                  state.transportState === 'connected' && state.daemonStatus?.reachable
-                    ? 'var(--success)'
-                    : 'var(--warning)',
-              }}
-            />
-            <span>
-              {state.transportState === 'connected' ? 'Coordinator Ready' : 'Reconnecting…'}
-            </span>
-          </span>
-          <span style={{ color: 'var(--text-faint)' }}>
-            {state.daemonConfig?.provider.model ?? state.endpointSettings?.daemonUrl ?? ''}
-          </span>
-        </button>
+        <IconButton
+          icon="sidebar-left"
+          label="Collapse sidebar"
+          className="sand-no-drag"
+          onClick={() => void runtime.toggleSidebarCollapsed()}
+        />
       </div>
 
-      <div className="sidebar-scroll">
-        {pinnedAgents.length > 0 && (
-          <div className="agent-group">
-            <div className="section-header">
-              <span>Pinned</span>
-            </div>
-            {pinnedAgents.map((agent) => renderAgentItem(agent, 'pin'))}
+      {searchOpen && (
+        <div className="sand-sidebar-search-bar">
+          <div className="sand-search-field">
+            <Icon name="magnifying-glass" size="sm" />
+            <input
+              autoFocus
+              placeholder="Filter bots & assistants…"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+            {searchQuery && (
+              <IconButton
+                icon="close"
+                label="Clear search"
+                size="sm"
+                onClick={() => setSearchQuery('')}
+              />
+            )}
+          </div>
+        </div>
+      )}
+
+      <div className="sand-sidebar-scroll">
+        {pinnedAgents.length > 0 && !query && (
+          <div className="sand-pin-grid">
+            {pinnedAgents.slice(0, 8).map((agent) => {
+              const active = state.selectedAgentId === agent.id;
+              return (
+                <button
+                  key={`pin-${agent.id}`}
+                  type="button"
+                  className="sand-pin-tile"
+                  data-active={active}
+                  title={agent.name}
+                  onClick={() => void runtime.selectAgent(agent.id)}
+                >
+                  <AgentAvatar
+                    shape={agent.avatar_shape}
+                    color={agent.avatar_color}
+                    seed={agent.id}
+                    size="md"
+                    name={agent.name}
+                  />
+                  {agent.kind === 'team_bot' && agent.published && (
+                    <span className="sand-pin-tile-dot" aria-hidden="true" />
+                  )}
+                </button>
+              );
+            })}
           </div>
         )}
 
-        <div className="agent-group">
-          <div className="section-header">
-            <span>Personal Assistants</span>
+        <div className="sand-section-group">
+          <div className="sand-section-head">
             <button
               type="button"
-              className="icon-btn"
-              title="Create Personal Assistant"
-              onClick={() => runtime.openModal({ kind: 'create-agent', defaultKind: 'personal' })}
+              className="sand-section-label"
+              onClick={() => setPersonalOpen((p) => !p)}
             >
-              +
+              <Icon name={personalOpen ? 'chevron-down' : 'chevron-right'} size="xs" />
+              <span>Assistants</span>
+              <span className="sand-section-count">{personalAgents.length}</span>
             </button>
+            <IconButton
+              icon="plus"
+              label="New personal assistant"
+              size="sm"
+              onClick={() => runtime.openModal({ kind: 'create-agent', defaultKind: 'personal' })}
+            />
           </div>
-          {personalAgents.map((agent) => renderAgentItem(agent, 'personal'))}
+          {personalOpen && personalAgents.map(renderAgentRow)}
         </div>
 
-        <div className="agent-group">
-          <div className="section-header">
-            <span>Team Bots</span>
+        <div className="sand-section-group">
+          <div className="sand-section-head">
             <button
               type="button"
-              className="icon-btn"
-              title="Create Team Bot"
-              onClick={() => runtime.openModal({ kind: 'create-agent', defaultKind: 'team_bot' })}
+              className="sand-section-label"
+              onClick={() => setTeamOpen((p) => !p)}
             >
-              +
+              <Icon name={teamOpen ? 'chevron-down' : 'chevron-right'} size="xs" />
+              <span>Team Bots</span>
+              <span className="sand-section-count">{teamBots.length}</span>
             </button>
+            <IconButton
+              icon="plus"
+              label="New team bot"
+              size="sm"
+              onClick={() => runtime.openModal({ kind: 'create-agent', defaultKind: 'team_bot' })}
+            />
           </div>
-          {teamBots.map((agent) => renderAgentItem(agent, 'team'))}
+          {teamOpen && teamBots.map(renderAgentRow)}
         </div>
       </div>
 
-      <div className="sidebar-footer">
-        <div style={{ display: 'flex', gap: '6px' }}>
-          <button
-            type="button"
-            className="btn-outline-sm"
-            style={{ flex: 1 }}
-            onClick={() => runtime.openModal({ kind: 'infra', section: 'mcp' })}
+      <div className="sand-sidebar-footer">
+        <button
+          type="button"
+          className="sand-account-trigger"
+          onClick={() => setPrincipalMenuOpen((prev) => !prev)}
+        >
+          <span className="sand-principal-avatar">
+            {(activePrincipal?.display_name ?? 'U').slice(0, 1).toUpperCase()}
+          </span>
+          <span style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column' }}>
+            <span
+              style={{
+                fontSize: '13px',
+                fontWeight: 500,
+                color: 'var(--sand-text-primary)',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {activePrincipal?.display_name ?? state.activePrincipalId}
+            </span>
+            <span
+              style={{
+                fontSize: '11px',
+                color: 'var(--sand-text-tertiary)',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '5px',
+              }}
+            >
+              <span
+                className="sand-status-dot"
+                data-tone={
+                  state.transportState === 'connected' && state.daemonStatus?.reachable
+                    ? 'success'
+                    : 'warn'
+                }
+              />
+              <span>{state.daemonConfig?.provider.model ?? 'Offline'}</span>
+            </span>
+          </span>
+        </button>
+
+        {principalMenuOpen && (
+          <div
+            className="sand-popover-menu"
+            style={{ bottom: '54px', left: '10px', width: '240px' }}
           >
-            MCP & Hooks
-          </button>
-          <button
-            type="button"
-            className="btn-outline-sm"
-            style={{ flex: 1 }}
-            onClick={() => runtime.openModal({ kind: 'settings' })}
-          >
-            Settings
-          </button>
-        </div>
+            {state.principals.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                className="sand-menu-row"
+                onClick={() => {
+                  setPrincipalMenuOpen(false);
+                  void runtime.switchPrincipal(p.id);
+                }}
+              >
+                <Icon name={p.id === state.activePrincipalId ? 'check' : 'users'} size="sm" />
+                <span
+                  style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}
+                >
+                  {p.display_name}
+                </span>
+                <span style={{ fontSize: '11px', color: 'var(--sand-text-tertiary)' }}>
+                  {p.role_title}
+                </span>
+              </button>
+            ))}
+            <div className="sand-menu-divider" />
+            <button
+              type="button"
+              className="sand-menu-row"
+              onClick={() => {
+                setPrincipalMenuOpen(false);
+                runtime.openModal({ kind: 'settings', section: 'principals' });
+              }}
+            >
+              <Icon name="sliders" size="sm" />
+              <span>Manage Directory…</span>
+            </button>
+          </div>
+        )}
+
+        <IconButton
+          icon="settings-gear"
+          label="Preferences & Models"
+          onClick={() => runtime.openModal({ kind: 'settings', section: 'models' })}
+        />
       </div>
     </aside>
   );

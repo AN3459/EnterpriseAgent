@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import type { AgentProfile } from '../../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import { canManageAgentProfile } from '../../bot-config-navigation/index.js';
-import { CardBox, FieldRow } from '../../components/index.js';
+import { CardField, CardItem, CardItems } from '../../components/index.js';
 
 export const SkillsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
   const runtime = useAppRuntime();
@@ -40,79 +40,70 @@ export const SkillsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-      <CardBox title="Assigned SKILL.md Playbooks">
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+      <CardItems title="Assigned SKILL.md Playbooks">
         {state.skills.length === 0 ? (
-          <div style={{ fontSize: '12px', color: 'var(--text-faint)' }}>
-            No SKILL.md files discovered yet.
-          </div>
+          <CardItem
+            title="No skills found"
+            description="Create a SKILL.md below to register one."
+          />
         ) : (
           state.skills.map((skill) => {
             const attached = agent.skill_names.includes(skill.name);
             return (
-              <div key={skill.name} className="card-row-item">
-                <div
-                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}
-                >
-                  <label className="checkbox-row" style={{ fontWeight: 600 }}>
-                    <input
-                      type="checkbox"
-                      disabled={!editable}
-                      checked={attached}
-                      onChange={() => void toggleSkill(skill.name)}
-                    />
-                    <span>{skill.name}</span>
-                  </label>
-                  <span className="badge badge-neutral">{skill.scope}</span>
-                </div>
-                {skill.description && (
-                  <div style={{ fontSize: '12px', color: 'var(--text-dim)', marginTop: '4px' }}>
-                    {skill.description}
-                  </div>
-                )}
-              </div>
+              <CardItem
+                key={skill.name}
+                title={skill.name}
+                description={skill.description || skill.scope}
+                trailing={
+                  <input
+                    type="checkbox"
+                    disabled={!editable}
+                    checked={attached}
+                    onChange={() => void toggleSkill(skill.name)}
+                  />
+                }
+              />
             );
           })
         )}
-      </CardBox>
+      </CardItems>
 
-      <CardBox title="Create Reusable SKILL.md">
-        <form
-          onSubmit={(e) => void handleCreateSkill(e)}
-          style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
-        >
-          <FieldRow label="Skill Name">
+      <form
+        onSubmit={(e) => void handleCreateSkill(e)}
+        style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
+      >
+        <div className="sand-row-2">
+          <CardField label="New Skill Name">
             <input
-              className="input"
-              placeholder="e.g. oss-cve-remediation"
+              placeholder="oss-cve-remediation"
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
             />
-          </FieldRow>
-          <FieldRow label="Description">
+          </CardField>
+          <CardField label="Summary">
             <input
-              className="input"
               placeholder="Short capability summary"
               value={newDesc}
               onChange={(e) => setNewDesc(e.target.value)}
             />
-          </FieldRow>
-          <FieldRow label="Instructions (Markdown)">
-            <textarea
-              className="input"
-              rows={4}
-              placeholder="Step-by-step SOP and verification commands…"
-              value={newBody}
-              onChange={(e) => setNewBody(e.target.value)}
-            />
-          </FieldRow>
-          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-            <button type="submit" className="btn-primary-sm">
-              Save SKILL.md
-            </button>
-          </div>
-        </form>
-      </CardBox>
+          </CardField>
+        </div>
+        <CardField label="Instructions (Markdown)" asTextarea>
+          <textarea
+            className="sand-field-textarea"
+            rows={4}
+            placeholder="Step-by-step SOP and verification commands…"
+            value={newBody}
+            onChange={(e) => setNewBody(e.target.value)}
+          />
+        </CardField>
+        <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+          <button type="submit" className="sand-btn" data-variant="primary" data-size="sm">
+            Save SKILL.md
+          </button>
+        </div>
+      </form>
     </div>
   );
 };

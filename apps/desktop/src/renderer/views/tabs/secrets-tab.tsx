@@ -2,7 +2,14 @@ import React, { useState } from 'react';
 import type { AgentProfile } from '../../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import { canManageAgentProfile } from '../../bot-config-navigation/index.js';
-import { CardBox, FieldRow } from '../../components/index.js';
+import {
+  CardField,
+  CardItem,
+  CardItems,
+  Icon,
+  IconButton,
+  PasswordField,
+} from '../../components/index.js';
 
 export const SecretsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
   const runtime = useAppRuntime();
@@ -38,109 +45,91 @@ export const SecretsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-      <CardBox title="Host-Brokered Service Secrets">
-        <p style={{ margin: '0 0 8px', fontSize: '12px', color: 'var(--text-dim)' }}>
-          Credentials remain inside the host vault (`ea-daemon`) and are injected into approved HTTP
-          requests matching the target host. Agents never read raw secret values.
-        </p>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+      <p style={{ margin: 0, fontSize: '12px', color: 'var(--sand-text-secondary)' }}>
+        Credentials remain inside the host vault and are injected into approved HTTP requests
+        matching Target Host. Raw secret values are never exposed to the agent.
+      </p>
 
+      <CardItems title="Bound Service Secrets">
         {state.secrets.length === 0 ? (
-          <div style={{ fontSize: '12px', color: 'var(--text-faint)' }}>
-            No service account secrets bound to @{agent.handle}.
-          </div>
+          <CardItem
+            title="No secrets configured"
+            description={`Bind a service credential to @${agent.handle}.`}
+          />
         ) : (
           state.secrets.map((sec) => (
-            <div key={sec.id} className="card-row-item">
-              <div
-                style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
-              >
-                <div>
-                  <strong>{sec.name}</strong>
-                  <div style={{ fontSize: '11px', color: 'var(--text-faint)' }}>
-                    {sec.header_name} → {sec.target_host} · <code>{sec.redacted_preview}</code>
-                  </div>
-                </div>
-                {canManage && (
-                  <button
-                    type="button"
-                    className="btn-danger-sm"
+            <CardItem
+              key={sec.id}
+              leading={<Icon name="key" size="sm" />}
+              title={sec.name}
+              description={`${sec.header_name} -> ${sec.target_host} · ${sec.redacted_preview}`}
+              trailing={
+                canManage ? (
+                  <IconButton
+                    icon="trash"
+                    label={`Revoke ${sec.name}`}
+                    size="sm"
                     onClick={() => void runtime.deleteSecret(agent.id, sec.name)}
-                  >
-                    Revoke
-                  </button>
-                )}
-              </div>
-              {sec.description && (
-                <div style={{ fontSize: '12px', color: 'var(--text-dim)', marginTop: '4px' }}>
-                  {sec.description}
-                </div>
-              )}
-            </div>
+                  />
+                ) : undefined
+              }
+            />
           ))
         )}
-      </CardBox>
+      </CardItems>
 
       {canManage ? (
-        <CardBox title="Bind Service Secret">
-          <form
-            onSubmit={(e) => void handleSave(e)}
-            style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
-          >
-            <div className="row-2">
-              <FieldRow label="Secret Name">
-                <input
-                  className="input"
-                  placeholder="GITHUB_BOT_TOKEN"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                />
-              </FieldRow>
-              <FieldRow label="Target Host">
-                <input
-                  className="input"
-                  placeholder="api.github.com"
-                  value={targetHost}
-                  onChange={(e) => setTargetHost(e.target.value)}
-                />
-              </FieldRow>
-            </div>
-            <div className="row-2">
-              <FieldRow label="HTTP Header">
-                <input
-                  className="input"
-                  placeholder="Authorization"
-                  value={headerName}
-                  onChange={(e) => setHeaderName(e.target.value)}
-                />
-              </FieldRow>
-              <FieldRow label="Secret Value">
-                <input
-                  className="input"
-                  type="password"
-                  placeholder="Bearer ghp_..."
-                  value={value}
-                  onChange={(e) => setValue(e.target.value)}
-                />
-              </FieldRow>
-            </div>
-            <FieldRow label="Purpose">
+        <form
+          onSubmit={(e) => void handleSave(e)}
+          style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
+        >
+          <div className="sand-row-2">
+            <CardField label="Secret Name">
               <input
-                className="input"
-                placeholder="Open security remediation PRs without user tokens"
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
+                placeholder="GITHUB_BOT_TOKEN"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
               />
-            </FieldRow>
-            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-              <button type="submit" className="btn-primary-sm">
-                Store in Host Vault
-              </button>
-            </div>
-          </form>
-        </CardBox>
+            </CardField>
+            <CardField label="Target Host">
+              <input
+                placeholder="api.github.com"
+                value={targetHost}
+                onChange={(e) => setTargetHost(e.target.value)}
+              />
+            </CardField>
+          </div>
+          <div className="sand-row-2">
+            <CardField label="HTTP Header">
+              <input
+                placeholder="Authorization"
+                value={headerName}
+                onChange={(e) => setHeaderName(e.target.value)}
+              />
+            </CardField>
+            <PasswordField
+              label="Secret Value"
+              placeholder="Bearer ghp_..."
+              value={value}
+              onChange={setValue}
+            />
+          </div>
+          <CardField label="Purpose">
+            <input
+              placeholder="Open security remediation PRs without user tokens"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+            />
+          </CardField>
+          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+            <button type="submit" className="sand-btn" data-variant="primary" data-size="sm">
+              Store in Host Vault
+            </button>
+          </div>
+        </form>
       ) : (
-        <div className="readonly-banner">
+        <div className="sand-readonly-note">
           Only the owner or managers can bind or revoke secrets.
         </div>
       )}

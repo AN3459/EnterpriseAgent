@@ -1,59 +1,196 @@
-/* EnterpriseAgent Design Tokens — Derived from Grok Bot 0.75.0 (`--cursor-*` system) */
-:root,
-[data-theme='dark'] {
-  --cursor-chrome: #141414;
-  --cursor-sidebar: #181818;
-  --cursor-pane: #181818;
-  --cursor-elevated: #202020;
-  --cursor-base: #f0f0f0;
-  --cursor-accent: #599ce7;
-  --cursor-green: #3fa266;
-  --cursor-added: #70b489;
-  --cursor-red: #fc6b83;
-  --cursor-modified: #f1b467;
-  --cursor-purple: #9386f2;
-
-  --text-primary: var(--cursor-base);
-  --text-secondary: color-mix(in srgb, var(--cursor-base) 74%, transparent);
-  --text-tertiary: color-mix(in srgb, var(--cursor-base) 52%, transparent);
-  --text-quaternary: color-mix(in srgb, var(--cursor-base) 34%, transparent);
-
-  --bg-card: color-mix(in srgb, var(--cursor-base) 5%, transparent);
-  --bg-card-hover: color-mix(in srgb, var(--cursor-base) 9%, transparent);
-  --bg-input: color-mix(in srgb, var(--cursor-base) 4%, transparent);
-
-  --stroke-primary: color-mix(in srgb, var(--cursor-base) 18%, transparent);
-  --stroke-secondary: color-mix(in srgb, var(--cursor-base) 11%, transparent);
-  --stroke-tertiary: color-mix(in srgb, var(--cursor-base) 7%, transparent);
-
-  --font-sans:
-    -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', sans-serif;
-  --font-mono: 'SF Mono', 'JetBrains Mono', 'Menlo', monospace;
+@font-face {
+  font-family: 'XVF';
+  font-weight: 200 800;
+  font-display: fallback;
+  src: url('../assets/fonts/X-VF.woff2') format('woff2');
 }
 
+@font-face {
+  font-family: 'XVF Mono';
+  font-weight: 200 800;
+  font-display: fallback;
+  src: url('../assets/fonts/XMono-VF.woff2') format('woff2');
+}
+
+:root {
+  --sand-font-sans: 'XVF', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;
+  --sand-font-mono: 'XVF Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --sand-font-size-xxs: 11px;
+  --sand-font-size-xs: 12px;
+  --sand-font-size-sm: 13px;
+  --sand-font-size-base: 14px;
+  --sand-font-size-lg: 15px;
+  --sand-font-size-xl: 17px;
+  --sand-font-size-xxl: 22px;
+  --sand-font-size-xxxl: 26px;
+
+  --sand-line-height-xxs: 16px;
+  --sand-line-height-xs: 16px;
+  --sand-line-height-sm: 18px;
+  --sand-line-height-base: 20px;
+  --sand-line-height-lg: 22px;
+  --sand-line-height-xl: 24px;
+  --sand-line-height-xxl: 28px;
+  --sand-line-height-xxxl: 32px;
+
+  --sand-font-weight-regular: 400;
+  --sand-font-weight-medium: 500;
+  --sand-font-weight-semibold: 600;
+
+  --sand-letter-spacing-xxs: 0.005em;
+  --sand-letter-spacing-xs: 0em;
+  --sand-letter-spacing-sm: 0em;
+  --sand-letter-spacing-base: 0em;
+  --sand-letter-spacing-lg: 0em;
+  --sand-letter-spacing-xl: -0.008em;
+  --sand-letter-spacing-xxl: -0.012em;
+  --sand-letter-spacing-xxxl: -0.015em;
+
+  --sand-radius-xs: 4px;
+  --sand-radius-sm: 6px;
+  --sand-radius-md: 8px;
+  --sand-radius-lg: 10px;
+  --sand-radius-xl: 12px;
+  --sand-radius-2xl: 14px;
+  --sand-radius-3xl: 18px;
+  --sand-radius-card: 24px;
+  --sand-radius-full: 9999px;
+
+  --sand-titlebar-block: 52px;
+  --sand-titlebar-inset: 72px;
+  --sand-sidebar-width: 280px;
+  --sand-sidebar-rail-width: 76px;
+  --sand-transcript-bubble-radius: 18px;
+}
+
+/* Sand Dark Theme (Authentic Grok Bot Default) */
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  --sand-bg-sidebar: #0e0e0e;
+  --sand-bg-chrome: #121212;
+  --sand-bg-pane: #161616;
+  --sand-bg-elevated: #1f1f1f;
+  --sand-bg-elevated-hover: #292929;
+  --sand-bg-scrim: rgba(0, 0, 0, 0.7);
+  --sand-bg-hover: rgba(245, 245, 245, 0.06);
+  --sand-bg-active: rgba(245, 245, 245, 0.09);
+
+  --sand-bg-primary: #f5f5f5;
+  --sand-bg-primary-hover: #dbdbdb;
+  --sand-bg-primary-disabled: rgba(245, 245, 245, 0.13);
+  --sand-bg-secondary: rgba(245, 245, 245, 0.04);
+  --sand-bg-secondary-hover: rgba(245, 245, 245, 0.08);
+  --sand-bg-secondary-active: rgba(245, 245, 245, 0.16);
+  --sand-bg-tertiary: rgba(245, 245, 245, 0.04);
+  --sand-bg-quaternary: rgba(245, 245, 245, 0.025);
+
+  --sand-fill-bubble-user: rgba(245, 245, 245, 0.18);
+  --sand-fill-bubble-agent: rgba(245, 245, 245, 0.04);
+
+  --sand-text-primary: #f5f5f5;
+  --sand-text-secondary: rgba(245, 245, 245, 0.66);
+  --sand-text-tertiary: rgba(245, 245, 245, 0.5);
+  --sand-text-quaternary: rgba(245, 245, 245, 0.36);
+  --sand-text-on-primary: #121212;
+  --sand-text-inverted: #121212;
+  --sand-text-user-bubble: #f5f5f5;
+
+  --sand-icon-primary: rgba(245, 245, 245, 0.9);
+  --sand-icon-secondary: rgba(245, 245, 245, 0.64);
+  --sand-icon-tertiary: rgba(245, 245, 245, 0.46);
+
+  --sand-border-primary-translucent: rgba(245, 245, 245, 0.2);
+  --sand-border-secondary-translucent: rgba(245, 245, 245, 0.1);
+  --sand-border-tertiary-translucent: rgba(245, 245, 245, 0.06);
+  --sand-border-quaternary-translucent: rgba(245, 245, 245, 0.04);
+  --sand-border-focus-primary: #1884fc;
+  --sand-specular-primary: rgba(255, 255, 255, 0.1);
+
+  --sand-accent-primary: #116dd2;
+  --sand-accent-bright: #4d9bff;
+  --sand-accent-soft: rgba(24, 132, 252, 0.13);
+
+  --sand-success-primary: #0e9f5a;
+  --sand-success-bright: #29cb78;
+  --sand-success-soft: rgba(20, 195, 112, 0.12);
+
+  --sand-warn-primary: #c8770c;
+  --sand-warn-bright: #fb9500;
+  --sand-warn-soft: rgba(246, 148, 18, 0.12);
+
+  --sand-danger-primary: #cf2b35;
+  --sand-danger-bright: #ff6463;
+  --sand-danger-soft: rgba(252, 44, 62, 0.12);
+
+  --sand-shadow-composer: 0 8px 28px rgba(0, 0, 0, 0.42), inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
+  --sand-shadow-card: 0 2px 10px rgba(0, 0, 0, 0.26);
+  --sand-shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.65), 0 0 0 0.5px rgba(245, 245, 245, 0.12);
+}
+
+/* Sand Light Theme */
 [data-theme='light'] {
-  --cursor-chrome: #f3f3f1;
-  --cursor-sidebar: #f7f7f5;
-  --cursor-pane: #ffffff;
-  --cursor-elevated: #ffffff;
-  --cursor-base: #171716;
-  --cursor-accent: #2c6fd6;
-  --cursor-green: #248a4f;
-  --cursor-added: #2d8a55;
-  --cursor-red: #cf364c;
-  --cursor-modified: #b76f0c;
-  --cursor-purple: #6b5be2;
+  color-scheme: light;
 
-  --text-primary: #171716;
-  --text-secondary: #4e4e4a;
-  --text-tertiary: #767570;
-  --text-quaternary: #9a9892;
+  --sand-bg-sidebar: #f5f5f5;
+  --sand-bg-chrome: #fcfcfc;
+  --sand-bg-pane: #ffffff;
+  --sand-bg-elevated: #ffffff;
+  --sand-bg-elevated-hover: #f1f1f1;
+  --sand-bg-scrim: rgba(0, 0, 0, 0.45);
+  --sand-bg-hover: rgba(28, 28, 28, 0.06);
+  --sand-bg-active: rgba(28, 28, 28, 0.08);
 
-  --bg-card: #f6f6f4;
-  --bg-card-hover: #eeeeeb;
-  --bg-input: #f8f8f6;
+  --sand-bg-primary: #1c1c1c;
+  --sand-bg-primary-hover: #363636;
+  --sand-bg-primary-disabled: rgba(28, 28, 28, 0.15);
+  --sand-bg-secondary: rgba(28, 28, 28, 0.055);
+  --sand-bg-secondary-hover: rgba(28, 28, 28, 0.1);
+  --sand-bg-secondary-active: rgba(28, 28, 28, 0.16);
+  --sand-bg-tertiary: rgba(28, 28, 28, 0.045);
+  --sand-bg-quaternary: rgba(28, 28, 28, 0.03);
 
-  --stroke-primary: rgba(23, 23, 22, 0.16);
-  --stroke-secondary: rgba(23, 23, 22, 0.1);
-  --stroke-tertiary: rgba(23, 23, 22, 0.06);
+  --sand-fill-bubble-user: #1c1c1c;
+  --sand-fill-bubble-agent: rgba(28, 28, 28, 0.05);
+
+  --sand-text-primary: #1c1c1c;
+  --sand-text-secondary: rgba(28, 28, 28, 0.68);
+  --sand-text-tertiary: rgba(28, 28, 28, 0.54);
+  --sand-text-quaternary: rgba(28, 28, 28, 0.4);
+  --sand-text-on-primary: #ffffff;
+  --sand-text-inverted: #fcfcfc;
+  --sand-text-user-bubble: #ffffff;
+
+  --sand-icon-primary: rgba(28, 28, 28, 0.92);
+  --sand-icon-secondary: rgba(28, 28, 28, 0.66);
+  --sand-icon-tertiary: rgba(28, 28, 28, 0.5);
+
+  --sand-border-primary-translucent: rgba(28, 28, 28, 0.22);
+  --sand-border-secondary-translucent: rgba(28, 28, 28, 0.12);
+  --sand-border-tertiary-translucent: rgba(28, 28, 28, 0.08);
+  --sand-border-quaternary-translucent: rgba(28, 28, 28, 0.05);
+  --sand-border-focus-primary: #1e86fc;
+  --sand-specular-primary: rgba(255, 255, 255, 0.65);
+
+  --sand-accent-primary: #1680f3;
+  --sand-accent-bright: #0b6dd3;
+  --sand-accent-soft: rgba(22, 128, 243, 0.11);
+
+  --sand-success-primary: #10ab61;
+  --sand-success-bright: #00854a;
+  --sand-success-soft: rgba(16, 171, 97, 0.11);
+
+  --sand-warn-primary: #da830e;
+  --sand-warn-bright: #aa6300;
+  --sand-warn-soft: rgba(218, 131, 14, 0.12);
+
+  --sand-danger-primary: #e72e3b;
+  --sand-danger-bright: #cd2834;
+  --sand-danger-soft: rgba(231, 46, 59, 0.1);
+
+  --sand-shadow-composer: 0 2px 12px rgba(28, 28, 28, 0.07), 0 0 0 0.5px rgba(28, 28, 28, 0.1);
+  --sand-shadow-card: 0 1px 6px rgba(28, 28, 28, 0.06);
+  --sand-shadow-modal: 0 20px 52px rgba(28, 28, 28, 0.18), 0 0 0 0.5px rgba(28, 28, 28, 0.1);
 }

@@ -40,11 +40,15 @@ import type {
 } from '../source-transport/index.js';
 import { TranscriptStoreRegistry } from '../transcript-store/index.js';
 
+export type SettingsSectionId =
+  'models' | 'daemon' | 'appearance' | 'security' | 'mcp' | 'principals';
+
 export type ActiveModalState =
   | null
   | { kind: 'create-agent'; defaultKind: AgentKind }
   | { kind: 'new-session'; agentId: string }
-  | { kind: 'settings' }
+  | { kind: 'bot-config'; agentId: string; initialTab?: BotConfigurationTab }
+  | { kind: 'settings'; section?: SettingsSectionId }
   | { kind: 'infra'; section?: 'mcp' | 'hooks' | 'principals' | 'audit' };
 
 export interface AppStateSnapshot {
@@ -319,11 +323,15 @@ export class AppRuntime {
     await this.mainRpc.setSidebarCollapsedPref({ collapsed: next });
   }
 
-  async toggleTheme(): Promise<void> {
-    const next = this.appStore.get().theme === 'dark' ? 'light' : 'dark';
+  async setTheme(next: 'dark' | 'light'): Promise<void> {
     document.documentElement.dataset.theme = next;
     this.appStore.update((prev) => ({ ...prev, theme: next }));
     await this.mainRpc.setThemePreference({ theme: next });
+  }
+
+  async toggleTheme(): Promise<void> {
+    const next = this.appStore.get().theme === 'dark' ? 'light' : 'dark';
+    await this.setTheme(next);
   }
 
   async togglePinnedAgent(agentId: string): Promise<void> {
@@ -337,16 +345,16 @@ export class AppRuntime {
 
   async applyAppRoute(route: AppRoute): Promise<void> {
     if (route.kind === 'settings') {
-      this.openModal({ kind: 'settings' });
+      this.openModal({ kind: 'settings', section: 'models' });
       return;
     }
     if (route.kind === 'infra') {
-      this.openModal({ kind: 'infra', section: 'mcp' });
+      this.openModal({ kind: 'settings', section: 'mcp' });
       return;
     }
     await this.selectAgent(route.agentId, route.sessionId ?? null);
     if (route.tab) {
-      this.setInfoTab(route.tab);
+      this.openModal({ kind: 'bot-config', agentId: route.agentId, initialTab: route.tab });
     }
   }
 
