@@ -6,6 +6,7 @@ import type {
   AgentProfile,
   CheckpointRecord,
   DecisionKind,
+  MessageAuthor,
   ProviderConfig,
   RoutineRecord,
   RoutineTrigger,
@@ -107,10 +108,24 @@ export function createCoordinatorHandlers(deps: {
     sendPrompt: async (args, signal) => {
       const sessionId = reqStr(args, 'sessionId');
       const prompt = reqStr(args, 'prompt');
+      const mentionedAgentIds = Array.isArray(args.mentionedAgentIds)
+        ? args.mentionedAgentIds.filter((v): v is string => typeof v === 'string' && v.length > 0)
+        : undefined;
+      const author =
+        args.author && typeof args.author === 'object'
+          ? (args.author as MessageAuthor)
+          : undefined;
       const submission = {
         id: `sub_${Date.now()}`,
         session_id: sessionId,
-        op: { type: 'user_turn' as const, prompt },
+        op: {
+          type: 'user_turn' as const,
+          prompt,
+          ...(mentionedAgentIds && mentionedAgentIds.length > 0
+            ? { mentioned_agent_ids: mentionedAgentIds }
+            : {}),
+          ...(author ? { author } : {}),
+        },
       };
       if (!ws.sendSubmission(sessionId, submission)) {
         await http.post(

@@ -12,7 +12,7 @@ import {
 export const nonBlankString = rpcNonBlankString();
 export const agentIdField = nonBlankString;
 export const sessionIdField = nonBlankString;
-export const agentKindField = rpcEnum('AgentKind', ['personal', 'team_bot'] as const);
+export const agentKindField = rpcEnum('AgentKind', ['personal', 'team_bot', 'group'] as const);
 export const agentModeField = rpcEnum('AgentMode', ['plan', 'execute'] as const);
 export const securityPresetField = rpcEnum('SecurityPreset', [
   'auto_safe',

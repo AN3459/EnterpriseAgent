@@ -4,7 +4,7 @@
  * Daemon Supervisor, Appearance (Sand Dark / Sand Light), Security & Audit, MCP & Hooks, and Principals.
  */
 import React, { useEffect, useState } from 'react';
-import type { ProviderKind, SecurityPreset } from '../../../shared/ea-types.js';
+import type { McpDoctorReport, ProviderKind, SecurityPreset } from '../../../shared/ea-types.js';
 import type { SettingsSectionId } from '../../app-runtime/index.js';
 import { useAppRuntime, useAppState, useSidebarState } from '../../app-runtime/index.js';
 import {
@@ -79,6 +79,33 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
   const [pName, setPName] = useState('');
   const [pEmail, setPEmail] = useState('');
   const [pRole, setPRole] = useState('');
+  const [doctorBusyId, setDoctorBusyId] = useState<string | null>(null);
+  const [doctorReports, setDoctorReports] = useState<Record<string, McpDoctorReport>>({});
+
+  const runMcpDoctor = async (serverId: string) => {
+    setDoctorBusyId(serverId);
+    try {
+      const report = await runtime.doctorMcpServer(serverId);
+      setDoctorReports((prev) => ({ ...prev, [serverId]: report }));
+    } catch (err) {
+      setDoctorReports((prev) => ({
+        ...prev,
+        [serverId]: {
+          server_id: serverId,
+          server_name: serverId,
+          ok: false,
+          transport: 'unknown',
+          oauth_status: 'error',
+          tool_count: 0,
+          latency_ms: 0,
+          detail: err instanceof Error ? err.message : String(err),
+          checked_at_ms: Date.now(),
+        },
+      }));
+    } finally {
+      setDoctorBusyId(null);
+    }
+  };
 
   useEffect(() => {
     void runtime.mainRpc
@@ -595,41 +622,57 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                   {state.mcpServers.length === 0 ? (
                     <CardItem title="No MCP servers configured" />
                   ) : (
-                    state.mcpServers.map((status) => (
-                      <CardItem
-                        key={status.server.id}
-                        title={status.server.name}
-                        description={
-                          status.connected
-                            ? `${status.tools.length} tool(s) connected`
-                            : (status.error ?? 'Disconnected')
-                        }
-                        trailing={
-                          <div style={{ display: 'flex', gap: '4px' }}>
-                            <IconButton
-                              icon="refresh"
-                              label="Reconnect"
-                              size="sm"
-                              onClick={() =>
-                                void runtime.mainRpc
-                                  .refreshMcpServer({ serverId: status.server.id })
-                                  .then(() => runtime.refreshGlobalIntegrations())
-                              }
-                            />
-                            <IconButton
-                              icon="trash"
-                              label="Remove"
-                              size="sm"
-                              onClick={() =>
-                                void runtime.mainRpc
-                                  .deleteMcpServer({ serverId: status.server.id })
-                                  .then(() => runtime.refreshGlobalIntegrations())
-                              }
-                            />
-                          </div>
-                        }
-                      />
-                    ))
+                    state.mcpServers.map((status) => {
+                      const docReport = doctorReports[status.server.id];
+                      const sourceBadge = status.source ? ` [${status.source}]` : '';
+                      const descText = docReport
+                        ? docReport.ok
+                          ? `Doctor OK · ${docReport.tool_count} tools · ${docReport.latency_ms}ms · OAuth: ${docReport.oauth_status}`
+                          : `Doctor FAIL (${docReport.latency_ms}ms): ${docReport.detail || 'Unknown error'}`
+                        : status.connected
+                          ? `${status.tools.length} tool(s) connected${sourceBadge}`
+                          : `${status.error ?? 'Disconnected'}${sourceBadge}`;
+                      return (
+                        <CardItem
+                          key={status.server.id}
+                          title={status.server.name}
+                          description={descText}
+                          trailing={
+                            <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+                              <button
+                                type="button"
+                                className="sand-btn"
+                                data-size="sm"
+                                disabled={doctorBusyId === status.server.id}
+                                onClick={() => void runMcpDoctor(status.server.id)}
+                              >
+                                {doctorBusyId === status.server.id ? '诊断中…' : 'Doctor'}
+                              </button>
+                              <IconButton
+                                icon="refresh"
+                                label="Reconnect"
+                                size="sm"
+                                onClick={() =>
+                                  void runtime.mainRpc
+                                    .refreshMcpServer({ serverId: status.server.id })
+                                    .then(() => runtime.refreshGlobalIntegrations())
+                                }
+                              />
+                              <IconButton
+                                icon="trash"
+                                label="Remove"
+                                size="sm"
+                                onClick={() =>
+                                  void runtime.mainRpc
+                                    .deleteMcpServer({ serverId: status.server.id })
+                                    .then(() => runtime.refreshGlobalIntegrations())
+                                }
+                              />
+                            </div>
+                          }
+                        />
+                      );
+                    })
                   )}
                 </CardItems>
 

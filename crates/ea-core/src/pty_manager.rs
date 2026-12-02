@@ -1,0 +1,150 @@
+//! Persistent headless PTY session manager powered by vendored `ptyctl`
+//! (`portable-pty` + `alacritty_terminal` VT100 screen buffer) with broadcast
+//! output streaming for live WebSocket attachment.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use dashmap::DashMap;
+use ptyctl::pty::PtyConfig;
+use ptyctl::session::{PtySession, SessionConfig};
+use ptyctl::term::ScreenOpts;
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+pub struct PtySessionManager {
+    sessions: DashMap<String, Arc<PtySession>>,
+}
+
+impl Default for PtySessionManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PtySessionManager {
+    pub fn new() -> Self {
+        Self {
+            sessions: DashMap::new(),
+        }
+    }
+
+    pub fn list_ids(&self) -> Vec<String> {
+        self.sessions.iter().map(|e| e.key().clone()).collect()
+    }
+
+    pub async fn exec_or_open(
+        &self,
+        pty_id: Option<&str>,
+        command: Option<&str>,
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+    ) -> anyhow::Result<(String, String, bool)> {
+        if let Some(id) = pty_id
+            && let Some(existing) = self.sessions.get(id).map(|e| e.value().clone())
+        {
+            if let Some(cmd) = command.filter(|s| !s.trim().is_empty()) {
+                let line = format!("{cmd}\n");
+                existing.send_bytes(line.as_bytes()).await?;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            let snap = format_snapshot(id, &existing, 120).await;
+            return Ok((id.to_string(), snap, false));
+        }
+
+        let id = pty_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("pty_{}", &Uuid::new_v4().to_string()[..8]));
+
+        let argv = if let Some(cmd) = command.filter(|s| !s.trim().is_empty()) {
+            vec!["/bin/zsh".to_string(), "-lc".to_string(), cmd.to_string()]
+        } else {
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
+            vec![shell]
+        };
+
+        let cfg = SessionConfig {
+            pty: PtyConfig {
+                command: argv,
+                cols: cols.clamp(40, 240),
+                rows: rows.clamp(12, 120),
+                cwd: Some(cwd.to_path_buf()),
+                env: HashMap::new(),
+            },
+            timeout: None,
+            linger: true,
+        };
+        let session = Arc::new(PtySession::start(cfg).await?);
+        self.sessions.insert(id.clone(), session.clone());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let snap = format_snapshot(&id, &session, 120).await;
+        Ok((id, snap, true))
+    }
+
+    pub async fn send_input(
+        &self,
+        pty_id: &str,
+        input: &str,
+        append_newline: bool,
+        use_key_notation: bool,
+    ) -> anyhow::Result<String> {
+        let sess = self
+            .sessions
+            .get(pty_id)
+            .map(|e| e.value().clone())
+            .ok_or_else(|| anyhow::anyhow!("PTY session not found: {pty_id}"))?;
+        if use_key_notation {
+            sess.send_keys(input).await?;
+        } else if append_newline && !input.ends_with('\n') && !input.ends_with('\r') {
+            sess.send_bytes(format!("{input}\n").as_bytes()).await?;
+        } else {
+            sess.send_bytes(input.as_bytes()).await?;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        Ok(format_snapshot(pty_id, &sess, 120).await)
+    }
+
+    pub async fn send_raw_bytes(&self, pty_id: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        let sess = self
+            .sessions
+            .get(pty_id)
+            .map(|e| e.value().clone())
+            .ok_or_else(|| anyhow::anyhow!("PTY session not found: {pty_id}"))?;
+        sess.send_bytes(bytes).await
+    }
+
+    pub async fn snapshot(&self, pty_id: &str, max_lines: usize) -> anyhow::Result<String> {
+        let sess = self
+            .sessions
+            .get(pty_id)
+            .map(|e| e.value().clone())
+            .ok_or_else(|| anyhow::anyhow!("PTY session not found: {pty_id}"))?;
+        Ok(format_snapshot(pty_id, &sess, max_lines).await)
+    }
+
+    pub fn subscribe(&self, pty_id: &str) -> Option<broadcast::Receiver<Vec<u8>>> {
+        self.sessions.get(pty_id).map(|s| s.subscribe())
+    }
+
+    pub fn kill(&self, pty_id: &str) -> bool {
+        self.sessions.remove(pty_id).is_some()
+    }
+}
+
+async fn format_snapshot(pty_id: &str, sess: &PtySession, max_lines: usize) -> String {
+    let status = sess.status().await;
+    let screen = sess.screen(&ScreenOpts::default()).await;
+    let lines: Vec<&str> = screen.lines.iter().map(String::as_str).collect();
+    let keep = max_lines.max(20);
+    let start = lines.len().saturating_sub(keep);
+    let body = lines[start..].join("\n");
+    format!(
+        "[PTY {pty_id} | alive={} | pid={:?} | exit={:?} | size={}x{}]\n{}",
+        status.alive, status.pid, status.exit_code, status.size.0, status.size.1, body
+    )
+}

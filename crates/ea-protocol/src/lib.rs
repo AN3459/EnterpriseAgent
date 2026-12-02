@@ -212,6 +212,32 @@ pub struct Submission {
     pub op: Op,
 }
 
+/// Message author / speaker identity carried on group and cross-bot turns & events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MessageAuthor {
+    Human {
+        principal_id: String,
+        display_name: String,
+    },
+    Agent {
+        agent_id: String,
+        handle: String,
+        name: String,
+    },
+}
+
+/// Real-time per-member activity status broadcasted in group chat rooms.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMemberActivity {
+    pub agent_id: String,
+    pub handle: String,
+    pub name: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Op {
@@ -227,6 +253,12 @@ pub enum Op {
     },
     UserTurn {
         prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<MessageAuthor>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mentioned_agent_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_seq: Option<u64>,
     },
     Steer {
         message: String,
@@ -298,31 +330,47 @@ pub enum EventMsg {
         turn_id: String,
         user_prompt: String,
         mode: AgentMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<MessageAuthor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speaker: Option<MessageAuthor>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mentioned_agent_ids: Vec<String>,
     },
     SteerApplied {
         message: String,
     },
     ReasoningDelta {
         delta: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speaker: Option<MessageAuthor>,
     },
     TextDelta {
         delta: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speaker: Option<MessageAuthor>,
     },
     ToolCallStarted {
         call_id: String,
         tool_name: String,
         args_summary: String,
         is_mutating: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speaker: Option<MessageAuthor>,
     },
     ToolOutputDelta {
         call_id: String,
         stream: String,
         chunk: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speaker: Option<MessageAuthor>,
     },
     FileDiffApplied {
         call_id: String,
         path: String,
         unified_diff: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speaker: Option<MessageAuthor>,
     },
     ApprovalRequired {
         approval_id: String,
@@ -330,10 +378,19 @@ pub enum EventMsg {
         title: String,
         detail: String,
         command_or_origin: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speaker: Option<MessageAuthor>,
+        /// Set to `"group-chat"` inside composite group chat rooms to forbid persistent session grants.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        standing_grant_disabled_reason: Option<String>,
     },
     ApprovalResolved {
         approval_id: String,
         decision: DecisionKind,
+    },
+    GroupTurnStateChanged {
+        #[serde(default)]
+        active_members: Vec<GroupMemberActivity>,
     },
     CheckpointCreated {
         checkpoint_id: String,
@@ -362,6 +419,8 @@ pub enum EventMsg {
         usage: TurnUsage,
         #[serde(flatten)]
         end: TurnEndStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speaker: Option<MessageAuthor>,
     },
     Error {
         message: String,
@@ -416,6 +475,28 @@ pub struct McpServerStatus {
     pub tools: Vec<McpToolBrief>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_timeout_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_timeout_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_status: Option<String>,
+}
+
+/// Live health diagnostic report returned by `POST /api/mcp/servers/:id/doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpDoctorReport {
+    pub server_id: String,
+    pub server_name: String,
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub transport: String,
+    pub tool_count: usize,
+    pub oauth_status: String,
+    pub detail: String,
+    pub checked_at_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -522,7 +603,48 @@ pub struct PrincipalRecord {
     pub role_title: String,
 }
 
-/// Top-level Agent category matching Muse (Personal) vs Grok Team Bot (Digital Employee).
+/// Per-agent MCP server visibility & invocation inheritance policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum McpInheritance {
+    /// Inherit all globally configured & connected MCP servers.
+    #[default]
+    All,
+    /// Isolate agent completely from all MCP servers.
+    None,
+    /// Allow only named/identified MCP servers.
+    Named {
+        #[serde(default)]
+        servers: Vec<String>,
+    },
+    /// Inherit all MCP servers except the specified exclusions.
+    Except {
+        #[serde(default)]
+        servers: Vec<String>,
+    },
+}
+
+impl McpInheritance {
+    /// Checks whether a server identified by `server_id` or `server_name` is permitted.
+    pub fn allows(&self, server_id: &str, server_name: &str) -> bool {
+        let matches_entry = |entry: &str| {
+            let e = entry.trim();
+            !e.is_empty() && (e.eq_ignore_ascii_case(server_id) || e.eq_ignore_ascii_case(server_name))
+        };
+        match self {
+            Self::All => true,
+            Self::None => false,
+            Self::Named { servers } => servers.iter().any(|s| matches_entry(s)),
+            Self::Except { servers } => !servers.iter().any(|s| matches_entry(s)),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Top-level Agent category matching Muse (Personal), Team Bot (Digital Employee), or Group Chat Room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentKind {
@@ -532,9 +654,11 @@ pub enum AgentKind {
     /// Shared organization digital employee with locked blueprint, service credentials,
     /// per-session worktree isolation, and manager/approver governance.
     TeamBot,
+    /// Composite multi-bot & multi-human group chat collaboration room with a Primary Lead Bot.
+    Group,
 }
 
-/// Persistent blueprint defining either a Personal Assistant or a Team Bot digital employee.
+/// Persistent blueprint defining either a Personal Assistant, Team Bot, or Group Chat Room.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentProfile {
     pub id: String,
@@ -565,17 +689,39 @@ pub struct AgentProfile {
     #[serde(default)]
     pub mcp_server_ids: Vec<String>,
     #[serde(default)]
+    pub mcp_inheritance: McpInheritance,
+    #[serde(default = "default_true")]
+    pub allow_bot_collaboration: bool,
+    #[serde(default)]
     pub allow_collaborator_routines: bool,
     #[serde(default)]
     pub approver_ids: Vec<String>,
     #[serde(default)]
     pub suggested_prompts: Vec<String>,
+    #[serde(default)]
+    pub is_group: bool,
+    #[serde(default)]
+    pub member_agent_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_agent_id: Option<String>,
+    #[serde(default)]
+    pub human_member_ids: Vec<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
 
 impl AgentProfile {
-    /// Only the owner or listed managers may modify a Team Bot's blueprint, secrets, or membership.
+    /// Effective MCP inheritance policy, honoring legacy `mcp_server_ids` allowlists when set.
+    pub fn effective_mcp_inheritance(&self) -> McpInheritance {
+        if matches!(self.mcp_inheritance, McpInheritance::All) && !self.mcp_server_ids.is_empty() {
+            McpInheritance::Named {
+                servers: self.mcp_server_ids.clone(),
+            }
+        } else {
+            self.mcp_inheritance.clone()
+        }
+    }
+    /// Only the owner or listed managers may modify a Team Bot or Group Room.
     pub fn can_manage(&self, principal_id: &str) -> bool {
         self.owner_id == principal_id || self.managers.iter().any(|m| m == principal_id)
     }
@@ -585,6 +731,14 @@ impl AgentProfile {
         if self.kind == AgentKind::Personal {
             return self.owner_id == principal_id;
         }
+        if self.kind == AgentKind::Group {
+            if self.approver_ids.is_empty() {
+                return self.can_manage(principal_id)
+                    || self.human_member_ids.iter().any(|h| h == principal_id);
+            }
+            return self.can_manage(principal_id)
+                || self.approver_ids.iter().any(|a| a == principal_id);
+        }
         if self.approver_ids.is_empty() {
             return self.can_manage(principal_id);
         }
@@ -593,11 +747,16 @@ impl AgentProfile {
             || self.approver_ids.iter().any(|a| a == principal_id)
     }
 
-    /// Personal bots are private to their owner; Team Bots are visible when published or manageable.
+    /// Personal bots are private; Team Bots & Groups are visible when published, manageable, or listed in human members.
     pub fn is_visible_to(&self, principal_id: &str) -> bool {
         match self.kind {
             AgentKind::Personal => self.owner_id == principal_id,
             AgentKind::TeamBot => self.published || self.can_manage(principal_id),
+            AgentKind::Group => {
+                self.published
+                    || self.can_manage(principal_id)
+                    || self.human_member_ids.iter().any(|h| h == principal_id)
+            }
         }
     }
 }

@@ -8,6 +8,8 @@ import type {
   CheckpointRecord,
   DecisionKind,
   Event,
+  GroupMemberActivity,
+  MessageAuthor,
   TurnUsage,
 } from '../../shared/ea-types.js';
 import { createNamedStore } from '../reactive-store/index.js';
@@ -35,14 +37,26 @@ export interface ApprovalEntry {
   detail: string;
   commandOrOrigin: string;
   resolvedDecision: DecisionKind | null;
+  speaker?: MessageAuthor;
+  standingGrantDisabledReason?: string | null;
 }
 
+export type AssistantTurnEntry = Extract<TranscriptItem, { kind: 'assistant-turn' }>;
+
 export type TranscriptItem =
-  | { id: string; kind: 'user'; prompt: string; mode: AgentMode }
+  | {
+      id: string;
+      kind: 'user';
+      prompt: string;
+      mode: AgentMode;
+      author?: MessageAuthor;
+      mentionedAgentIds?: string[];
+    }
   | {
       id: string;
       kind: 'assistant-turn';
       turnId: string;
+      speaker?: MessageAuthor;
       reasoning: string;
       text: string;
       tools: ToolCallEntry[];
@@ -60,10 +74,12 @@ export interface SessionTranscriptState {
   sessionId: string;
   maxSeq: number;
   turnActive: boolean;
+  activeTurnId: string | null;
   silentCompactionCount: number;
   items: TranscriptItem[];
   latestUsage: TurnUsage | null;
   checkpoints: CheckpointRecord[];
+  groupActiveMembers: GroupMemberActivity[];
 }
 
 export function createEmptyTranscriptState(sessionId: string): SessionTranscriptState {
@@ -71,38 +87,128 @@ export function createEmptyTranscriptState(sessionId: string): SessionTranscript
     sessionId,
     maxSeq: 0,
     turnActive: false,
+    activeTurnId: null,
     silentCompactionCount: 0,
     items: [],
     latestUsage: null,
     checkpoints: [],
+    groupActiveMembers: [],
   };
 }
 
-function withLastAssistantTurn(
-  items: TranscriptItem[],
-  transform: (
-    turn: Extract<TranscriptItem, { kind: 'assistant-turn' }>,
-  ) => Extract<TranscriptItem, { kind: 'assistant-turn' }>,
+function speakerKeyOf(speaker?: MessageAuthor): string | null {
+  if (!speaker) return null;
+  return speaker.kind === 'agent' ? `agent:${speaker.agent_id}` : `human:${speaker.principal_id}`;
+}
+
+/**
+ * Updates or creates an `assistant-turn` bubble scoped by `(activeTurnId, speaker.agent_id)` so
+ * multi-bot group conversations split cleanly into per-speaker bubbles while keeping single-bot UX identical.
+ */
+function withSpeakerAssistantTurn(
+  state: SessionTranscriptState,
+  seq: number,
+  rawSpeaker: MessageAuthor | null | undefined,
+  transform: (turn: AssistantTurnEntry) => AssistantTurnEntry,
 ): TranscriptItem[] {
-  const next = [...items];
+  const speaker = rawSpeaker ?? undefined;
+  const next = [...state.items];
+  const turnId = state.activeTurnId ?? 'synthetic';
+  const targetKey = speakerKeyOf(speaker);
+
+  // Stop searching at the most recent user message boundary so earlier turns aren't mutated
+  let lowerBound = 0;
   for (let i = next.length - 1; i >= 0; i -= 1) {
+    if (next[i].kind === 'user') {
+      lowerBound = i + 1;
+      break;
+    }
+  }
+
+  for (let i = next.length - 1; i >= lowerBound; i -= 1) {
     const entry = next[i];
-    if (entry.kind === 'assistant-turn') {
+    if (entry.kind !== 'assistant-turn') continue;
+    const entryKey = speakerKeyOf(entry.speaker);
+
+    if (targetKey) {
+      if (entryKey === targetKey) {
+        next[i] = transform(entry);
+        return next;
+      }
+      // Claim an untouched placeholder emitted on turn_started once the first speaker arrives
+      if (
+        !entryKey &&
+        entry.text === '' &&
+        entry.reasoning === '' &&
+        entry.tools.length === 0 &&
+        entry.diffs.length === 0
+      ) {
+        next[i] = transform({ ...entry, speaker });
+        return next;
+      }
+    } else {
       next[i] = transform(entry);
       return next;
     }
   }
-  const synthetic: Extract<TranscriptItem, { kind: 'assistant-turn' }> = {
-    id: `turn-synth-${next.length}`,
+
+  // Fallback for synthetic single-bot streams with no user turn yet
+  if (!targetKey) {
+    for (let i = next.length - 1; i >= 0; i -= 1) {
+      const entry = next[i];
+      if (entry.kind === 'assistant-turn') {
+        next[i] = transform(entry);
+        return next;
+      }
+    }
+  }
+
+  const created: AssistantTurnEntry = {
+    id: `a-${seq}-${turnId}-${targetKey ?? 'default'}`,
     kind: 'assistant-turn',
-    turnId: 'synthetic',
+    turnId,
+    speaker,
     reasoning: '',
     text: '',
     tools: [],
     diffs: [],
     status: 'running',
   };
-  next.push(transform(synthetic));
+  next.push(transform(created));
+  return next;
+}
+
+function finalizeTurnItems(
+  items: TranscriptItem[],
+  turnId: string,
+  status: 'completed' | 'interrupted' | 'failed',
+  error: string | undefined,
+  usage: TurnUsage,
+): TranscriptItem[] {
+  const next = [...items];
+  let settledAny = false;
+  for (let i = next.length - 1; i >= 0; i -= 1) {
+    const entry = next[i];
+    if (entry.kind === 'user') break;
+    if (entry.kind === 'assistant-turn' && (entry.turnId === turnId || entry.status === 'running')) {
+      next[i] = {
+        ...entry,
+        status,
+        error,
+        usage: !settledAny ? usage : entry.usage,
+      };
+      settledAny = true;
+    }
+  }
+  if (!settledAny) {
+    for (let i = next.length - 1; i >= 0; i -= 1) {
+      const entry = next[i];
+      if (entry.kind === 'assistant-turn') {
+        next[i] = { ...entry, status, error, usage };
+        break;
+      }
+    }
+  }
   return next;
 }
 
@@ -125,6 +231,7 @@ export function reduceSessionEvent(
         ...prev,
         maxSeq,
         turnActive: true,
+        activeTurnId: msg.turn_id,
         items: [
           ...prev.items,
           {
@@ -132,11 +239,14 @@ export function reduceSessionEvent(
             kind: 'user',
             prompt: msg.user_prompt,
             mode: msg.mode,
+            author: msg.author ?? undefined,
+            mentionedAgentIds: msg.mentioned_agent_ids,
           },
           {
             id: `a-${ev.seq}-${msg.turn_id}`,
             kind: 'assistant-turn',
             turnId: msg.turn_id,
+            speaker: msg.speaker ?? undefined,
             reasoning: '',
             text: '',
             tools: [],
@@ -150,7 +260,7 @@ export function reduceSessionEvent(
       return {
         ...prev,
         maxSeq,
-        items: withLastAssistantTurn(prev.items, (t) => ({
+        items: withSpeakerAssistantTurn(prev, ev.seq, msg.speaker, (t) => ({
           ...t,
           reasoning: t.reasoning + msg.delta,
         })),
@@ -160,7 +270,7 @@ export function reduceSessionEvent(
       return {
         ...prev,
         maxSeq,
-        items: withLastAssistantTurn(prev.items, (t) => ({
+        items: withSpeakerAssistantTurn(prev, ev.seq, msg.speaker, (t) => ({
           ...t,
           text: t.text + msg.delta,
         })),
@@ -170,7 +280,7 @@ export function reduceSessionEvent(
       return {
         ...prev,
         maxSeq,
-        items: withLastAssistantTurn(prev.items, (t) => ({
+        items: withSpeakerAssistantTurn(prev, ev.seq, msg.speaker, (t) => ({
           ...t,
           tools: [
             ...t.tools,
@@ -190,7 +300,7 @@ export function reduceSessionEvent(
       return {
         ...prev,
         maxSeq,
-        items: withLastAssistantTurn(prev.items, (t) => ({
+        items: withSpeakerAssistantTurn(prev, ev.seq, msg.speaker, (t) => ({
           ...t,
           tools: t.tools.map((tool) =>
             tool.callId === msg.call_id
@@ -206,7 +316,7 @@ export function reduceSessionEvent(
       return {
         ...prev,
         maxSeq,
-        items: withLastAssistantTurn(prev.items, (t) => ({
+        items: withSpeakerAssistantTurn(prev, ev.seq, msg.speaker, (t) => ({
           ...t,
           diffs: [
             ...t.diffs,
@@ -231,6 +341,8 @@ export function reduceSessionEvent(
               detail: msg.detail,
               commandOrOrigin: msg.command_or_origin,
               resolvedDecision: null,
+              speaker: msg.speaker ?? undefined,
+              standingGrantDisabledReason: msg.standing_grant_disabled_reason ?? null,
             },
           },
         ],
@@ -300,13 +412,17 @@ export function reduceSessionEvent(
         ...prev,
         maxSeq,
         turnActive: false,
+        activeTurnId: null,
+        groupActiveMembers: [],
         latestUsage: msg.usage,
-        items: withLastAssistantTurn(prev.items, (t) => ({
-          ...t,
-          status: msg.status,
-          error: msg.error,
-          usage: msg.usage,
-        })),
+        items: finalizeTurnItems(prev.items, msg.turn_id, msg.status, msg.error, msg.usage),
+      };
+
+    case 'group_turn_state_changed':
+      return {
+        ...prev,
+        maxSeq,
+        groupActiveMembers: msg.active_members,
       };
 
     case 'error':

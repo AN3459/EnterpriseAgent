@@ -15,6 +15,7 @@ import type {
   CheckpointRecord,
   DecisionKind,
   Event,
+  MessageAuthor,
   ProviderConfig,
   RoutineRecord,
   RoutineTrigger,
@@ -84,7 +85,11 @@ export interface CoordinatorSource {
   deleteSession(sessionId: string, options?: CallOptions): Promise<{ deleted: boolean }>;
   openAgentTail(sessionId: string, afterSeq?: number, options?: CallOptions): Promise<unknown>;
   closeAgentTail(sessionId: string, options?: CallOptions): Promise<unknown>;
-  sendPrompt(sessionId: string, prompt: string, options?: CallOptions): Promise<unknown>;
+  sendPrompt(
+    sessionId: string,
+    prompt: string,
+    options?: CallOptions & { mentionedAgentIds?: string[]; author?: MessageAuthor },
+  ): Promise<unknown>;
   steerAgentRun(sessionId: string, message: string, options?: CallOptions): Promise<unknown>;
   interruptAgentRun(sessionId: string, options?: CallOptions): Promise<unknown>;
   configureSession(
@@ -324,7 +329,19 @@ export function createCoordinatorSource(port: CoordinatorPortClient): Coordinato
     openAgentTail: (sessionId, afterSeq = 0, opt) =>
       port.call('openAgentTail', { sessionId, afterSeq }, opt),
     closeAgentTail: (sessionId, opt) => port.call('closeAgentTail', { sessionId }, opt),
-    sendPrompt: (sessionId, prompt, opt) => port.call('sendPrompt', { sessionId, prompt }, opt),
+    sendPrompt: (sessionId, prompt, opt) =>
+      port.call(
+        'sendPrompt',
+        {
+          sessionId,
+          prompt,
+          ...(opt?.mentionedAgentIds && opt.mentionedAgentIds.length > 0
+            ? { mentionedAgentIds: opt.mentionedAgentIds }
+            : {}),
+          ...(opt?.author ? { author: opt.author } : {}),
+        },
+        opt,
+      ),
     steerAgentRun: (sessionId, message, opt) =>
       port.call('steerAgentRun', { sessionId, message }, opt),
     interruptAgentRun: (sessionId, opt) => port.call('interruptAgentRun', { sessionId }, opt),

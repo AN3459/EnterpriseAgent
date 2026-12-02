@@ -1,6 +1,15 @@
+pub mod bot_router;
 pub mod context;
+pub mod pty_manager;
 pub mod session;
 pub mod tools;
 pub mod vuln_scan;
 
+pub use bot_router::{
+    BotBusyPolicy, BotDirectoryEntry, BotPromptMode, BotQuotaLease, BotQuotaTracker, BotRouter,
+    BotRouterError, BotSendPromptRequest, BotSendPromptResult, BotTranscriptEntry, BotTurnResult,
+    MAX_ATTEMPT_OUTBOUND, MAX_BOT_ATTACHMENT_BYTES, MAX_BOT_ATTACHMENT_FILES,
+    MAX_SENDER_TARGET_IN_FLIGHT, TrackedDelivery, validate_and_copy_attachments,
+};
+pub use pty_manager::PtySessionManager;
 pub use session::{SessionHandle, SessionRuntimeConfig, read_rollout_events_after};

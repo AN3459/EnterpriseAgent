@@ -14,9 +14,11 @@ import type {
   DecisionKind,
   HookRuleRecord,
   HostDaemonDiagnostics,
+  McpDoctorReport,
   McpServerStatus,
   MemoryRecord,
   MemoryScope,
+  MessageAuthor,
   PrincipalRecord,
   ProviderConfig,
   RoutineRecord,
@@ -48,7 +50,8 @@ export type ActiveModalState =
   | { kind: 'bot-config'; agentId: string; initialTab?: BotConfigurationTab }
   | { kind: 'settings'; section?: SettingsSectionId }
   | { kind: 'infra'; section?: 'mcp' | 'hooks' | 'principals' | 'audit' }
-  | { kind: 'command-palette' };
+  | { kind: 'command-palette' }
+  | { kind: 'create-group' };
 
 /**
  * Picks Boro (`@boro` / legacy `agt_personal_muse`) as the primary companion assistant.
@@ -291,6 +294,24 @@ export class AppRuntime {
     });
     await coord.openAgentTail(created.session_id, 0);
     await coord.deleteSession(created.session_id);
+
+    const nonGroupBots = roster.agents.filter((a) => a.kind !== 'group');
+    if (nonGroupBots.length >= 2) {
+      const smokeGroup = await this.mainRpc.createGrokBotGroup({
+        name: '__smoke_group__',
+        member_agent_ids: [nonGroupBots[0].id, nonGroupBots[1].id],
+        primary_agent_id: nonGroupBots[0].id,
+      });
+      const groupSession = await coord.createAgentSession({
+        agentId: smokeGroup.id,
+        cwd: defaultWorkspace,
+        title: '__smoke_group_session__',
+      });
+      await coord.openAgentTail(groupSession.session_id, 0);
+      await coord.deleteSession(groupSession.session_id);
+      await this.mainRpc.deleteGrokBotAgent({ agentId: smokeGroup.id });
+    }
+
     this.desktop.notifySmokeReady({ ok: true });
   }
 
@@ -596,7 +617,10 @@ export class AppRuntime {
     }
   }
 
-  async sendOrCreateAndSend(prompt: string): Promise<void> {
+  async sendOrCreateAndSend(
+    prompt: string,
+    options?: { mentionedAgentIds?: string[] },
+  ): Promise<void> {
     const text = prompt.trim();
     if (!text) return;
     const state = this.appStore.get();
@@ -611,19 +635,31 @@ export class AppRuntime {
       const created = await this.createSession({
         agentId: agent.id,
         cwd: state.defaultWorkspace,
-        title: 'Boro',
-        mode: 'execute',
+        title: agent.kind === 'group' ? agent.name : 'Boro',
+        mode: agent.kind === 'group' ? agent.default_mode : 'execute',
         security: agent.default_security,
         useWorktree: false,
       });
       sessionId = created.session_id;
     }
-    // Natural human-like follow-up: if Boro is currently responding, steer mid-turn seamlessly.
+    const activePrincipal = state.principals.find((p) => p.id === state.activePrincipalId);
+    const author: MessageAuthor | undefined = activePrincipal
+      ? {
+          kind: 'human',
+          principal_id: activePrincipal.id,
+          display_name: activePrincipal.display_name,
+        }
+      : undefined;
+
+    // Natural human-like follow-up: if responding, steer mid-turn seamlessly.
     if (this.transcripts.getOrCreate(sessionId).get().turnActive) {
       await this.requireCoordinator().steerAgentRun(sessionId, text);
       return;
     }
-    await this.requireCoordinator().sendPrompt(sessionId, text);
+    await this.requireCoordinator().sendPrompt(sessionId, text, {
+      mentionedAgentIds: options?.mentionedAgentIds,
+      author,
+    });
   }
 
   /**
@@ -899,6 +935,63 @@ export class AppRuntime {
       limit: 60,
     });
     this.appStore.update((prev) => ({ ...prev, audits }));
+  }
+
+  /** Creates a composite multi-bot Group room and immediately initializes a live room session. */
+  async createGroup(input: {
+    name: string;
+    description?: string;
+    member_agent_ids: string[];
+    primary_agent_id?: string | null;
+    human_member_ids?: string[];
+    default_mode?: AgentMode;
+    default_security?: SecurityPreset;
+  }): Promise<AgentProfile> {
+    const created = await this.mainRpc.createGrokBotGroup(input);
+    const state = this.appStore.get();
+    this.appStore.update((prev) => ({
+      ...prev,
+      agents: [...prev.agents, created],
+      selectedAgentId: created.id,
+      selectedSessionId: null,
+      modal: null,
+    }));
+    await this.createSession({
+      agentId: created.id,
+      cwd: state.defaultWorkspace,
+      title: created.name,
+      mode: created.default_mode,
+      security: created.default_security,
+      useWorktree: false,
+    });
+    return created;
+  }
+
+  /** Updates bot membership, Primary Lead, or human members on an existing Group room. */
+  async setGroupMembers(
+    groupId: string,
+    patch: {
+      member_agent_ids: string[];
+      primary_agent_id?: string | null;
+      human_member_ids?: string[];
+    },
+  ): Promise<AgentProfile> {
+    const updated = await this.mainRpc.updateGrokBotGroupMembers({
+      groupId,
+      ...patch,
+    });
+    this.appStore.update((prev) => ({
+      ...prev,
+      agents: prev.agents.map((a) => (a.id === updated.id ? updated : a)),
+    }));
+    return updated;
+  }
+
+  /** Runs an on-demand diagnostic probe (`POST /api/mcp/servers/:id/doctor`) for an MCP server. */
+  async doctorMcpServer(serverId: string): Promise<McpDoctorReport> {
+    const report = await this.mainRpc.doctorMcpServer({ serverId });
+    await this.refreshGlobalIntegrations();
+    return report;
   }
 }
 

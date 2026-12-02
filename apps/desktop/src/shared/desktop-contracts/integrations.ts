@@ -12,7 +12,13 @@ import {
   rpcString,
   rpcUnion,
 } from '../ipc/schema.js';
-import type { AuditRecord, HookRuleRecord, McpServerStatus, SkillRecord } from '../ea-types.js';
+import type {
+  AuditRecord,
+  HookRuleRecord,
+  McpDoctorReport,
+  McpServerStatus,
+  SkillRecord,
+} from '../ea-types.js';
 import { nonBlankString } from './fields.js';
 
 const mcpSpecField = rpcUnion(
@@ -42,6 +48,9 @@ export function createIntegrationMethods() {
       serverId: nonBlankString,
     }),
     refreshMcpServer: rpcMethod<McpServerStatus>().args({
+      serverId: nonBlankString,
+    }),
+    doctorMcpServer: rpcMethod<McpDoctorReport>().args({
       serverId: nonBlankString,
     }),
     listSkillsCatalog: rpcMethod<SkillRecord[]>().args({

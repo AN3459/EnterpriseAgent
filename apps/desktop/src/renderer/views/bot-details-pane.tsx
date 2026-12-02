@@ -32,11 +32,20 @@ export const BotDetailsPane: React.FC = () => {
     return null;
   }
 
-  const boro =
-    state.agents.find((a) => a.id === state.selectedAgentId) ??
-    resolvePrimaryBoroAgent(state.agents);
+  const boro = resolvePrimaryBoroAgent(state.agents);
+  const activeAgent = state.agents.find((a) => a.id === state.selectedAgentId) ?? boro;
   const activeSession =
     state.sessions.find((s) => s.session_id === state.selectedSessionId) ?? null;
+
+  const isGroupRoom = activeAgent?.kind === 'group';
+  const groupMemberIds = activeAgent?.member_agent_ids ?? [];
+  const groupMembers = groupMemberIds
+    .map((id) => state.agents.find((a) => a.id === id))
+    .filter((a): a is NonNullable<typeof a> => Boolean(a));
+  const candidateToAdd = state.agents.filter(
+    (a) => a.kind !== 'group' && !groupMemberIds.includes(a.id),
+  );
+  const groupCheckpoints = transcript?.checkpoints ?? [];
 
   const isRunning = Boolean(transcript?.turnActive);
   const lastItem = transcript?.items.at(-1);
@@ -67,7 +76,7 @@ export const BotDetailsPane: React.FC = () => {
     <aside className="sand-info-pane" data-details-pane="true">
       <div className="sand-info-header">
         <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--sand-text-secondary)' }}>
-          Boro 助手空间
+          {isGroupRoom ? '群聊花名册与工作区' : 'Boro 助手空间'}
         </span>
         <IconButton
           icon="close"
@@ -78,7 +87,172 @@ export const BotDetailsPane: React.FC = () => {
         />
       </div>
 
-      {!boro ? (
+      {isGroupRoom && activeAgent ? (
+        <div className="sand-info-scroll">
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <Icon name="users" size="md" />
+              <span style={{ fontSize: '15px', fontWeight: 600 }}>{activeAgent.name}</span>
+            </div>
+            {activeAgent.description && (
+              <p
+                style={{
+                  margin: '4px 0 0',
+                  fontSize: '12px',
+                  lineHeight: '17px',
+                  color: 'var(--sand-text-secondary)',
+                }}
+              >
+                {activeAgent.description}
+              </p>
+            )}
+          </div>
+
+          <CardItems title={`群成员 Bot (${groupMembers.length})`}>
+            {groupMembers.map((member) => {
+              const isLead = activeAgent.primary_agent_id === member.id;
+              return (
+                <CardItem
+                  key={member.id}
+                  title={`${member.name} (@${member.handle})`}
+                  description={isLead ? '主控 Lead · 负责默认接话与统筹委派' : '群协作专家'}
+                  leading={
+                    <span
+                      className="sand-speaker-dot"
+                      style={{ background: member.avatar_color || '#6366f1' }}
+                    >
+                      {member.name.slice(0, 1).toUpperCase()}
+                    </span>
+                  }
+                  trailing={
+                    <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+                      {isLead ? (
+                        <span className="sand-lead-pill">Lead</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="sand-btn"
+                          data-size="sm"
+                          onClick={() =>
+                            void runtime.setGroupMembers(activeAgent.id, {
+                              member_agent_ids: groupMemberIds,
+                              primary_agent_id: member.id,
+                              human_member_ids: activeAgent.human_member_ids,
+                            })
+                          }
+                        >
+                          设为主控
+                        </button>
+                      )}
+                      {groupMembers.length > 2 && (
+                        <IconButton
+                          icon="close"
+                          label={`移出 ${member.name}`}
+                          size="sm"
+                          onClick={() => {
+                            const nextMembers = groupMemberIds.filter(
+                              (id) => id !== member.id,
+                            );
+                            const nextLead = isLead
+                              ? (nextMembers[0] ?? null)
+                              : activeAgent.primary_agent_id;
+                            void runtime.setGroupMembers(activeAgent.id, {
+                              member_agent_ids: nextMembers,
+                              primary_agent_id: nextLead,
+                              human_member_ids: activeAgent.human_member_ids,
+                            });
+                          }}
+                        />
+                      )}
+                    </div>
+                  }
+                />
+              );
+            })}
+          </CardItems>
+
+          {candidateToAdd.length > 0 && (
+            <CardItems title="邀请更多 Bot 加入">
+              {candidateToAdd.map((bot) => (
+                <CardItem
+                  key={bot.id}
+                  title={`${bot.name} (@${bot.handle})`}
+                  description={bot.description || '点击添加到当前群聊'}
+                  trailing={
+                    <button
+                      type="button"
+                      className="sand-btn"
+                      data-size="sm"
+                      onClick={() =>
+                        void runtime.setGroupMembers(activeAgent.id, {
+                          member_agent_ids: [...groupMemberIds, bot.id],
+                          primary_agent_id: activeAgent.primary_agent_id,
+                          human_member_ids: activeAgent.human_member_ids,
+                        })
+                      }
+                    >
+                      加入
+                    </button>
+                  }
+                />
+              ))}
+            </CardItems>
+          )}
+
+          {groupCheckpoints.length > 0 && (
+            <CardItems title={`共享工作区检查点 (${groupCheckpoints.length})`}>
+              {groupCheckpoints.slice(0, 5).map((cp) => (
+                <CardItem
+                  key={cp.checkpoint_id}
+                  title={cp.label}
+                  description={`${cp.files_changed} 个文件变更`}
+                  trailing={
+                    <button
+                      type="button"
+                      className="sand-btn"
+                      data-size="sm"
+                      onClick={() => void runtime.rollbackToCheckpoint(cp.checkpoint_id)}
+                    >
+                      回滚
+                    </button>
+                  }
+                />
+              ))}
+            </CardItems>
+          )}
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '4px' }}>
+            {confirmReset ? (
+              <div style={{ display: 'flex', gap: '8px' }}>
+                <button
+                  type="button"
+                  className="sand-btn"
+                  data-variant="danger"
+                  style={{ flex: 1 }}
+                  onClick={() => {
+                    setConfirmReset(false);
+                    void runtime.deleteAgent(activeAgent.id);
+                  }}
+                >
+                  确认删除群聊
+                </button>
+                <button type="button" className="sand-btn" onClick={() => setConfirmReset(false)}>
+                  取消
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="sand-btn"
+                data-variant="danger"
+                onClick={() => setConfirmReset(true)}
+              >
+                删除当前群聊
+              </button>
+            )}
+          </div>
+        </div>
+      ) : !boro ? (
         <div className="sand-info-scroll">
           <span style={{ fontSize: '13px', color: 'var(--sand-text-tertiary)' }}>
             正在加载 Boro 助手信息…

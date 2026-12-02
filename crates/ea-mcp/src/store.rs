@@ -14,12 +14,9 @@ impl McpStore {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(db_path)?;
+        let conn = xai_sqlite_journal::JournalMode::for_db_path(db_path).open(db_path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA busy_timeout = 5000;
-             PRAGMA synchronous = NORMAL;
-             CREATE TABLE IF NOT EXISTS mcp_servers (
+            "CREATE TABLE IF NOT EXISTS mcp_servers (
                  id TEXT PRIMARY KEY,
                  name TEXT NOT NULL UNIQUE,
                  enabled INTEGER NOT NULL,

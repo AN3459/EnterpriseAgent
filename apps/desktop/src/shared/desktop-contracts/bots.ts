@@ -117,6 +117,22 @@ export function createBotMethods() {
     setHostSidebarSections: rpcMethod<SidebarSectionConfig[]>().args({
       sections: rpcArray(sidebarSectionField),
     }),
+    createGrokBotGroup: rpcMethod<AgentProfile>().args({
+      name: nonBlankString,
+      description: rpcOptional(rpcString()),
+      member_agent_ids: rpcArray(agentIdField),
+      primary_agent_id: rpcOptional(rpcNullable(agentIdField)),
+      human_member_ids: rpcOptional(rpcArray(nonBlankString)),
+      default_mode: rpcOptional(agentModeField),
+      default_security: rpcOptional(securityPresetField),
+      avatar_color: rpcOptional(rpcString()),
+    }),
+    updateGrokBotGroupMembers: rpcMethod<AgentProfile>().args({
+      groupId: agentIdField,
+      member_agent_ids: rpcArray(agentIdField),
+      primary_agent_id: rpcOptional(rpcNullable(agentIdField)),
+      human_member_ids: rpcOptional(rpcArray(nonBlankString)),
+    }),
   };
 }
 

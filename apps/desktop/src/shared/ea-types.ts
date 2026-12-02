@@ -31,7 +31,25 @@ export interface PrincipalRecord {
   role_title: string;
 }
 
-export type AgentKind = 'personal' | 'team_bot';
+export type AgentKind = 'personal' | 'team_bot' | 'group';
+
+export type McpInheritance =
+  | { mode: 'all' }
+  | { mode: 'none' }
+  | { mode: 'named'; servers: string[] }
+  | { mode: 'except'; servers: string[] };
+
+export type MessageAuthor =
+  | { kind: 'human'; principal_id: string; display_name: string }
+  | { kind: 'agent'; agent_id: string; handle: string; name: string };
+
+export interface GroupMemberActivity {
+  agent_id: string;
+  handle: string;
+  name: string;
+  status: string;
+  detail?: string | null;
+}
 
 export interface AgentProfile {
   id: string;
@@ -52,9 +70,15 @@ export interface AgentProfile {
   service_account_label?: string | null;
   skill_names: string[];
   mcp_server_ids: string[];
+  mcp_inheritance?: McpInheritance;
+  allow_bot_collaboration?: boolean;
   allow_collaborator_routines: boolean;
   approver_ids: string[];
   suggested_prompts: string[];
+  is_group?: boolean;
+  member_agent_ids?: string[];
+  primary_agent_id?: string | null;
+  human_member_ids?: string[];
   created_at_ms: number;
   updated_at_ms: number;
 }
@@ -128,7 +152,13 @@ export type Op =
       security?: SecurityPreset | null;
       provider?: ProviderConfig | null;
     }
-  | { type: 'user_turn'; prompt: string }
+  | {
+      type: 'user_turn';
+      prompt: string;
+      author?: MessageAuthor;
+      mentioned_agent_ids?: string[];
+      reply_to_seq?: number;
+    }
   | { type: 'steer'; message: string }
   | { type: 'approval_decision'; approval_id: string; decision: DecisionKind }
   | { type: 'interrupt' }
@@ -150,19 +180,40 @@ export interface TurnUsage {
 
 export type EventMsg =
   | { type: 'session_configured'; session: SessionMeta }
-  | { type: 'turn_started'; turn_id: string; user_prompt: string; mode: AgentMode }
+  | {
+      type: 'turn_started';
+      turn_id: string;
+      user_prompt: string;
+      mode: AgentMode;
+      author?: MessageAuthor | null;
+      speaker?: MessageAuthor | null;
+      mentioned_agent_ids?: string[];
+    }
   | { type: 'steer_applied'; message: string }
-  | { type: 'reasoning_delta'; delta: string }
-  | { type: 'text_delta'; delta: string }
+  | { type: 'reasoning_delta'; delta: string; speaker?: MessageAuthor | null }
+  | { type: 'text_delta'; delta: string; speaker?: MessageAuthor | null }
   | {
       type: 'tool_call_started';
       call_id: string;
       tool_name: string;
       args_summary: string;
       is_mutating: boolean;
+      speaker?: MessageAuthor | null;
     }
-  | { type: 'tool_output_delta'; call_id: string; stream: string; chunk: string }
-  | { type: 'file_diff_applied'; call_id: string; path: string; unified_diff: string }
+  | {
+      type: 'tool_output_delta';
+      call_id: string;
+      stream: string;
+      chunk: string;
+      speaker?: MessageAuthor | null;
+    }
+  | {
+      type: 'file_diff_applied';
+      call_id: string;
+      path: string;
+      unified_diff: string;
+      speaker?: MessageAuthor | null;
+    }
   | {
       type: 'approval_required';
       approval_id: string;
@@ -170,8 +221,11 @@ export type EventMsg =
       title: string;
       detail: string;
       command_or_origin: string;
+      speaker?: MessageAuthor | null;
+      standing_grant_disabled_reason?: string | null;
     }
   | { type: 'approval_resolved'; approval_id: string; decision: DecisionKind }
+  | { type: 'group_turn_state_changed'; active_members: GroupMemberActivity[] }
   | {
       type: 'checkpoint_created';
       checkpoint_id: string;
@@ -194,6 +248,7 @@ export type EventMsg =
       usage: TurnUsage;
       status: 'completed' | 'interrupted' | 'failed';
       error?: string;
+      speaker?: MessageAuthor | null;
     }
   | { type: 'error'; message: string };
 
@@ -237,6 +292,22 @@ export interface McpServerStatus {
   connected: boolean;
   tools: McpToolBrief[];
   error?: string | null;
+  source?: string | null;
+  startup_timeout_sec?: number | null;
+  tool_timeout_sec?: number | null;
+  oauth_status?: string | null;
+}
+
+export interface McpDoctorReport {
+  server_id: string;
+  server_name: string;
+  ok: boolean;
+  latency_ms: number;
+  transport: string;
+  tool_count: number;
+  oauth_status: string;
+  detail: string;
+  checked_at_ms: number;
 }
 
 export type RoutineTrigger =

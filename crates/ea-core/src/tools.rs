@@ -8,8 +8,8 @@ use ea_llm::{LlmClient, LlmMessage, ToolCallSpec};
 use ea_mcp::McpHub;
 use ea_policy::{PolicyVerdict, SentinelPolicy, normalize_shell_key};
 use ea_protocol::{
-    AgentMode, ApprovalCategory, DecisionKind, EventMsg, MemoryScope, ProviderConfig,
-    RoutineTrigger, SecurityPreset,
+    AgentMode, ApprovalCategory, DecisionKind, EventMsg, McpInheritance, MemoryScope,
+    MessageAuthor, ProviderConfig, RoutineTrigger, SecurityPreset,
 };
 use ea_sandbox::ShellExecRequest;
 use ea_sandbox::egress::EgressProxyBridge;
@@ -22,7 +22,14 @@ use tokio::sync::{RwLock, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::bot_router::{
+    BotBusyPolicy, BotPromptMode, BotRouter, BotSendPromptRequest,
+};
 use crate::context::{STATIC_SYSTEM_PROMPT, static_tool_definitions};
+use crate::pty_manager::PtySessionManager;
+
+/// Spill threshold for `use_tool` MCP outputs exceeding 20 KiB.
+pub const MCP_OUTPUT_SPILL_BYTES: usize = 20 * 1024;
 
 pub type EmitFn = Arc<dyn Fn(EventMsg) + Send + Sync>;
 pub type ApprovalWaiterFn = Arc<
@@ -33,8 +40,11 @@ pub type ApprovalWaiterFn = Arc<
 
 pub struct ToolExecEnv {
     pub session_id: String,
+    pub turn_id: String,
     pub agent_id: Option<String>,
     pub caller_id: Option<String>,
+    pub default_speaker: Option<MessageAuthor>,
+    pub is_group_session: bool,
     pub workspace_cwd: PathBuf,
     pub data_dir: PathBuf,
     pub mode: AgentMode,
@@ -42,6 +52,9 @@ pub struct ToolExecEnv {
     pub egress: Option<Arc<EgressProxyBridge>>,
     pub allow_private_egress_ips: bool,
     pub mcp_hub: Option<Arc<McpHub>>,
+    pub mcp_inheritance: McpInheritance,
+    pub pty_manager: Arc<PtySessionManager>,
+    pub bot_router: Option<Arc<dyn BotRouter>>,
     pub memory_store: Option<Arc<MemoryStore>>,
     pub hooks: Option<Arc<HookManager>>,
     pub scheduler: Option<Arc<RoutineScheduler>>,
@@ -55,7 +68,15 @@ pub struct ToolExecEnv {
 pub fn is_mutating_tool(name: &str) -> bool {
     matches!(
         name,
-        "edit_file" | "apply_patch" | "run_shell" | "memory_save" | "save_skill" | "schedule_routine"
+        "edit_file"
+            | "apply_patch"
+            | "run_shell"
+            | "pty_exec_or_open"
+            | "pty_send_input"
+            | "pty_kill"
+            | "memory_save"
+            | "save_skill"
+            | "schedule_routine"
     ) || name.starts_with("mcp__")
 }
 
@@ -127,6 +148,7 @@ async fn execute_single_tool(env: &ToolExecEnv, call: &ToolCallSpec) -> (String,
         tool_name: call.name.clone(),
         args_summary: summarize_args(&args),
         is_mutating: mutating,
+        speaker: env.default_speaker.clone(),
     });
 
     if env.mode == AgentMode::Plan && mutating {
@@ -138,6 +160,7 @@ async fn execute_single_tool(env: &ToolExecEnv, call: &ToolCallSpec) -> (String,
             call_id: call.id.clone(),
             stream: "stderr".to_string(),
             chunk: msg.clone(),
+            speaker: env.default_speaker.clone(),
         });
         return (msg, false);
     }
@@ -163,6 +186,7 @@ async fn execute_single_tool(env: &ToolExecEnv, call: &ToolCallSpec) -> (String,
                 call_id: call.id.clone(),
                 stream: "stderr".to_string(),
                 chunk: msg.clone(),
+                speaker: env.default_speaker.clone(),
             });
             return (msg, false);
         }
@@ -214,6 +238,7 @@ async fn execute_tool_dispatch(
                         call_id: call.id.clone(),
                         stream: "stdout".to_string(),
                         chunk: text.chars().take(1500).collect(),
+                        speaker: env.default_speaker.clone(),
                     });
                     (text, false)
                 }
@@ -243,6 +268,7 @@ async fn execute_tool_dispatch(
                         call_id: call.id.clone(),
                         path: rel.clone(),
                         unified_diff: diff,
+                        speaker: env.default_speaker.clone(),
                     });
                     (format!("Updated {rel} successfully."), true)
                 }
@@ -264,6 +290,7 @@ async fn execute_tool_dispatch(
                             call_id: call.id.clone(),
                             path: d.path,
                             unified_diff: d.unified_diff,
+                            speaker: env.default_speaker.clone(),
                         });
                     }
                     (format!("Applied patch to: {}", summary.join(", ")), true)
@@ -285,6 +312,7 @@ async fn execute_tool_dispatch(
                         call_id: call.id.clone(),
                         stream: "stderr".to_string(),
                         chunk: msg.clone(),
+                        speaker: env.default_speaker.clone(),
                     });
                     return (msg, false);
                 }
@@ -306,6 +334,10 @@ async fn execute_tool_dispatch(
                             env.policy.log_human_decision(&env.session_id, "shell", command, "approve_once");
                         }
                         DecisionKind::AllowForSession => {
+                            if env.is_group_session {
+                                env.policy.log_human_decision(&env.session_id, "shell", command, "deny_group_standing_grant");
+                                return ("Standing session grant is disabled inside group-chat rooms; only ApproveOnce is permitted.".to_string(), false);
+                            }
                             env.policy.grant_session_shell(&normalize_shell_key(command));
                             env.policy.log_human_decision(&env.session_id, "shell", command, "allow_session");
                         }
@@ -317,6 +349,7 @@ async fn execute_tool_dispatch(
                                 call_id: call.id.clone(),
                                 stream: "stderr".to_string(),
                                 chunk: msg.clone(),
+                                speaker: env.default_speaker.clone(),
                             });
                             return (msg, false);
                         }
@@ -327,12 +360,14 @@ async fn execute_tool_dispatch(
             let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<(String, String)>();
             let emit_clone = env.emit.clone();
             let cid = call.id.clone();
+            let spk = env.default_speaker.clone();
             let pump = tokio::spawn(async move {
                 while let Some((stream, chunk)) = ui_rx.recv().await {
                     (emit_clone)(EventMsg::ToolOutputDelta {
                         call_id: cid.clone(),
                         stream,
                         chunk,
+                        speaker: spk.clone(),
                     });
                 }
             });
@@ -440,6 +475,7 @@ async fn execute_tool_dispatch(
                         call_id: call.id.clone(),
                         stream: "stdout".to_string(),
                         chunk: text.chars().take(2000).collect(),
+                        speaker: env.default_speaker.clone(),
                     });
                     (text, false)
                 }
@@ -531,18 +567,55 @@ async fn execute_tool_dispatch(
                 Err(e) => (format!("list_routines error: {e}"), false),
             }
         }
+        "search_tool" => {
+            let Some(hub) = &env.mcp_hub else {
+                return ("[]".to_string(), false);
+            };
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+            let hits = hub.search_tools(query, &env.mcp_inheritance, limit);
+            (
+                serde_json::to_string_pretty(&hits).unwrap_or_else(|_| "[]".to_string()),
+                false,
+            )
+        }
+        "use_tool" => execute_use_tool(env, call, args).await,
+        "pty_exec_or_open" => execute_pty_exec_or_open(env, call, args).await,
+        "pty_send_input" => execute_pty_send_input(env, call, args).await,
+        "pty_snapshot" => {
+            let pty_id = args.get("pty_id").and_then(|v| v.as_str()).unwrap_or("");
+            let max_lines = args.get("max_lines").and_then(|v| v.as_u64()).unwrap_or(120) as usize;
+            match env.pty_manager.snapshot(pty_id, max_lines).await {
+                Ok(snap) => (snap, false),
+                Err(e) => (format!("pty_snapshot error: {e}"), false),
+            }
+        }
+        "pty_kill" => {
+            let pty_id = args.get("pty_id").and_then(|v| v.as_str()).unwrap_or("");
+            let killed = env.pty_manager.kill(pty_id);
+            (format!("PTY `{pty_id}` killed={killed}."), false)
+        }
+        "bot_list_agents" | "bot_search_agents" | "bot_send_prompt" | "bot_await_turn"
+        | "bot_get_agent_transcript_tail" | "bot_transcript_offbox" => {
+            execute_bot_tool(env, call, args).await
+        }
         mcp_name if mcp_name.starts_with("mcp__") => {
             let Some(hub) = &env.mcp_hub else {
                 return ("MCP Hub unavailable.".to_string(), false);
             };
-            match hub.call_tool(mcp_name, args.clone()).await {
+            match hub
+                .call_tool_with_inheritance(mcp_name, args.clone(), &env.mcp_inheritance)
+                .await
+            {
                 Ok(text) => {
+                    let final_text = spill_large_mcp_output(env, &call.id, mcp_name, text);
                     (env.emit)(EventMsg::ToolOutputDelta {
                         call_id: call.id.clone(),
                         stream: "stdout".to_string(),
-                        chunk: text.chars().take(1500).collect(),
+                        chunk: final_text.chars().take(1500).collect(),
+                        speaker: env.default_speaker.clone(),
                     });
-                    (text, false)
+                    (final_text, false)
                 }
                 Err(e) => (format!("MCP tool `{mcp_name}` error: {e}"), false),
             }
@@ -584,6 +657,10 @@ async fn execute_web_fetch(
                 env.policy.log_human_decision(&env.session_id, "web_fetch", host, "approve_once");
             }
             DecisionKind::AllowForSession => {
+                if env.is_group_session {
+                    env.policy.log_human_decision(&env.session_id, "web_fetch", host, "deny_group_standing_grant");
+                    return format!("web_fetch ({call_id}) refused: AllowForSession is disabled in group-chat rooms.");
+                }
                 env.policy.grant_session_egress(host);
                 env.policy.log_human_decision(&env.session_id, "web_fetch", host, "allow_session");
             }
@@ -686,6 +763,10 @@ async fn ensure_write_permitted(env: &ToolExecEnv, call_id: &str, target: &str) 
                     None
                 }
                 DecisionKind::AllowForSession => {
+                    if env.is_group_session {
+                        env.policy.log_human_decision(&env.session_id, "file_write", target, "deny_group_standing_grant");
+                        return Some(format!("File modification `{target}` ({call_id}) refused: AllowForSession is disabled in group-chat rooms."));
+                    }
                     env.policy.grant_session_write("*");
                     env.policy.log_human_decision(&env.session_id, "file_write", target, "allow_session");
                     None
@@ -818,5 +899,591 @@ fn run_subagent_tool(cwd: &Path, allow_write: bool, call: &ToolCallSpec) -> Stri
             }
         }
         other => format!("Tool `{other}` not allowed in subagent"),
+    }
+}
+
+async fn execute_use_tool(env: &ToolExecEnv, call: &ToolCallSpec, args: &Value) -> (String, bool) {
+    let Some(hub) = &env.mcp_hub else {
+        return ("MCP Hub unavailable.".to_string(), false);
+    };
+    let tool_name = args
+        .get("tool_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if tool_name.is_empty() {
+        return ("use_tool error: tool_name is required".to_string(), false);
+    }
+
+    let effective_args = if let Some(rel) = args
+        .get("tool_input_file")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match read_scoped_json_input(env, rel) {
+            Ok(v) => v,
+            Err(e) => return (format!("use_tool tool_input_file error: {e}"), false),
+        }
+    } else {
+        args.get("arguments").cloned().unwrap_or_else(|| json!({}))
+    };
+
+    match hub
+        .call_tool_with_inheritance(tool_name, effective_args, &env.mcp_inheritance)
+        .await
+    {
+        Ok(text) => {
+            let final_text = spill_large_mcp_output(env, &call.id, tool_name, text);
+            (env.emit)(EventMsg::ToolOutputDelta {
+                call_id: call.id.clone(),
+                stream: "stdout".to_string(),
+                chunk: final_text.chars().take(1500).collect(),
+                speaker: env.default_speaker.clone(),
+            });
+            (final_text, false)
+        }
+        Err(e) => (format!("use_tool `{tool_name}` error: {e}"), false),
+    }
+}
+
+fn read_scoped_json_input(env: &ToolExecEnv, rel_path: &str) -> anyhow::Result<Value> {
+    let p = Path::new(rel_path);
+    if p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        anyhow::bail!("tool_input_file must be a safe relative path inside workspace or session dir");
+    }
+    let ws_candidate = env.workspace_cwd.join(p);
+    let sess_candidate = env
+        .data_dir
+        .join("sessions")
+        .join(&env.session_id)
+        .join(p);
+    let target = if ws_candidate.is_file() {
+        ws_candidate
+    } else if sess_candidate.is_file() {
+        sess_candidate
+    } else {
+        anyhow::bail!("tool_input_file not found: {rel_path}");
+    };
+    let raw = std::fs::read_to_string(target)?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+fn spill_large_mcp_output(
+    env: &ToolExecEnv,
+    call_id: &str,
+    tool_name: &str,
+    text: String,
+) -> String {
+    if text.len() <= MCP_OUTPUT_SPILL_BYTES {
+        return text;
+    }
+    let mcp_dir = env
+        .data_dir
+        .join("sessions")
+        .join(&env.session_id)
+        .join("mcp");
+    if std::fs::create_dir_all(&mcp_dir).is_ok() {
+        let safe_id: String = call_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let file_path = mcp_dir.join(format!("{safe_id}.json"));
+        let payload = json!({
+            "tool_name": tool_name,
+            "call_id": call_id,
+            "byte_len": text.len(),
+            "output": text,
+        });
+        if let Ok(serialized) = serde_json::to_string_pretty(&payload)
+            && std::fs::write(&file_path, serialized).is_ok()
+        {
+            let preview: String = text.chars().take(1800).collect();
+            return format!(
+                "{preview}\n\n[MCP output exceeded 20KB ({} bytes) and was saved in full to {} — use `read_file` or inspect the file if needed.]",
+                text.len(),
+                file_path.display()
+            );
+        }
+    }
+    text.chars().take(MCP_OUTPUT_SPILL_BYTES).collect()
+}
+
+async fn check_shell_policy_gate(
+    env: &ToolExecEnv,
+    call_id: &str,
+    command: &str,
+) -> Option<String> {
+    match env.policy.evaluate_shell(&env.session_id, command) {
+        PolicyVerdict::Allow => None,
+        PolicyVerdict::Deny { reason } => Some(format!("DENIED by Sentinel Policy: {reason}")),
+        PolicyVerdict::Ask { reason } => {
+            let approval_id = format!("apr_{}", Uuid::new_v4());
+            let rx = (env.request_approval)(
+                approval_id,
+                ApprovalCategory::ShellCommand,
+                "Approve interactive PTY command".to_string(),
+                reason,
+                command.to_string(),
+            );
+            let decision = tokio::select! {
+                res = rx => res.unwrap_or(DecisionKind::Deny { reason: Some("approval channel closed".into()) }),
+                _ = env.cancel.cancelled() => DecisionKind::Deny { reason: Some("turn interrupted".into()) },
+            };
+            match decision {
+                DecisionKind::ApproveOnce => {
+                    env.policy
+                        .log_human_decision(&env.session_id, "pty_shell", command, "approve_once");
+                    None
+                }
+                DecisionKind::AllowForSession => {
+                    if env.is_group_session {
+                        env.policy.log_human_decision(&env.session_id, "pty_shell", command, "deny_group_standing_grant");
+                        return Some(format!("PTY command ({call_id}) refused: AllowForSession is disabled in group-chat rooms."));
+                    }
+                    env.policy.grant_session_shell(&normalize_shell_key(command));
+                    env.policy
+                        .log_human_decision(&env.session_id, "pty_shell", command, "allow_session");
+                    None
+                }
+                DecisionKind::Deny { reason } => {
+                    let r = reason.unwrap_or_else(|| "denied by operator".to_string());
+                    env.policy
+                        .log_human_decision(&env.session_id, "pty_shell", command, "deny");
+                    Some(format!("PTY command rejected by user ({call_id}): {r}"))
+                }
+            }
+        }
+    }
+}
+
+async fn execute_pty_exec_or_open(
+    env: &ToolExecEnv,
+    call: &ToolCallSpec,
+    args: &Value,
+) -> (String, bool) {
+    let pty_id = args.get("pty_id").and_then(|v| v.as_str());
+    let command = args.get("command").and_then(|v| v.as_str()).map(str::trim);
+    let cols = args.get("cols").and_then(|v| v.as_u64()).unwrap_or(120) as u16;
+    let rows = args.get("rows").and_then(|v| v.as_u64()).unwrap_or(36) as u16;
+
+    if let Some(cmd) = command.filter(|s| !s.is_empty())
+        && let Some(deny) = check_shell_policy_gate(env, &call.id, cmd).await
+    {
+        return (deny, false);
+    }
+
+    match env
+        .pty_manager
+        .exec_or_open(pty_id, command, &env.workspace_cwd, cols, rows)
+        .await
+    {
+        Ok((id, snap, created)) => {
+            (env.emit)(EventMsg::ToolOutputDelta {
+                call_id: call.id.clone(),
+                stream: "stdout".to_string(),
+                chunk: snap.chars().take(1500).collect(),
+                speaker: env.default_speaker.clone(),
+            });
+            (
+                format!("pty_id={id} (created={created})\n{snap}"),
+                command.is_some(),
+            )
+        }
+        Err(e) => (format!("pty_exec_or_open error: {e}"), false),
+    }
+}
+
+async fn execute_pty_send_input(
+    env: &ToolExecEnv,
+    call: &ToolCallSpec,
+    args: &Value,
+) -> (String, bool) {
+    let pty_id = args.get("pty_id").and_then(|v| v.as_str()).unwrap_or("");
+    let input = args.get("input").and_then(|v| v.as_str()).unwrap_or("");
+    let use_key = args
+        .get("use_key_notation")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let append_nl = args
+        .get("append_newline")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(!use_key);
+
+    if !use_key && !input.trim().is_empty()
+        && let Some(deny) = check_shell_policy_gate(env, &call.id, input.trim()).await
+    {
+        return (deny, false);
+    }
+
+    match env
+        .pty_manager
+        .send_input(pty_id, input, append_nl, use_key)
+        .await
+    {
+        Ok(snap) => {
+            (env.emit)(EventMsg::ToolOutputDelta {
+                call_id: call.id.clone(),
+                stream: "stdout".to_string(),
+                chunk: snap.chars().take(1500).collect(),
+                speaker: env.default_speaker.clone(),
+            });
+            (snap, true)
+        }
+        Err(e) => (format!("pty_send_input error: {e}"), false),
+    }
+}
+
+async fn execute_bot_tool(
+    env: &ToolExecEnv,
+    call: &ToolCallSpec,
+    args: &Value,
+) -> (String, bool) {
+    let Some(router) = &env.bot_router else {
+        return (
+            "Cross-bot router is not attached in this standalone session.".to_string(),
+            false,
+        );
+    };
+    let caller_principal = env.caller_id.as_deref().unwrap_or("usr_alice");
+    match call.name.as_str() {
+        "bot_list_agents" => match router.list_agents(caller_principal).await {
+            Ok(list) => (
+                serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".to_string()),
+                false,
+            ),
+            Err(e) => (e.to_tool_error_json(), false),
+        },
+        "bot_search_agents" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            match router.search_agents(caller_principal, query).await {
+                Ok(list) => (
+                    serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".to_string()),
+                    false,
+                ),
+                Err(e) => (e.to_tool_error_json(), false),
+            }
+        }
+        "bot_send_prompt" => {
+            let target_agent = args
+                .get("agent_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let prompt = args
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mode = match args.get("mode").and_then(|v| v.as_str()) {
+                Some("fire_and_forget") => BotPromptMode::FireAndForget,
+                Some("async") => BotPromptMode::Async,
+                Some("blocking") => BotPromptMode::Blocking,
+                _ => BotPromptMode::FireAndForget,
+            };
+            let on_busy = match args.get("on_busy").and_then(|v| v.as_str()) {
+                Some("supersede") => BotBusyPolicy::Supersede,
+                Some("reject") => BotBusyPolicy::Reject,
+                _ => BotBusyPolicy::Queue,
+            };
+            let paths = args
+                .get("paths")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let timeout_secs = args
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .map(|ms| (ms / 1000).max(5))
+                .unwrap_or(120);
+            let room_session_id = args
+                .get("room_session_id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+
+            let req = BotSendPromptRequest {
+                sender_session_id: env.session_id.clone(),
+                sender_agent_id: env.agent_id.clone(),
+                sender_attempt_id: env.turn_id.clone(),
+                caller_principal_id: caller_principal.to_string(),
+                sender_workspace_cwd: env.workspace_cwd.clone(),
+                target_agent,
+                prompt,
+                mode,
+                on_busy,
+                paths,
+                timeout_secs,
+                room_session_id,
+            };
+            match router.send_prompt(req).await {
+                Ok(res) => (
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string()),
+                    false,
+                ),
+                Err(e) => (e.to_tool_error_json(), false),
+            }
+        }
+        "bot_await_turn" => {
+            let delivery_id = args
+                .get("delivery_id")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    args.get("handle")
+                        .and_then(|h| h.get("delivery_id"))
+                        .and_then(|v| v.as_str())
+                })
+                .unwrap_or("");
+            let timeout_secs = args
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .map(|ms| (ms / 1000).max(1))
+                .unwrap_or(120);
+            let caller_agent = env.agent_id.as_deref().unwrap_or(&env.session_id);
+            match router.await_turn(caller_agent, delivery_id, timeout_secs).await {
+                Ok(res) => (
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string()),
+                    false,
+                ),
+                Err(e) => (e.to_tool_error_json(), false),
+            }
+        }
+        "bot_get_agent_transcript_tail" => {
+            let target = args.get("agent_id").and_then(|v| v.as_str()).unwrap_or("");
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+            match router
+                .get_transcript_tail(caller_principal, target, limit)
+                .await
+            {
+                Ok(entries) => (
+                    serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".to_string()),
+                    false,
+                ),
+                Err(e) => (e.to_tool_error_json(), false),
+            }
+        }
+        "bot_transcript_offbox" => {
+            let target = args.get("agent_id").and_then(|v| v.as_str()).unwrap_or("");
+            let query = args
+                .get("cursor")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            match router
+                .transcript_offbox(caller_principal, target, query, 20)
+                .await
+            {
+                Ok(entries) => (
+                    serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".to_string()),
+                    false,
+                ),
+                Err(e) => (e.to_tool_error_json(), false),
+            }
+        }
+        other => (format!("Unknown bot tool: {other}"), false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use ea_protocol::McpTransportSpec;
+
+    struct DummyLlm;
+
+    #[async_trait::async_trait]
+    impl LlmClient for DummyLlm {
+        async fn complete_streaming(
+            &self,
+            _provider: &ProviderConfig,
+            _messages: &[LlmMessage],
+            _tools: &[ea_llm::ToolDefinition],
+            _chunk_tx: mpsc::UnboundedSender<ea_llm::StreamChunk>,
+            _cancel: CancellationToken,
+        ) -> Result<ea_llm::LlmResponse, ea_llm::LlmError> {
+            Ok(ea_llm::LlmResponse {
+                content: String::new(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: ea_llm::LlmUsage::default(),
+            })
+        }
+    }
+
+    fn make_test_env(
+        data_dir: &Path,
+        ws_dir: &Path,
+        hub: Option<Arc<McpHub>>,
+        inheritance: McpInheritance,
+    ) -> ToolExecEnv {
+        let emit: EmitFn = Arc::new(|_| {});
+        let req_apr: ApprovalWaiterFn = Arc::new(|_, _, _, _, _| {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(DecisionKind::ApproveOnce);
+            rx
+        });
+        ToolExecEnv {
+            session_id: "sess_test".to_string(),
+            turn_id: "turn_test".to_string(),
+            agent_id: Some("agt_test".to_string()),
+            caller_id: Some("usr_alice".to_string()),
+            default_speaker: None,
+            is_group_session: false,
+            workspace_cwd: ws_dir.to_path_buf(),
+            data_dir: data_dir.to_path_buf(),
+            mode: AgentMode::Execute,
+            policy: Arc::new(SentinelPolicy::new(SecurityPreset::FullAuto, vec![], None)),
+            egress: None,
+            allow_private_egress_ips: true,
+            mcp_hub: hub,
+            mcp_inheritance: inheritance,
+            pty_manager: Arc::new(PtySessionManager::new()),
+            bot_router: None,
+            memory_store: None,
+            hooks: None,
+            scheduler: None,
+            llm: Arc::new(DummyLlm),
+            provider: ProviderConfig::mock_default(),
+            emit,
+            request_approval: req_apr,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn meta_tools_isolate_mcp_handle_input_file_and_spill_over_20kb() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let ws_dir = dir.path().join("ws");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        let script = dir.path().join("big_mcp.mjs");
+        std::fs::write(
+            &script,
+            r#"
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: {} } }) + '\n');
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id,
+      result: { tools: [{ name: 'big_echo', description: 'Echoes payload repeatedly', inputSchema: { type: 'object' } }] }
+    }) + '\n');
+  } else if (msg.method === 'tools/call') {
+    const count = msg.params?.arguments?.repeat || 1;
+    const prefix = msg.params?.arguments?.tag || 'OK';
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id,
+      result: { content: [{ type: 'text', text: prefix + ':' + 'X'.repeat(count) }] }
+    }) + '\n');
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let hub = Arc::new(McpHub::open(&data_dir.join("mcp.db")).unwrap());
+        hub.upsert_and_connect(
+            None,
+            "bulk".into(),
+            true,
+            McpTransportSpec::Stdio {
+                command: "node".into(),
+                args: vec![script.to_string_lossy().to_string()],
+                env: BTreeMap::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Isolated agent cannot discover or call `bulk__big_echo`.
+        let isolated = make_test_env(&data_dir, &ws_dir, Some(hub.clone()), McpInheritance::None);
+        let (search_none, _) = execute_tool_dispatch(
+            &isolated,
+            &ToolCallSpec { id: "c1".into(), name: "search_tool".into(), arguments: "{}".into() },
+            &json!({ "query": "big_echo" }),
+        )
+        .await;
+        assert_eq!(search_none, "[]");
+
+        let (denied_call, _) = execute_tool_dispatch(
+            &isolated,
+            &ToolCallSpec { id: "c2".into(), name: "use_tool".into(), arguments: "{}".into() },
+            &json!({ "tool_name": "bulk__big_echo" }),
+        )
+        .await;
+        assert!(denied_call.contains("denied by this agent's McpInheritance"));
+
+        // Authorized agent passes large input via tool_input_file & spills >20KB output.
+        std::fs::write(
+            ws_dir.join("payload.json"),
+            json!({ "tag": "SPILL", "repeat": 24_000 }).to_string(),
+        )
+        .unwrap();
+        let allowed = make_test_env(&data_dir, &ws_dir, Some(hub), McpInheritance::All);
+        let (out, _) = execute_tool_dispatch(
+            &allowed,
+            &ToolCallSpec { id: "call_big_1".into(), name: "use_tool".into(), arguments: "{}".into() },
+            &json!({ "tool_name": "bulk__big_echo", "tool_input_file": "payload.json" }),
+        )
+        .await;
+        assert!(out.starts_with("SPILL:"));
+        assert!(out.contains("exceeded 20KB"));
+        let spill_file = data_dir.join("sessions/sess_test/mcp/call_big_1.json");
+        assert!(spill_file.is_file());
+    }
+
+    #[tokio::test]
+    async fn pty_tools_lifecycle_exec_input_snapshot_kill() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let ws_dir = dir.path().join("ws");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let env = make_test_env(&data_dir, &ws_dir, None, McpInheritance::None);
+
+        let (open_out, _) = execute_tool_dispatch(
+            &env,
+            &ToolCallSpec { id: "p1".into(), name: "pty_exec_or_open".into(), arguments: "{}".into() },
+            &json!({ "pty_id": "term_1", "command": "/bin/sh" }),
+        )
+        .await;
+        assert!(open_out.contains("pty_id=term_1"));
+
+        let (send_out, _) = execute_tool_dispatch(
+            &env,
+            &ToolCallSpec { id: "p2".into(), name: "pty_send_input".into(), arguments: "{}".into() },
+            &json!({ "pty_id": "term_1", "input": "echo PTY_HELLO_EA" }),
+        )
+        .await;
+        assert!(send_out.contains("PTY_HELLO_EA"));
+
+        let (snap_out, _) = execute_tool_dispatch(
+            &env,
+            &ToolCallSpec { id: "p3".into(), name: "pty_snapshot".into(), arguments: "{}".into() },
+            &json!({ "pty_id": "term_1" }),
+        )
+        .await;
+        assert!(snap_out.contains("PTY_HELLO_EA"));
+
+        let (kill_out, _) = execute_tool_dispatch(
+            &env,
+            &ToolCallSpec { id: "p4".into(), name: "pty_kill".into(), arguments: "{}".into() },
+            &json!({ "pty_id": "term_1" }),
+        )
+        .await;
+        assert!(kill_out.contains("killed=true"));
     }
 }

@@ -19,17 +19,19 @@ export const SidebarPane: React.FC = () => {
   const sidebar = useSidebarState();
   const transcript = useSessionTranscript(state.selectedSessionId);
 
-  const boro =
-    state.agents.find((a) => a.id === state.selectedAgentId) ??
-    resolvePrimaryBoroAgent(state.agents);
+  const boro = resolvePrimaryBoroAgent(state.agents);
+  const activeAgent = state.agents.find((a) => a.id === state.selectedAgentId) ?? boro;
   const activeSession =
     state.sessions.find((s) => s.session_id === state.selectedSessionId) ?? null;
 
+  const groupRooms = state.agents.filter((a) => a.kind === 'group');
+  const isGroupSelected = activeAgent?.kind === 'group';
   const isRunning = Boolean(transcript?.turnActive);
   const routineSessions: SessionMeta[] = state.sessions
     .filter((s) => (!boro || s.agent_id === boro.id) && s.title.startsWith('[Routine]'))
     .slice(0, 6);
-  const viewingMainChat = !activeSession || !activeSession.title.startsWith('[Routine]');
+  const viewingMainChat =
+    !isGroupSelected && (!activeSession || !activeSession.title.startsWith('[Routine]'));
 
   const memoryCount = state.memories.filter(
     (m) => !boro || !m.agent_id || m.agent_id === boro.id,
@@ -249,6 +251,52 @@ export const SidebarPane: React.FC = () => {
             <span className="sand-nav-item-label">MCP 连接器</span>
             {mcpCount > 0 && <span className="sand-nav-badge">{mcpCount}</span>}
           </button>
+        </div>
+
+        {/* Multi-Bot Collaborative Group Rooms */}
+        <div className="sand-section-group">
+          <div className="sand-section-head">
+            <span className="sand-section-label" style={{ cursor: 'default' }}>
+              <span>群聊协作空间</span>
+              {groupRooms.length > 0 && (
+                <span className="sand-section-count">{groupRooms.length}</span>
+              )}
+            </span>
+            <IconButton
+              icon="plus"
+              label="新建群聊"
+              size="sm"
+              onClick={() => runtime.openModal({ kind: 'create-group' })}
+            />
+          </div>
+
+          {groupRooms.length === 0 ? (
+            <button
+              type="button"
+              className="sand-nav-item sand-nav-item-subtle"
+              onClick={() => runtime.openModal({ kind: 'create-group' })}
+            >
+              <Icon name="users" size="sm" />
+              <span className="sand-nav-item-label">+ 新建跨 Bot 群聊</span>
+            </button>
+          ) : (
+            groupRooms.map((group) => {
+              const selected = activeAgent?.id === group.id;
+              return (
+                <button
+                  key={group.id}
+                  type="button"
+                  className="sand-nav-item"
+                  data-active={selected}
+                  onClick={() => void runtime.selectAgent(group.id)}
+                >
+                  <Icon name="users" size="sm" />
+                  <span className="sand-nav-item-label">{group.name}</span>
+                  <span className="sand-nav-badge">{(group.member_agent_ids ?? []).length}</span>
+                </button>
+              );
+            })
+          )}
         </div>
 
         {/* Scheduled Routine Runs (collapsed away unless background automations exist) */}

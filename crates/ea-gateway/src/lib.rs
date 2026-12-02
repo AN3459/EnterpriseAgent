@@ -1,4 +1,6 @@
 pub mod agents;
+pub mod bot_router_impl;
+pub mod group_room;
 pub mod routes_ext;
 pub mod store;
 
@@ -11,7 +13,7 @@ use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Path as AxumPath, Query, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use dashmap::DashMap;
 use ea_core::{SessionHandle, SessionRuntimeConfig, read_rollout_events_after};
@@ -20,8 +22,8 @@ use ea_llm::{LlmClient, RouterLlmClient};
 use ea_mcp::McpHub;
 use ea_policy::AuditStore;
 use ea_protocol::{
-    AgentKind, AgentMode, AgentProfile, AuditRecord, CheckpointRecord, DaemonConfig, Event, Op,
-    ProviderConfig, RoutineRecord, SecurityPreset, SessionMeta, Submission, now_ms,
+    AgentKind, AgentMode, AgentProfile, AuditRecord, CheckpointRecord, DaemonConfig, DecisionKind,
+    Event, Op, ProviderConfig, RoutineRecord, SecurityPreset, SessionMeta, Submission, now_ms,
 };
 use ea_scheduler::{RoutineExecutor, RoutineScheduler};
 use futures_util::{SinkExt, StreamExt};
@@ -31,6 +33,7 @@ use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
 use crate::agents::{AgentStore, seed_default_agents_and_skills};
+use crate::bot_router_impl::GatewayBotRouter;
 use crate::store::SessionStore;
 
 pub struct GatewayState {
@@ -46,6 +49,9 @@ pub struct GatewayState {
     pub hooks: Arc<HookManager>,
     pub scheduler: Arc<RoutineScheduler>,
     pub llm: Arc<dyn LlmClient>,
+    pub bot_router: Arc<GatewayBotRouter>,
+    /// Tracks `approval_id -> worker_session_id` for delegated group chat turns.
+    pub group_pending_approvals: DashMap<String, String>,
 }
 
 impl GatewayState {
@@ -58,12 +64,13 @@ impl GatewayState {
         seed_default_agents_and_skills(&agent_store, &data_dir)?;
         let audit_store = Arc::new(AuditStore::open(&db_path)?);
         let mcp_hub = Arc::new(McpHub::open(&db_path)?);
+        let _ = mcp_hub.load_discovered_configs(None);
         let memory_store = Arc::new(MemoryStore::open(&db_path)?);
         let hooks = Arc::new(HookManager::open(&db_path)?);
         let scheduler = Arc::new(RoutineScheduler::open(&db_path)?);
         let llm = RouterLlmClient::arc();
 
-        let state = Arc::new(Self {
+        let state = Arc::new_cyclic(|weak| Self {
             data_dir,
             auth_token: auth_token.filter(|t| !t.trim().is_empty()),
             config: RwLock::new(config),
@@ -76,6 +83,8 @@ impl GatewayState {
             hooks,
             scheduler,
             llm,
+            bot_router: Arc::new(GatewayBotRouter::new(weak.clone())),
+            group_pending_approvals: DashMap::new(),
         });
 
         Ok(state)
@@ -242,6 +251,10 @@ impl GatewayState {
                 notification_webhook_url: cfg.notification_webhook_url,
                 agent_profile,
                 extra_egress_headers,
+                bot_router: Some(self.bot_router.clone()),
+                is_group_session: false,
+                default_speaker: None,
+                group_roster_block: None,
             },
             self.llm.clone(),
             Arc::new(move |updated| {
@@ -291,6 +304,10 @@ impl GatewayState {
                 notification_webhook_url: cfg.notification_webhook_url,
                 agent_profile,
                 extra_egress_headers,
+                bot_router: Some(self.bot_router.clone()),
+                is_group_session: false,
+                default_speaker: None,
+                group_roster_block: None,
             },
             self.llm.clone(),
             Arc::new(move |updated| {
@@ -303,28 +320,87 @@ impl GatewayState {
         Some(handle)
     }
 
-    /// Validates RBAC before delivering a `Submission` to a session (enforces Team Bot approval escalation).
+    /// Validates RBAC before delivering a `Submission` to a session, enforces Team Bot escalation
+    /// and group-chat `AllowForSession` locks, and coordinates Composite Group Chat routing.
     pub fn submit_with_rbac(
-        &self,
+        self: &Arc<Self>,
         handle: &SessionHandle,
         caller_id: &str,
         sub: Submission,
     ) -> Result<(), String> {
-        if let Op::ApprovalDecision { .. } = &sub.op {
-            let meta = handle.meta.lock().clone();
+        let meta = handle.meta.lock().clone();
+        let is_group = meta.agent_kind == Some(AgentKind::Group) || handle.is_group_session();
+
+        if let Op::ApprovalDecision {
+            approval_id,
+            decision,
+        } = &sub.op
+        {
+            if is_group && matches!(decision, DecisionKind::AllowForSession) {
+                let msg = "AllowForSession is disabled in group-chat rooms; only ApproveOnce or Deny is permitted.".to_string();
+                handle.emit_error(msg.clone());
+                return Err(msg);
+            }
             if let Some(aid) = &meta.agent_id
                 && let Ok(Some(agent)) = self.agent_store.get(aid)
-                && agent.kind == AgentKind::TeamBot
+                && matches!(agent.kind, AgentKind::TeamBot | AgentKind::Group)
                 && !agent.can_approve(caller_id)
             {
                 let msg = format!(
-                    "Approval escalation required: principal `{caller_id}` is a Team Bot collaborator. Ask an approver ({}) to approve this step.",
+                    "Approval escalation required: principal `{caller_id}` is not an authorized approver for `{}` ({}).",
+                    agent.name,
                     agent.approver_ids.join(", ")
                 );
                 handle.emit_error(msg.clone());
                 return Err(msg);
             }
+
+            if is_group
+                && !handle.has_pending_approval(approval_id)
+                && let Some((_, worker_sid)) = self.group_pending_approvals.remove(approval_id)
+            {
+                handle.emit_event_msg(ea_protocol::EventMsg::ApprovalResolved {
+                    approval_id: approval_id.clone(),
+                    decision: decision.clone(),
+                });
+                if let Some(worker_h) = self.sessions.get(&worker_sid) {
+                    worker_h
+                        .submit(Submission {
+                            id: sub.id,
+                            session_id: worker_sid,
+                            op: Op::ApprovalDecision {
+                                approval_id: approval_id.clone(),
+                                decision: decision.clone(),
+                            },
+                        })
+                        .map_err(|e| e.to_string())?;
+                }
+                return Ok(());
+            }
         }
+
+        if is_group
+            && let Op::UserTurn {
+                ref prompt,
+                ref author,
+                ref mentioned_agent_ids,
+                ..
+            } = sub.op
+            && let Some(aid) = &meta.agent_id
+            && let Ok(Some(group_profile)) = self.agent_store.get(aid)
+        {
+            group_room::spawn_group_user_turn(
+                self.clone(),
+                handle.clone(),
+                group_profile,
+                caller_id.to_string(),
+                prompt.clone(),
+                author.clone(),
+                mentioned_agent_ids.clone(),
+            );
+            return Ok(());
+        }
+
         handle.submit(sub).map_err(|e| e.to_string())
     }
 }
@@ -356,7 +432,12 @@ impl RoutineExecutor for GatewayState {
             handle.submit(Submission {
                 id: format!("rtn_sub_{}", Uuid::new_v4()),
                 session_id: meta.session_id.clone(),
-                op: Op::UserTurn { prompt },
+                op: Op::UserTurn {
+                    prompt,
+                    author: None,
+                    mentioned_agent_ids: Vec::new(),
+                    reply_to_seq: None,
+                },
             })?;
         }
         Ok(meta.session_id)
@@ -378,6 +459,11 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route(
             "/api/agents",
             get(routes_ext::list_agents).post(routes_ext::create_agent),
+        )
+        .route("/api/groups", post(routes_ext::create_group))
+        .route(
+            "/api/groups/{id}/members",
+            put(routes_ext::update_group_members),
         )
         .route(
             "/api/agents/{id}",
@@ -434,6 +520,18 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route(
             "/api/mcp/servers/{id}/refresh",
             post(routes_ext::refresh_mcp_server),
+        )
+        .route(
+            "/api/mcp/servers/{id}/doctor",
+            post(routes_ext::doctor_mcp_server),
+        )
+        .route(
+            "/api/mcp/servers/{id}/oauth",
+            get(routes_ext::oauth_mcp_server),
+        )
+        .route(
+            "/api/sessions/{id}/pty/{pty_id}/ws",
+            get(routes_ext::pty_ws_handler),
         )
         .route(
             "/api/memories",
@@ -806,6 +904,9 @@ mod tests {
             session_id: meta.session_id.clone(),
             op: Op::UserTurn {
                 prompt: "Create demo file and run shell check".into(),
+                author: None,
+                mentioned_agent_ids: Vec::new(),
+                reply_to_seq: None,
             },
         };
         socket
@@ -1228,6 +1329,9 @@ mod tests {
                     session_id: sess_alice.session_id.clone(),
                     op: Op::UserTurn {
                         prompt: "Scan for OSS vulnerability CVEs and upgrade package.json".into(),
+                        author: None,
+                        mentioned_agent_ids: Vec::new(),
+                        reply_to_seq: None,
                     },
                 })
                 .unwrap()
@@ -1316,6 +1420,9 @@ mod tests {
                     session_id: sess.session_id.clone(),
                     op: Op::UserTurn {
                         prompt: "Create demo file and run shell check".into(),
+                        author: None,
+                        mentioned_agent_ids: Vec::new(),
+                        reply_to_seq: None,
                     },
                 })
                 .unwrap()
@@ -1477,6 +1584,9 @@ mod tests {
                     session_id: sess.session_id.clone(),
                     op: Op::UserTurn {
                         prompt: "Plan Mode inspect repository".into(),
+                        author: None,
+                        mentioned_agent_ids: Vec::new(),
+                        reply_to_seq: None,
                     },
                 })
                 .unwrap()
@@ -1541,5 +1651,448 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(del_p["deleted"], true);
+    }
+
+    #[tokio::test]
+    async fn bot_router_async_delegation_wakes_sender_and_await_turn_e2e() {
+        use ea_core::BotRouter;
+
+        let data = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let state = GatewayState::initialize(data.path().to_path_buf(), None).unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.provider = ProviderConfig::mock_default();
+        }
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // Spawn Personal Boro session on Mock provider.
+        let sess: SessionMeta = client
+            .post(format!("http://{addr}/api/agents/agt_personal_muse/sessions"))
+            .header("X-EA-Principal", "usr_alice")
+            .json(&serde_json::json!({ "cwd": ws.path() }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let ws_url = format!(
+            "ws://{addr}/ws?session_id={}&after_seq=0&principal_id=usr_alice",
+            sess.session_id
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        socket
+            .send(WsMsg::Text(
+                serde_json::to_string(&Submission {
+                    id: "sub_async".into(),
+                    session_id: sess.session_id.clone(),
+                    op: Op::UserTurn {
+                        prompt: "[TEST_BOT_ASYNC_DELEGATE] coordinate with @sec-fixer".into(),
+                        author: None,
+                        mentioned_agent_ids: Vec::new(),
+                        reply_to_seq: None,
+                    },
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        let mut saw_async_tool = false;
+        let mut saw_callback_summary = false;
+        let mut observed_delivery_id: Option<String> = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            let Ok(Some(Ok(frame))) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), socket.next()).await
+            else {
+                break;
+            };
+            if let WsMsg::Text(txt) = frame {
+                let ev: Event = serde_json::from_str(&txt).unwrap();
+                match &ev.msg {
+                    EventMsg::ToolCallStarted { tool_name, .. } if tool_name == "bot_send_prompt" => {
+                        saw_async_tool = true;
+                    }
+                    EventMsg::ToolOutputDelta { chunk, .. } if chunk.contains("dlv_") => {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(chunk)
+                            && let Some(did) = v.get("delivery_id").and_then(|d| d.as_str())
+                        {
+                            observed_delivery_id = Some(did.to_string());
+                        }
+                    }
+                    EventMsg::TextDelta { delta, .. } => {
+                        if delta.contains("Async delegation summary: received reply from @sec-fixer") {
+                            saw_callback_summary = true;
+                        }
+                    }
+                    EventMsg::TurnCompleted { .. } if saw_callback_summary => break,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_async_tool, "Bot A must call bot_send_prompt(mode=async)");
+        assert!(
+            saw_callback_summary,
+            "Bot A must wake up on <bot_reply> and summarize Bot B completion"
+        );
+
+        // `bot_await_turn` resolves the tracked delivery cleanly; also verify offbox transcript tail.
+        if let Some(did) = observed_delivery_id {
+            let awaited = state.bot_router.await_turn("agt_personal_muse", &did, 5).await.unwrap();
+            assert!(awaited.finished);
+            assert!(awaited.reply.unwrap_or_default().contains("MOCK_BOT_B_ASYNC_ACK"));
+        }
+        let tail = state
+            .bot_router
+            .get_transcript_tail("usr_alice", "sec-fixer", 20)
+            .await
+            .unwrap();
+        assert!(!tail.is_empty());
+    }
+
+    #[tokio::test]
+    async fn bot_router_quota_4_32_circuit_breaker_and_attachments() {
+        use ea_core::{
+            BotBusyPolicy, BotPromptMode, BotQuotaTracker, BotRouter, BotRouterError,
+            BotSendPromptRequest, MAX_ATTEMPT_OUTBOUND, MAX_SENDER_TARGET_IN_FLIGHT,
+        };
+
+        let tracker = std::sync::Arc::new(BotQuotaTracker::default());
+        let mut leases = Vec::new();
+        for i in 0..MAX_SENDER_TARGET_IN_FLIGHT {
+            let l = tracker.try_acquire("agt_a", "agt_b", &format!("attempt_{i}")).unwrap();
+            leases.push(l);
+        }
+        let fifth = tracker.try_acquire("agt_a", "agt_b", "attempt_5");
+        assert!(matches!(fifth, Err(BotRouterError::QuotaExceeded { limit: 4, .. })));
+        leases.pop(); // releases slot
+        assert!(tracker.try_acquire("agt_a", "agt_b", "attempt_6").is_ok());
+
+        for _ in 0..MAX_ATTEMPT_OUTBOUND {
+            let mut l = tracker.try_acquire("agt_x", "agt_y", "turn_burst").unwrap();
+            l.release_now();
+        }
+        let burst_33 = tracker.try_acquire("agt_x", "agt_y", "turn_burst");
+        assert!(matches!(burst_33, Err(BotRouterError::QuotaExceeded { limit: 32, .. })));
+
+        // Attachment count limit (>8 files) and valid copy to target session attachments/
+        let data = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("note.txt"), "hello bot attachment").unwrap();
+        let state = GatewayState::initialize(data.path().to_path_buf(), None).unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.provider = ProviderConfig::mock_default();
+        }
+
+        let too_many: Vec<String> = (0..9).map(|_| "note.txt".to_string()).collect();
+        let err_res = state
+            .bot_router
+            .send_prompt(BotSendPromptRequest {
+                sender_session_id: "sess_s".into(),
+                sender_agent_id: Some("agt_personal_muse".into()),
+                sender_attempt_id: "turn_att_err".into(),
+                caller_principal_id: "usr_alice".into(),
+                sender_workspace_cwd: ws.path().to_path_buf(),
+                target_agent: "sec-fixer".into(),
+                prompt: "Say MOCK_BOT_B_BLOCKING_ACK".into(),
+                mode: BotPromptMode::Blocking,
+                on_busy: BotBusyPolicy::Queue,
+                paths: too_many,
+                timeout_secs: 15,
+                room_session_id: None,
+            })
+            .await;
+        assert!(matches!(err_res, Err(BotRouterError::AttachmentError(_))));
+
+        let ok_res = state
+            .bot_router
+            .send_prompt(BotSendPromptRequest {
+                sender_session_id: "sess_s".into(),
+                sender_agent_id: Some("agt_personal_muse".into()),
+                sender_attempt_id: "turn_att_ok".into(),
+                caller_principal_id: "usr_alice".into(),
+                sender_workspace_cwd: ws.path().to_path_buf(),
+                target_agent: "sec-fixer".into(),
+                prompt: "Say MOCK_BOT_B_BLOCKING_ACK".into(),
+                mode: BotPromptMode::Blocking,
+                on_busy: BotBusyPolicy::Queue,
+                paths: vec!["note.txt".to_string()],
+                timeout_secs: 15,
+                room_session_id: None,
+            })
+            .await
+            .unwrap();
+        assert!(ok_res.finished);
+        let copied_dir = data
+            .path()
+            .join("sessions")
+            .join(&ok_res.target_session_id)
+            .join("attachments")
+            .join(&ok_res.delivery_id);
+        assert!(copied_dir.join("0_note.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn group_chat_primary_delegation_direct_mention_and_standing_grant_lock_e2e() {
+        use ea_protocol::MessageAuthor;
+
+        let data = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("README.md"), "# Group Workspace\n").unwrap();
+
+        let state = GatewayState::initialize(data.path().to_path_buf(), None).unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.provider = ProviderConfig::mock_default();
+        }
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // 1. Create a Composite Group Room (`POST /api/groups`) + update members (`PUT /api/groups/:id/members`)
+        let group: AgentProfile = client
+            .post(format!("http://{addr}/api/groups"))
+            .header("X-EA-Principal", "usr_alice")
+            .json(&serde_json::json!({
+                "name": "SecOps & Release Squad",
+                "description": "Shared triage group room",
+                "member_agent_ids": ["agt_personal_muse", "agt_team_sec_fixer"],
+                "primary_agent_id": "agt_personal_muse",
+                "human_member_ids": ["usr_alice", "usr_bob"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(group.kind, AgentKind::Group);
+        assert!(group.is_group);
+        assert_eq!(group.primary_agent_id.as_deref(), Some("agt_personal_muse"));
+
+        let updated_group: AgentProfile = client
+            .put(format!("http://{addr}/api/groups/{}/members", group.id))
+            .header("X-EA-Principal", "usr_alice")
+            .json(&serde_json::json!({
+                "member_agent_ids": [
+                    "agt_personal_muse",
+                    "agt_team_sec_fixer",
+                    "agt_team_release_steward"
+                ],
+                "primary_agent_id": "agt_personal_muse"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(updated_group.member_agent_ids.len(), 3);
+
+        // Open single composite group session & WS
+        let sess: SessionMeta = client
+            .post(format!("http://{addr}/api/agents/{}/sessions", group.id))
+            .header("X-EA-Principal", "usr_alice")
+            .json(&serde_json::json!({ "cwd": ws.path() }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sess.agent_kind, Some(AgentKind::Group));
+
+        let ws_url = format!(
+            "ws://{addr}/ws?session_id={}&after_seq=0&principal_id=usr_alice",
+            sess.session_id
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+        // --- Case A: Unmentioned message routes to Primary Bot (`@boro`), which delegates to `@sec-fixer` ---
+        socket
+            .send(WsMsg::Text(
+                serde_json::to_string(&Submission {
+                    id: "grp_1".into(),
+                    session_id: sess.session_id.clone(),
+                    op: Op::UserTurn {
+                        prompt: "[TEST_GROUP_DELEGATE] Please coordinate a quick security check".into(),
+                        author: Some(MessageAuthor::Human {
+                            principal_id: "usr_alice".into(),
+                            display_name: "Alice Chen".into(),
+                        }),
+                        mentioned_agent_ids: Vec::new(),
+                        reply_to_seq: None,
+                    },
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        let mut saw_boro = false;
+        let mut saw_sec_fixer = false;
+        let mut saw_group_state = false;
+        while let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(std::time::Duration::from_secs(8), socket.next()).await
+        {
+            let WsMsg::Text(txt) = frame else { continue };
+            let ev: Event = serde_json::from_str(&txt).unwrap();
+            match &ev.msg {
+                EventMsg::GroupTurnStateChanged { active_members } if !active_members.is_empty() => {
+                    saw_group_state = true;
+                }
+                EventMsg::TextDelta {
+                    speaker: Some(MessageAuthor::Agent { handle, .. }),
+                    ..
+                } => {
+                    if handle == "boro" {
+                        saw_boro = true;
+                    }
+                    if handle == "sec-fixer" {
+                        saw_sec_fixer = true;
+                    }
+                }
+                EventMsg::TurnCompleted { turn_id, .. } if turn_id.starts_with("gturn_") => break,
+                _ => {}
+            }
+        }
+        assert!(saw_group_state, "must emit GroupTurnStateChanged events");
+        assert!(saw_boro, "Primary Bot @boro must triage & summarize");
+        assert!(saw_sec_fixer, "@sec-fixer delegation deltas must bubble into group room");
+
+        // --- Case B: Explicit `@release-steward` routes directly to specialist WITHOUT waking Primary Bot ---
+        socket
+            .send(WsMsg::Text(
+                serde_json::to_string(&Submission {
+                    id: "grp_2".into(),
+                    session_id: sess.session_id.clone(),
+                    op: Op::UserTurn {
+                        prompt: "@release-steward [TEST_GROUP_DIRECT_MENTION]".into(),
+                        author: None,
+                        mentioned_agent_ids: vec!["agt_team_release_steward".into()],
+                        reply_to_seq: None,
+                    },
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        let mut direct_speakers = Vec::new();
+        while let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(std::time::Duration::from_secs(6), socket.next()).await
+        {
+            let WsMsg::Text(txt) = frame else { continue };
+            let ev: Event = serde_json::from_str(&txt).unwrap();
+            match &ev.msg {
+                EventMsg::TextDelta {
+                    speaker: Some(MessageAuthor::Agent { handle, .. }),
+                    ..
+                } => direct_speakers.push(handle.clone()),
+                EventMsg::TurnCompleted { turn_id, .. } if turn_id.starts_with("gturn_") => break,
+                _ => {}
+            }
+        }
+        assert!(direct_speakers.iter().any(|h| h == "release-steward"));
+        assert!(!direct_speakers.iter().any(|h| h == "boro"));
+
+        // --- Case C: Group standing-grant prohibition (`standing_grant_disabled_reason == "group-chat"`) ---
+        socket
+            .send(WsMsg::Text(
+                serde_json::to_string(&Submission {
+                    id: "grp_3".into(),
+                    session_id: sess.session_id.clone(),
+                    op: Op::UserTurn {
+                        prompt: "@sec-fixer Create demo file and run shell check".into(),
+                        author: None,
+                        mentioned_agent_ids: vec!["agt_team_sec_fixer".into()],
+                        reply_to_seq: None,
+                    },
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        let mut saw_group_approval_lock = false;
+        let mut completed_apr_turn = false;
+        while let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(std::time::Duration::from_secs(8), socket.next()).await
+        {
+            let WsMsg::Text(txt) = frame else { continue };
+            let ev: Event = serde_json::from_str(&txt).unwrap();
+            match &ev.msg {
+                EventMsg::ApprovalRequired {
+                    approval_id,
+                    standing_grant_disabled_reason,
+                    ..
+                } => {
+                    assert_eq!(
+                        standing_grant_disabled_reason.as_deref(),
+                        Some("group-chat")
+                    );
+                    saw_group_approval_lock = true;
+
+                    // Submitting AllowForSession on a group room MUST be rejected (403 Forbidden)!
+                    let forbidden = client
+                        .post(format!("http://{addr}/api/sessions/{}/submit", sess.session_id))
+                        .header("X-EA-Principal", "usr_alice")
+                        .json(&Submission {
+                            id: "grp_bad_apr".into(),
+                            session_id: sess.session_id.clone(),
+                            op: Op::ApprovalDecision {
+                                approval_id: approval_id.clone(),
+                                decision: DecisionKind::AllowForSession,
+                            },
+                        })
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+                    // ApproveOnce succeeds and resumes the delegated worker!
+                    let ok = client
+                        .post(format!("http://{addr}/api/sessions/{}/submit", sess.session_id))
+                        .header("X-EA-Principal", "usr_alice")
+                        .json(&Submission {
+                            id: "grp_ok_apr".into(),
+                            session_id: sess.session_id.clone(),
+                            op: Op::ApprovalDecision {
+                                approval_id: approval_id.clone(),
+                                decision: DecisionKind::ApproveOnce,
+                            },
+                        })
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(ok.status(), StatusCode::OK);
+                }
+                EventMsg::TurnCompleted { turn_id, .. } if turn_id.starts_with("gturn_") => {
+                    completed_apr_turn = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_group_approval_lock);
+        assert!(completed_apr_turn);
     }
 }

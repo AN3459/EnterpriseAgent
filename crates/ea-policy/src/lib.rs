@@ -24,12 +24,9 @@ impl AuditStore {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(db_path)?;
+        let conn = xai_sqlite_journal::JournalMode::for_db_path(db_path).open(db_path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA busy_timeout = 5000;
-             PRAGMA synchronous = NORMAL;
-             CREATE TABLE IF NOT EXISTS audit_events (
+            "CREATE TABLE IF NOT EXISTS audit_events (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  timestamp_ms INTEGER NOT NULL,
                  session_id TEXT NOT NULL,
@@ -283,11 +280,88 @@ fn detect_catastrophic_command(command: &str) -> Option<String> {
     if lower.contains(".ssh/id_") || lower.contains("~/.ssh") {
         return Some("Refusing access to SSH private key directory".to_string());
     }
+    // Inspect parsed bash AST so obfuscated subshells/chains/evals cannot slip past literal substring checks.
+    if let Some(ast) = inspect_shell_ast(command) {
+        for cmd_text in &ast.command_texts {
+            let norm = normalize_shell_key(cmd_text).to_ascii_lowercase();
+            if norm.starts_with("rm -rf /")
+                || norm.starts_with("rm -fr /")
+                || norm.starts_with("mkfs.")
+                || norm == "shutdown"
+                || norm.starts_with("shutdown ")
+                || norm == "reboot"
+                || norm.starts_with("reboot ")
+            {
+                return Some(format!(
+                    "Refusing catastrophic command detected in shell AST: `{}`",
+                    cmd_text.chars().take(60).collect::<String>()
+                ));
+            }
+        }
+    }
     None
 }
 
+/// Extracted structural summary of a bash command parsed via `tree-sitter-bash`.
+#[derive(Debug, Default)]
+pub struct ShellAstSummary {
+    pub has_control_flow_or_redirect: bool,
+    pub command_names: Vec<String>,
+    pub command_texts: Vec<String>,
+}
+
+/// Parses `command` with `tree-sitter-bash` to extract command nodes, chains, subshells, and redirects.
+pub fn inspect_shell_ast(command: &str) -> Option<ShellAstSummary> {
+    let mut parser = tree_sitter::Parser::new();
+    let lang = tree_sitter_bash::LANGUAGE.into();
+    parser.set_language(&lang).ok()?;
+    let tree = parser.parse(command, None)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+
+    let mut summary = ShellAstSummary::default();
+    let src = command.as_bytes();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "list"
+            | "pipeline"
+            | "redirected_statement"
+            | "file_redirect"
+            | "herestring_redirect"
+            | "heredoc_redirect"
+            | "command_substitution"
+            | "process_substitution"
+            | "subshell"
+            | "for_statement"
+            | "while_statement"
+            | "if_statement" => {
+                summary.has_control_flow_or_redirect = true;
+            }
+            "command" => {
+                if let Ok(text) = node.utf8_text(src) {
+                    summary.command_texts.push(text.to_string());
+                }
+                if let Some(name_node) = node.child_by_field_name("name")
+                    && let Ok(name) = name_node.utf8_text(src)
+                {
+                    summary.command_names.push(name.to_string());
+                }
+            }
+            _ => {}
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    Some(summary)
+}
+
 fn is_safe_readonly_command(command: &str) -> bool {
-    // Reject shell chaining/redirection/subshells in auto-allowed read-only commands.
+    // Reject shell chaining/redirection/subshells in auto-allowed read-only commands via both syntax and AST.
     if command.contains("&&")
         || command.contains("||")
         || command.contains(';')
@@ -296,6 +370,12 @@ fn is_safe_readonly_command(command: &str) -> bool {
         || command.contains("$(")
         || command.contains('`')
     {
+        return false;
+    }
+    let Some(ast) = inspect_shell_ast(command) else {
+        return false;
+    };
+    if ast.has_control_flow_or_redirect || ast.command_names.len() != 1 {
         return false;
     }
 
@@ -330,7 +410,15 @@ mod tests {
             PolicyVerdict::Ask { .. }
         ));
         assert!(matches!(
+            p.evaluate_shell("s1", "ls | wc -l"),
+            PolicyVerdict::Ask { .. }
+        ));
+        assert!(matches!(
             p.evaluate_shell("s1", "rm -rf /"),
+            PolicyVerdict::Deny { .. }
+        ));
+        assert!(matches!(
+            p.evaluate_shell("s1", "echo safe\n$(rm -rf / )"),
             PolicyVerdict::Deny { .. }
         ));
     }

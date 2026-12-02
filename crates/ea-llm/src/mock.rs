@@ -68,6 +68,157 @@ impl LlmClient for MockLlmClient {
             });
         }
 
+        // Composite Group Chat triage / direct @mention / delegation test patterns.
+        if last_user_text.contains("[TEST_GROUP_SEC_CHECK]") {
+            let text = "@sec-fixer specialist report: zero critical CVEs found.".to_string();
+            let _ = chunk_tx.send(StreamChunk::Text(text.clone()));
+            return Ok(LlmResponse {
+                content: text,
+                reasoning_content: Some("Completed specialist security audit.".to_string()),
+                tool_calls: Vec::new(),
+                usage: LlmUsage {
+                    prompt_tokens: 280,
+                    completion_tokens: 20,
+                    cached_tokens: 140,
+                },
+            });
+        }
+        if last_user_text.contains("[TEST_GROUP_DIRECT_MENTION]") {
+            let text = "Direct specialist response from @release-steward without Primary Bot.".to_string();
+            let _ = chunk_tx.send(StreamChunk::Text(text.clone()));
+            return Ok(LlmResponse {
+                content: text,
+                reasoning_content: Some("Replying directly to explicit @release-steward mention.".to_string()),
+                tool_calls: Vec::new(),
+                usage: LlmUsage {
+                    prompt_tokens: 260,
+                    completion_tokens: 18,
+                    cached_tokens: 130,
+                },
+            });
+        }
+        if last_user_text.contains("[TEST_GROUP_DELEGATE]") {
+            if step_count == 0 {
+                let room_sid = extract_tag_value(&last_user_text, "[GroupRoom session_id=", "]")
+                    .unwrap_or_default();
+                return Ok(LlmResponse {
+                    content: String::new(),
+                    reasoning_content: Some("Primary Lead delegating specialist audit to @sec-fixer.".to_string()),
+                    tool_calls: vec![ToolCallSpec {
+                        id: "mock_grp_del_1".to_string(),
+                        name: "bot_send_prompt".to_string(),
+                        arguments: json!({
+                            "agent_id": "agt_team_sec_fixer",
+                            "prompt": "Run [TEST_GROUP_SEC_CHECK]",
+                            "mode": "blocking",
+                            "on_busy": "queue",
+                            "room_session_id": room_sid
+                        })
+                        .to_string(),
+                    }],
+                    usage: LlmUsage {
+                        prompt_tokens: 390,
+                        completion_tokens: 34,
+                        cached_tokens: 200,
+                    },
+                });
+            }
+            let text = "Primary Lead @boro summary: @sec-fixer completed audit cleanly.".to_string();
+            let _ = chunk_tx.send(StreamChunk::Text(text.clone()));
+            return Ok(LlmResponse {
+                content: text,
+                reasoning_content: Some("Synthesized specialist audit report.".to_string()),
+                tool_calls: Vec::new(),
+                usage: LlmUsage {
+                    prompt_tokens: 450,
+                    completion_tokens: 22,
+                    cached_tokens: 260,
+                },
+            });
+        }
+
+        // Handle direct bot-to-bot test tokens first before general workflows.
+        if last_user_text.contains("<bot_reply") && last_user_text.contains("[TEST_BOT_ASYNC_DELEGATE]")
+            || last_user_text.contains("<bot_reply") && last_user_text.contains("MOCK_BOT_B_ASYNC_ACK")
+        {
+            let text = "Async delegation summary: received reply from @sec-fixer.".to_string();
+            let _ = chunk_tx.send(StreamChunk::Text(text.clone()));
+            return Ok(LlmResponse {
+                content: text,
+                reasoning_content: Some("Synthesizing async cross-bot reply.".to_string()),
+                tool_calls: Vec::new(),
+                usage: LlmUsage {
+                    prompt_tokens: 420,
+                    completion_tokens: 24,
+                    cached_tokens: 200,
+                },
+            });
+        }
+        if last_user_text.contains("[TEST_BOT_ASYNC_DELEGATE]") {
+            if step_count == 0 {
+                return Ok(LlmResponse {
+                    content: String::new(),
+                    reasoning_content: Some("Delegating asynchronously to @sec-fixer.".to_string()),
+                    tool_calls: vec![ToolCallSpec {
+                        id: "mock_bot_async_1".to_string(),
+                        name: "bot_send_prompt".to_string(),
+                        arguments: json!({
+                            "agent_id": "agt_team_sec_fixer",
+                            "prompt": "Execute MOCK_BOT_B_ASYNC_ACK task.",
+                            "mode": "async",
+                            "on_busy": "queue"
+                        })
+                        .to_string(),
+                    }],
+                    usage: LlmUsage {
+                        prompt_tokens: 380,
+                        completion_tokens: 30,
+                        cached_tokens: 200,
+                    },
+                });
+            }
+            let text = "Dispatched async task to @sec-fixer; waiting for completion callback.".to_string();
+            let _ = chunk_tx.send(StreamChunk::Text(text.clone()));
+            return Ok(LlmResponse {
+                content: text,
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: LlmUsage {
+                    prompt_tokens: 410,
+                    completion_tokens: 20,
+                    cached_tokens: 220,
+                },
+            });
+        }
+        if last_user_text.contains("MOCK_BOT_B_ASYNC_ACK") {
+            let text = "MOCK_BOT_B_ASYNC_ACK completed cleanly.".to_string();
+            let _ = chunk_tx.send(StreamChunk::Text(text.clone()));
+            return Ok(LlmResponse {
+                content: text,
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: LlmUsage {
+                    prompt_tokens: 240,
+                    completion_tokens: 14,
+                    cached_tokens: 120,
+                },
+            });
+        }
+        if last_user_text.contains("MOCK_BOT_B_BLOCKING_ACK") {
+            let text = "MOCK_BOT_B_BLOCKING_ACK completed cleanly.".to_string();
+            let _ = chunk_tx.send(StreamChunk::Text(text.clone()));
+            return Ok(LlmResponse {
+                content: text,
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: LlmUsage {
+                    prompt_tokens: 240,
+                    completion_tokens: 14,
+                    cached_tokens: 120,
+                },
+            });
+        }
+
         let in_plan_mode = last_user_text.contains("Plan Mode")
             || messages.iter().rev().take(2).any(|m| match m {
                 LlmMessage::User { content } | LlmMessage::Tool { content, .. } => {
@@ -216,6 +367,13 @@ impl LlmClient for MockLlmClient {
             }
         }
     }
+}
+
+fn extract_tag_value(haystack: &str, prefix: &str, suffix: &str) -> Option<String> {
+    let start = haystack.find(prefix)? + prefix.len();
+    let rest = &haystack[start..];
+    let end = rest.find(suffix)?;
+    Some(rest[..end].trim().to_string())
 }
 
 fn mock_oss_vuln_workflow(

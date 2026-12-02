@@ -278,6 +278,39 @@ pub async fn refresh_mcp_server(
     Ok(Json(status))
 }
 
+/// Runs a live connectivity probe, handshake latency measurement, and OAuth status check.
+pub async fn doctor_mcp_server(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<ea_protocol::McpDoctorReport>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let report = state
+        .mcp_hub
+        .doctor(&id)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(report))
+}
+
+/// Returns OAuth / Bearer credential connection status for an MCP server.
+pub async fn oauth_mcp_server(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let report = state
+        .mcp_hub
+        .oauth_status(&id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(report))
+}
+
 pub async fn delete_mcp_server(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -620,6 +653,10 @@ pub struct CreateAgentRequest {
     #[serde(default)]
     pub mcp_server_ids: Vec<String>,
     #[serde(default)]
+    pub mcp_inheritance: ea_protocol::McpInheritance,
+    #[serde(default = "default_true")]
+    pub allow_bot_collaboration: bool,
+    #[serde(default)]
     pub allow_collaborator_routines: bool,
     #[serde(default)]
     pub approver_ids: Vec<String>,
@@ -640,6 +677,7 @@ pub async fn create_agent(
     let prefix = match req.kind {
         AgentKind::Personal => "agt_personal",
         AgentKind::TeamBot => "agt_team",
+        AgentKind::Group => "agt_group",
     };
     let id = format!("{prefix}_{}", &Uuid::new_v4().to_string()[..8]);
     let handle = req
@@ -688,9 +726,15 @@ pub async fn create_agent(
         service_account_label: req.service_account_label,
         skill_names: req.skill_names,
         mcp_server_ids: req.mcp_server_ids,
+        mcp_inheritance: req.mcp_inheritance,
+        allow_bot_collaboration: req.allow_bot_collaboration,
         allow_collaborator_routines: req.allow_collaborator_routines,
         approver_ids,
         suggested_prompts: req.suggested_prompts,
+        is_group: req.kind == AgentKind::Group,
+        member_agent_ids: Vec::new(),
+        primary_agent_id: None,
+        human_member_ids: Vec::new(),
         created_at_ms: now,
         updated_at_ms: now,
     };
@@ -699,6 +743,196 @@ pub async fn create_agent(
         .upsert(&profile)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(profile))
+}
+
+#[derive(Deserialize)]
+pub struct CreateGroupRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub member_agent_ids: Vec<String>,
+    pub primary_agent_id: Option<String>,
+    #[serde(default)]
+    pub human_member_ids: Vec<String>,
+    #[serde(default)]
+    pub default_mode: AgentMode,
+    #[serde(default)]
+    pub default_security: SecurityPreset,
+    pub avatar_color: Option<String>,
+}
+
+/// Creates a Composite Group Chat Room (`AgentKind::Group`) aggregating >= 2 bots + human principals.
+pub async fn create_group(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateGroupRequest>,
+) -> Result<Json<AgentProfile>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "group name cannot be empty".to_string()));
+    }
+    let mut member_ids: Vec<String> = Vec::new();
+    for raw in req.member_agent_ids {
+        let id = raw.trim().to_string();
+        if !id.is_empty() && !member_ids.contains(&id) {
+            let member = state
+                .agent_store
+                .get(&id)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .ok_or_else(|| (StatusCode::BAD_REQUEST, format!("member agent `{id}` not found")))?;
+            if member.kind == AgentKind::Group {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("cannot nest group `{id}` inside another group"),
+                ));
+            }
+            member_ids.push(id);
+        }
+    }
+    if member_ids.len() < 2 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Group chat room requires at least 2 member bots".to_string(),
+        ));
+    }
+
+    let primary_id = req
+        .primary_agent_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| member_ids[0].clone());
+    if !member_ids.contains(&primary_id) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("primary_agent_id `{primary_id}` must be in member_agent_ids"),
+        ));
+    }
+
+    let caller = state.agent_store.resolve_principal(&extract_caller_id(&headers));
+    let mut human_members = req.human_member_ids;
+    if !human_members.contains(&caller.id) {
+        human_members.push(caller.id.clone());
+    }
+    let now = now_ms();
+    let id = format!("agt_group_{}", &Uuid::new_v4().to_string()[..8]);
+    let profile = AgentProfile {
+        id,
+        kind: AgentKind::Group,
+        name: name.to_string(),
+        handle: sanitize_handle(name),
+        description: if req.description.trim().is_empty() {
+            format!("Composite team group room led by @{}", primary_id)
+        } else {
+            req.description.trim().to_string()
+        },
+        instructions: "You are participating in a multi-bot & human group chat collaboration room.".to_string(),
+        avatar_shape: "group".to_string(),
+        avatar_color: req.avatar_color.unwrap_or_else(|| "emerald".to_string()),
+        owner_id: caller.id.clone(),
+        owner_display_name: caller.display_name,
+        managers: vec![caller.id.clone()],
+        published: true,
+        default_mode: req.default_mode,
+        default_security: req.default_security,
+        isolate_worktree: false,
+        service_account_label: None,
+        skill_names: Vec::new(),
+        mcp_server_ids: Vec::new(),
+        mcp_inheritance: ea_protocol::McpInheritance::All,
+        allow_bot_collaboration: true,
+        allow_collaborator_routines: false,
+        approver_ids: human_members.clone(),
+        suggested_prompts: vec![
+            "请团队协作检查当前项目代码与安全依赖".to_string(),
+        ],
+        is_group: true,
+        member_agent_ids: member_ids,
+        primary_agent_id: Some(primary_id),
+        human_member_ids: human_members,
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+
+    state
+        .agent_store
+        .upsert(&profile)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(profile))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateGroupMembersRequest {
+    pub member_agent_ids: Vec<String>,
+    pub primary_agent_id: Option<String>,
+    pub human_member_ids: Option<Vec<String>>,
+}
+
+/// Updates member bots, Primary Lead selection, and human members on an existing group room.
+pub async fn update_group_members(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateGroupMembersRequest>,
+) -> Result<Json<AgentProfile>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller_id = extract_caller_id(&headers);
+    let mut group = state
+        .agent_store
+        .get(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "group not found".to_string()))?;
+    if group.kind != AgentKind::Group && !group.is_group {
+        return Err((StatusCode::BAD_REQUEST, "target agent is not a group".to_string()));
+    }
+    if !group.can_manage(&caller_id) {
+        return Err((StatusCode::FORBIDDEN, "Only group managers may edit membership".to_string()));
+    }
+
+    let mut member_ids: Vec<String> = Vec::new();
+    for raw in req.member_agent_ids {
+        let mid = raw.trim().to_string();
+        if !mid.is_empty() && !member_ids.contains(&mid) {
+            let member = state
+                .agent_store
+                .get(&mid)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .ok_or_else(|| (StatusCode::BAD_REQUEST, format!("member `{mid}` not found")))?;
+            if member.kind == AgentKind::Group {
+                return Err((StatusCode::BAD_REQUEST, "cannot add group as member".to_string()));
+            }
+            member_ids.push(mid);
+        }
+    }
+    if member_ids.len() < 2 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Group must keep at least 2 member bots".to_string(),
+        ));
+    }
+
+    let primary_id = req
+        .primary_agent_id
+        .or_else(|| group.primary_agent_id.clone())
+        .filter(|p| member_ids.contains(p))
+        .unwrap_or_else(|| member_ids[0].clone());
+
+    group.member_agent_ids = member_ids;
+    group.primary_agent_id = Some(primary_id);
+    if let Some(humans) = req.human_member_ids {
+        group.human_member_ids = humans;
+    }
+    group.updated_at_ms = now_ms();
+
+    state
+        .agent_store
+        .upsert(&group)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(group))
 }
 
 pub async fn get_agent(
@@ -737,6 +971,8 @@ pub struct UpdateAgentRequest {
     pub service_account_label: Option<String>,
     pub skill_names: Option<Vec<String>>,
     pub mcp_server_ids: Option<Vec<String>>,
+    pub mcp_inheritance: Option<ea_protocol::McpInheritance>,
+    pub allow_bot_collaboration: Option<bool>,
     pub allow_collaborator_routines: Option<bool>,
     pub approver_ids: Option<Vec<String>>,
     pub suggested_prompts: Option<Vec<String>>,
@@ -805,6 +1041,12 @@ pub async fn update_agent(
     }
     if let Some(v) = req.mcp_server_ids {
         agent.mcp_server_ids = v;
+    }
+    if let Some(v) = req.mcp_inheritance {
+        agent.mcp_inheritance = v;
+    }
+    if let Some(v) = req.allow_bot_collaboration {
+        agent.allow_bot_collaboration = v;
     }
     if let Some(v) = req.allow_collaborator_routines {
         agent.allow_collaborator_routines = v;
@@ -1161,6 +1403,56 @@ pub async fn delete_session(
     }
 
     Ok(Json(json!({ "deleted": deleted })))
+}
+
+#[derive(Deserialize)]
+pub struct PtyWsQuery {
+    pub token: Option<String>,
+}
+
+/// WebSocket bidirectional stream for an active `ptyctl` PTY session inside `session_id`.
+pub async fn pty_ws_handler(
+    ws: axum::extract::WebSocketUpgrade,
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath((session_id, pty_id)): AxumPath<(String, String)>,
+    Query(q): Query<PtyWsQuery>,
+) -> Result<axum::response::Response, StatusCode> {
+    if !state.is_authorized(&headers, q.token.as_deref()) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let Some(handle) = state.ensure_session_loaded(&session_id).await else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let pty_mgr = handle.pty_manager();
+    let Some(mut rx) = pty_mgr.subscribe(&pty_id) else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    Ok(ws.on_upgrade(move |socket| async move {
+        use axum::extract::ws::Message;
+        use futures_util::{SinkExt, StreamExt};
+        let (mut sender, mut receiver) = socket.split();
+        let send_task = tokio::spawn(async move {
+            while let Ok(bytes) = rx.recv().await {
+                if sender.send(Message::Binary(bytes.into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+        while let Some(Ok(msg)) = receiver.next().await {
+            match msg {
+                Message::Text(txt) => {
+                    let _ = pty_mgr.send_raw_bytes(&pty_id, txt.as_bytes()).await;
+                }
+                Message::Binary(bin) => {
+                    let _ = pty_mgr.send_raw_bytes(&pty_id, &bin).await;
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        send_task.abort();
+    }))
 }
 
 fn sanitize_handle(name: &str) -> String {

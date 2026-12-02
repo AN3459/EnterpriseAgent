@@ -114,5 +114,14 @@ export function createBotHandlers(host: MainHandlerHost) {
       const next = await host.settings.update({ sidebarSections: sections });
       return next.sidebarSections;
     },
+
+    createGrokBotGroup: async (args: MainArguments<'createGrokBotGroup'>) =>
+      http.post<AgentProfile>('/api/groups', args),
+
+    updateGrokBotGroupMembers: async ({
+      groupId,
+      ...body
+    }: MainArguments<'updateGrokBotGroupMembers'>) =>
+      http.put<AgentProfile>(`/api/groups/${encodeURIComponent(groupId)}/members`, body),
   };
 }

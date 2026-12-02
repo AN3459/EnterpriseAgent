@@ -2,6 +2,7 @@ import type { MainArguments } from '../../shared/desktop-contracts/edges.js';
 import type {
   AuditRecord,
   HookRuleRecord,
+  McpDoctorReport,
   McpServerStatus,
   SkillRecord,
 } from '../../shared/ea-types.js';
@@ -21,6 +22,9 @@ export function createIntegrationHandlers(host: MainHandlerHost) {
 
     refreshMcpServer: async ({ serverId }: MainArguments<'refreshMcpServer'>) =>
       http.post<McpServerStatus>(`/api/mcp/servers/${encodeURIComponent(serverId)}/refresh`),
+
+    doctorMcpServer: async ({ serverId }: MainArguments<'doctorMcpServer'>) =>
+      http.post<McpDoctorReport>(`/api/mcp/servers/${encodeURIComponent(serverId)}/doctor`),
 
     listSkillsCatalog: async ({ workspace_cwd }: MainArguments<'listSkillsCatalog'>) => {
       const q = workspace_cwd ? `?workspace_cwd=${encodeURIComponent(workspace_cwd)}` : '';

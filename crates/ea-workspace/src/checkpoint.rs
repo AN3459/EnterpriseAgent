@@ -218,13 +218,8 @@ impl WorktreeGuard {
             }
         }
 
-        // Fallback for non-git workspaces: copy directory via macOS clonefile / cp -R
-        std::fs::create_dir_all(&wt_path)?;
-        let _ = Command::new("cp")
-            .args(["-c", "-R"])
-            .arg(format!("{}/.", canonical.display()))
-            .arg(&wt_path)
-            .output();
+        // Fallback for non-git workspaces: APFS CoW reflink clone (falls back to byte copy on other filesystems)
+        clone_workspace_fast(&canonical, &wt_path)?;
         Ok(Self {
             path: wt_path,
             is_git_worktree: false,
@@ -275,13 +270,32 @@ pub fn create_persistent_session_worktree(
         }
     }
 
-    std::fs::create_dir_all(&wt_path)?;
-    let _ = Command::new("cp")
-        .args(["-c", "-R"])
-        .arg(format!("{}/.", canonical.display()))
-        .arg(&wt_path)
-        .output();
+    clone_workspace_fast(&canonical, &wt_path)?;
     Ok(wt_path)
+}
+
+/// Fast recursive workspace clone powered by `reflink-copy` (macOS APFS CoW `clonefile`,
+/// falling back cleanly to regular file copies on non-CoW filesystems).
+pub fn clone_workspace_fast(src: &Path, dst: &Path) -> Result<(), WorkspaceError> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let src_path = entry.path();
+        let dst_path = dst.join(&file_name);
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            clone_workspace_fast(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            reflink_copy::reflink_or_copy(&src_path, &dst_path)?;
+        } else if file_type.is_symlink() {
+            #[cfg(unix)]
+            if let Ok(target) = std::fs::read_link(&src_path) {
+                let _ = std::os::unix::fs::symlink(target, &dst_path);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Returns cumulative `git status --short` + `git diff HEAD` (or non-git indicator) for UI inspection.
@@ -357,5 +371,19 @@ mod tests {
         // User's own .git/index must be untouched
         let user_index_after = std::fs::read(ws.path().join(".git/index")).unwrap();
         assert_eq!(user_index_before, user_index_after);
+    }
+
+    #[test]
+    fn clone_workspace_fast_preserves_files_and_subdirs() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(src.path().join("sub")).unwrap();
+        std::fs::write(src.path().join("a.txt"), "alpha").unwrap();
+        std::fs::write(src.path().join("sub").join("b.txt"), "beta").unwrap();
+
+        let target = dst.path().join("clone");
+        clone_workspace_fast(src.path(), &target).unwrap();
+        assert_eq!(std::fs::read_to_string(target.join("a.txt")).unwrap(), "alpha");
+        assert_eq!(std::fs::read_to_string(target.join("sub/b.txt")).unwrap(), "beta");
     }
 }

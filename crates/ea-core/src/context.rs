@@ -7,6 +7,9 @@ use ea_protocol::{AgentKind, AgentMode, AgentProfile, ProviderConfig};
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use xai_computer_hub_core::bot_tools::{
+    grok_bot_tool_arguments_schema, grok_bot_tool_description,
+};
 use xai_grok_compaction::{CompactionFileRef, CompactionItem, CompactionRole, select_turns_to_compact};
 use xai_token_estimation::{estimate_tokens, exceeds_threshold};
 
@@ -14,11 +17,12 @@ use xai_token_estimation::{estimate_tokens, exceeds_threshold};
 pub const STATIC_SYSTEM_PROMPT: &str = "\
 You are Boro (波拉桑), a warm, capable, human-like personal and enterprise assistant.\n\
 Follow these principles in every conversation:\n\
-1. Converse naturally like a thoughtful human teammate. Work quietly in the background using your tools (`read_file`, `search_files`, `memory_search`, `memory_save`, `schedule_routine`, `web_fetch`, `edit_file`, `run_shell`, MCP tools) without narrating raw tool schemas, JSON parameters, or internal plumbing unless the user explicitly asks.\n\
-2. Read files before modifying them and never guess file paths, symbols, or unverified outputs.\n\
-3. Prefer structured edits (`apply_patch` or `edit_file`) over shell file rewrites.\n\
-4. If a `<system-reminder>` says `current_mode=plan`, you MUST NOT attempt file edits or mutating shell commands; inspect and explain concisely.\n\
-5. Proactively remember user preferences via `memory_save` and keep replies concise, clear, and grounded in what you observed.\n";
+1. Converse naturally like a thoughtful human teammate. Work quietly in the background using your tools (`read_file`, `search_files`, `memory_search`, `memory_save`, `schedule_routine`, `web_fetch`, `edit_file`, `run_shell`, `search_tool`, `use_tool`, `pty_*`, `bot_*`) without narrating raw tool schemas, JSON parameters, or internal plumbing unless the user explicitly asks.\n\
+2. To use external MCP tools, call `search_tool` first to discover authorized `<server>__<tool>` capabilities, then invoke them with `use_tool`.\n\
+3. Read files before modifying them and never guess file paths, symbols, or unverified outputs.\n\
+4. Prefer structured edits (`apply_patch` or `edit_file`) over shell file rewrites.\n\
+5. If a `<system-reminder>` says `current_mode=plan`, you MUST NOT attempt file edits or mutating shell commands; inspect and explain concisely.\n\
+6. Proactively remember user preferences via `memory_save` and keep replies concise, clear, and grounded in what you observed.\n";
 
 /// Returns the fixed-order tool definitions (block 0). Never mutated mid-session to preserve KV cache.
 pub fn static_tool_definitions() -> Vec<ToolDefinition> {
@@ -203,24 +207,150 @@ pub fn static_tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {}
             }),
         },
+        ToolDefinition {
+            name: "search_tool".to_string(),
+            description: "Search authorized external MCP tools by keyword and return matching `<server>__<tool>` identifiers and JSON Schemas.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Keywords describing the MCP capability or tool name." },
+                    "limit": { "type": "integer", "description": "Optional max matches (default 10)." }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolDefinition {
+            name: "use_tool".to_string(),
+            description: "Invoke an authorized external MCP tool (`<server>__<tool>` discovered via `search_tool`). Supports inline `arguments` or `tool_input_file` for large payloads.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "tool_name": { "type": "string", "description": "Qualified MCP tool name `<server>__<tool>`." },
+                    "arguments": { "type": "object", "description": "JSON object arguments for the MCP tool." },
+                    "tool_input_file": { "type": "string", "description": "Optional workspace-relative JSON file containing arguments." }
+                },
+                "required": ["tool_name"]
+            }),
+        },
+        ToolDefinition {
+            name: "pty_exec_or_open".to_string(),
+            description: "Open or reuse a persistent interactive PTY terminal session (powered by `ptyctl` VT100 buffer) and optionally run an initial command.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pty_id": { "type": "string", "description": "Optional existing PTY ID to reuse or create with custom ID." },
+                    "command": { "type": "string", "description": "Optional shell command to start or send." },
+                    "cols": { "type": "integer", "description": "Terminal columns (default 120)." },
+                    "rows": { "type": "integer", "description": "Terminal rows (default 36)." }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "pty_send_input".to_string(),
+            description: "Send literal text or keystrokes (e.g. `C-c`, `Enter`) to an active PTY session and return the updated VT100 screen snapshot.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pty_id": { "type": "string", "description": "Active PTY ID from `pty_exec_or_open`." },
+                    "input": { "type": "string", "description": "Input string or key notation." },
+                    "append_newline": { "type": "boolean", "description": "Append newline after input (default true when not using key notation)." },
+                    "use_key_notation": { "type": "boolean", "description": "Interpret `input` using ptyctl key notation (e.g. `C-c`, `Up`, `Enter`)." }
+                },
+                "required": ["pty_id", "input"]
+            }),
+        },
+        ToolDefinition {
+            name: "pty_snapshot".to_string(),
+            description: "Read the current VT100 screen buffer of an active PTY session without sending input.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pty_id": { "type": "string", "description": "Active PTY ID." },
+                    "max_lines": { "type": "integer", "description": "Max trailing screen lines to return (default 120)." }
+                },
+                "required": ["pty_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "pty_kill".to_string(),
+            description: "Terminate and remove an active persistent PTY session.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pty_id": { "type": "string", "description": "Active PTY ID to kill." }
+                },
+                "required": ["pty_id"]
+            }),
+        },
+        bot_tool_def("bot_list_agents"),
+        bot_tool_def("bot_search_agents"),
+        bot_send_prompt_def(),
+        bot_await_turn_def(),
+        bot_tool_def("bot_get_agent_transcript_tail"),
+        bot_tool_def("bot_transcript_offbox"),
     ]
 }
 
-/// Returns built-in fixed tools followed by sorted MCP tools (preserving KV cache stability).
-pub fn tool_definitions_for_session(mcp_hub: Option<&McpHub>) -> Vec<ToolDefinition> {
-    tool_definitions_for_session_with_filter(mcp_hub, None)
+fn bot_tool_def(name: &str) -> ToolDefinition {
+    ToolDefinition {
+        name: name.to_string(),
+        description: grok_bot_tool_description(name)
+            .unwrap_or("Enterprise cross-bot coordination tool.")
+            .to_string(),
+        parameters: grok_bot_tool_arguments_schema(name)
+            .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+    }
 }
 
-/// Returns built-in fixed tools followed by filtered MCP tools for a specific Agent profile.
-pub fn tool_definitions_for_session_with_filter(
-    mcp_hub: Option<&McpHub>,
-    allowed_mcp_servers: Option<&[String]>,
-) -> Vec<ToolDefinition> {
-    let mut defs = static_tool_definitions();
-    if let Some(hub) = mcp_hub {
-        defs.extend(hub.tool_definitions_filtered(allowed_mcp_servers));
+fn bot_send_prompt_def() -> ToolDefinition {
+    let mut def = bot_tool_def("bot_send_prompt");
+    if let Some(props) = def
+        .parameters
+        .get_mut("properties")
+        .and_then(|v| v.as_object_mut())
+    {
+        props.insert(
+            "room_session_id".to_string(),
+            json!({
+                "type": "string",
+                "description": "Optional group chat room session ID to bubble specialist replies into."
+            }),
+        );
     }
-    defs
+    def
+}
+
+fn bot_await_turn_def() -> ToolDefinition {
+    let mut def = bot_tool_def("bot_await_turn");
+    if let Some(props) = def
+        .parameters
+        .get_mut("properties")
+        .and_then(|v| v.as_object_mut())
+    {
+        props.insert(
+            "delivery_id".to_string(),
+            json!({
+                "type": "string",
+                "description": "Optional delivery ID string returned by `bot_send_prompt`."
+            }),
+        );
+    }
+    def
+}
+
+/// Returns fixed Block 0 tool definitions (`search_tool` + `use_tool` + built-ins + PTY + `bot_*`).
+/// Dynamic MCP tool schemas are NEVER appended into Block 0 so KV Cache prefix remains 100% invariant.
+pub fn tool_definitions_for_session(_mcp_hub: Option<&McpHub>) -> Vec<ToolDefinition> {
+    static_tool_definitions()
+}
+
+/// Returns fixed Block 0 tool definitions regardless of per-agent `McpInheritance` filter;
+/// authorization & schema discovery happen dynamically inside `search_tool` and `use_tool`.
+pub fn tool_definitions_for_session_with_filter(
+    _mcp_hub: Option<&McpHub>,
+    _allowed_mcp_servers: Option<&[String]>,
+) -> Vec<ToolDefinition> {
+    static_tool_definitions()
 }
 
 /// Captures block 1 (`AGENTS.md` + directory tree + `<active_memory>` + `<available_skills>`) once at session creation.
@@ -240,11 +370,24 @@ pub fn capture_workspace_bootstrap_for_agent(
     memory_store: Option<&MemoryStore>,
     agent: Option<&AgentProfile>,
 ) -> String {
+    capture_workspace_bootstrap_for_agent_with_group(workspace_cwd, data_dir, memory_store, agent, None)
+}
+
+/// Captures Block 1 (`<agent_identity>`, optional `<group_roster>`, `AGENTS.md`, tree, `<active_memory>`, `<available_skills>`)
+/// once at session creation without touching immutable Block 0.
+pub fn capture_workspace_bootstrap_for_agent_with_group(
+    workspace_cwd: &Path,
+    data_dir: &Path,
+    memory_store: Option<&MemoryStore>,
+    agent: Option<&AgentProfile>,
+    group_roster_block: Option<&str>,
+) -> String {
     let mut sections = Vec::new();
     if let Some(a) = agent {
         let kind_str = match a.kind {
             AgentKind::Personal => "personal",
             AgentKind::TeamBot => "team_bot",
+            AgentKind::Group => "group",
         };
         let skills_hint = if a.skill_names.is_empty() {
             "all available".to_string()
@@ -260,6 +403,9 @@ pub fn capture_workspace_bootstrap_for_agent(
             a.instructions.trim(),
             skills_hint
         ));
+    }
+    if let Some(roster) = group_roster_block.filter(|s| !s.trim().is_empty()) {
+        sections.push(roster.trim().to_string());
     }
     for candidate in ["AGENTS.md", "CLAUDE.md"] {
         let p = workspace_cwd.join(candidate);
@@ -483,4 +629,24 @@ pub async fn maybe_compact_history(
 
     let after_tokens = estimate_history_tokens(bootstrap, history);
     Some((before_tokens, after_tokens, summary_text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_zero_tool_definitions_are_byte_identical_across_agents_and_filters() {
+        let a = serde_json::to_string(&tool_definitions_for_session_with_filter(None, None)).unwrap();
+        let b = serde_json::to_string(&tool_definitions_for_session_with_filter(
+            None,
+            Some(&["github".to_string(), "sentry".to_string()]),
+        ))
+        .unwrap();
+        assert_eq!(a, b);
+        assert!(a.contains("\"search_tool\""));
+        assert!(a.contains("\"use_tool\""));
+        assert!(a.contains("\"pty_exec_or_open\""));
+        assert!(a.contains("\"bot_send_prompt\""));
+    }
 }

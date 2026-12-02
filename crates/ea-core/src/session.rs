@@ -11,8 +11,8 @@ use ea_llm::{LlmClient, LlmError, LlmMessage, StreamChunk};
 use ea_mcp::McpHub;
 use ea_policy::{AuditStore, SentinelPolicy};
 use ea_protocol::{
-    AgentMode, AgentProfile, CheckpointRecord, DecisionKind, Event, EventMsg, Op, SecurityPreset,
-    SessionMeta, Submission, TurnEndStatus, TurnUsage, now_ms,
+    AgentKind, AgentMode, AgentProfile, CheckpointRecord, DecisionKind, Event, EventMsg,
+    MessageAuthor, Op, SecurityPreset, SessionMeta, Submission, TurnEndStatus, TurnUsage, now_ms,
 };
 use ea_sandbox::egress::EgressProxyBridge;
 use ea_scheduler::RoutineScheduler;
@@ -25,10 +25,12 @@ use uuid::Uuid;
 use xai_interjection_core::{InterjectionBuffer, PendingInterjection, drain_formatted};
 use xai_token_estimation::usage_percentage_truncated_u8;
 
+use crate::bot_router::BotRouter;
 use crate::context::{
-    assemble_messages_for_call, capture_workspace_bootstrap_for_agent, estimate_history_tokens,
-    maybe_compact_history, tool_definitions_for_session_with_filter,
+    assemble_messages_for_call, capture_workspace_bootstrap_for_agent_with_group,
+    estimate_history_tokens, maybe_compact_history, tool_definitions_for_session_with_filter,
 };
+use crate::pty_manager::PtySessionManager;
 use crate::tools::{ApprovalWaiterFn, EmitFn, ToolExecEnv, execute_tool_batch};
 
 pub struct SessionRuntimeConfig {
@@ -41,20 +43,30 @@ pub struct SessionRuntimeConfig {
     pub hooks: Option<Arc<HookManager>>,
     pub scheduler: Option<Arc<RoutineScheduler>>,
     pub notification_webhook_url: Option<String>,
-    /// Bound Personal Bot or Team Bot archetype (controls instructions, skills, MCP filter).
+    /// Bound Personal Bot, Team Bot, or Group archetype.
     pub agent_profile: Option<AgentProfile>,
     /// Host-side service account HTTP headers injected via EgressProxyBridge.
     pub extra_egress_headers: HashMap<String, Vec<(String, String)>>,
+    /// Optional cross-bot communication router (`BotRouter`).
+    pub bot_router: Option<Arc<dyn BotRouter>>,
+    /// True when executing inside or on behalf of a composite group chat room (forbids `AllowForSession`).
+    pub is_group_session: bool,
+    /// Fixed attribution stamped on assistant/tool events produced by this actor (set for group worker sessions).
+    pub default_speaker: Option<MessageAuthor>,
+    /// Optional Block 1 `<group_roster>` XML injected strictly after `<agent_identity>`.
+    pub group_roster_block: Option<String>,
 }
 
 #[derive(Clone)]
 pub struct SessionHandle {
     pub meta: Arc<Mutex<SessionMeta>>,
+    is_group_session: bool,
     sq_tx: mpsc::UnboundedSender<Submission>,
     eq_tx: broadcast::Sender<Event>,
     pending_approvals: Arc<DashMap<String, oneshot::Sender<DecisionKind>>>,
     active_turn_cancel: Arc<Mutex<Option<CancellationToken>>>,
     interjections: Arc<InterjectionBuffer<()>>,
+    pty_manager: Arc<PtySessionManager>,
     rollout_path: PathBuf,
     checkpoints: Arc<Mutex<Vec<CheckpointRecord>>>,
     emit: EmitFn,
@@ -98,6 +110,7 @@ impl SessionHandle {
         let pending_approvals = Arc::new(DashMap::<String, oneshot::Sender<DecisionKind>>::new());
         let active_turn_cancel = Arc::new(Mutex::new(None));
         let interjections = Arc::new(InterjectionBuffer::<()>::new());
+        let pty_manager = Arc::new(PtySessionManager::new());
         let checkpoints = Arc::new(Mutex::new(Vec::<CheckpointRecord>::new()));
 
         let existing_seq = count_rollout_max_seq(&rollout_path);
@@ -158,12 +171,21 @@ impl SessionHandle {
             })
         };
 
+        let is_group = runtime_cfg.is_group_session
+            || runtime_cfg
+                .agent_profile
+                .as_ref()
+                .is_some_and(|a| a.kind == AgentKind::Group || a.is_group)
+            || meta.agent_kind == Some(AgentKind::Group);
+        let egress_speaker = runtime_cfg.default_speaker.clone();
+
         // Wire egress proxy `Ask` holds to GUI approval cards.
         if let Some(bridge) = &egress {
             let pending = pending_approvals.clone();
             let emit = emit_raw.clone();
             let policy_ref = policy.clone();
             let sid = meta.session_id.clone();
+            let spk = egress_speaker;
             bridge.set_approval_hook(Arc::new(
                 move |approval_id, category, title, detail, origin_host| {
                     let (tx_decision, rx_decision) = oneshot::channel::<DecisionKind>();
@@ -175,6 +197,9 @@ impl SessionHandle {
                         title,
                         detail,
                         command_or_origin: origin_host.clone(),
+                        speaker: spk.clone(),
+                        standing_grant_disabled_reason: is_group
+                            .then(|| "group-chat".to_string()),
                     });
                     let policy_inner = policy_ref.clone();
                     let sid_inner = sid.clone();
@@ -185,9 +210,14 @@ impl SessionHandle {
                                 true
                             }
                             Ok(DecisionKind::AllowForSession) => {
-                                policy_inner.grant_session_egress(&origin_host);
-                                policy_inner.log_human_decision(&sid_inner, "egress", &origin_host, "allow_session");
-                                true
+                                if is_group {
+                                    policy_inner.log_human_decision(&sid_inner, "egress", &origin_host, "deny_group_standing_grant");
+                                    false
+                                } else {
+                                    policy_inner.grant_session_egress(&origin_host);
+                                    policy_inner.log_human_decision(&sid_inner, "egress", &origin_host, "allow_session");
+                                    true
+                                }
                             }
                             _ => {
                                 policy_inner.log_human_decision(&sid_inner, "egress", &origin_host, "deny");
@@ -203,11 +233,13 @@ impl SessionHandle {
 
         let handle = Self {
             meta: meta_arc.clone(),
+            is_group_session: is_group,
             sq_tx,
             eq_tx,
             pending_approvals: pending_approvals.clone(),
             active_turn_cancel: active_turn_cancel.clone(),
             interjections: interjections.clone(),
+            pty_manager: pty_manager.clone(),
             rollout_path,
             checkpoints: checkpoints.clone(),
             emit: emit_raw.clone(),
@@ -216,6 +248,9 @@ impl SessionHandle {
         tokio::spawn(run_session_actor(
             sq_rx,
             meta_arc,
+            is_group,
+            runtime_cfg.default_speaker,
+            runtime_cfg.group_roster_block,
             runtime_cfg.data_dir,
             runtime_cfg.allow_private_egress_ips,
             policy,
@@ -226,6 +261,8 @@ impl SessionHandle {
             runtime_cfg.scheduler,
             runtime_cfg.notification_webhook_url,
             runtime_cfg.agent_profile,
+            runtime_cfg.bot_router,
+            pty_manager,
             checkpoint_mgr,
             checkpoints,
             pending_approvals,
@@ -251,6 +288,27 @@ impl SessionHandle {
         self.checkpoints.lock().clone()
     }
 
+    pub fn pty_manager(&self) -> Arc<PtySessionManager> {
+        self.pty_manager.clone()
+    }
+
+    pub fn is_turn_active(&self) -> bool {
+        self.active_turn_cancel.lock().is_some()
+    }
+
+    pub fn is_group_session(&self) -> bool {
+        self.is_group_session
+    }
+
+    pub fn has_pending_approval(&self, approval_id: &str) -> bool {
+        self.pending_approvals.contains_key(approval_id)
+    }
+
+    /// Directly appends an event to this session's `rollout.jsonl` and live broadcast channel.
+    pub fn emit_event_msg(&self, msg: EventMsg) {
+        (self.emit)(msg);
+    }
+
     /// Emits a gateway/policy error event directly to subscribed clients on this session.
     pub fn emit_error(&self, message: String) {
         (self.emit)(EventMsg::Error { message });
@@ -271,6 +329,11 @@ impl SessionHandle {
                 approval_id,
                 decision,
             } => {
+                if self.is_group_session && matches!(decision, DecisionKind::AllowForSession) {
+                    anyhow::bail!(
+                        "AllowForSession is disabled in group-chat rooms; use ApproveOnce or Deny"
+                    );
+                }
                 (self.emit)(EventMsg::ApprovalResolved {
                     approval_id: approval_id.clone(),
                     decision: decision.clone(),
@@ -307,6 +370,9 @@ impl SessionHandle {
 async fn run_session_actor(
     mut sq_rx: mpsc::UnboundedReceiver<Submission>,
     meta: Arc<Mutex<SessionMeta>>,
+    is_group_session: bool,
+    default_speaker: Option<MessageAuthor>,
+    group_roster_block: Option<String>,
     data_dir: PathBuf,
     allow_private_egress_ips: bool,
     policy: Arc<SentinelPolicy>,
@@ -317,6 +383,8 @@ async fn run_session_actor(
     scheduler: Option<Arc<RoutineScheduler>>,
     notification_webhook_url: Option<String>,
     agent_profile: Option<AgentProfile>,
+    bot_router: Option<Arc<dyn BotRouter>>,
+    pty_manager: Arc<PtySessionManager>,
     checkpoint_mgr: ShadowGitCheckpointManager,
     checkpoints: Arc<Mutex<Vec<CheckpointRecord>>>,
     pending_approvals: Arc<DashMap<String, oneshot::Sender<DecisionKind>>>,
@@ -331,11 +399,12 @@ async fn run_session_actor(
         (m.cwd.clone(), m.session_id.clone())
     };
     let history_path = data_dir.join("sessions").join(&session_id).join("history.json");
-    let bootstrap = capture_workspace_bootstrap_for_agent(
+    let bootstrap = capture_workspace_bootstrap_for_agent_with_group(
         &cwd,
         &data_dir,
         memory_store.as_deref(),
         agent_profile.as_ref(),
+        group_roster_block.as_deref(),
     );
     let mut history: Vec<LlmMessage> = load_session_history(&history_path);
     let mut last_tree_sha: Option<String> = None;
@@ -416,7 +485,12 @@ async fn run_session_actor(
                     });
                 }
             }
-            Op::UserTurn { prompt } => {
+            Op::UserTurn {
+                prompt,
+                author,
+                mentioned_agent_ids,
+                reply_to_seq: _,
+            } => {
                 let turn_id = format!("turn_{}", &Uuid::new_v4().to_string()[..8]);
                 let cancel = CancellationToken::new();
                 *active_turn_cancel.lock() = Some(cancel.clone());
@@ -430,6 +504,9 @@ async fn run_session_actor(
                     turn_id: turn_id.clone(),
                     user_prompt: prompt.clone(),
                     mode,
+                    author,
+                    speaker: default_speaker.clone(),
+                    mentioned_agent_ids,
                 });
 
                 history.push(LlmMessage::User { content: prompt.clone() });
@@ -452,6 +529,7 @@ async fn run_session_actor(
                 let request_approval: ApprovalWaiterFn = {
                     let pending = pending_approvals.clone();
                     let emit = emit.clone();
+                    let spk = default_speaker.clone();
                     Arc::new(move |approval_id, category, title, detail, cmd_or_origin| {
                         let (tx, rx) = oneshot::channel();
                         pending.insert(approval_id.clone(), tx);
@@ -461,6 +539,9 @@ async fn run_session_actor(
                             title,
                             detail,
                             command_or_origin: cmd_or_origin,
+                            speaker: spk.clone(),
+                            standing_grant_disabled_reason: is_group_session
+                                .then(|| "group-chat".to_string()),
                         });
                         rx
                     })
@@ -505,14 +586,21 @@ async fn run_session_actor(
 
                     let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<StreamChunk>();
                     let emit_stream = emit.clone();
+                    let spk_stream = default_speaker.clone();
                     let stream_pump = tokio::spawn(async move {
                         while let Some(c) = chunk_rx.recv().await {
                             match c {
                                 StreamChunk::Reasoning(delta) => {
-                                    (emit_stream)(EventMsg::ReasoningDelta { delta });
+                                    (emit_stream)(EventMsg::ReasoningDelta {
+                                        delta,
+                                        speaker: spk_stream.clone(),
+                                    });
                                 }
                                 StreamChunk::Text(delta) => {
-                                    (emit_stream)(EventMsg::TextDelta { delta });
+                                    (emit_stream)(EventMsg::TextDelta {
+                                        delta,
+                                        speaker: spk_stream.clone(),
+                                    });
                                 }
                             }
                         }
@@ -568,10 +656,17 @@ async fn run_session_actor(
                         let m = meta.lock();
                         (m.agent_id.clone(), m.caller_id.clone())
                     };
+                    let mcp_inheritance = agent_profile
+                        .as_ref()
+                        .map(|a| a.effective_mcp_inheritance())
+                        .unwrap_or_default();
                     let exec_env = Arc::new(ToolExecEnv {
                         session_id: session_id.clone(),
+                        turn_id: turn_id.clone(),
                         agent_id,
                         caller_id,
+                        default_speaker: default_speaker.clone(),
+                        is_group_session,
                         workspace_cwd: cwd.clone(),
                         data_dir: data_dir.clone(),
                         mode: current_mode,
@@ -579,6 +674,9 @@ async fn run_session_actor(
                         egress: egress.clone(),
                         allow_private_egress_ips,
                         mcp_hub: mcp_hub.clone(),
+                        mcp_inheritance,
+                        pty_manager: pty_manager.clone(),
+                        bot_router: bot_router.clone(),
                         memory_store: memory_store.clone(),
                         hooks: hooks.clone(),
                         scheduler: scheduler.clone(),
@@ -648,6 +746,7 @@ async fn run_session_actor(
                     turn_id,
                     usage: total_usage,
                     end: end_status,
+                    speaker: default_speaker.clone(),
                 });
             }
             Op::CreateSession { .. } | Op::Steer { .. } | Op::Interrupt => {}

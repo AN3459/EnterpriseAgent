@@ -8,6 +8,15 @@ members = [
     "vendor/grok-build/xai-sandbox-net",
     "vendor/grok-build/xai-grok-egress-proxy",
     "vendor/grok-build/xai-hooks-plugins-types",
+    "vendor/grok-build/xai-message-delivery-core",
+    "vendor/grok-build/xai-tool-protocol",
+    "vendor/grok-build/xai-tool-runtime",
+    "vendor/grok-build/xai-computer-hub-core",
+    "vendor/grok-build/xai-circuit-breaker",
+    "vendor/grok-build/ptyctl",
+    "vendor/grok-build/xai-prompt-queue",
+    "vendor/grok-build/xai-sqlite-journal",
+    "vendor/grok-build/xai-grok-file-lock",
     "crates/ea-protocol",
     "crates/ea-llm",
     "crates/ea-policy",
@@ -36,24 +45,35 @@ uninlined_format_args = "allow"
 useless_format = "allow"
 
 [workspace.dependencies]
+alacritty_terminal = "0.26.0"
 anyhow = "1"
+arc-swap = "1.7"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["macros", "ws"] }
+backon = "1.6"
 base64 = "0.22"
+blake3 = "1"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 dashmap = "6"
 dunce = "1"
 eventsource-stream = "0.2"
+fs2 = "0.4"
 futures = "0.3"
 futures-util = "0.3"
+http = "1"
 httparse = "1"
 ignore = "0.4"
 libc = "0.2"
+log = { version = "0.4", features = ["kv", "kv_unstable"] }
 minijinja = "2.9"
+notify = "8"
+oauth2 = "5"
 parking_lot = "0.12"
+portable-pty = "0.9"
 rand = "0.9"
+reflink-copy = "0.1"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -63,16 +83,33 @@ serde_json = "1"
 sha2 = "0.10"
 shlex = "1"
 similar = "2.7"
+sse-stream = "0.2"
 strip-ansi-escapes = "0.2"
+strum = { version = "0.27", features = ["derive"] }
 subtle = "2"
 tempfile = "3"
+terminput = "0.3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["rt", "io"] }
 toml = "0.8"
+toml_edit = "0.22"
 tower-http = { version = "0.6", features = ["cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tree-sitter = "0.26"
+tree-sitter-bash = "0.25"
+typeshare = "1"
 url = "2"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
+xai-circuit-breaker = { path = "vendor/grok-build/xai-circuit-breaker" }
+xai-computer-hub-core = { path = "vendor/grok-build/xai-computer-hub-core" }
+xai-grok-file-lock = { path = "vendor/grok-build/xai-grok-file-lock" }
+xai-message-delivery-core = { path = "vendor/grok-build/xai-message-delivery-core" }
+xai-prompt-queue = { path = "vendor/grok-build/xai-prompt-queue" }
+xai-sqlite-journal = { path = "vendor/grok-build/xai-sqlite-journal" }
+xai-tool-protocol = { path = "vendor/grok-build/xai-tool-protocol" }
+xai-tool-runtime = { path = "vendor/grok-build/xai-tool-runtime" }
+xai-tool-types = { path = "vendor/grok-build/xai-tool-types" }
+ptyctl = { path = "vendor/grok-build/ptyctl" }

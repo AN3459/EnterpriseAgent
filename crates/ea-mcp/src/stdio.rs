@@ -14,6 +14,7 @@ pub struct StdioMcpClient {
     stdin: Mutex<ChildStdin>,
     pending: Arc<DashMap<u64, oneshot::Sender<Result<Value, String>>>>,
     next_id: AtomicU64,
+    default_timeout: Duration,
     _child: Mutex<Child>,
 }
 
@@ -22,6 +23,8 @@ impl StdioMcpClient {
         command: &str,
         args: &[String],
         env: &BTreeMap<String, String>,
+        startup_timeout: Duration,
+        default_timeout: Duration,
     ) -> anyhow::Result<Self> {
         let mut cmd = Command::new(command);
         cmd.args(args)
@@ -87,16 +90,17 @@ impl StdioMcpClient {
             stdin: Mutex::new(stdin),
             pending,
             next_id: AtomicU64::new(1),
+            default_timeout,
             _child: Mutex::new(child),
         };
 
-        client.initialize().await?;
+        client.initialize(startup_timeout).await?;
         Ok(client)
     }
 
-    async fn initialize(&self) -> anyhow::Result<()> {
+    async fn initialize(&self, startup_timeout: Duration) -> anyhow::Result<()> {
         let _ = self
-            .request(
+            .request_with_timeout(
                 "initialize",
                 json!({
                     "protocolVersion": "2024-11-05",
@@ -106,6 +110,7 @@ impl StdioMcpClient {
                         "version": env!("CARGO_PKG_VERSION")
                     }
                 }),
+                startup_timeout,
             )
             .await?;
         self.notify("notifications/initialized", json!({})).await?;
@@ -126,6 +131,16 @@ impl StdioMcpClient {
     }
 
     pub async fn request(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        self.request_with_timeout(method, params, self.default_timeout)
+            .await
+    }
+
+    pub async fn request_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> anyhow::Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let payload = json!({
             "jsonrpc": "2.0",
@@ -149,13 +164,13 @@ impl StdioMcpClient {
             }
         }
 
-        match tokio::time::timeout(Duration::from_secs(30), rx).await {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(val))) => Ok(val),
             Ok(Ok(Err(rpc_err))) => anyhow::bail!("MCP RPC error: {rpc_err}"),
             Ok(Err(_)) => anyhow::bail!("MCP stdio closed before response"),
             Err(_) => {
                 self.pending.remove(&id);
-                anyhow::bail!("MCP request `{method}` timed out after 30s");
+                anyhow::bail!("MCP request `{method}` timed out after {}s", timeout.as_secs());
             }
         }
     }

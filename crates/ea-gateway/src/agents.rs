@@ -43,12 +43,9 @@ impl AgentStore {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(db_path)?;
+        let conn = xai_sqlite_journal::JournalMode::for_db_path(db_path).open(db_path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA busy_timeout = 5000;
-             PRAGMA synchronous = NORMAL;
-             CREATE TABLE IF NOT EXISTS principals (
+            "CREATE TABLE IF NOT EXISTS principals (
                  id TEXT PRIMARY KEY,
                  display_name TEXT NOT NULL,
                  email TEXT NOT NULL,
@@ -171,7 +168,7 @@ impl AgentStore {
     pub fn list_all(&self) -> anyhow::Result<Vec<AgentProfile>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT profile_json FROM agents ORDER BY CASE WHEN kind = 'personal' THEN 0 ELSE 1 END, updated_at_ms DESC",
+            "SELECT profile_json FROM agents ORDER BY CASE WHEN kind = 'personal' THEN 0 WHEN kind = 'group' THEN 1 ELSE 2 END, updated_at_ms DESC",
         )?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -209,6 +206,7 @@ impl AgentStore {
         let kind_str = match profile.kind {
             AgentKind::Personal => "personal",
             AgentKind::TeamBot => "team_bot",
+            AgentKind::Group => "group",
         };
         let profile_json = serde_json::to_string(profile)?;
         let conn = self.conn.lock();
@@ -444,6 +442,8 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
             service_account_label: None,
             skill_names: vec!["daily-workspace-briefing".to_string()],
             mcp_server_ids: vec![],
+            mcp_inheritance: ea_protocol::McpInheritance::default(),
+            allow_bot_collaboration: true,
             allow_collaborator_routines: false,
             approver_ids: vec!["usr_alice".to_string()],
             suggested_prompts: vec![
@@ -451,6 +451,10 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
                 "每天早上 9 点帮我汇总项目动态并提醒我".to_string(),
                 "帮我查阅当前工作区的核心架构并总结要点".to_string(),
             ],
+            is_group: false,
+            member_agent_ids: vec![],
+            primary_agent_id: None,
+            human_member_ids: vec![],
             created_at_ms: now,
             updated_at_ms: now,
         },
@@ -473,6 +477,8 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
             service_account_label: Some("secops-ci-bot@enterprise.local".to_string()),
             skill_names: vec!["oss-vuln-remediation".to_string()],
             mcp_server_ids: vec![],
+            mcp_inheritance: ea_protocol::McpInheritance::default(),
+            allow_bot_collaboration: true,
             allow_collaborator_routines: true,
             approver_ids: vec!["usr_alice".to_string(), "usr_carol".to_string()],
             suggested_prompts: vec![
@@ -480,6 +486,10 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
                 "Audit Cargo.lock and package.json for critical advisories (Plan Mode)".to_string(),
                 "Record a team security convention in agent memory".to_string(),
             ],
+            is_group: false,
+            member_agent_ids: vec![],
+            primary_agent_id: None,
+            human_member_ids: vec![],
             created_at_ms: now,
             updated_at_ms: now,
         },
@@ -502,12 +512,18 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
             service_account_label: Some("release-bot@enterprise.local".to_string()),
             skill_names: vec!["release-readiness-audit".to_string()],
             mcp_server_ids: vec![],
+            mcp_inheritance: ea_protocol::McpInheritance::default(),
+            allow_bot_collaboration: true,
             allow_collaborator_routines: false,
             approver_ids: vec!["usr_carol".to_string(), "usr_alice".to_string()],
             suggested_prompts: vec![
                 "Run a read-only release readiness check across manifests and README".to_string(),
                 "Check all workspace crates and packages for undocumented breaking changes".to_string(),
             ],
+            is_group: false,
+            member_agent_ids: vec![],
+            primary_agent_id: None,
+            human_member_ids: vec![],
             created_at_ms: now,
             updated_at_ms: now,
         },
