@@ -1,66 +1,83 @@
 /**
- * Empty-state centered companion/teammate landing header matching Grok Bot's `TeamBotTeammateIntro`.
+ * Hero Boro 3D empty-state landing header when opening the continuous assistant chat.
+ * Features live interactive Three.js floating-head Boro, quick mood pills, and starter prompts.
  */
 import React from 'react';
 import type { AgentProfile } from '../../shared/ea-types.js';
 import type { BotConfigurationTab } from '../../shared/link-registry/index.js';
-import { AgentAvatar } from './agent-avatar.js';
+import { BoroCompanion3D, MOOD_OPTIONS, type MascotMoodId } from '../boro-3d/index.js';
 import { Icon } from './icons.js';
 
 export interface TeamBotTeammateIntroProps {
   agent: AgentProfile;
+  theme: 'dark' | 'light';
+  mood: MascotMoodId;
+  mountLive3D: boolean;
+  onSelectMood: (mood: MascotMoodId | null) => void;
   skillCount: number;
   memoryCount: number;
   routineCount: number;
-  secretCount: number;
   onConfigureTab: (tab: BotConfigurationTab) => void;
   onPickPrompt: (prompt: string) => void;
 }
 
+const QUICK_MOOD_IDS: readonly MascotMoodId[] = ['smile', 'happy', 'love', 'wink', 'sleep'];
+
 export const TeamBotTeammateIntro: React.FC<TeamBotTeammateIntroProps> = ({
   agent,
+  theme,
+  mood,
+  mountLive3D,
+  onSelectMood,
   skillCount,
   memoryCount,
   routineCount,
-  secretCount,
   onConfigureTab,
   onPickPrompt,
 }) => {
-  const isTeam = agent.kind === 'team_bot';
-
   return (
     <div className="sand-teammate-intro">
-      <AgentAvatar
-        shape={agent.avatar_shape}
-        color={agent.avatar_color}
-        seed={agent.id}
-        size="xl"
-        name={agent.name}
-        followPointer
-      />
+      {mountLive3D && (
+        <div className="sand-boro-hero-stage">
+          <BoroCompanion3D size={212} mood={mood} theme={theme} interactiveOrbit />
+        </div>
+      )}
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'center' }}>
         <h2 className="sand-teammate-title">{agent.name}</h2>
         <p className="sand-teammate-desc">
           {agent.description ||
-            (isTeam
-              ? 'A shared teammate ready to run tasks inside isolated worktrees.'
-              : 'Your private copilot for scheduled routines, research, and local code tasks.')}
+            '你好，我是波拉桑（Boro）。像和朋友聊天一样直接告诉我你想做什么，查阅、记忆与后台任务我来安静处理。'}
         </p>
-        {agent.owner_display_name && (
-          <span className="sand-teammate-byline">
-            {isTeam
-              ? `Managed by ${agent.owner_display_name}`
-              : `Personal assistant · @${agent.handle}`}
-          </span>
-        )}
+      </div>
+
+      {/* Interactive 3D expression quick-switch strip */}
+      <div className="sand-mood-strip" role="group" aria-label="Boro 表情互动">
+        {MOOD_OPTIONS.filter((m) => QUICK_MOOD_IDS.includes(m.id)).map((option) => (
+          <button
+            key={option.id}
+            type="button"
+            className="sand-mood-chip"
+            data-active={mood === option.id}
+            title={option.description}
+            onClick={() =>
+              onSelectMood(mood === option.id && option.id !== 'smile' ? null : option.id)
+            }
+          >
+            {option.shortLabel}
+          </button>
+        ))}
       </div>
 
       <div className="sand-intro-pills">
-        <button type="button" className="sand-setup-pill" onClick={() => onConfigureTab('skills')}>
-          <Icon name="lightbulb" size="xs" />
-          <span>Skills</span>
-          <span style={{ color: 'var(--sand-text-tertiary)' }}>{skillCount}</span>
+        <button
+          type="button"
+          className="sand-setup-pill"
+          onClick={() => onConfigureTab('automations')}
+        >
+          <Icon name="clock" size="xs" />
+          <span>定时任务</span>
+          <span style={{ color: 'var(--sand-text-tertiary)' }}>{routineCount}</span>
         </button>
         <button
           type="button"
@@ -68,29 +85,14 @@ export const TeamBotTeammateIntro: React.FC<TeamBotTeammateIntroProps> = ({
           onClick={() => onConfigureTab('memories')}
         >
           <Icon name="brain" size="xs" />
-          <span>Memories</span>
+          <span>长期记忆</span>
           <span style={{ color: 'var(--sand-text-tertiary)' }}>{memoryCount}</span>
         </button>
-        <button
-          type="button"
-          className="sand-setup-pill"
-          onClick={() => onConfigureTab('automations')}
-        >
-          <Icon name="clock" size="xs" />
-          <span>Routines</span>
-          <span style={{ color: 'var(--sand-text-tertiary)' }}>{routineCount}</span>
+        <button type="button" className="sand-setup-pill" onClick={() => onConfigureTab('skills')}>
+          <Icon name="lightbulb" size="xs" />
+          <span>技能手册</span>
+          <span style={{ color: 'var(--sand-text-tertiary)' }}>{skillCount}</span>
         </button>
-        {isTeam && (
-          <button
-            type="button"
-            className="sand-setup-pill"
-            onClick={() => onConfigureTab('secrets')}
-          >
-            <Icon name="key" size="xs" />
-            <span>Secrets</span>
-            <span style={{ color: 'var(--sand-text-tertiary)' }}>{secretCount}</span>
-          </button>
-        )}
       </div>
 
       {agent.suggested_prompts.length > 0 && (

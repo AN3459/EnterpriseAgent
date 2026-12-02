@@ -60,7 +60,7 @@ async function main() {
     });
   });
 
-  await fs.rm(tempRoot, { recursive: true, force: true });
+  await fs.rm(tempRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 });
 
   if (code !== 0 || !stdout.includes('ELECTRON_SMOKE_OK')) {
     console.error(`[smoke] Failed (exit=${code})\n${stderr}`);

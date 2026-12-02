@@ -60,6 +60,7 @@ export interface SessionTranscriptState {
   sessionId: string;
   maxSeq: number;
   turnActive: boolean;
+  silentCompactionCount: number;
   items: TranscriptItem[];
   latestUsage: TurnUsage | null;
   checkpoints: CheckpointRecord[];
@@ -70,6 +71,7 @@ export function createEmptyTranscriptState(sessionId: string): SessionTranscript
     sessionId,
     maxSeq: 0,
     turnActive: false,
+    silentCompactionCount: 0,
     items: [],
     latestUsage: null,
     checkpoints: [],
@@ -268,40 +270,29 @@ export function reduceSessionEvent(
     }
 
     case 'checkpoint_restored':
+      // Silent restoration; no internal SHA chatter shown inside natural chat
       return {
         ...prev,
         maxSeq,
-        items: [
-          ...prev.items,
-          {
-            id: `cpr-${ev.seq}`,
-            kind: 'steer',
-            message: `Restored checkpoint ${msg.checkpoint_id} (${msg.files_restored} files).`,
-          },
-        ],
       };
 
     case 'steer_applied':
-      return {
-        ...prev,
-        maxSeq,
-        items: [...prev.items, { id: `str-${ev.seq}`, kind: 'steer', message: msg.message }],
-      };
-
-    case 'context_compacted':
+      // Mid-turn follow-ups render naturally as user messages in the conversation flow
       return {
         ...prev,
         maxSeq,
         items: [
           ...prev.items,
-          {
-            id: `cmp-${ev.seq}`,
-            kind: 'compacted',
-            beforeTokens: msg.before_tokens,
-            afterTokens: msg.after_tokens,
-            summary: msg.summary,
-          },
+          { id: `u-steer-${ev.seq}`, kind: 'user', prompt: msg.message, mode: 'execute' },
         ],
+      };
+
+    case 'context_compacted':
+      // Silent background compaction: advance count & seq without interrupting the chat stream
+      return {
+        ...prev,
+        maxSeq,
+        silentCompactionCount: prev.silentCompactionCount + 1,
       };
 
     case 'turn_completed':

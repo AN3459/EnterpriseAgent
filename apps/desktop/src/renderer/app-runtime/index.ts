@@ -45,11 +45,22 @@ export type SettingsSectionId =
 
 export type ActiveModalState =
   | null
-  | { kind: 'create-agent'; defaultKind: AgentKind }
-  | { kind: 'new-session'; agentId: string }
   | { kind: 'bot-config'; agentId: string; initialTab?: BotConfigurationTab }
   | { kind: 'settings'; section?: SettingsSectionId }
-  | { kind: 'infra'; section?: 'mcp' | 'hooks' | 'principals' | 'audit' };
+  | { kind: 'infra'; section?: 'mcp' | 'hooks' | 'principals' | 'audit' }
+  | { kind: 'command-palette' };
+
+/**
+ * Picks Boro (`@boro` / legacy `agt_personal_muse`) as the primary companion assistant.
+ */
+export function resolvePrimaryBoroAgent(agents: readonly AgentProfile[]): AgentProfile | null {
+  return (
+    agents.find((a) => a.handle === 'boro' || a.id === 'agt_personal_muse') ??
+    agents.find((a) => a.kind === 'personal') ??
+    agents[0] ??
+    null
+  );
+}
 
 export interface AppStateSnapshot {
   booting: boolean;
@@ -366,16 +377,21 @@ export class AppRuntime {
     const coord = this.requireCoordinator();
     const { agents, sessions } = await coord.getServerAgentRoster();
     const prev = this.appStore.get();
-    let nextAgentId = prev.selectedAgentId;
-    if (!nextAgentId || !agents.some((a) => a.id === nextAgentId)) {
-      nextAgentId = agents[0]?.id ?? null;
-    }
+    const primaryBoro = resolvePrimaryBoroAgent(agents);
+    const nextAgentId = primaryBoro?.id ?? null;
+
+    const nonRoutineSessions = sessions.filter(
+      (s) => s.agent_id === nextAgentId && !s.title.startsWith('[Routine]'),
+    );
     let nextSessionId = prev.selectedSessionId;
     if (nextSessionId && !sessions.some((s) => s.session_id === nextSessionId)) {
       nextSessionId = null;
     }
     if (!nextSessionId && nextAgentId) {
-      nextSessionId = sessions.find((s) => s.agent_id === nextAgentId)?.session_id ?? null;
+      nextSessionId =
+        nonRoutineSessions[0]?.session_id ??
+        sessions.find((s) => s.agent_id === nextAgentId)?.session_id ??
+        null;
     }
 
     this.appStore.update((s) => ({
@@ -385,6 +401,24 @@ export class AppRuntime {
       selectedAgentId: nextAgentId,
       selectedSessionId: nextSessionId,
     }));
+
+    // Automatically ensure a continuous 1:1 conversation exists for Boro without requiring "+ New Thread".
+    if (!nextSessionId && primaryBoro && !this.desktop.isSmokeTest) {
+      const created = await coord.createAgentSession({
+        agentId: primaryBoro.id,
+        cwd: prev.defaultWorkspace,
+        title: 'Boro',
+        mode: 'execute',
+        security: primaryBoro.default_security ?? 'auto_safe',
+        useWorktree: false,
+      });
+      this.appStore.update((s) => ({
+        ...s,
+        sessions: upsertSessionList(s.sessions, created),
+        selectedSessionId: created.session_id,
+      }));
+      nextSessionId = created.session_id;
+    }
 
     if (nextAgentId) {
       await this.refreshAgentInspectorData(nextAgentId);
@@ -568,21 +602,75 @@ export class AppRuntime {
     const state = this.appStore.get();
     let sessionId = state.selectedSessionId;
     if (!sessionId) {
-      const agent = state.agents.find((a) => a.id === state.selectedAgentId);
+      const agent =
+        state.agents.find((a) => a.id === state.selectedAgentId) ??
+        resolvePrimaryBoroAgent(state.agents);
       if (!agent) {
-        throw new Error('Select or create an agent before starting a conversation.');
+        throw new Error('Boro assistant profile is unavailable.');
       }
       const created = await this.createSession({
         agentId: agent.id,
         cwd: state.defaultWorkspace,
-        title: text.slice(0, 48),
-        mode: agent.default_mode,
+        title: 'Boro',
+        mode: 'execute',
         security: agent.default_security,
-        useWorktree: agent.isolate_worktree,
+        useWorktree: false,
       });
       sessionId = created.session_id;
     }
+    // Natural human-like follow-up: if Boro is currently responding, steer mid-turn seamlessly.
+    if (this.transcripts.getOrCreate(sessionId).get().turnActive) {
+      await this.requireCoordinator().steerAgentRun(sessionId, text);
+      return;
+    }
     await this.requireCoordinator().sendPrompt(sessionId, text);
+  }
+
+  /**
+   * Switches back to Boro's primary continuous chat session (creating it automatically if absent).
+   */
+  async openPrimaryChat(): Promise<void> {
+    const state = this.appStore.get();
+    const boro = resolvePrimaryBoroAgent(state.agents);
+    if (!boro) return;
+    const primarySession = state.sessions.find(
+      (s) => s.agent_id === boro.id && !s.title.startsWith('[Routine]'),
+    );
+    if (primarySession) {
+      await this.selectSession(primarySession.session_id);
+      return;
+    }
+    await this.createSession({
+      agentId: boro.id,
+      cwd: state.defaultWorkspace,
+      title: 'Boro',
+      mode: 'execute',
+      security: boro.default_security,
+      useWorktree: false,
+    });
+  }
+
+  /**
+   * Resets Boro's continuous conversation by clearing existing non-routine sessions and starting fresh.
+   */
+  async clearConversationHistory(): Promise<void> {
+    const state = this.appStore.get();
+    const boro = resolvePrimaryBoroAgent(state.agents);
+    if (!boro) return;
+    const chatSessions = state.sessions.filter(
+      (s) => s.agent_id === boro.id && !s.title.startsWith('[Routine]'),
+    );
+    for (const ses of chatSessions) {
+      await this.deleteSession(ses.session_id);
+    }
+    await this.createSession({
+      agentId: boro.id,
+      cwd: state.defaultWorkspace,
+      title: 'Boro',
+      mode: 'execute',
+      security: boro.default_security,
+      useWorktree: false,
+    });
   }
 
   async steerActiveRun(message: string): Promise<void> {
@@ -831,7 +919,11 @@ export const AppRuntimeProvider: React.FC<{
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key === ',') {
         event.preventDefault();
-        runtime.openModal({ kind: 'settings' });
+        runtime.openModal({ kind: 'settings', section: 'models' });
+      } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        const cur = runtime.appStore.get().modal;
+        runtime.openModal(cur?.kind === 'command-palette' ? null : { kind: 'command-palette' });
       } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'i') {
         event.preventDefault();
         runtime.toggleInfoPane();

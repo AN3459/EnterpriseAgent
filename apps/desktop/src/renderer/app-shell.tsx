@@ -2,8 +2,7 @@ import React from 'react';
 import { useAppState, useSidebarState } from './app-runtime/index.js';
 import { BotDetailsPane } from './views/bot-details-pane.js';
 import { BotConfigureDialog } from './views/modals/bot-configure-dialog.js';
-import { CreateAgentModal } from './views/modals/create-agent-modal.js';
-import { NewSessionModal } from './views/modals/new-session-modal.js';
+import { CommandPaletteModal } from './views/modals/command-palette-modal.js';
 import { SettingsModal } from './views/modals/settings-modal.js';
 import { SidebarPane } from './views/sidebar-pane.js';
 import { TranscriptStage } from './views/transcript-stage.js';
@@ -32,10 +31,7 @@ export const AppShell: React.FC = () => {
       <TranscriptStage />
       <BotDetailsPane />
 
-      {state.modal?.kind === 'create-agent' && (
-        <CreateAgentModal defaultKind={state.modal.defaultKind} />
-      )}
-      {state.modal?.kind === 'new-session' && <NewSessionModal agentId={state.modal.agentId} />}
+      {state.modal?.kind === 'command-palette' && <CommandPaletteModal />}
       {state.modal?.kind === 'bot-config' && (
         <BotConfigureDialog agentId={state.modal.agentId} initialTab={state.modal.initialTab} />
       )}

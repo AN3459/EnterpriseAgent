@@ -40,7 +40,9 @@ export type IconName =
   | 'refresh'
   | 'external-link'
   | 'sun'
-  | 'moon';
+  | 'moon'
+  | 'chat-bubble'
+  | 'reply';
 
 const SIZE_PX: Record<'xs' | 'sm' | 'md' | 'lg' | 'xl', number> = {
   xs: 12,
@@ -247,6 +249,17 @@ function renderGlyph(name: IconName): React.ReactNode {
       );
     case 'moon':
       return <path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" />;
+    case 'chat-bubble':
+      return (
+        <path d="M4.5 6.5A2.5 2.5 0 0 1 7 4h10a2.5 2.5 0 0 1 2.5 2.5v7A2.5 2.5 0 0 1 17 16H9.5l-4 3.5V16H7a2.5 2.5 0 0 1-2.5-2.5v-7z" />
+      );
+    case 'reply':
+      return (
+        <>
+          <path d="M9 14L4 9l5-5" />
+          <path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v1.5" />
+        </>
+      );
   }
 }
 

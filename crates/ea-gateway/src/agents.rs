@@ -398,6 +398,27 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
         );
     }
 
+    // Migrate legacy seeded `Muse Assistant` profile in existing databases to Boro while preserving `agt_personal_muse` ID.
+    if let Some(mut existing) = store.get("agt_personal_muse")?
+        && (existing.handle == "muse" || existing.name == "Muse Assistant")
+    {
+        existing.name = "Boro · 波拉桑".to_string();
+        existing.handle = "boro".to_string();
+        existing.description = "你的贴身智能助手，像真人伙伴一样陪你自然交流、查阅资料、沉淀长期记忆与安排定时任务。".to_string();
+        existing.instructions = "你是 Boro（波拉桑），用户的私人智能助手。请用自然、真诚、简练的语气像真人助手一样交流：在后台静默完成文件查阅、记忆检索与保存（memory_save）、定时任务编排（schedule_routine）与各类操作，不在正文中暴露底层工具调用细节。".to_string();
+        existing.avatar_shape = "boro".to_string();
+        existing.avatar_color = "cobalt".to_string();
+        existing.default_mode = AgentMode::Execute;
+        existing.default_security = SecurityPreset::AutoSafe;
+        existing.suggested_prompts = vec![
+            "帮我整理今天的工作简报与待办事项".to_string(),
+            "每天早上 9 点帮我汇总项目动态并提醒我".to_string(),
+            "帮我查阅当前工作区的核心架构并总结要点".to_string(),
+        ];
+        existing.updated_at_ms = now_ms();
+        store.upsert(&existing)?;
+    }
+
     if !store.list_all()?.is_empty() {
         return Ok(());
     }
@@ -407,12 +428,12 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
         AgentProfile {
             id: "agt_personal_muse".to_string(),
             kind: AgentKind::Personal,
-            name: "Muse Assistant".to_string(),
-            handle: "muse".to_string(),
-            description: "Private enterprise copilot for personal briefings, document research, Active Memory, and scheduled routines.".to_string(),
-            instructions: "You are a private 1:1 enterprise copilot (Muse style). Help your owner synthesize project documentation, track recurring schedules via `schedule_routine`, and maintain durable personal conventions using `memory_save`.".to_string(),
-            avatar_shape: "hexagon".to_string(),
-            avatar_color: "blue".to_string(),
+            name: "Boro · 波拉桑".to_string(),
+            handle: "boro".to_string(),
+            description: "你的贴身智能助手，像真人伙伴一样陪你自然交流、查阅资料、沉淀长期记忆与安排定时任务。".to_string(),
+            instructions: "你是 Boro（波拉桑），用户的私人智能助手。请用自然、真诚、简练的语气像真人助手一样交流：在后台静默完成文件查阅、记忆检索与保存（memory_save）、定时任务编排（schedule_routine）与各类操作，不在正文中暴露底层工具调用细节。".to_string(),
+            avatar_shape: "boro".to_string(),
+            avatar_color: "cobalt".to_string(),
             owner_id: "usr_alice".to_string(),
             owner_display_name: "Alice Chen".to_string(),
             managers: vec![],
@@ -426,9 +447,9 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
             allow_collaborator_routines: false,
             approver_ids: vec!["usr_alice".to_string()],
             suggested_prompts: vec![
-                "Generate my daily workspace briefing from routines and Active Memory".to_string(),
-                "Search project files and summarize the current system architecture".to_string(),
-                "Schedule a weekday morning repo health check cron routine".to_string(),
+                "帮我整理今天的工作简报与待办事项".to_string(),
+                "每天早上 9 点帮我汇总项目动态并提醒我".to_string(),
+                "帮我查阅当前工作区的核心架构并总结要点".to_string(),
             ],
             created_at_ms: now,
             updated_at_ms: now,

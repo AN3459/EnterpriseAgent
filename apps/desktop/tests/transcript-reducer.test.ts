@@ -82,7 +82,33 @@ test('reduceSessionEvent deduplicates monotonic seq and builds full turn transcr
 
   assert.equal(state.maxSeq, 11);
   assert.equal(state.turnActive, false);
+  assert.equal(state.silentCompactionCount, 0);
   assert.equal(state.checkpoints.length, 1);
+
+  // Silent background compaction updates seq and silentCompactionCount without adding noisy chat items
+  const beforeLen = state.items.length;
+  state = reduceSessionEvent(
+    state,
+    ev(12, {
+      type: 'context_compacted',
+      before_tokens: 92000,
+      after_tokens: 18000,
+      summary: 'Silent background summary',
+    }),
+  );
+  assert.equal(state.silentCompactionCount, 1);
+  assert.equal(state.items.length, beforeLen);
+
+  // Mid-turn steer interjections render cleanly as natural user messages
+  state = reduceSessionEvent(
+    state,
+    ev(13, { type: 'steer_applied', message: 'Please also double check the release notes.' }),
+  );
+  const steerAsUser = state.items.at(-1);
+  assert.equal(steerAsUser?.kind, 'user');
+  if (steerAsUser?.kind === 'user') {
+    assert.equal(steerAsUser.prompt, 'Please also double check the release notes.');
+  }
 
   assert.equal(state.items[0].kind, 'user');
   const assistant = state.items[1];

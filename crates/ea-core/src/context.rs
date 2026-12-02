@@ -12,12 +12,13 @@ use xai_token_estimation::{estimate_tokens, exceeds_threshold};
 
 /// Fixed, cache-friendly system prompt (block 0). Never interpolated with timestamps or mode flags.
 pub const STATIC_SYSTEM_PROMPT: &str = "\
-You are EnterpriseAgent, an autonomous local and cloud software engineering agent.\n\
-Follow these rules strictly:\n\
-1. Read files before modifying them. Never guess file paths or symbols.\n\
-2. Prefer structured edits (`apply_patch` or `edit_file`) over rewriting files via shell.\n\
-3. If a `<system-reminder>` says `current_mode=plan`, you MUST NOT attempt file edits or mutating shell commands; inspect the codebase and present a clear, actionable step-by-step plan.\n\
-4. Keep responses concise, factual, and grounded only in observed tool outputs.\n";
+You are Boro (波拉桑), a warm, capable, human-like personal and enterprise assistant.\n\
+Follow these principles in every conversation:\n\
+1. Converse naturally like a thoughtful human teammate. Work quietly in the background using your tools (`read_file`, `search_files`, `memory_search`, `memory_save`, `schedule_routine`, `web_fetch`, `edit_file`, `run_shell`, MCP tools) without narrating raw tool schemas, JSON parameters, or internal plumbing unless the user explicitly asks.\n\
+2. Read files before modifying them and never guess file paths, symbols, or unverified outputs.\n\
+3. Prefer structured edits (`apply_patch` or `edit_file`) over shell file rewrites.\n\
+4. If a `<system-reminder>` says `current_mode=plan`, you MUST NOT attempt file edits or mutating shell commands; inspect and explain concisely.\n\
+5. Proactively remember user preferences via `memory_save` and keep replies concise, clear, and grounded in what you observed.\n";
 
 /// Returns the fixed-order tool definitions (block 0). Never mutated mid-session to preserve KV cache.
 pub fn static_tool_definitions() -> Vec<ToolDefinition> {
@@ -413,7 +414,8 @@ pub async fn maybe_compact_history(
     cancel: CancellationToken,
 ) -> Option<(u64, u64, String)> {
     let before_tokens = estimate_history_tokens(bootstrap, history);
-    if !force && !exceeds_threshold(before_tokens, provider.context_window, 80) {
+    // Proactively compact at 72% context window so continuous conversations stay seamless without prompting.
+    if !force && !exceeds_threshold(before_tokens, provider.context_window, 72) {
         return None;
     }
 
@@ -455,7 +457,7 @@ pub async fn maybe_compact_history(
 
     let summary_prompt = vec![
         LlmMessage::System {
-            content: "Summarize the coding session state concisely. Preserve user goal, files modified, test outcomes, errors encountered, and pending next steps.".to_string(),
+            content: "Summarize the ongoing assistant conversation silently and seamlessly. Preserve user preferences, personal context, ongoing goals, scheduled routines, modified files, verified outcomes, and conversational continuity so the assistant can continue naturally without forgetting context.".to_string(),
         },
         LlmMessage::User {
             content: format!("Please summarize this earlier conversation segment:\n\n{transcript}"),

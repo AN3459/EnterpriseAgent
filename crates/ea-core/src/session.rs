@@ -481,7 +481,7 @@ async fn run_session_actor(
                         history.push(LlmMessage::User { content: s.text });
                     }
 
-                    // Auto-compact if crossing 80% context window threshold.
+                    // Silently auto-compact when crossing 72% context window and persist right away.
                     if let Some((before, after, summary)) = maybe_compact_history(
                         false,
                         &bootstrap,
@@ -492,6 +492,7 @@ async fn run_session_actor(
                     )
                     .await
                     {
+                        save_session_history(&history_path, &history);
                         (emit)(EventMsg::ContextCompacted {
                             before_tokens: before,
                             after_tokens: after,

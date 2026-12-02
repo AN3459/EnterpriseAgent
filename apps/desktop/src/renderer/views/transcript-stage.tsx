@@ -1,35 +1,41 @@
 /**
- * Center Grok Bot Rounded Chat Stage (`sand-chat-frame`) with floating Header Island,
- * centered 740px Transcript column, Teammate Intro empty state, and `24px`-radius Prompt Shell
- * featuring live custom Model selector chip.
+ * Center Human-Like Continuous Assistant Stage (`sand-chat-frame`) modeled on Grok Bot / Muse:
+ * - Zero inline tool calls, diffs, `<details>` reasoning dumps, token receipts, or compaction alerts.
+ * - Ephemeral soft status shimmer (`正在思考…`, `正在查阅资料…`) only while active.
+ * - Live Boro 3D mascot stage/corner orb reacting automatically (`think` / `listen` / `happy` / `smile`).
+ * - Global type-anywhere composer, auto-expanding input, hover Reply & Copy actions, `⌘F` find bar,
+ *   natural mid-turn follow-up, and preserved Custom Model selector chip.
  */
-import React, { useEffect, useRef, useState } from 'react';
-import type { SecurityPreset } from '../../shared/ea-types.js';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BoroCompanion3D,
+  resolveBoroMoodFromActivity,
+  type MascotMoodId,
+} from '../boro-3d/index.js';
+import {
+  resolvePrimaryBoroAgent,
   useAppRuntime,
   useAppState,
   useSessionTranscript,
   useSidebarState,
 } from '../app-runtime/index.js';
-import { canApproveAgentAction } from '../bot-config-navigation/index.js';
+import {
+  buildPromptWithReplyQuote,
+  composerContentHeight,
+  shouldCapturePrintableKeyForComposer,
+  type ReplyTarget,
+} from '../chat-composer-input/index.js';
 import {
   AgentAvatar,
-  FileDiffCard,
   Icon,
   IconButton,
   MarkdownContent,
-  SegmentedControl,
-  SettledMessageCard,
   TeamBotTeammateIntro,
-  ToolStreamCard,
 } from '../components/index.js';
-
-const SECURITY_ORDER: SecurityPreset[] = ['auto_safe', 'strict_ask', 'full_auto'];
-const SECURITY_LABELS: Record<SecurityPreset, string> = {
-  auto_safe: 'Auto Safe',
-  strict_ask: 'Strict Ask',
-  full_auto: 'Full Auto',
-};
+import {
+  findMatchingTranscriptIds,
+  resolveAssistantActivityLabel,
+} from '../transcript-row-actions/index.js';
 
 export const TranscriptStage: React.FC = () => {
   const runtime = useAppRuntime();
@@ -38,15 +44,56 @@ export const TranscriptStage: React.FC = () => {
   const transcript = useSessionTranscript(state.selectedSessionId);
 
   const [draft, setDraft] = useState('');
-  const [steerDraft, setSteerDraft] = useState('');
   const [busy, setBusy] = useState(false);
+  const [replyTarget, setReplyTarget] = useState<ReplyTarget | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [overrideMood, setOverrideMood] = useState<MascotMoodId | null>(null);
+  const [justCompleted, setJustCompleted] = useState(false);
+  const [showCornerMascot, setShowCornerMascot] = useState(true);
+
+  // `⌘F` inline transcript search state
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findMatchIdx, setFindMatchIdx] = useState(0);
+
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+  const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const prevTurnActiveRef = useRef(false);
 
-  const activeAgent = state.agents.find((a) => a.id === state.selectedAgentId) ?? null;
+  const activeAgent =
+    state.agents.find((a) => a.id === state.selectedAgentId) ??
+    resolvePrimaryBoroAgent(state.agents);
   const activeSession =
     state.sessions.find((s) => s.session_id === state.selectedSessionId) ?? null;
 
+  const isRunning = Boolean(transcript?.turnActive);
+  const lastItem = transcript?.items.at(-1);
+  const hasStreamingText = Boolean(
+    isRunning && lastItem?.kind === 'assistant-turn' && lastItem.text.trim().length > 0,
+  );
+
+  // Trigger brief 'happy' celebration expression when Boro finishes replying
+  useEffect(() => {
+    const wasRunning = prevTurnActiveRef.current;
+    prevTurnActiveRef.current = isRunning;
+    if (wasRunning && !isRunning) {
+      setJustCompleted(true);
+      const timer = window.setTimeout(() => setJustCompleted(false), 2600);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+  }, [isRunning]);
+
+  const boroMood = resolveBoroMoodFromActivity({
+    turnActive: isRunning,
+    hasStreamingText,
+    justCompleted,
+    overrideMood,
+  });
+
+  // Scroll transcript to bottom on new messages / deltas
   useEffect(() => {
     const el = scrollRef.current;
     if (el) {
@@ -54,20 +101,91 @@ export const TranscriptStage: React.FC = () => {
     }
   }, [transcript?.items.length, transcript?.maxSeq]);
 
+  // Auto-resize composer textarea smoothly
   useEffect(() => {
     const ta = textareaRef.current;
     if (!ta) return;
     ta.style.height = 'auto';
-    ta.style.height = `${Math.min(160, Math.max(24, ta.scrollHeight))}px`;
+    ta.style.height = `${composerContentHeight({ textScrollHeightPx: ta.scrollHeight })}px`;
   }, [draft]);
 
+  // Global `⌘F` find shortcut & Grok Bot type-anywhere composer capture
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
+        event.preventDefault();
+        setFindOpen(true);
+        window.setTimeout(() => findInputRef.current?.focus(), 0);
+        return;
+      }
+      if (event.key === 'Escape' && findOpen) {
+        setFindOpen(false);
+        setFindQuery('');
+        return;
+      }
+
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (
+        shouldCapturePrintableKeyForComposer({
+          key: event.key,
+          metaKey: event.metaKey,
+          ctrlKey: event.ctrlKey,
+          altKey: event.altKey,
+          defaultPrevented: event.defaultPrevented,
+          isComposing: event.isComposing,
+          activeTagName: activeEl?.tagName,
+          isContentEditable: activeEl?.isContentEditable,
+          modalOpen: state.modal !== null,
+        })
+      ) {
+        const ta = textareaRef.current;
+        if (ta && !ta.disabled) {
+          ta.focus();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [findOpen, state.modal]);
+
+  const visibleItems = useMemo(() => {
+    const raw = transcript?.items ?? [];
+    return raw.filter((item) => item.kind !== 'compacted' && item.kind !== 'steer');
+  }, [transcript?.items]);
+
+  const matchingIds = useMemo(
+    () => (findOpen ? findMatchingTranscriptIds(visibleItems, findQuery) : []),
+    [findOpen, findQuery, visibleItems],
+  );
+  const highlightedId =
+    matchingIds.length > 0 ? matchingIds[findMatchIdx % matchingIds.length] : null;
+
+  useEffect(() => {
+    setFindMatchIdx(0);
+  }, [findQuery]);
+
+  const scrollToRow = (id: string) => {
+    const el = rowRefs.current.get(id);
+    el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+
+  useEffect(() => {
+    if (highlightedId) {
+      scrollToRow(highlightedId);
+    }
+  }, [highlightedId]);
+
   const handleSend = async (promptText?: string) => {
-    const text = (promptText ?? draft).trim();
-    if (!text || busy) return;
+    const raw = (promptText ?? draft).trim();
+    if (!raw || busy) return;
+    const packaged = promptText ? raw : buildPromptWithReplyQuote(raw, replyTarget);
     setBusy(true);
     try {
-      if (!promptText) setDraft('');
-      await runtime.sendOrCreateAndSend(text);
+      if (!promptText) {
+        setDraft('');
+        setReplyTarget(null);
+      }
+      await runtime.sendOrCreateAndSend(packaged);
     } catch (err) {
       runtime.setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -75,33 +193,18 @@ export const TranscriptStage: React.FC = () => {
     }
   };
 
-  const handleSteer = async () => {
-    const msg = steerDraft.trim();
-    if (!msg) return;
-    setSteerDraft('');
-    try {
-      await runtime.steerActiveRun(msg);
-    } catch (err) {
-      runtime.setError(err instanceof Error ? err.message : String(err));
-    }
+  const handleCopy = (id: string, text: string) => {
+    if (!text) return;
+    void navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedId(id);
+    window.setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1500);
   };
 
-  const cycleSecurityPreset = () => {
-    if (!activeSession) {
-      runtime.openModal({ kind: 'settings', section: 'security' });
-      return;
-    }
-    const idx = SECURITY_ORDER.indexOf(activeSession.security);
-    const next = SECURITY_ORDER[(idx + 1) % SECURITY_ORDER.length];
-    void runtime.configureActiveSession({ security: next });
-  };
-
-  const isRunning = Boolean(transcript?.turnActive);
-  const currentMode = activeSession?.mode ?? activeAgent?.default_mode ?? 'plan';
-  const currentSecurity = activeSession?.security ?? activeAgent?.default_security ?? 'auto_safe';
   const activeModelLabel =
     activeSession?.provider.model ?? state.daemonConfig?.provider.model ?? 'Configure Model';
-  const canApprove = canApproveAgentAction(activeAgent, state.activePrincipalId);
+  const isEmptyChat = visibleItems.length === 0;
+  const isRoutineView = Boolean(activeSession?.title.startsWith('[Routine]'));
+  const mountStageLive3D = !sidebar.infoPaneOpen;
 
   const agentMemoryCount = state.memories.filter(
     (m) => !activeAgent || !m.agent_id || m.agent_id === activeAgent.id,
@@ -111,9 +214,6 @@ export const TranscriptStage: React.FC = () => {
   ).length;
   const agentSkillCount = activeAgent ? activeAgent.skill_names.length : state.skills.length;
 
-  const cwdPath = activeSession?.cwd ?? state.defaultWorkspace;
-  const cwdShort = cwdPath ? (cwdPath.split('/').filter(Boolean).pop() ?? cwdPath) : 'Workspace';
-
   return (
     <main className="sand-chat-frame">
       <header className="sand-chat-header">
@@ -121,7 +221,7 @@ export const TranscriptStage: React.FC = () => {
           <button
             type="button"
             className="sand-title-island"
-            title="Configure agent"
+            title="查看或设置 Boro 助手"
             onClick={() =>
               runtime.openModal({
                 kind: 'bot-config',
@@ -131,96 +231,136 @@ export const TranscriptStage: React.FC = () => {
             }
           >
             <AgentAvatar
-              shape={activeAgent.avatar_shape}
-              color={activeAgent.avatar_color}
-              seed={activeAgent.id}
               size="sm"
               name={activeAgent.name}
+              theme={state.theme}
+              mood={boroMood}
               isWorking={isRunning}
             />
             <span className="sand-title-text">
               <span className="sand-title-name">{activeAgent.name}</span>
               <span className="sand-title-sub">
-                {activeSession ? activeSession.title : `@${activeAgent.handle}`}
+                {isRoutineView && activeSession
+                  ? activeSession.title.replace(/^\[Routine\]\s*/i, '')
+                  : isRunning
+                    ? '正在回复…'
+                    : '在线 · 私人助手'}
               </span>
             </span>
-            {activeSession?.source_repo_cwd && (
-              <span
-                title="Isolated Git Worktree"
-                style={{ color: 'var(--sand-accent-bright)', display: 'inline-flex' }}
-              >
-                <Icon name="git-branch" size="xs" />
-              </span>
-            )}
           </button>
         ) : (
           <span className="sand-title-name" style={{ paddingLeft: '8px' }}>
-            Grok Bot
+            Boro · 波拉桑
           </span>
         )}
 
         <div className="sand-toolbar-actions">
-          {activeSession && (
-            <>
-              <SegmentedControl
-                ariaLabel="Execution Mode"
-                value={currentMode}
-                options={[
-                  { value: 'plan', label: 'Plan' },
-                  { value: 'execute', label: 'Execute' },
-                ]}
-                onChange={(mode) => void runtime.configureActiveSession({ mode })}
-              />
-              <button
-                type="button"
-                className="sand-btn"
-                data-size="sm"
-                title="Compact conversation context"
-                onClick={() => void runtime.compactActiveSession()}
-              >
-                Compact
-              </button>
-            </>
+          {isRoutineView && (
+            <button
+              type="button"
+              className="sand-btn"
+              data-size="sm"
+              onClick={() => void runtime.openPrimaryChat()}
+            >
+              返回连续对话
+            </button>
           )}
 
-          {activeAgent && (
+          {!isEmptyChat && !sidebar.infoPaneOpen && (
             <IconButton
-              icon="pencil-square"
-              label="New Thread"
-              onClick={() => runtime.openModal({ kind: 'new-session', agentId: activeAgent.id })}
+              icon={showCornerMascot ? 'eye' : 'eye-slash'}
+              label={showCornerMascot ? '隐藏桌面悬浮 3D 形象' : '显示桌面悬浮 3D 形象'}
+              onClick={() => setShowCornerMascot((v) => !v)}
             />
           )}
 
           <IconButton
+            icon="magnifying-glass"
+            label="在对话中查找 (⌘F)"
+            onClick={() => {
+              setFindOpen((prev) => !prev);
+              if (!findOpen) {
+                window.setTimeout(() => findInputRef.current?.focus(), 0);
+              } else {
+                setFindQuery('');
+              }
+            }}
+          />
+
+          <IconButton
             icon="sidebar-right"
-            label={sidebar.infoPaneOpen ? 'Hide details' : 'Show details'}
+            label={sidebar.infoPaneOpen ? '收起助手详情' : '打开助手详情'}
             onClick={() => runtime.toggleInfoPane()}
           />
         </div>
       </header>
+
+      {findOpen && (
+        <div className="sand-find-bar">
+          <Icon name="magnifying-glass" size="xs" />
+          <input
+            ref={findInputRef}
+            placeholder="搜索历史对话内容…"
+            value={findQuery}
+            onChange={(e) => setFindQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && matchingIds.length > 0) {
+                e.preventDefault();
+                setFindMatchIdx((i) => eventStep(i, e.shiftKey ? -1 : 1, matchingIds.length));
+              }
+            }}
+          />
+          {findQuery && (
+            <span className="sand-find-count">
+              {matchingIds.length === 0
+                ? '0 处匹配'
+                : `${(findMatchIdx % matchingIds.length) + 1} / ${matchingIds.length}`}
+            </span>
+          )}
+          <IconButton
+            icon="close"
+            label="关闭搜索"
+            size="sm"
+            onClick={() => {
+              setFindOpen(false);
+              setFindQuery('');
+            }}
+          />
+        </div>
+      )}
 
       {state.errorBanner && (
         <div className="sand-error-strip">
           <span>{state.errorBanner}</span>
           <IconButton
             icon="close"
-            label="Dismiss"
+            label="关闭提示"
             size="sm"
             onClick={() => runtime.setError(null)}
           />
         </div>
       )}
 
+      {/* Floating interactive 3D Boro companion badge when chatting (only when right drawer is closed) */}
+      {!isEmptyChat && mountStageLive3D && showCornerMascot && (
+        <div className="sand-boro-floating-orb" title="Boro · 3D 实时伴侣形象">
+          <BoroCompanion3D size={86} mood={boroMood} theme={state.theme} />
+        </div>
+      )}
+
       <div className="sand-transcript-scroll" ref={scrollRef}>
         <div className="sand-transcript-column">
-          {!transcript || transcript.items.length === 0 ? (
+          {isEmptyChat ? (
             activeAgent ? (
               <TeamBotTeammateIntro
                 agent={activeAgent}
+                theme={state.theme}
+                mood={boroMood}
+                mountLive3D={mountStageLive3D}
+                onSelectMood={setOverrideMood}
                 skillCount={agentSkillCount}
                 memoryCount={agentMemoryCount}
                 routineCount={agentRoutineCount}
-                secretCount={state.secrets.length}
                 onConfigureTab={(tab) =>
                   runtime.openModal({
                     kind: 'bot-config',
@@ -232,65 +372,106 @@ export const TranscriptStage: React.FC = () => {
               />
             ) : (
               <div className="sand-teammate-intro">
-                <h2 className="sand-teammate-title">Welcome to EnterpriseAgent</h2>
-                <p className="sand-teammate-desc">
-                  Create a Personal Assistant or a Team Bot from the sidebar to begin.
-                </p>
+                <h2 className="sand-teammate-title">Boro · 波拉桑</h2>
+                <p className="sand-teammate-desc">正在连接助手服务…</p>
               </div>
             )
           ) : (
-            transcript.items.map((item) => {
+            visibleItems.map((item) => {
+              const isHighlighted = highlightedId === item.id;
               switch (item.kind) {
                 case 'user':
                   return (
-                    <div key={item.id} className="sand-user-row">
+                    <div
+                      key={item.id}
+                      ref={(el) => {
+                        if (el) rowRefs.current.set(item.id, el);
+                        else rowRefs.current.delete(item.id);
+                      }}
+                      className="sand-user-row sand-message-row"
+                      data-highlighted={isHighlighted}
+                    >
+                      <div className="sand-row-hover-actions" data-align="right">
+                        <IconButton
+                          icon="reply"
+                          label="引用回复"
+                          size="sm"
+                          onClick={() => {
+                            setReplyTarget({ id: item.id, author: 'user', quote: item.prompt });
+                            textareaRef.current?.focus();
+                          }}
+                        />
+                        <IconButton
+                          icon={copiedId === item.id ? 'check' : 'copy'}
+                          label="复制"
+                          size="sm"
+                          onClick={() => handleCopy(item.id, item.prompt)}
+                        />
+                      </div>
                       <div className="sand-user-bubble">{item.prompt}</div>
                     </div>
                   );
 
-                case 'assistant-turn':
+                case 'assistant-turn': {
+                  const liveStatus = resolveAssistantActivityLabel(item);
                   return (
-                    <div key={item.id} className="sand-assistant-row">
-                      {activeAgent && (
-                        <div className="sand-sender-header">
-                          <AgentAvatar
-                            shape={activeAgent.avatar_shape}
-                            color={activeAgent.avatar_color}
-                            seed={activeAgent.id}
-                            size="xs"
-                            name={activeAgent.name}
-                            isWorking={item.status === 'running'}
-                          />
-                          <span>{activeAgent.name}</span>
+                    <div
+                      key={item.id}
+                      ref={(el) => {
+                        if (el) rowRefs.current.set(item.id, el);
+                        else rowRefs.current.delete(item.id);
+                      }}
+                      className="sand-assistant-row sand-message-row"
+                      data-highlighted={isHighlighted}
+                    >
+                      <div className="sand-sender-header">
+                        <AgentAvatar
+                          size="xs"
+                          name={activeAgent?.name ?? 'Boro'}
+                          theme={state.theme}
+                          mood={
+                            item.status === 'running'
+                              ? item.text.trim().length > 0
+                                ? 'listen'
+                                : 'think'
+                              : 'smile'
+                          }
+                          isWorking={item.status === 'running'}
+                        />
+                        <span>{activeAgent?.name ?? 'Boro'}</span>
+                        {item.status !== 'running' && item.text.trim().length > 0 && (
+                          <div className="sand-row-hover-actions" data-align="left">
+                            <IconButton
+                              icon="reply"
+                              label="引用回复"
+                              size="sm"
+                              onClick={() => {
+                                setReplyTarget({ id: item.id, author: 'boro', quote: item.text });
+                                textareaRef.current?.focus();
+                              }}
+                            />
+                            <IconButton
+                              icon={copiedId === item.id ? 'check' : 'copy'}
+                              label="复制回复"
+                              size="sm"
+                              onClick={() => handleCopy(item.id, item.text)}
+                            />
+                          </div>
+                        )}
+                      </div>
+
+                      {liveStatus && (
+                        <div className="sand-ephemeral-status" aria-live="polite">
+                          <span className="sand-ephemeral-dot" />
+                          <span>{liveStatus}</span>
                         </div>
                       )}
 
-                      {item.reasoning && (
-                        <details className="sand-thought-box" open={item.status === 'running'}>
-                          <summary>
-                            <Icon name="chevron-right" size="xs" />
-                            <span>Thought process</span>
-                          </summary>
-                          <div className="sand-thought-content">{item.reasoning}</div>
-                        </details>
-                      )}
-
                       {item.text && <MarkdownContent content={item.text} />}
-                      {item.tools.map((tool) => (
-                        <ToolStreamCard key={tool.callId} tool={tool} />
-                      ))}
-                      {item.diffs.map((diff, idx) => (
-                        <FileDiffCard key={`${diff.callId}-${idx}`} diff={diff} />
-                      ))}
                       {item.error && <div className="sand-error-strip">{item.error}</div>}
-                      <SettledMessageCard
-                        status={item.status}
-                        usage={item.usage}
-                        toolCount={item.tools.length}
-                        diffCount={item.diffs.length}
-                      />
                     </div>
                   );
+                }
 
                 case 'approval': {
                   const ap = item.approval;
@@ -298,32 +479,17 @@ export const TranscriptStage: React.FC = () => {
                     <div key={item.id} className="sand-approval-card">
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                         <Icon name="shield" size="sm" />
-                        <strong style={{ fontSize: '13px' }}>{ap.title}</strong>
-                        <span
-                          style={{
-                            fontSize: '11px',
-                            color: 'var(--sand-text-secondary)',
-                            marginLeft: 'auto',
-                          }}
-                        >
-                          {ap.category}
-                        </span>
+                        <strong style={{ fontSize: '13px' }}>需要你的确认 · {ap.title}</strong>
                       </div>
-                      <pre className="sand-mono-box">{ap.commandOrOrigin}</pre>
                       {ap.detail && (
-                        <div style={{ fontSize: '12px', color: 'var(--sand-text-secondary)' }}>
+                        <div style={{ fontSize: '13px', color: 'var(--sand-text-secondary)' }}>
                           {ap.detail}
                         </div>
                       )}
                       {ap.resolvedDecision ? (
                         <span style={{ fontSize: '12px', color: 'var(--sand-text-secondary)' }}>
-                          Decision: {ap.resolvedDecision.kind}
+                          已处理：{ap.resolvedDecision.kind === 'deny' ? '已拒绝' : '已允许'}
                         </span>
-                      ) : !canApprove ? (
-                        <div style={{ fontSize: '12px' }}>
-                          Escalated: only owner, managers, or designated approvers can approve this
-                          action.
-                        </div>
                       ) : (
                         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                           <button
@@ -336,13 +502,11 @@ export const TranscriptStage: React.FC = () => {
                               void runtime.resolveApproval(
                                 activeSession.session_id,
                                 ap.approvalId,
-                                {
-                                  kind: 'approve_once',
-                                },
+                                { kind: 'approve_once' },
                               )
                             }
                           >
-                            Approve Once
+                            允许本次
                           </button>
                           <button
                             type="button"
@@ -353,13 +517,11 @@ export const TranscriptStage: React.FC = () => {
                               void runtime.resolveApproval(
                                 activeSession.session_id,
                                 ap.approvalId,
-                                {
-                                  kind: 'allow_for_session',
-                                },
+                                { kind: 'allow_for_session' },
                               )
                             }
                           >
-                            Allow Session
+                            本对话始终允许
                           </button>
                           <button
                             type="button"
@@ -371,14 +533,11 @@ export const TranscriptStage: React.FC = () => {
                               void runtime.resolveApproval(
                                 activeSession.session_id,
                                 ap.approvalId,
-                                {
-                                  kind: 'deny',
-                                  reason: 'Denied by operator',
-                                },
+                                { kind: 'deny', reason: 'User declined' },
                               )
                             }
                           >
-                            Deny
+                            暂不允许
                           </button>
                         </div>
                       )}
@@ -386,29 +545,15 @@ export const TranscriptStage: React.FC = () => {
                   );
                 }
 
-                case 'steer':
-                  return (
-                    <div key={item.id} className="sand-steer-pill">
-                      Steer: {item.message}
-                    </div>
-                  );
-
-                case 'compacted':
-                  return (
-                    <div key={item.id} className="sand-settled-card">
-                      <span>
-                        Compacted {item.beforeTokens.toLocaleString()} →{' '}
-                        {item.afterTokens.toLocaleString()} tokens
-                      </span>
-                    </div>
-                  );
-
                 case 'error':
                   return (
                     <div key={item.id} className="sand-error-strip">
                       {item.message}
                     </div>
                   );
+
+                default:
+                  return null;
               }
             })
           )}
@@ -417,39 +562,35 @@ export const TranscriptStage: React.FC = () => {
 
       <div className="sand-composer-dock">
         <div className="sand-composer-inner">
-          {isRunning && (
-            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-              <div className="sand-field-control" style={{ flex: 1, borderRadius: '9999px' }}>
-                <input
-                  placeholder="Steer active run mid-flight…"
-                  value={steerDraft}
-                  onChange={(e) => setSteerDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      void handleSteer();
-                    }
-                  }}
+          <div className="sand-prompt-shell">
+            {replyTarget && (
+              <div className="sand-reply-preview">
+                <button
+                  type="button"
+                  className="sand-reply-preview-jump"
+                  onClick={() => scrollToRow(replyTarget.id)}
+                >
+                  <Icon name="reply" size="xs" />
+                  <span>
+                    回复 {replyTarget.author === 'boro' ? 'Boro' : '自己'}：
+                    {replyTarget.quote.replace(/\s+/g, ' ').slice(0, 72)}
+                  </span>
+                </button>
+                <IconButton
+                  icon="close"
+                  label="取消引用"
+                  size="sm"
+                  onClick={() => setReplyTarget(null)}
                 />
               </div>
-              <button
-                type="button"
-                className="sand-btn"
-                data-size="sm"
-                onClick={() => void handleSteer()}
-              >
-                Steer
-              </button>
-            </div>
-          )}
+            )}
 
-          <div className="sand-prompt-shell">
             <textarea
               ref={textareaRef}
               rows={1}
               className="sand-prompt-textarea"
               placeholder={
-                activeAgent ? `Ask ${activeAgent.name} anything…` : 'Select an agent to start…'
+                isRunning ? '补充一句或调整方向，随时告诉 Boro…' : '像聊天一样告诉 Boro 你想做什么…'
               }
               value={draft}
               disabled={!activeAgent || busy}
@@ -464,52 +605,43 @@ export const TranscriptStage: React.FC = () => {
 
             <div className="sand-composer-footer">
               <div className="sand-composer-chips">
-                {activeAgent && (
-                  <button
-                    type="button"
-                    className="sand-composer-chip"
-                    title={cwdPath}
-                    onClick={() =>
-                      runtime.openModal({ kind: 'new-session', agentId: activeAgent.id })
-                    }
-                  >
-                    <Icon
-                      name={activeSession?.source_repo_cwd ? 'git-branch' : 'folder'}
-                      size="xs"
-                    />
-                    <span className="sand-composer-chip-text">{cwdShort}</span>
-                  </button>
-                )}
-
                 <button
                   type="button"
                   className="sand-composer-chip"
-                  title="Configure Model & Provider"
+                  title="自定义或切换大模型接口"
                   onClick={() => runtime.openModal({ kind: 'settings', section: 'models' })}
                 >
                   <Icon name="sparkles" size="xs" />
                   <span className="sand-composer-chip-text">{activeModelLabel}</span>
                 </button>
 
-                <button
-                  type="button"
-                  className="sand-composer-chip"
-                  title="Cycle security preset"
-                  onClick={cycleSecurityPreset}
-                >
-                  <Icon name="shield" size="xs" />
-                  <span className="sand-composer-chip-text">
-                    {SECURITY_LABELS[currentSecurity]}
-                  </span>
-                </button>
+                {activeAgent && (
+                  <button
+                    type="button"
+                    className="sand-composer-chip"
+                    title="管理定时任务、长期记忆与技能"
+                    onClick={() =>
+                      runtime.openModal({
+                        kind: 'bot-config',
+                        agentId: activeAgent.id,
+                        initialTab: 'automations',
+                      })
+                    }
+                  >
+                    <Icon name="clock" size="xs" />
+                    <span className="sand-composer-chip-text">
+                      {agentRoutineCount > 0 ? `${agentRoutineCount} 个定时任务` : '定时任务'}
+                    </span>
+                  </button>
+                )}
               </div>
 
-              {isRunning ? (
+              {isRunning && !draft.trim() ? (
                 <button
                   type="button"
                   className="sand-send-cta"
-                  aria-label="Stop run"
-                  title="Interrupt active run"
+                  aria-label="停止生成"
+                  title="暂停 Boro 当前处理"
                   onClick={() => void runtime.interruptActiveRun()}
                 >
                   <Icon name="stop" size="sm" />
@@ -518,7 +650,7 @@ export const TranscriptStage: React.FC = () => {
                 <button
                   type="button"
                   className="sand-send-cta"
-                  aria-label="Send message"
+                  aria-label={isRunning ? '发送补充说明' : '发送消息'}
                   disabled={!activeAgent || !draft.trim() || busy}
                   onClick={() => void handleSend()}
                 >
@@ -532,3 +664,8 @@ export const TranscriptStage: React.FC = () => {
     </main>
   );
 };
+
+function eventStep(current: number, delta: number, length: number): number {
+  if (length <= 0) return 0;
+  return (current + delta + length) % length;
+}
