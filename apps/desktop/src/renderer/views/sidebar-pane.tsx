@@ -1,9 +1,12 @@
 /**
- * Clean Grok Bot Personal Assistant Sidebar (`sand-sidebar`) streamlined around Boro (`波拉桑`).
- * Removes all multi-bot creation builders, Team Bot rosters, and manual thread creation clutter.
+ * Authentic Grok Bot Conversation Sidebar (`sand-agents-sidebar`) modeled directly on
+ * `grok-bot-client-source/src/renderer/chat-sidebar-*`.
+ * Organizes Personal Companion Boro, Group Chats (with stacked `<GroupAvatar />`),
+ * Enterprise Team Bots, conversation previews/timestamps, Compose (`pencil-square`),
+ * collapsed icon rail, and clean Employee Pass footer.
  */
-import React from 'react';
-import type { SessionMeta } from '../../shared/ea-types.js';
+import React, { useMemo, useState } from 'react';
+import type { AgentProfile, SessionMeta } from '../../shared/ea-types.js';
 import {
   resolvePrimaryBoroAgent,
   useAppRuntime,
@@ -16,13 +19,42 @@ import {
   canManageTeamBot,
   getSystemRoleLabel,
 } from '../bot-config-navigation/index.js';
-import { AgentAvatar, Icon, IconButton } from '../components/index.js';
+import { AgentAvatar, GroupAvatar, Icon, IconButton } from '../components/index.js';
+import { getConversationPreview } from '../transcript-store/index.js';
+
+function formatShortTime(tsMs: number | null | undefined): string {
+  if (!tsMs) return '';
+  const diff = Date.now() - tsMs;
+  if (diff < 60_000) return '刚刚';
+  const d = new Date(tsMs);
+  const now = new Date();
+  if (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  ) {
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  }
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (
+    d.getFullYear() === yesterday.getFullYear() &&
+    d.getMonth() === yesterday.getMonth() &&
+    d.getDate() === yesterday.getDate()
+  ) {
+    return '昨天';
+  }
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}
 
 export const SidebarPane: React.FC = () => {
   const runtime = useAppRuntime();
   const state = useAppState();
   const sidebar = useSidebarState();
   const transcript = useSessionTranscript(state.selectedSessionId);
+
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [filterQuery, setFilterQuery] = useState('');
 
   const currentPrincipal = state.authSession?.principal ?? null;
   const isSysAdmin = canConfigureSystem(currentPrincipal);
@@ -31,38 +63,83 @@ export const SidebarPane: React.FC = () => {
 
   const boro = resolvePrimaryBoroAgent(state.agents);
   const activeAgent = state.agents.find((a) => a.id === state.selectedAgentId) ?? boro;
-  const activeSession =
-    state.sessions.find((s) => s.session_id === state.selectedSessionId) ?? null;
 
-  const teamBots = state.agents.filter((a) => a.kind === 'team_bot');
-  const groupRooms = state.agents.filter((a) => a.kind === 'group');
-  const isGroupSelected = activeAgent?.kind === 'group';
-  const isTeamSelected = activeAgent?.kind === 'team_bot';
-  const isRunning = Boolean(transcript?.turnActive);
-  const routineSessions: SessionMeta[] = state.sessions
-    .filter((s) => (!boro || s.agent_id === boro.id) && s.title.startsWith('[Routine]'))
-    .slice(0, 6);
-  const viewingMainChat =
-    !isGroupSelected &&
-    !isTeamSelected &&
-    (!activeSession || !activeSession.title.startsWith('[Routine]'));
+  const q = filterQuery.trim().toLowerCase();
+  const teamBots = useMemo(
+    () =>
+      state.agents.filter(
+        (a) =>
+          a.kind === 'team_bot' &&
+          (!q ||
+            a.name.toLowerCase().includes(q) ||
+            a.handle.toLowerCase().includes(q) ||
+            a.description.toLowerCase().includes(q)),
+      ),
+    [state.agents, q],
+  );
+  const groupRooms = useMemo(
+    () =>
+      state.agents.filter(
+        (a) =>
+          a.kind === 'group' &&
+          (!q ||
+            a.name.toLowerCase().includes(q) ||
+            a.description.toLowerCase().includes(q)),
+      ),
+    [state.agents, q],
+  );
+  const routineSessions: SessionMeta[] = useMemo(
+    () =>
+      state.sessions
+        .filter((s) => (!boro || s.agent_id === boro.id) && s.title.startsWith('[Routine]'))
+        .slice(0, 5),
+    [state.sessions, boro],
+  );
 
-  const memoryCount = state.memories.filter(
-    (m) => !boro || !m.agent_id || m.agent_id === boro.id,
-  ).length;
-  const routineCount = state.routines.filter(
-    (r) => !boro || !r.agent_id || r.agent_id === boro.id,
-  ).length;
-  const skillCount = boro ? boro.skill_names.length : state.skills.length;
-  const mcpCount = state.mcpServers.length;
+  const getAgentPreview = (agent: AgentProfile): { preview: string; time: string; active: boolean } => {
+    const matchingSessions = state.sessions
+      .filter((s) => s.agent_id === agent.id && !s.title.startsWith('[Routine]'))
+      .sort((a, b) => b.updated_at_ms - a.updated_at_ms);
+    const topSession = matchingSessions[0] ?? null;
+    if (topSession) {
+      const snap = runtime.transcripts.getOrCreate(topSession.session_id).get();
+      const { preview, timestampMs } = getConversationPreview(snap);
+      if (preview) {
+        return {
+          preview,
+          time: formatShortTime(timestampMs ?? topSession.updated_at_ms),
+          active: snap.turnActive,
+        };
+      }
+      if (topSession.updated_at_ms) {
+        return {
+          preview:
+            agent.kind === 'group'
+              ? `${(agent.member_agent_ids ?? []).length} 位成员协作`
+              : agent.description || `@${agent.handle}`,
+          time: formatShortTime(topSession.updated_at_ms),
+          active: false,
+        };
+      }
+    }
+    return {
+      preview:
+        agent.kind === 'group'
+          ? `${(agent.member_agent_ids ?? []).length} 位成员`
+          : agent.description || `@${agent.handle}`,
+      time: '',
+      active: false,
+    };
+  };
 
   const activeModelLabel =
-    activeSession?.provider.model ?? state.daemonConfig?.provider.model ?? 'Configure Model';
+    state.daemonConfig?.provider.model ?? 'Configure Model';
   const collapsed = sidebar.isCollapsed;
+  const isRunning = Boolean(transcript?.turnActive);
 
   if (collapsed) {
     return (
-      <aside className="sand-sidebar" data-collapsed="true">
+      <aside className="sand-sidebar sand-agents-sidebar" data-collapsed="true">
         <div className="sand-sidebar-titlebar">
           <IconButton
             icon="sidebar-left"
@@ -73,61 +150,71 @@ export const SidebarPane: React.FC = () => {
         </div>
 
         <div className="sand-sidebar-rail">
-          <button
-            type="button"
-            className="sand-rail-btn"
-            data-active={viewingMainChat}
-            title="Boro · 连续对话"
-            onClick={() => void runtime.openPrimaryChat()}
-          >
-            <AgentAvatar
-              size="md"
-              name={boro?.name ?? 'Boro'}
-              theme={state.theme}
-              isWorking={isRunning}
-            />
-          </button>
+          <IconButton
+            icon="pencil-square"
+            label="发起新对话 / 新建群聊"
+            shape="circle"
+            variant="secondary"
+            onClick={() => runtime.startNewConversation()}
+          />
 
           {boro && (
-            <>
-              <IconButton
-                icon="clock"
-                label="定时任务"
-                shape="circle"
-                onClick={() =>
-                  runtime.openModal({
-                    kind: 'bot-config',
-                    agentId: boro.id,
-                    initialTab: 'automations',
-                  })
-                }
+            <button
+              type="button"
+              className="sand-rail-btn"
+              data-active={!state.composingNewChat && activeAgent?.id === boro.id}
+              title={boro.name}
+              onClick={() => void runtime.openPrimaryChat()}
+            >
+              <AgentAvatar
+                size="md"
+                name={boro.name}
+                theme={state.theme}
+                isWorking={isRunning && activeAgent?.id === boro.id}
               />
-              <IconButton
-                icon="brain"
-                label="长期记忆"
-                shape="circle"
-                onClick={() =>
-                  runtime.openModal({
-                    kind: 'bot-config',
-                    agentId: boro.id,
-                    initialTab: 'memories',
-                  })
-                }
-              />
-              <IconButton
-                icon="lightbulb"
-                label="技能手册"
-                shape="circle"
-                onClick={() =>
-                  runtime.openModal({
-                    kind: 'bot-config',
-                    agentId: boro.id,
-                    initialTab: 'skills',
-                  })
-                }
-              />
-            </>
+            </button>
           )}
+
+          {groupRooms.map((group) => {
+            const members = (group.member_agent_ids ?? [])
+              .map((id) => state.agents.find((a) => a.id === id))
+              .filter((a): a is AgentProfile => Boolean(a));
+            return (
+              <button
+                key={group.id}
+                type="button"
+                className="sand-rail-btn"
+                data-active={!state.composingNewChat && activeAgent?.id === group.id}
+                title={group.name}
+                onClick={() => void runtime.selectAgent(group.id)}
+              >
+                <GroupAvatar members={members} theme={state.theme} size="sm" />
+              </button>
+            );
+          })}
+
+          {teamBots.map((bot) => (
+            <button
+              key={bot.id}
+              type="button"
+              className="sand-rail-btn"
+              data-active={!state.composingNewChat && activeAgent?.id === bot.id}
+              title={`${bot.name} (@${bot.handle})`}
+              onClick={() => void runtime.selectAgent(bot.id)}
+            >
+              <span
+                className="sand-speaker-dot"
+                style={{
+                  width: 30,
+                  height: 30,
+                  fontSize: 12,
+                  background: bot.avatar_color || '#6366f1',
+                }}
+              >
+                {bot.name.slice(0, 1).toUpperCase()}
+              </span>
+            </button>
+          ))}
         </div>
 
         <div className="sand-sidebar-footer" style={{ justifyContent: 'center' }}>
@@ -147,189 +234,102 @@ export const SidebarPane: React.FC = () => {
   }
 
   return (
-    <aside className="sand-sidebar" data-collapsed="false">
-      <div className="sand-sidebar-titlebar">
-        <IconButton
-          icon="magnifying-glass"
-          label="快捷命令面板 (⌘K)"
-          className="sand-no-drag"
-          onClick={() => runtime.openModal({ kind: 'command-palette' })}
-        />
-        <IconButton
-          icon="sidebar-left"
-          label="收起侧边栏"
-          className="sand-no-drag"
-          onClick={() => void runtime.toggleSidebarCollapsed()}
-        />
+    <aside className="sand-sidebar sand-agents-sidebar" data-collapsed="false">
+      <div className="sand-sidebar-titlebar sand-agents-sidebar__header">
+        <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+          <IconButton
+            icon="sidebar-left"
+            label="收起侧边栏"
+            className="sand-no-drag"
+            onClick={() => void runtime.toggleSidebarCollapsed()}
+          />
+          <IconButton
+            icon="magnifying-glass"
+            label="筛选对话或打开快捷面板 (⌘K)"
+            className="sand-no-drag"
+            onClick={() => setFilterOpen((v) => !v)}
+          />
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+          <IconButton
+            icon="pencil-square"
+            label="发起新对话 / 新建群聊"
+            className="sand-no-drag"
+            onClick={() => runtime.startNewConversation()}
+          />
+        </div>
       </div>
 
-      <div className="sand-sidebar-scroll">
-        {/* Boro Primary Companion Card */}
-        <div
-          className="sand-agent-row"
-          data-active={viewingMainChat}
-          role="button"
-          tabIndex={0}
-          onClick={() => void runtime.openPrimaryChat()}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') void runtime.openPrimaryChat();
-          }}
-        >
-          <AgentAvatar
-            size="md"
-            name={boro?.name ?? 'Boro · 波拉桑'}
-            theme={state.theme}
-            isWorking={isRunning}
-          />
-          <div className="sand-agent-meta">
-            <div className="sand-agent-title-line">
-              <span className="sand-agent-name">{boro?.name ?? 'Boro · 波拉桑'}</span>
-            </div>
-            <span className="sand-agent-subtitle">
-              {isRunning ? '正在处理你的请求…' : '随时待命 · 连续对话'}
-            </span>
+      {filterOpen && (
+        <div className="sand-sidebar-search-bar">
+          <div className="sand-search-field">
+            <Icon name="magnifying-glass" size="xs" />
+            <input
+              type="text"
+              placeholder="筛选对话与群聊…"
+              value={filterQuery}
+              onChange={(e) => setFilterQuery(e.target.value)}
+            />
+            {filterQuery && (
+              <IconButton
+                icon="close"
+                label="清除筛选"
+                size="sm"
+                onClick={() => setFilterQuery('')}
+              />
+            )}
           </div>
         </div>
+      )}
 
-        {/* Assistant Capabilities */}
-        <div className="sand-section-group">
-          <div className="sand-section-head">
-            <span className="sand-section-label" style={{ cursor: 'default' }}>
-              <span>助手空间</span>
-            </span>
-          </div>
-
-          <button
-            type="button"
-            className="sand-nav-item"
-            data-active={viewingMainChat}
-            onClick={() => void runtime.openPrimaryChat()}
-          >
-            <Icon name="chat-bubble" size="sm" />
-            <span className="sand-nav-item-label">连续对话</span>
-          </button>
-
-          {boro && (
-            <>
-              <button
-                type="button"
-                className="sand-nav-item"
-                onClick={() =>
-                  runtime.openModal({
-                    kind: 'bot-config',
-                    agentId: boro.id,
-                    initialTab: 'automations',
-                  })
-                }
+      <div className="sand-sidebar-scroll sand-agents-list">
+        {/* Pinned Personal Companion: Boro */}
+        {boro && (!q || boro.name.toLowerCase().includes(q) || 'boro'.includes(q)) && (() => {
+          const info = getAgentPreview(boro);
+          const selected = !state.composingNewChat && activeAgent?.id === boro.id;
+          return (
+            <div className="sand-agents-section">
+              <div
+                className="sand-agent-item"
+                data-active={selected}
+                role="button"
+                tabIndex={0}
+                onClick={() => void runtime.openPrimaryChat()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void runtime.openPrimaryChat();
+                }}
               >
-                <Icon name="clock" size="sm" />
-                <span className="sand-nav-item-label">定时任务</span>
-                {routineCount > 0 && <span className="sand-nav-badge">{routineCount}</span>}
-              </button>
-
-              <button
-                type="button"
-                className="sand-nav-item"
-                onClick={() =>
-                  runtime.openModal({
-                    kind: 'bot-config',
-                    agentId: boro.id,
-                    initialTab: 'memories',
-                  })
-                }
-              >
-                <Icon name="brain" size="sm" />
-                <span className="sand-nav-item-label">长期记忆</span>
-                {memoryCount > 0 && <span className="sand-nav-badge">{memoryCount}</span>}
-              </button>
-
-              <button
-                type="button"
-                className="sand-nav-item"
-                onClick={() =>
-                  runtime.openModal({
-                    kind: 'bot-config',
-                    agentId: boro.id,
-                    initialTab: 'skills',
-                  })
-                }
-              >
-                <Icon name="lightbulb" size="sm" />
-                <span className="sand-nav-item-label">技能手册</span>
-                {skillCount > 0 && <span className="sand-nav-badge">{skillCount}</span>}
-              </button>
-            </>
-          )}
-
-          {isBotAdminOrAbove && (
-            <button
-              type="button"
-              className="sand-nav-item"
-              onClick={() => runtime.openModal({ kind: 'settings', section: 'mcp' })}
-            >
-              <Icon name="sliders" size="sm" />
-              <span className="sand-nav-item-label">MCP 连接器</span>
-              {mcpCount > 0 && <span className="sand-nav-badge">{mcpCount}</span>}
-            </button>
-          )}
-        </div>
-
-        {/* Enterprise Team Bots (Digital Employees) */}
-        {teamBots.length > 0 && (
-          <div className="sand-section-group">
-            <div className="sand-section-head">
-              <span className="sand-section-label" style={{ cursor: 'default' }}>
-                <span>团队数字员工</span>
-                <span className="sand-section-count">{teamBots.length}</span>
-              </span>
-            </div>
-
-            {teamBots.map((bot) => {
-              const selected = activeAgent?.id === bot.id;
-              const canManage = canManageTeamBot(bot, currentPrincipal);
-              return (
-                <div key={bot.id} className="sand-team-bot-row" data-active={selected}>
-                  <button
-                    type="button"
-                    className="sand-nav-item"
-                    style={{ flex: 1, minWidth: 0 }}
-                    data-active={selected}
-                    onClick={() => void runtime.selectAgent(bot.id)}
-                  >
-                    <span
-                      className="sand-speaker-dot"
-                      style={{ background: bot.avatar_color || '#6366f1' }}
-                    >
-                      {bot.name.slice(0, 1).toUpperCase()}
-                    </span>
-                    <span className="sand-nav-item-label">{bot.name}</span>
-                    <span className="sand-nav-badge">@{bot.handle}</span>
-                  </button>
-                  {canManage && (
-                    <IconButton
-                      icon="sliders"
-                      label={`配置 ${bot.name} 参数与 Skill`}
-                      size="sm"
-                      onClick={() =>
-                        runtime.openModal({
-                          kind: 'bot-config',
-                          agentId: bot.id,
-                          initialTab: 'overview',
-                        })
-                      }
-                    />
-                  )}
+                <div className="sand-agent-item__avatar">
+                  <AgentAvatar
+                    size="md"
+                    name={boro.name}
+                    theme={state.theme}
+                    isWorking={info.active || (selected && isRunning)}
+                  />
                 </div>
-              );
-            })}
-          </div>
-        )}
+                <div className="sand-agent-item__body">
+                  <div className="sand-agent-item__title">
+                    <span className="sand-agent-item__name">{boro.name}</span>
+                    {info.time && <span className="sand-agent-item__time">{info.time}</span>}
+                  </div>
+                  <div className="sand-agent-item__preview-row">
+                    <span className="sand-agent-item__preview">
+                      {info.active ? '正在回复…' : info.preview || '随时待命'}
+                    </span>
+                    <Icon name="pin-filled" size="xs" className="sand-agent-item__pin-mark" />
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
 
-        {/* Multi-Bot Collaborative Group Rooms */}
-        <div className="sand-section-group">
+        {/* Group Chats Section */}
+        <div className="sand-agents-section">
           <div className="sand-section-head">
-            <span className="sand-section-label" style={{ cursor: 'default' }}>
-              <span>群聊协作空间</span>
+            <span className="sand-section-label">
+              <span>群聊</span>
               {groupRooms.length > 0 && (
                 <span className="sand-section-count">{groupRooms.length}</span>
               )}
@@ -338,45 +338,134 @@ export const SidebarPane: React.FC = () => {
               icon="plus"
               label="新建群聊"
               size="sm"
-              onClick={() => runtime.openModal({ kind: 'create-group' })}
+              onClick={() => runtime.startNewConversation()}
             />
           </div>
 
           {groupRooms.length === 0 ? (
             <button
               type="button"
-              className="sand-nav-item sand-nav-item-subtle"
-              onClick={() => runtime.openModal({ kind: 'create-group' })}
+              className="sand-agent-item sand-agent-item--empty-cta"
+              onClick={() => runtime.startNewConversation()}
             >
-              <Icon name="users" size="sm" />
-              <span className="sand-nav-item-label">+ 新建跨 Bot 群聊</span>
+              <span className="sand-group-header-icon">
+                <Icon name="users" size="sm" />
+              </span>
+              <span className="sand-agent-item__body">
+                <span className="sand-agent-item__name">新建跨 Bot 协作群聊</span>
+                <span className="sand-agent-item__preview">点击挑选多位数字员工联合处理任务</span>
+              </span>
             </button>
           ) : (
             groupRooms.map((group) => {
-              const selected = activeAgent?.id === group.id;
+              const selected = !state.composingNewChat && activeAgent?.id === group.id;
+              const members = (group.member_agent_ids ?? [])
+                .map((id) => state.agents.find((a) => a.id === id))
+                .filter((a): a is AgentProfile => Boolean(a));
+              const info = getAgentPreview(group);
               return (
                 <button
                   key={group.id}
                   type="button"
-                  className="sand-nav-item"
+                  className="sand-agent-item"
                   data-active={selected}
                   onClick={() => void runtime.selectAgent(group.id)}
                 >
-                  <Icon name="users" size="sm" />
-                  <span className="sand-nav-item-label">{group.name}</span>
-                  <span className="sand-nav-badge">{(group.member_agent_ids ?? []).length}</span>
+                  <div className="sand-agent-item__avatar">
+                    <GroupAvatar members={members} theme={state.theme} size="md" />
+                  </div>
+                  <div className="sand-agent-item__body">
+                    <div className="sand-agent-item__title">
+                      <span className="sand-agent-item__name">{group.name}</span>
+                      {info.time && <span className="sand-agent-item__time">{info.time}</span>}
+                    </div>
+                    <div className="sand-agent-item__preview-row">
+                      <span className="sand-agent-item__preview">{info.preview}</span>
+                      <span className="sand-agent-item__count-pill">{members.length}</span>
+                    </div>
+                  </div>
                 </button>
               );
             })
           )}
         </div>
 
-        {/* Scheduled Routine Runs (collapsed away unless background automations exist) */}
-        {routineSessions.length > 0 && (
-          <div className="sand-section-group">
+        {/* Enterprise Team Bots */}
+        {teamBots.length > 0 && (
+          <div className="sand-agents-section">
             <div className="sand-section-head">
-              <span className="sand-section-label" style={{ cursor: 'default' }}>
-                <span>定时执行记录</span>
+              <span className="sand-section-label">
+                <span>团队数字员工</span>
+                <span className="sand-section-count">{teamBots.length}</span>
+              </span>
+            </div>
+
+            {teamBots.map((bot) => {
+              const selected = !state.composingNewChat && activeAgent?.id === bot.id;
+              const canManage = canManageTeamBot(bot, currentPrincipal);
+              const info = getAgentPreview(bot);
+              return (
+                <div key={bot.id} className="sand-agent-wrap" data-active={selected}>
+                  <button
+                    type="button"
+                    className="sand-agent-item"
+                    data-active={selected}
+                    style={{ width: '100%' }}
+                    onClick={() => void runtime.selectAgent(bot.id)}
+                  >
+                    <div className="sand-agent-item__avatar">
+                      <span
+                        className="sand-speaker-dot"
+                        style={{
+                          width: 34,
+                          height: 34,
+                          fontSize: 13,
+                          background: bot.avatar_color || '#6366f1',
+                        }}
+                      >
+                        {bot.name.slice(0, 1).toUpperCase()}
+                      </span>
+                    </div>
+                    <div className="sand-agent-item__body">
+                      <div className="sand-agent-item__title">
+                        <span className="sand-agent-item__name">{bot.name}</span>
+                        {info.time && <span className="sand-agent-item__time">{info.time}</span>}
+                      </div>
+                      <div className="sand-agent-item__preview-row">
+                        <span className="sand-agent-item__preview">
+                          {info.active ? '正在处理…' : info.preview}
+                        </span>
+                      </div>
+                    </div>
+                  </button>
+                  {canManage && (
+                    <div className="sand-agent-hover-actions">
+                      <IconButton
+                        icon="sliders"
+                        label={`配置 ${bot.name} 参数与 Skill`}
+                        size="sm"
+                        onClick={() =>
+                          runtime.openModal({
+                            kind: 'bot-config',
+                            agentId: bot.id,
+                            initialTab: 'overview',
+                          })
+                        }
+                      />
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Background Routine Runs (subtle log access when routines have executed) */}
+        {routineSessions.length > 0 && (
+          <div className="sand-agents-section">
+            <div className="sand-section-head">
+              <span className="sand-section-label">
+                <span>后台定时记录</span>
                 <span className="sand-section-count">{routineSessions.length}</span>
               </span>
             </div>
@@ -389,12 +478,6 @@ export const SidebarPane: React.FC = () => {
                   type="button"
                   className="sand-thread-row"
                   data-active={isSelected}
-                  style={{
-                    border: 'none',
-                    background: isSelected ? 'var(--sand-bg-active)' : 'transparent',
-                    textAlign: 'left',
-                    width: '100%',
-                  }}
                   onClick={() => void runtime.selectSession(session.session_id)}
                 >
                   <Icon name="clock" size="xs" />
@@ -406,12 +489,12 @@ export const SidebarPane: React.FC = () => {
         )}
       </div>
 
-      {/* Bottom Footer: Logged-in Employee Profile, RBAC Tier & Preferences */}
-      <div className="sand-sidebar-footer">
+      {/* Bottom Footer: Employee Identity, Role Tier & Settings */}
+      <div className="sand-sidebar-footer sand-agents-sidebar__footer">
         <button
           type="button"
           className="sand-account-trigger"
-          title="查看员工通行证信息与权限"
+          title="查看员工通行证与权限"
           onClick={() =>
             runtime.openModal({
               kind: 'settings',
@@ -426,28 +509,11 @@ export const SidebarPane: React.FC = () => {
             {(currentPrincipal?.display_name ?? 'U').slice(0, 1).toUpperCase()}
           </span>
           <span style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column' }}>
-            <span
-              style={{
-                fontSize: '13px',
-                fontWeight: 500,
-                color: 'var(--sand-text-primary)',
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-            >
+            <span className="sand-agents-sidebar__account-name">
               {currentPrincipal?.display_name ?? '未登录'}{' '}
               {currentPrincipal?.employee_id ? `(${currentPrincipal.employee_id})` : ''}
             </span>
-            <span
-              style={{
-                fontSize: '11px',
-                color: 'var(--sand-text-tertiary)',
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '5px',
-              }}
-            >
+            <span className="sand-account-meta-line">
               <span
                 className="sand-status-dot"
                 data-tone={
@@ -456,7 +522,7 @@ export const SidebarPane: React.FC = () => {
                     : 'warn'
                 }
               />
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              <span className="sand-account-meta-text">
                 {getSystemRoleLabel(currentPrincipal)}
                 {isSysAdmin ? ` · ${activeModelLabel}` : ''}
               </span>

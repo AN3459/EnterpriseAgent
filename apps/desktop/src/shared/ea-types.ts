@@ -169,6 +169,44 @@ export type DecisionKind =
 
 export type ApprovalCategory = 'shell_command' | 'file_write' | 'network_egress';
 
+export type AttachmentKind = 'image' | 'text' | 'pdf' | 'file';
+
+export interface AttachmentRef {
+  attachment_id: string;
+  session_id: string;
+  filename: string;
+  mime_type: string;
+  byte_size: number;
+  storage_path: string;
+  workspace_rel_path?: string | null;
+  kind: string;
+  created_at_ms: number;
+}
+
+export interface AttachmentPreviewPayload {
+  attachment: AttachmentRef;
+  kind: string;
+  text_preview?: string | null;
+  truncated: boolean;
+  data_url?: string | null;
+}
+
+export interface PickedAttachmentPayload {
+  filename: string;
+  mimeType: string;
+  byteSize: number;
+  kind: AttachmentKind;
+  sourcePath?: string;
+  bytesBase64: string;
+  previewDataUrl?: string;
+}
+
+export interface StagedAttachment extends PickedAttachmentPayload {
+  localId: string;
+  status: 'ready' | 'uploading' | 'error';
+  error?: string;
+}
+
 export type Op =
   | {
       type: 'configure_session';
@@ -182,6 +220,7 @@ export type Op =
       author?: MessageAuthor;
       mentioned_agent_ids?: string[];
       reply_to_seq?: number;
+      attachments?: AttachmentRef[];
     }
   | { type: 'steer'; message: string }
   | { type: 'approval_decision'; approval_id: string; decision: DecisionKind }
@@ -212,6 +251,7 @@ export type EventMsg =
       author?: MessageAuthor | null;
       speaker?: MessageAuthor | null;
       mentioned_agent_ids?: string[];
+      attachments?: AttachmentRef[];
     }
   | { type: 'steer_applied'; message: string }
   | { type: 'reasoning_delta'; delta: string; speaker?: MessageAuthor | null }

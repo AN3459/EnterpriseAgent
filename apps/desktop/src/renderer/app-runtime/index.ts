@@ -8,6 +8,8 @@ import type {
   AgentKind,
   AgentMode,
   AgentProfile,
+  AttachmentPreviewPayload,
+  AttachmentRef,
   AuditRecord,
   AuthSessionInfo,
   BotSecretView,
@@ -28,8 +30,10 @@ import type {
   SecurityPreset,
   SessionMeta,
   SkillRecord,
+  StagedAttachment,
   WorktreeDiffPayload,
 } from '../../shared/ea-types.js';
+import { buildDefaultGroupName } from '../chat-composer-draft-flow/attachments.js';
 import type { AppRoute, BotConfigurationTab } from '../../shared/link-registry/index.js';
 import type { GrokDesktopGlobal } from '../../preload/index.js';
 import { createNamedStore, useStore } from '../reactive-store/index.js';
@@ -98,6 +102,8 @@ export interface AppStateSnapshot {
   hooks: HookRuleRecord[];
   audits: AuditRecord[];
   worktreeDiff: WorktreeDiffPayload | null;
+  sessionAttachments: Record<string, AttachmentRef[]>;
+  composingNewChat: boolean;
   modal: ActiveModalState;
 }
 
@@ -147,6 +153,8 @@ export class AppRuntime {
       hooks: [],
       audits: [],
       worktreeDiff: null,
+      sessionAttachments: {},
+      composingNewChat: false,
       modal: null,
     },
     'app-state',
@@ -385,6 +393,29 @@ export class AppRuntime {
       await this.mainRpc.deleteGrokBotAgent({ agentId: smokeGroup.id });
     }
 
+    // Verify end-to-end attachment upload, listing, preview, and deletion
+    const attSess = await coord.createAgentSession({
+      agentId: targetAgent?.id ?? null,
+      cwd: defaultWorkspace,
+      title: '__smoke_att__',
+    });
+    const uploaded = await coord.uploadSessionAttachment({
+      sessionId: attSess.session_id,
+      filename: 'smoke-note.txt',
+      mimeType: 'text/plain',
+      dataBase64: btoa('Smoke Attachment Hello'),
+    });
+    const attList = await coord.listSessionAttachments(attSess.session_id);
+    if (!attList.some((a) => a.attachment_id === uploaded.attachment_id)) {
+      throw new Error('Smoke attachment check failed: uploaded file missing in listing');
+    }
+    const preview = await coord.getAttachmentPreview(attSess.session_id, uploaded.attachment_id);
+    if (preview.text_preview !== 'Smoke Attachment Hello') {
+      throw new Error('Smoke attachment check failed: preview mismatch');
+    }
+    await coord.deleteSessionAttachment(attSess.session_id, uploaded.attachment_id);
+    await coord.deleteSession(attSess.session_id);
+
     // Verify 3-tier RBAC across Member (E1003), TeamBotAdmin (E1002), and SystemAdmin (E1001)
     const cfg = await this.mainRpc.getDaemonConfig();
     const bobSession = await this.mainRpc.loginWithEmployeeId({
@@ -447,6 +478,14 @@ export class AppRuntime {
 
   openModal(modal: ActiveModalState): void {
     this.appStore.update((prev) => ({ ...prev, modal }));
+  }
+
+  startNewConversation(): void {
+    this.appStore.update((prev) => ({ ...prev, composingNewChat: true, modal: null }));
+  }
+
+  cancelNewConversation(): void {
+    this.appStore.update((prev) => ({ ...prev, composingNewChat: false }));
   }
 
   setInfoTab(tab: BotConfigurationTab): void {
@@ -618,15 +657,48 @@ export class AppRuntime {
 
   async refreshSelectedSessionArtifacts(sessionId: string): Promise<void> {
     const coord = this.requireCoordinator();
-    const [checkpoints, diff] = await Promise.all([
+    const [checkpoints, diff, attachments] = await Promise.all([
       coord.getSessionCheckpoints(sessionId).catch(() => []),
       coord.getSessionWorktreeDiff(sessionId).catch(() => null),
+      coord.listSessionAttachments(sessionId).catch(() => []),
     ]);
     const store = this.transcripts.getOrCreate(sessionId);
     store.update((prev) => ({ ...prev, checkpoints }));
-    if (this.appStore.get().selectedSessionId === sessionId) {
-      this.appStore.update((prev) => ({ ...prev, worktreeDiff: diff }));
-    }
+    this.appStore.update((prev) => ({
+      ...prev,
+      ...(prev.selectedSessionId === sessionId ? { worktreeDiff: diff } : {}),
+      sessionAttachments: {
+        ...prev.sessionAttachments,
+        [sessionId]: attachments,
+      },
+    }));
+  }
+
+  async refreshSessionAttachments(sessionId: string): Promise<AttachmentRef[]> {
+    const list = await this.requireCoordinator().listSessionAttachments(sessionId);
+    this.appStore.update((prev) => ({
+      ...prev,
+      sessionAttachments: {
+        ...prev.sessionAttachments,
+        [sessionId]: list,
+      },
+    }));
+    return list;
+  }
+
+  async getAttachmentPreview(
+    sessionId: string,
+    attachmentId: string,
+  ): Promise<AttachmentPreviewPayload> {
+    return this.requireCoordinator().getAttachmentPreview(sessionId, attachmentId);
+  }
+
+  async downloadAttachment(
+    sessionId: string,
+    attachmentId: string,
+    suggestedName?: string,
+  ): Promise<{ saved: boolean; savedPath?: string }> {
+    return this.mainRpc.saveAttachmentToDisk({ sessionId, attachmentId, suggestedName });
   }
 
   async selectAgent(agentId: string, preferredSessionId?: string | null): Promise<void> {
@@ -642,6 +714,7 @@ export class AppRuntime {
       selectedAgentId: agentId,
       selectedSessionId: nextSessionId,
       worktreeDiff: null,
+      composingNewChat: false,
     }));
 
     await this.refreshAgentInspectorData(agentId);
@@ -661,6 +734,7 @@ export class AppRuntime {
       selectedAgentId: agentId,
       selectedSessionId: sessionId,
       worktreeDiff: null,
+      composingNewChat: false,
     }));
     await this.attachSessionTail(sessionId);
     if (agentId) {
@@ -738,30 +812,64 @@ export class AppRuntime {
 
   async sendOrCreateAndSend(
     prompt: string,
-    options?: { mentionedAgentIds?: string[] },
+    options?: {
+      mentionedAgentIds?: string[];
+      stagedAttachments?: StagedAttachment[];
+      targetAgentId?: string;
+    },
   ): Promise<void> {
     const text = prompt.trim();
-    if (!text) return;
+    const staged = options?.stagedAttachments ?? [];
+    if (!text && staged.length === 0) return;
+
+    const coord = this.requireCoordinator();
     const state = this.appStore.get();
     let sessionId = state.selectedSessionId;
-    if (!sessionId) {
+    if (!sessionId || options?.targetAgentId) {
+      const targetId = options?.targetAgentId ?? state.selectedAgentId;
       const agent =
-        state.agents.find((a) => a.id === state.selectedAgentId) ??
-        resolvePrimaryBoroAgent(state.agents);
+        state.agents.find((a) => a.id === targetId) ?? resolvePrimaryBoroAgent(state.agents);
       if (!agent) {
         throw new Error('Boro assistant profile is unavailable.');
       }
-      const created = await this.createSession({
-        agentId: agent.id,
-        cwd: state.defaultWorkspace,
-        title: agent.kind === 'group' ? agent.name : 'Boro',
-        mode: agent.kind === 'group' ? agent.default_mode : 'execute',
-        security: agent.default_security,
-        useWorktree: false,
-      });
-      sessionId = created.session_id;
+      const existing = state.sessions.find(
+        (s) => s.agent_id === agent.id && !s.title.startsWith('[Routine]'),
+      );
+      if (existing) {
+        sessionId = existing.session_id;
+        await this.selectSession(sessionId);
+      } else {
+        const created = await this.createSession({
+          agentId: agent.id,
+          cwd: state.defaultWorkspace,
+          title: agent.kind === 'group' ? agent.name : agent.name,
+          mode: agent.kind === 'group' ? agent.default_mode : 'execute',
+          security: agent.default_security,
+          useWorktree: false,
+        });
+        sessionId = created.session_id;
+      }
     }
-    const activePrincipal = state.principals.find((p) => p.id === state.activePrincipalId);
+
+    let uploadedRefs: AttachmentRef[] = [];
+    if (staged.length > 0) {
+      uploadedRefs = await Promise.all(
+        staged.map((item) =>
+          coord.uploadSessionAttachment({
+            sessionId: sessionId!,
+            filename: item.filename,
+            mimeType: item.mimeType,
+            dataBase64: item.bytesBase64,
+          }),
+        ),
+      );
+      await this.refreshSessionAttachments(sessionId).catch(() => {});
+    }
+
+    const freshState = this.appStore.get();
+    const activePrincipal = freshState.principals.find(
+      (p) => p.id === freshState.activePrincipalId,
+    );
     const author: MessageAuthor | undefined = activePrincipal
       ? {
           kind: 'human',
@@ -770,15 +878,66 @@ export class AppRuntime {
         }
       : undefined;
 
-    // Natural human-like follow-up: if responding, steer mid-turn seamlessly.
-    if (this.transcripts.getOrCreate(sessionId).get().turnActive) {
-      await this.requireCoordinator().steerAgentRun(sessionId, text);
+    // Natural human-like follow-up: if responding and no new attachments, steer mid-turn seamlessly.
+    if (uploadedRefs.length === 0 && this.transcripts.getOrCreate(sessionId).get().turnActive) {
+      await coord.steerAgentRun(sessionId, text);
       return;
     }
-    await this.requireCoordinator().sendPrompt(sessionId, text, {
+    await coord.sendPrompt(sessionId, text, {
       mentionedAgentIds: options?.mentionedAgentIds,
       author,
+      attachments: uploadedRefs.length > 0 ? uploadedRefs : undefined,
     });
+  }
+
+  /**
+   * Launches a 1:1 conversation or a multi-bot Group Chat from Grok Bot's inline `To:` composer,
+   * optionally uploading staged files and sending the opening message atomically.
+   */
+  async launchConversationFromComposer(input: {
+    recipientAgentIds: string[];
+    groupName?: string;
+    primaryAgentId?: string | null;
+    prompt: string;
+    stagedAttachments?: StagedAttachment[];
+  }): Promise<void> {
+    const ids = Array.from(new Set(input.recipientAgentIds)).filter(Boolean);
+    if (ids.length === 0) return;
+
+    const state = this.appStore.get();
+    if (ids.length === 1) {
+      const targetId = ids[0];
+      await this.selectAgent(targetId);
+      if (input.prompt.trim() || (input.stagedAttachments?.length ?? 0) > 0) {
+        await this.sendOrCreateAndSend(input.prompt, {
+          targetAgentId: targetId,
+          stagedAttachments: input.stagedAttachments,
+        });
+      }
+      return;
+    }
+
+    const memberNames = ids
+      .map((id) => state.agents.find((a) => a.id === id)?.name ?? id)
+      .filter(Boolean);
+    const groupName = input.groupName?.trim() || buildDefaultGroupName(memberNames);
+    const createdGroup = await this.createGroup({
+      name: groupName,
+      member_agent_ids: ids,
+      primary_agent_id:
+        input.primaryAgentId && ids.includes(input.primaryAgentId)
+          ? input.primaryAgentId
+          : ids[0],
+      human_member_ids: [state.activePrincipalId],
+    });
+    this.cancelNewConversation();
+
+    if (input.prompt.trim() || (input.stagedAttachments?.length ?? 0) > 0) {
+      await this.sendOrCreateAndSend(input.prompt, {
+        targetAgentId: createdGroup.id,
+        stagedAttachments: input.stagedAttachments,
+      });
+    }
   }
 
   /**

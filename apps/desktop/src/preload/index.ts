@@ -3,7 +3,7 @@
  * Bridges the typed `main` RPC edge (`dune-rpc:main:*`) and the `MessageChannelMain`
  * Coordinator port lease into `window.grokDesktop` without exposing raw Node or Electron primitives.
  */
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { createRpcClient } from '../shared/ipc/client.js';
 import { mainEdgeDeclaration } from '../shared/desktop-contracts/edges.js';
 import type { MainRpcClient } from '../shared/desktop-contracts/edges.js';
@@ -18,6 +18,7 @@ export interface GrokDesktopGlobal {
     claim(consumer: PortConsumer<BridgedMessagePort>): PortLease | null;
   };
   readonly isSmokeTest: boolean;
+  getPathForFile(file: File): string;
   notifySmokeReady(payload: { ok: boolean; error?: string }): void;
 }
 
@@ -49,6 +50,13 @@ const api: GrokDesktopGlobal = {
   mainRpc,
   coordinatorBridge: lease.bridge,
   isSmokeTest: process.argv.includes('--ea-smoke-test') || process.argv.includes('--smoke-test'),
+  getPathForFile: (file: File) => {
+    try {
+      return typeof webUtils?.getPathForFile === 'function' ? webUtils.getPathForFile(file) : '';
+    } catch {
+      return '';
+    }
+  },
   notifySmokeReady: (payload) => ipcRenderer.send('ea:smoke-ready', payload),
 };
 

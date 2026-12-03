@@ -9,6 +9,7 @@ description = "Axum HTTP/WebSocket Gateway with SQLite session indexing and seq-
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
+base64 = { workspace = true }
 dashmap = { workspace = true }
 dunce = { workspace = true }
 ea-core = { path = "../ea-core" }

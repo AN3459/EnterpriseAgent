@@ -358,6 +358,7 @@ impl BotRouter for GatewayBotRouter {
                     author: None,
                     mentioned_agent_ids: Vec::new(),
                     reply_to_seq: None,
+                    attachments: Vec::new(),
                 },
             })
             .map_err(|e| BotRouterError::Internal(e.to_string()))?;
@@ -514,6 +515,7 @@ impl BotRouter for GatewayBotRouter {
                             author: None,
                             mentioned_agent_ids: Vec::new(),
                             reply_to_seq: None,
+                            attachments: Vec::new(),
                         },
                     });
                 }

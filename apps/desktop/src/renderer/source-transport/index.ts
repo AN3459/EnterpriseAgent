@@ -12,6 +12,8 @@ import type { WireFailure, WireFrame, WireOutcome } from '../../shared/coordinat
 import type {
   AgentMode,
   AgentProfile,
+  AttachmentPreviewPayload,
+  AttachmentRef,
   CheckpointRecord,
   DecisionKind,
   Event,
@@ -88,8 +90,27 @@ export interface CoordinatorSource {
   sendPrompt(
     sessionId: string,
     prompt: string,
-    options?: CallOptions & { mentionedAgentIds?: string[]; author?: MessageAuthor },
+    options?: CallOptions & {
+      mentionedAgentIds?: string[];
+      author?: MessageAuthor;
+      attachments?: AttachmentRef[];
+    },
   ): Promise<unknown>;
+  uploadSessionAttachment(
+    args: { sessionId: string; filename: string; mimeType?: string; dataBase64: string },
+    options?: CallOptions,
+  ): Promise<AttachmentRef>;
+  listSessionAttachments(sessionId: string, options?: CallOptions): Promise<AttachmentRef[]>;
+  getAttachmentPreview(
+    sessionId: string,
+    attachmentId: string,
+    options?: CallOptions,
+  ): Promise<AttachmentPreviewPayload>;
+  deleteSessionAttachment(
+    sessionId: string,
+    attachmentId: string,
+    options?: CallOptions,
+  ): Promise<{ deleted: boolean }>;
   steerAgentRun(sessionId: string, message: string, options?: CallOptions): Promise<unknown>;
   interruptAgentRun(sessionId: string, options?: CallOptions): Promise<unknown>;
   configureSession(
@@ -339,9 +360,19 @@ export function createCoordinatorSource(port: CoordinatorPortClient): Coordinato
             ? { mentionedAgentIds: opt.mentionedAgentIds }
             : {}),
           ...(opt?.author ? { author: opt.author } : {}),
+          ...(opt?.attachments && opt.attachments.length > 0
+            ? { attachments: opt.attachments }
+            : {}),
         },
         opt,
       ),
+    uploadSessionAttachment: (args, opt) => port.call('uploadSessionAttachment', args, opt),
+    listSessionAttachments: (sessionId, opt) =>
+      port.call('listSessionAttachments', { sessionId }, opt),
+    getAttachmentPreview: (sessionId, attachmentId, opt) =>
+      port.call('getAttachmentPreview', { sessionId, attachmentId }, opt),
+    deleteSessionAttachment: (sessionId, attachmentId, opt) =>
+      port.call('deleteSessionAttachment', { sessionId, attachmentId }, opt),
     steerAgentRun: (sessionId, message, opt) =>
       port.call('steerAgentRun', { sessionId, message }, opt),
     interruptAgentRun: (sessionId, opt) => port.call('interruptAgentRun', { sessionId }, opt),

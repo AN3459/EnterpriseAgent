@@ -1,6 +1,91 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { dialog, shell } from 'electron';
 import type { MainArguments } from '../../shared/desktop-contracts/edges.js';
+import type { AttachmentKind, PickedAttachmentPayload } from '../../shared/ea-types.js';
 import type { MainHandlerHost } from './types.js';
+
+const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
+const MAX_FILE_BYTES = 50 * 1024 * 1024;
+const MAX_INLINE_PREVIEW_BYTES = 8 * 1024 * 1024;
+
+function inferAttachmentMimeAndKind(filename: string): { mimeType: string; kind: AttachmentKind } {
+  const ext = path.extname(filename).toLowerCase().replace(/^\./, '');
+  switch (ext) {
+    case 'png':
+      return { mimeType: 'image/png', kind: 'image' };
+    case 'jpg':
+    case 'jpeg':
+      return { mimeType: 'image/jpeg', kind: 'image' };
+    case 'gif':
+      return { mimeType: 'image/gif', kind: 'image' };
+    case 'webp':
+      return { mimeType: 'image/webp', kind: 'image' };
+    case 'svg':
+      return { mimeType: 'image/svg+xml', kind: 'image' };
+    case 'bmp':
+      return { mimeType: 'image/bmp', kind: 'image' };
+    case 'pdf':
+      return { mimeType: 'application/pdf', kind: 'pdf' };
+    case 'md':
+    case 'markdown':
+      return { mimeType: 'text/markdown', kind: 'text' };
+    case 'json':
+      return { mimeType: 'application/json', kind: 'text' };
+    case 'csv':
+      return { mimeType: 'text/csv', kind: 'text' };
+    case 'yaml':
+    case 'yml':
+    case 'toml':
+    case 'txt':
+    case 'log':
+    case 'rs':
+    case 'ts':
+    case 'tsx':
+    case 'js':
+    case 'jsx':
+    case 'py':
+    case 'go':
+    case 'java':
+    case 'c':
+    case 'cpp':
+    case 'h':
+    case 'css':
+    case 'html':
+    case 'sh':
+    case 'sql':
+    case 'xml':
+      return { mimeType: 'text/plain; charset=utf-8', kind: 'text' };
+    default:
+      return { mimeType: 'application/octet-stream', kind: 'file' };
+  }
+}
+
+async function readPickedLocalFile(filePath: string): Promise<PickedAttachmentPayload | null> {
+  const stat = await fs.stat(filePath).catch(() => null);
+  if (!stat || !stat.isFile()) return null;
+  const filename = path.basename(filePath);
+  const { mimeType, kind } = inferAttachmentMimeAndKind(filename);
+  const limit = kind === 'image' ? MAX_IMAGE_BYTES : MAX_FILE_BYTES;
+  if (stat.size > limit) {
+    throw new Error(`文件 “${filename}” 超过 ${Math.round(limit / (1024 * 1024))} MB 上限`);
+  }
+  const buf = await fs.readFile(filePath);
+  const bytesBase64 = buf.toString('base64');
+  const previewDataUrl =
+    kind === 'image' && buf.byteLength <= MAX_INLINE_PREVIEW_BYTES
+      ? `data:${mimeType};base64,${bytesBase64}`
+      : undefined;
+  return {
+    filename,
+    mimeType,
+    byteSize: buf.byteLength,
+    kind,
+    sourcePath: filePath,
+    bytesBase64,
+    previewDataUrl,
+  };
+}
 
 export function createShellHandlers(host: MainHandlerHost) {
   return {
@@ -26,6 +111,66 @@ export function createShellHandlers(host: MainHandlerHost) {
           });
       if (res.canceled || res.filePaths.length === 0) return null;
       return res.filePaths[0] ?? null;
+    },
+
+    pickAttachmentFiles: async () => {
+      const win = host.getWindow();
+      const options: Electron.OpenDialogOptions = {
+        properties: ['openFile', 'multiSelections'],
+        title: '选择要附加到对话的文件',
+      };
+      const res = win
+        ? await dialog.showOpenDialog(win, options)
+        : await dialog.showOpenDialog(options);
+      if (res.canceled || res.filePaths.length === 0) return [];
+      const out: PickedAttachmentPayload[] = [];
+      for (const fp of res.filePaths) {
+        const picked = await readPickedLocalFile(fp);
+        if (picked) out.push(picked);
+      }
+      return out;
+    },
+
+    readLocalFileForAttachment: async ({
+      filePath,
+    }: MainArguments<'readLocalFileForAttachment'>) => {
+      return readPickedLocalFile(filePath);
+    },
+
+    saveAttachmentToDisk: async ({
+      sessionId,
+      attachmentId,
+      suggestedName,
+    }: MainArguments<'saveAttachmentToDisk'>) => {
+      const cfg = host.settings.get();
+      const base = cfg.daemonUrl.replace(/\/+$/, '');
+      const url = `${base}/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}`;
+      const headers: Record<string, string> = {
+        'X-EA-Principal': cfg.activePrincipalId || 'usr_alice',
+      };
+      const sessTok = host.getSessionToken().trim();
+      if (sessTok) headers['X-EA-Session-Token'] = sessTok;
+      if (cfg.authToken.trim()) headers['Authorization'] = `Bearer ${cfg.authToken.trim()}`;
+
+      const resp = await fetch(url, { headers });
+      if (!resp.ok) {
+        throw new Error(`下载附件失败 (HTTP ${resp.status})`);
+      }
+      const bytes = Buffer.from(await resp.arrayBuffer());
+      const defaultPath = suggestedName?.trim() || `${attachmentId}.bin`;
+      const win = host.getWindow();
+      const saveOpts: Electron.SaveDialogOptions = {
+        title: '保存附件',
+        defaultPath,
+      };
+      const res = win
+        ? await dialog.showSaveDialog(win, saveOpts)
+        : await dialog.showSaveDialog(saveOpts);
+      if (res.canceled || !res.filePath) {
+        return { saved: false };
+      }
+      await fs.writeFile(res.filePath, bytes);
+      return { saved: true, savedPath: res.filePath };
     },
 
     getDefaultWorkspace: async () => host.repoRoot,

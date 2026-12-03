@@ -1,18 +1,23 @@
 /**
- * Center Human-Like Continuous Assistant Stage (`sand-chat-frame`) modeled on Grok Bot / Muse:
- * - Zero inline tool calls, diffs, `<details>` reasoning dumps, token receipts, or compaction alerts.
- * - Ephemeral soft status shimmer (`正在思考…`, `正在查阅资料…`) only while active.
- * - Live Boro 3D mascot stage/corner orb reacting automatically (`think` / `listen` / `happy` / `smile`).
- * - Global type-anywhere composer, auto-expanding input, hover Reply & Copy actions, `⌘F` find bar,
- *   natural mid-turn follow-up, and preserved Custom Model selector chip.
+ * Authentic Grok Bot Chat & Group Chat Stage (`sand-chat-main`),
+ * modeled faithfully on `grok-bot-client-source`:
+ * - Whole-stage file drag & drop overlay (`sand-chat-drop-overlay`)
+ * - Clean `sand-chat-header` with `<GroupAvatar />` / Bot avatar, Find (`⌘F`), Info Pane toggle
+ * - Time separators (`sand-transcript-time-separator`), `sand-author-run` assistant speaker gutters
+ * - User & Assistant file attachments (`MessageAttachmentGrid`) + Lightbox / FileStage viewers
+ * - 3-dot animated `sand-message-typing` indicator while streaming/thinking
+ * - Floating Scroll-to-Bottom CTA (`sand-scroll-bottom-btn`)
+ * - Unified Grok Bot `<ChatComposer />` with `+` picker, paste capture, staged tray, `@mention` popover
  */
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import type { AgentProfile } from '../../shared/ea-types.js';
-import {
-  BoroCompanion3D,
-  resolveBoroMoodFromActivity,
-  type MascotMoodId,
-} from '../boro-3d/index.js';
+import type {
+  AgentProfile,
+  AttachmentPreviewPayload,
+  AttachmentRef,
+  PickedAttachmentPayload,
+  StagedAttachment,
+} from '../../shared/ea-types.js';
+import { resolveBoroMoodFromActivity } from '../boro-3d/index.js';
 import {
   resolvePrimaryBoroAgent,
   useAppRuntime,
@@ -22,22 +27,44 @@ import {
 } from '../app-runtime/index.js';
 import { canConfigureSystem, canManageTeamBot } from '../bot-config-navigation/index.js';
 import {
+  admitPickedAttachments,
+  readBrowserFilesAsPayloads,
+} from '../chat-composer-draft-flow/attachments.js';
+import {
   buildPromptWithReplyQuote,
-  composerContentHeight,
   shouldCapturePrintableKeyForComposer,
   type ReplyTarget,
 } from '../chat-composer-input/index.js';
 import {
   AgentAvatar,
+  ChatComposer,
+  FileStageModal,
+  GroupAvatar,
   Icon,
   IconButton,
   MarkdownContent,
+  MediaLightboxModal,
+  MessageAttachmentGrid,
   TeamBotTeammateIntro,
 } from '../components/index.js';
 import {
   findMatchingTranscriptIds,
   resolveAssistantActivityLabel,
 } from '../transcript-row-actions/index.js';
+
+function formatTimeSeparator(tsMs: number): string {
+  const d = new Date(tsMs);
+  const now = new Date();
+  const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  if (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  ) {
+    return `今天 ${hhmm}`;
+  }
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`;
+}
 
 export const TranscriptStage: React.FC = () => {
   const runtime = useAppRuntime();
@@ -46,12 +73,25 @@ export const TranscriptStage: React.FC = () => {
   const transcript = useSessionTranscript(state.selectedSessionId);
 
   const [draft, setDraft] = useState('');
+  const [stagedAttachments, setStagedAttachments] = useState<StagedAttachment[]>([]);
+  const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [replyTarget, setReplyTarget] = useState<ReplyTarget | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [overrideMood, setOverrideMood] = useState<MascotMoodId | null>(null);
   const [justCompleted, setJustCompleted] = useState(false);
-  const [showCornerMascot, setShowCornerMascot] = useState(true);
+  const [dragOver, setDragOver] = useState(false);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+
+  // Attachment preview modals (Media Lightbox & FileStage)
+  const [lightboxTarget, setLightboxTarget] = useState<{
+    sessionId: string;
+    activeId: string;
+    initialPreview: AttachmentPreviewPayload | null;
+  } | null>(null);
+  const [fileStageTarget, setFileStageTarget] = useState<{
+    sessionId: string;
+    attachment: AttachmentRef;
+  } | null>(null);
 
   // `⌘F` inline transcript search state
   const [findOpen, setFindOpen] = useState(false);
@@ -71,6 +111,8 @@ export const TranscriptStage: React.FC = () => {
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const prevTurnActiveRef = useRef(false);
+  const dragDepthRef = useRef(0);
+  const isPinnedBottomRef = useRef(true);
 
   const activeAgent =
     state.agents.find((a) => a.id === state.selectedAgentId) ??
@@ -113,7 +155,6 @@ export const TranscriptStage: React.FC = () => {
     isRunning && lastItem?.kind === 'assistant-turn' && lastItem.text.trim().length > 0,
   );
 
-  // Trigger brief 'happy' celebration expression when Boro finishes replying
   useEffect(() => {
     const wasRunning = prevTurnActiveRef.current;
     prevTurnActiveRef.current = isRunning;
@@ -129,24 +170,24 @@ export const TranscriptStage: React.FC = () => {
     turnActive: isRunning,
     hasStreamingText,
     justCompleted,
-    overrideMood,
+    overrideMood: null,
   });
 
-  // Scroll transcript to bottom on new messages / deltas
+  // Scroll transcript to bottom automatically when user is pinned at bottom
   useEffect(() => {
     const el = scrollRef.current;
-    if (el) {
+    if (el && isPinnedBottomRef.current) {
       el.scrollTop = el.scrollHeight;
     }
   }, [transcript?.items.length, transcript?.maxSeq]);
 
-  // Auto-resize composer textarea smoothly
+  // Reset staged attachments notice/pin state on session change
   useEffect(() => {
-    const ta = textareaRef.current;
-    if (!ta) return;
-    ta.style.height = 'auto';
-    ta.style.height = `${composerContentHeight({ textScrollHeightPx: ta.scrollHeight })}px`;
-  }, [draft]);
+    isPinnedBottomRef.current = true;
+    setShowScrollBottom(false);
+    setReplyTarget(null);
+    setMentionMatch(null);
+  }, [state.selectedSessionId]);
 
   // Global `⌘F` find shortcut & Grok Bot type-anywhere composer capture
   useEffect(() => {
@@ -174,7 +215,8 @@ export const TranscriptStage: React.FC = () => {
           isComposing: event.isComposing,
           activeTagName: activeEl?.tagName,
           isContentEditable: activeEl?.isContentEditable,
-          modalOpen: state.modal !== null,
+          modalOpen:
+            state.modal !== null || lightboxTarget !== null || fileStageTarget !== null,
         })
       ) {
         const ta = textareaRef.current;
@@ -185,7 +227,7 @@ export const TranscriptStage: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [findOpen, state.modal]);
+  }, [findOpen, state.modal, lightboxTarget, fileStageTarget]);
 
   const visibleItems = useMemo(() => {
     const raw = transcript?.items ?? [];
@@ -213,6 +255,19 @@ export const TranscriptStage: React.FC = () => {
       scrollToRow(highlightedId);
     }
   }, [highlightedId]);
+
+  const sessionImages = useMemo<AttachmentRef[]>(() => {
+    const sid = activeSession?.session_id;
+    const fromSession = sid ? state.sessionAttachments[sid] ?? [] : [];
+    const fromTurns = visibleItems.flatMap((it) =>
+      it.kind === 'user' ? it.attachments ?? [] : [],
+    );
+    const map = new Map<string, AttachmentRef>();
+    for (const att of [...fromSession, ...fromTurns]) {
+      if (att.kind === 'image') map.set(att.attachment_id, att);
+    }
+    return [...map.values()];
+  }, [activeSession?.session_id, state.sessionAttachments, visibleItems]);
 
   const updateMentionDetector = (value: string, cursorPos: number | null) => {
     if (!isGroupRoom || cursorPos == null) {
@@ -248,12 +303,49 @@ export const TranscriptStage: React.FC = () => {
     });
   };
 
+  const showNotice = (msg: string) => {
+    setAttachmentNotice(msg);
+    window.setTimeout(() => setAttachmentNotice(null), 4500);
+  };
+
+  const admitPayloads = (payloads: PickedAttachmentPayload[]) => {
+    setStagedAttachments((prev) => {
+      const { next, notice } = admitPickedAttachments(prev, payloads);
+      if (notice) showNotice(notice);
+      return next;
+    });
+  };
+
+  const handlePickFiles = async () => {
+    try {
+      const picked = await runtime.mainRpc.pickAttachmentFiles();
+      if (picked.length > 0) admitPayloads(picked);
+    } catch (err) {
+      runtime.setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleBrowserFiles = async (files: File[]) => {
+    try {
+      const payloads = await readBrowserFilesAsPayloads(
+        files,
+        (f) => window.grokDesktop?.getPathForFile(f) ?? '',
+        (p) => runtime.mainRpc.readLocalFileForAttachment({ filePath: p }),
+      );
+      admitPayloads(payloads);
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleSend = async (promptText?: string) => {
     const raw = (promptText ?? draft).trim();
-    if (!raw || busy) return;
+    const filesToSend = promptText ? [] : stagedAttachments;
+    if ((!raw && filesToSend.length === 0) || busy) return;
+
     const packaged = promptText ? raw : buildPromptWithReplyQuote(raw, replyTarget);
     const mentionedAgentIds: string[] = [];
-    if (isGroupRoom) {
+    if (isGroupRoom && packaged) {
       for (const m of groupMembers) {
         const tokenRe = new RegExp(`(?:^|\\s)@${m.handle}(?:\\b|\\s|$)`, 'i');
         if (tokenRe.test(packaged) && !mentionedAgentIds.includes(m.id)) {
@@ -261,15 +353,19 @@ export const TranscriptStage: React.FC = () => {
         }
       }
     }
+
     setBusy(true);
     try {
       if (!promptText) {
         setDraft('');
+        setStagedAttachments([]);
         setReplyTarget(null);
         setMentionMatch(null);
       }
+      isPinnedBottomRef.current = true;
       await runtime.sendOrCreateAndSend(packaged, {
         mentionedAgentIds: mentionedAgentIds.length > 0 ? mentionedAgentIds : undefined,
+        stagedAttachments: filesToSend,
       });
     } catch (err) {
       runtime.setError(err instanceof Error ? err.message : String(err));
@@ -285,49 +381,96 @@ export const TranscriptStage: React.FC = () => {
     window.setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1500);
   };
 
+  const openAttachmentViewer = (
+    att: AttachmentRef,
+    initialPreview: AttachmentPreviewPayload | null,
+  ) => {
+    const sid = activeSession?.session_id ?? att.session_id;
+    if (!sid) return;
+    if (att.kind === 'image') {
+      setLightboxTarget({ sessionId: sid, activeId: att.attachment_id, initialPreview });
+    } else {
+      setFileStageTarget({ sessionId: sid, attachment: att });
+    }
+  };
+
+  const handleDownloadAttachment = (att: AttachmentRef) => {
+    const sid = activeSession?.session_id ?? att.session_id;
+    if (!sid) return;
+    void runtime.downloadAttachment(sid, att.attachment_id, att.filename).catch((err) => {
+      runtime.setError(err instanceof Error ? err.message : String(err));
+    });
+  };
+
   const activeModelLabel =
     activeSession?.provider.model ?? state.daemonConfig?.provider.model ?? 'Configure Model';
   const isEmptyChat = visibleItems.length === 0;
   const isRoutineView = Boolean(activeSession?.title.startsWith('[Routine]'));
   const mountStageLive3D = !sidebar.infoPaneOpen;
 
-  const agentMemoryCount = state.memories.filter(
-    (m) => !activeAgent || !m.agent_id || m.agent_id === activeAgent.id,
-  ).length;
-  const agentRoutineCount = state.routines.filter(
-    (r) => !activeAgent || !r.agent_id || r.agent_id === activeAgent.id,
-  ).length;
-  const agentSkillCount = activeAgent ? activeAgent.skill_names.length : state.skills.length;
-
   return (
-    <main className="sand-chat-frame">
+    <main
+      className="sand-chat-frame sand-chat-main"
+      data-drag-over={dragOver ? 'true' : 'false'}
+      onDragEnter={(e) => {
+        if (!e.dataTransfer?.types?.includes('Files')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        dragDepthRef.current += 1;
+        setDragOver(true);
+      }}
+      onDragOver={(e) => {
+        if (!e.dataTransfer?.types?.includes('Files')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        e.dataTransfer.dropEffect = 'copy';
+      }}
+      onDragLeave={(e) => {
+        if (!e.dataTransfer?.types?.includes('Files')) return;
+        e.stopPropagation();
+        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+        if (dragDepthRef.current === 0) setDragOver(false);
+      }}
+      onDrop={(e) => {
+        if (!e.dataTransfer?.types?.includes('Files')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        dragDepthRef.current = 0;
+        setDragOver(false);
+        const files = Array.from(e.dataTransfer?.files ?? []);
+        if (files.length > 0) void handleBrowserFiles(files);
+      }}
+    >
+      {dragOver && (
+        <div className="sand-chat-drop-overlay" aria-hidden="true">
+          <div className="sand-chat-drop-overlay__badge">松开即可添加文件到当前对话</div>
+        </div>
+      )}
+
       <header className="sand-chat-header">
         {activeAgent ? (
           isGroupRoom ? (
             <button
               type="button"
-              className="sand-title-island"
-              title="管理群聊成员与共享工作区"
+              className="sand-title-island sand-chat-header__identity"
+              title="查看群成员、主控设置与共享文件"
               onClick={() => {
                 if (!sidebar.infoPaneOpen) runtime.toggleInfoPane();
               }}
             >
-              <span className="sand-group-header-icon">
-                <Icon name="users" size="sm" />
-              </span>
+              <GroupAvatar members={groupMembers} theme={state.theme} size="sm" />
               <span className="sand-title-text">
                 <span className="sand-title-name">{activeAgent.name}</span>
                 <span className="sand-title-sub">
-                  {groupMembers.length} 位 Bot 成员 · 主控 Lead: @
-                  {primaryLead?.handle ?? 'boro'}
+                  {groupMembers.length} 位成员 · 主控 @{primaryLead?.handle ?? 'boro'}
                 </span>
               </span>
             </button>
           ) : isTeamBot ? (
             <button
               type="button"
-              className="sand-title-island"
-              title={canTuneActiveBot ? '微调 Team Bot 参数与 Skill' : '查看 Team Bot 档案与运行状态'}
+              className="sand-title-island sand-chat-header__identity"
+              title={canTuneActiveBot ? '配置 Team Bot 参数与 Skill' : '查看对话详情'}
               onClick={() =>
                 canTuneActiveBot
                   ? runtime.openModal({
@@ -347,23 +490,17 @@ export const TranscriptStage: React.FC = () => {
               <span className="sand-title-text">
                 <span className="sand-title-name">{activeAgent.name}</span>
                 <span className="sand-title-sub">
-                  @{activeAgent.handle} · 团队数字员工
-                  {canTuneActiveBot ? ' · 可调优' : ' · 只读使用'}
+                  @{activeAgent.handle}
+                  {canTuneActiveBot ? ' · 可配置' : ''}
                 </span>
               </span>
             </button>
           ) : (
             <button
               type="button"
-              className="sand-title-island"
-              title="查看或设置 Boro 助手"
-              onClick={() =>
-                runtime.openModal({
-                  kind: 'bot-config',
-                  agentId: activeAgent.id,
-                  initialTab: 'overview',
-                })
-              }
+              className="sand-title-island sand-chat-header__identity"
+              title="查看对话与助手详情"
+              onClick={() => runtime.toggleInfoPane()}
             >
               <AgentAvatar
                 size="sm"
@@ -378,8 +515,8 @@ export const TranscriptStage: React.FC = () => {
                   {isRoutineView && activeSession
                     ? activeSession.title.replace(/^\[Routine\]\s*/i, '')
                     : isRunning
-                      ? '正在回复…'
-                      : '在线 · 私人助手'}
+                      ? '正在输入…'
+                      : '在线'}
                 </span>
               </span>
             </button>
@@ -390,7 +527,7 @@ export const TranscriptStage: React.FC = () => {
           </span>
         )}
 
-        <div className="sand-toolbar-actions">
+        <div className="sand-toolbar-actions sand-chat-header__controls">
           {isRoutineView && (
             <button
               type="button"
@@ -398,16 +535,8 @@ export const TranscriptStage: React.FC = () => {
               data-size="sm"
               onClick={() => void runtime.openPrimaryChat()}
             >
-              返回连续对话
+              返回对话
             </button>
-          )}
-
-          {!isEmptyChat && !sidebar.infoPaneOpen && (
-            <IconButton
-              icon={showCornerMascot ? 'eye' : 'eye-slash'}
-              label={showCornerMascot ? '隐藏桌面悬浮 3D 形象' : '显示桌面悬浮 3D 形象'}
-              onClick={() => setShowCornerMascot((v) => !v)}
-            />
           )}
 
           <IconButton
@@ -425,7 +554,7 @@ export const TranscriptStage: React.FC = () => {
 
           <IconButton
             icon="sidebar-right"
-            label={sidebar.infoPaneOpen ? '收起助手详情' : '打开助手详情'}
+            label={sidebar.infoPaneOpen ? '收起详情' : '打开详情'}
             onClick={() => runtime.toggleInfoPane()}
           />
         </div>
@@ -477,15 +606,17 @@ export const TranscriptStage: React.FC = () => {
         </div>
       )}
 
-      {/* Floating interactive 3D Boro companion badge when chatting (personal mode only) */}
-      {!isEmptyChat && !isGroupRoom && !isTeamBot && mountStageLive3D && showCornerMascot && (
-        <div className="sand-boro-floating-orb" title="Boro · 3D 实时伴侣形象">
-          <BoroCompanion3D size={86} mood={boroMood} theme={state.theme} />
-        </div>
-      )}
-
-      <div className="sand-transcript-scroll" ref={scrollRef}>
-        <div className="sand-transcript-column">
+      <div
+        className="sand-transcript-scroll sand-virtual-transcript"
+        ref={scrollRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+          isPinnedBottomRef.current = distFromBottom < 48;
+          setShowScrollBottom(distFromBottom > 120);
+        }}
+      >
+        <div className="sand-transcript-column sand-virtual-transcript__inner">
           {isEmptyChat ? (
             activeAgent ? (
               isTeamBot ? (
@@ -505,33 +636,6 @@ export const TranscriptStage: React.FC = () => {
                   <p className="sand-teammate-desc">
                     {activeAgent.description || `团队数字员工 @${activeAgent.handle}`}
                   </p>
-                  <div className="sand-group-roster-strip">
-                    <span className="sand-group-member-chip">
-                      <span>@{activeAgent.handle}</span>
-                      <small>{activeAgent.default_mode.toUpperCase()}</small>
-                    </span>
-                    {activeAgent.skill_names.map((sk) => (
-                      <span key={sk} className="sand-group-member-chip">
-                        <span>Skill: {sk}</span>
-                      </span>
-                    ))}
-                    {canTuneActiveBot && (
-                      <button
-                        type="button"
-                        className="sand-btn"
-                        data-size="sm"
-                        onClick={() =>
-                          runtime.openModal({
-                            kind: 'bot-config',
-                            agentId: activeAgent.id,
-                            initialTab: 'overview',
-                          })
-                        }
-                      >
-                        参数微调 &amp; Skill 配置
-                      </button>
-                    )}
-                  </div>
                   {activeAgent.suggested_prompts.length > 0 && (
                     <div className="sand-group-starters">
                       {activeAgent.suggested_prompts.map((starter) => (
@@ -549,13 +653,11 @@ export const TranscriptStage: React.FC = () => {
                 </div>
               ) : isGroupRoom ? (
                 <div className="sand-group-welcome">
-                  <div className="sand-group-welcome-badge">
-                    <Icon name="users" size="lg" />
-                  </div>
+                  <GroupAvatar members={groupMembers} theme={state.theme} size="lg" />
                   <h2 className="sand-teammate-title">{activeAgent.name}</h2>
                   <p className="sand-teammate-desc">
                     {activeAgent.description ||
-                      `共 ${groupMembers.length} 位成员协作。不加 @ 时默认由主控 Lead @${primaryLead?.handle ?? 'boro'} 接话统筹并按需委派专家。`}
+                      `共 ${groupMembers.length} 位成员。默认由 @${primaryLead?.handle ?? 'boro'} 牵头统筹，或输入 @ 直接指派专家。`}
                   </p>
                   <div className="sand-group-roster-strip">
                     {groupMembers.map((m) => (
@@ -575,7 +677,7 @@ export const TranscriptStage: React.FC = () => {
                   <div className="sand-group-starters">
                     {[
                       '请各位成员同步当前工作区状态并明确协作分工',
-                      `@${primaryLead?.handle ?? 'boro'} 请牵头评估本仓库近期的安全性与潜在漏洞`,
+                      `@${primaryLead?.handle ?? 'boro'} 请牵头梳理待办并分配任务`,
                     ].map((starter) => (
                       <button
                         key={starter}
@@ -594,17 +696,6 @@ export const TranscriptStage: React.FC = () => {
                   theme={state.theme}
                   mood={boroMood}
                   mountLive3D={mountStageLive3D}
-                  onSelectMood={setOverrideMood}
-                  skillCount={agentSkillCount}
-                  memoryCount={agentMemoryCount}
-                  routineCount={agentRoutineCount}
-                  onConfigureTab={(tab) =>
-                    runtime.openModal({
-                      kind: 'bot-config',
-                      agentId: activeAgent.id,
-                      initialTab: tab,
-                    })
-                  }
                   onPickPrompt={(prompt) => void handleSend(prompt)}
                 />
               )
@@ -615,40 +706,76 @@ export const TranscriptStage: React.FC = () => {
               </div>
             )
           ) : (
-            visibleItems.map((item) => {
+            visibleItems.map((item, idx) => {
               const isHighlighted = highlightedId === item.id;
+              const prevItem = idx > 0 ? visibleItems[idx - 1] : null;
+              const curTs =
+                item.kind === 'user' || item.kind === 'assistant-turn'
+                  ? item.timestampMs
+                  : undefined;
+              const prevTs =
+                prevItem && (prevItem.kind === 'user' || prevItem.kind === 'assistant-turn')
+                  ? prevItem.timestampMs
+                  : undefined;
+              const showTimeSep = Boolean(
+                curTs && (idx === 0 || (prevTs && curTs - prevTs > 10 * 60_000)),
+              );
+
+              let rowContent: React.ReactNode = null;
               switch (item.kind) {
-                case 'user':
-                  return (
+                case 'user': {
+                  const hasText = item.prompt.trim().length > 0;
+                  const atts = item.attachments ?? [];
+                  rowContent = (
                     <div
-                      key={item.id}
                       ref={(el) => {
                         if (el) rowRefs.current.set(item.id, el);
                         else rowRefs.current.delete(item.id);
                       }}
-                      className="sand-user-row sand-message-row"
+                      className="sand-user-row sand-message-row sand-transcript-row"
                       data-highlighted={isHighlighted}
                     >
-                      <div className="sand-row-hover-actions" data-align="right">
-                        <IconButton
-                          icon="reply"
-                          label="引用回复"
-                          size="sm"
-                          onClick={() => {
-                            setReplyTarget({ id: item.id, author: 'user', quote: item.prompt });
-                            textareaRef.current?.focus();
-                          }}
+                      {atts.length > 0 && activeSession && (
+                        <MessageAttachmentGrid
+                          sessionId={activeSession.session_id}
+                          attachments={atts}
+                          align="right"
+                          loadPreview={(sid, aid) => runtime.getAttachmentPreview(sid, aid)}
+                          onOpenAttachment={openAttachmentViewer}
+                          onDownloadAttachment={handleDownloadAttachment}
                         />
-                        <IconButton
-                          icon={copiedId === item.id ? 'check' : 'copy'}
-                          label="复制"
-                          size="sm"
-                          onClick={() => handleCopy(item.id, item.prompt)}
-                        />
-                      </div>
-                      <div className="sand-user-bubble">{item.prompt}</div>
+                      )}
+
+                      {hasText && (
+                        <div className="sand-user-bubble-wrap">
+                          <div className="sand-message-hover-actions" data-align="right">
+                            <IconButton
+                              icon="reply"
+                              label="引用回复"
+                              size="sm"
+                              onClick={() => {
+                                setReplyTarget({
+                                  id: item.id,
+                                  author: 'user',
+                                  quote: item.prompt,
+                                });
+                                textareaRef.current?.focus();
+                              }}
+                            />
+                            <IconButton
+                              icon={copiedId === item.id ? 'check' : 'copy'}
+                              label="复制"
+                              size="sm"
+                              onClick={() => handleCopy(item.id, item.prompt)}
+                            />
+                          </div>
+                          <div className="sand-user-bubble">{item.prompt}</div>
+                        </div>
+                      )}
                     </div>
                   );
+                  break;
+                }
 
                 case 'assistant-turn': {
                   const liveStatus = resolveAssistantActivityLabel(item);
@@ -676,21 +803,22 @@ export const TranscriptStage: React.FC = () => {
                   const isSpecialistSpeaker = Boolean(
                     isGroupRoom && agentSpeaker && !isLeadSpeaker,
                   );
+                  const waitingForText =
+                    item.status === 'running' && item.text.trim().length === 0;
 
-                  return (
+                  rowContent = (
                     <div
-                      key={item.id}
                       ref={(el) => {
                         if (el) rowRefs.current.set(item.id, el);
                         else rowRefs.current.delete(item.id);
                       }}
-                      className="sand-assistant-row sand-message-row"
+                      className="sand-author-run sand-message-row sand-transcript-row"
                       data-highlighted={isHighlighted}
                     >
-                      <div className="sand-sender-header">
+                      <div className="sand-author-run__gutter">
                         {isBoroSpeaker ? (
                           <AgentAvatar
-                            size="xs"
+                            size="sm"
                             name={speakerName}
                             theme={state.theme}
                             mood={
@@ -705,63 +833,85 @@ export const TranscriptStage: React.FC = () => {
                         ) : (
                           <span
                             className="sand-speaker-dot"
-                            style={{ background: speakerAgent?.avatar_color || '#6366f1' }}
+                            style={{
+                              width: 28,
+                              height: 28,
+                              fontSize: 12,
+                              background: speakerAgent?.avatar_color || '#6366f1',
+                            }}
                           >
                             {speakerName.slice(0, 1).toUpperCase()}
                           </span>
                         )}
-                        <span className="sand-sender-name">{speakerName}</span>
-                        {isGroupRoom && speakerHandle && (
-                          <span className="sand-sender-handle">@{speakerHandle}</span>
-                        )}
-                        {isLeadSpeaker && <span className="sand-lead-pill">Lead</span>}
-                        {isSpecialistSpeaker && (
-                          <span className="sand-collab-pill">协作委派</span>
-                        )}
-                        {item.status !== 'running' && item.text.trim().length > 0 && (
-                          <div className="sand-row-hover-actions" data-align="left">
-                            <IconButton
-                              icon="reply"
-                              label="引用回复"
-                              size="sm"
-                              onClick={() => {
-                                setReplyTarget({
-                                  id: item.id,
-                                  author: isBoroSpeaker ? 'boro' : 'user',
-                                  quote: item.text,
-                                });
-                                textareaRef.current?.focus();
-                              }}
-                            />
-                            <IconButton
-                              icon={copiedId === item.id ? 'check' : 'copy'}
-                              label="复制回复"
-                              size="sm"
-                              onClick={() => handleCopy(item.id, item.text)}
-                            />
-                          </div>
-                        )}
                       </div>
 
-                      {liveStatus && (
-                        <div className="sand-ephemeral-status" aria-live="polite">
-                          <span className="sand-ephemeral-dot" />
-                          <span>{liveStatus}</span>
+                      <div className="sand-author-run__column">
+                        <div className="sand-sender-header">
+                          <span className="sand-transcript-sender-name">{speakerName}</span>
+                          {isGroupRoom && speakerHandle && (
+                            <span className="sand-sender-handle">@{speakerHandle}</span>
+                          )}
+                          {isLeadSpeaker && <span className="sand-lead-pill">Lead</span>}
+                          {isSpecialistSpeaker && (
+                            <span className="sand-collab-pill">协作委派</span>
+                          )}
+                          {item.status !== 'running' && item.text.trim().length > 0 && (
+                            <div className="sand-message-hover-actions" data-align="left">
+                              <IconButton
+                                icon="reply"
+                                label="引用回复"
+                                size="sm"
+                                onClick={() => {
+                                  setReplyTarget({
+                                    id: item.id,
+                                    author: isBoroSpeaker ? 'boro' : 'user',
+                                    quote: item.text,
+                                  });
+                                  textareaRef.current?.focus();
+                                }}
+                              />
+                              <IconButton
+                                icon={copiedId === item.id ? 'check' : 'copy'}
+                                label="复制回复"
+                                size="sm"
+                                onClick={() => handleCopy(item.id, item.text)}
+                              />
+                            </div>
+                          )}
                         </div>
-                      )}
 
-                      {item.text && <MarkdownContent content={item.text} />}
-                      {item.error && <div className="sand-error-strip">{item.error}</div>}
+                        {waitingForText && (
+                          <div className="sand-message-typing" aria-live="polite">
+                            <span className="sand-message-typing__dots" aria-hidden="true">
+                              <span className="sand-message-typing__dot" />
+                              <span className="sand-message-typing__dot" />
+                              <span className="sand-message-typing__dot" />
+                            </span>
+                            {liveStatus && (
+                              <span className="sand-message-typing__label">{liveStatus}</span>
+                            )}
+                          </div>
+                        )}
+
+                        {item.text && (
+                          <div className="sand-agent-bubble">
+                            <MarkdownContent content={item.text} />
+                          </div>
+                        )}
+
+                        {item.error && <div className="sand-error-strip">{item.error}</div>}
+                      </div>
                     </div>
                   );
+                  break;
                 }
 
                 case 'approval': {
                   const ap = item.approval;
                   const standingDisabled =
                     ap.standingGrantDisabledReason === 'group-chat' || isGroupRoom;
-                  return (
-                    <div key={item.id} className="sand-approval-card">
+                  rowContent = (
+                    <div className="sand-approval-card">
                       <div
                         style={{
                           display: 'flex',
@@ -852,223 +1002,137 @@ export const TranscriptStage: React.FC = () => {
                       )}
                     </div>
                   );
+                  break;
                 }
 
                 case 'error':
-                  return (
-                    <div key={item.id} className="sand-error-strip">
-                      {item.message}
-                    </div>
-                  );
-
-                default:
-                  return null;
+                  rowContent = <div className="sand-error-strip">{item.message}</div>;
+                  break;
               }
+
+              if (!rowContent) return null;
+              return (
+                <React.Fragment key={item.id}>
+                  {showTimeSep && curTs && (
+                    <div className="sand-transcript-time-separator">
+                      {formatTimeSeparator(curTs)}
+                    </div>
+                  )}
+                  {rowContent}
+                </React.Fragment>
+              );
             })
           )}
         </div>
       </div>
 
-      <div className="sand-composer-dock">
-        <div className="sand-composer-inner">
-          {isGroupRoom && (transcript?.groupActiveMembers.length ?? 0) > 0 && (
-            <div className="sand-group-activity-bar" aria-live="polite">
-              <span className="sand-ephemeral-dot" />
-              <div className="sand-group-activity-list">
-                {transcript?.groupActiveMembers.map((act) => (
-                  <span key={act.agent_id} className="sand-group-activity-chip">
-                    @{act.handle} · {act.detail || act.status}
-                  </span>
-                ))}
-              </div>
-            </div>
-          )}
+      {showScrollBottom && (
+        <button
+          type="button"
+          className="sand-scroll-bottom-btn"
+          aria-label="滚动到最新消息"
+          title="滚动到最新消息"
+          onClick={() => {
+            const el = scrollRef.current;
+            if (el) {
+              isPinnedBottomRef.current = true;
+              el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+              setShowScrollBottom(false);
+            }
+          }}
+        >
+          <Icon name="arrow-down" size="md" />
+        </button>
+      )}
 
-          <div className="sand-prompt-shell" style={{ position: 'relative' }}>
-            {isGroupRoom && mentionSuggestions.length > 0 && (
-              <div className="sand-mention-popover" role="listbox" aria-label="指派群成员">
-                {mentionSuggestions.map((member, idx) => (
-                  <button
-                    key={member.id}
-                    type="button"
-                    role="option"
-                    aria-selected={idx === mentionCursor % mentionSuggestions.length}
-                    className="sand-mention-option"
-                    data-active={idx === mentionCursor % mentionSuggestions.length}
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      applyMentionSuggestion(member);
-                    }}
-                  >
-                    <span
-                      className="sand-speaker-dot"
-                      style={{ background: member.avatar_color || '#6366f1' }}
-                    >
-                      {member.name.slice(0, 1).toUpperCase()}
-                    </span>
-                    <span className="sand-mention-option-meta">
-                      <strong>{member.name}</strong>
-                      <small>@{member.handle}</small>
-                    </span>
-                    {member.id === primaryLead?.id && (
-                      <span className="sand-lead-pill">Lead</span>
-                    )}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {replyTarget && (
-              <div className="sand-reply-preview">
-                <button
-                  type="button"
-                  className="sand-reply-preview-jump"
-                  onClick={() => scrollToRow(replyTarget.id)}
-                >
-                  <Icon name="reply" size="xs" />
-                  <span>
-                    回复 {replyTarget.author === 'boro' ? 'Boro' : '自己'}：
-                    {replyTarget.quote.replace(/\s+/g, ' ').slice(0, 72)}
-                  </span>
-                </button>
-                <IconButton
-                  icon="close"
-                  label="取消引用"
-                  size="sm"
-                  onClick={() => setReplyTarget(null)}
-                />
-              </div>
-            )}
-
-            <textarea
-              ref={textareaRef}
-              rows={1}
-              className="sand-prompt-textarea"
-              placeholder={
-                isGroupRoom
-                  ? `在群聊中发言（输入 @ 指定专家，默认由 @${primaryLead?.handle ?? 'boro'} 统筹）…`
-                  : isRunning
-                    ? '补充一句或调整方向，随时告诉 Boro…'
-                    : '像聊天一样告诉 Boro 你想做什么…'
-              }
-              value={draft}
-              disabled={!activeAgent || busy}
-              onChange={(e) => {
-                setDraft(e.target.value);
-                updateMentionDetector(e.target.value, e.target.selectionStart);
-              }}
-              onClick={(e) =>
-                updateMentionDetector(e.currentTarget.value, e.currentTarget.selectionStart)
-              }
-              onKeyDown={(e) => {
-                if (isGroupRoom && mentionSuggestions.length > 0) {
-                  if (e.key === 'ArrowDown') {
-                    e.preventDefault();
-                    setMentionCursor((c) => (c + 1) % mentionSuggestions.length);
-                    return;
-                  }
-                  if (e.key === 'ArrowUp') {
-                    e.preventDefault();
-                    setMentionCursor(
-                      (c) => (c - 1 + mentionSuggestions.length) % mentionSuggestions.length,
-                    );
-                    return;
-                  }
-                  if (e.key === 'Enter' || e.key === 'Tab') {
-                    e.preventDefault();
-                    const picked =
-                      mentionSuggestions[mentionCursor % mentionSuggestions.length];
-                    if (picked) applyMentionSuggestion(picked);
-                    return;
-                  }
-                  if (e.key === 'Escape') {
-                    e.preventDefault();
-                    setMentionMatch(null);
-                    return;
-                  }
-                }
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  void handleSend();
-                }
-              }}
-            />
-
-            <div className="sand-composer-footer">
-              <div className="sand-composer-chips">
-                {isSysAdmin ? (
-                  <button
-                    type="button"
-                    className="sand-composer-chip"
-                    title="自定义或切换大模型接口"
-                    onClick={() => runtime.openModal({ kind: 'settings', section: 'models' })}
-                  >
-                    <Icon name="sparkles" size="xs" />
-                    <span className="sand-composer-chip-text">{activeModelLabel}</span>
-                  </button>
-                ) : (
-                  <span
-                    className="sand-composer-chip"
-                    style={{ cursor: 'default', opacity: 0.78 }}
-                    title="模型端口由系统管理员统一配置"
-                  >
-                    <Icon name="sparkles" size="xs" />
-                    <span className="sand-composer-chip-text">{activeModelLabel}</span>
-                  </span>
-                )}
-
-                {!isGroupRoom && activeAgent && (
-                  <button
-                    type="button"
-                    className="sand-composer-chip"
-                    title="管理定时任务、长期记忆与技能"
-                    onClick={() =>
-                      runtime.openModal({
-                        kind: 'bot-config',
-                        agentId: activeAgent.id,
-                        initialTab: 'automations',
-                      })
-                    }
-                  >
-                    <Icon name="clock" size="xs" />
-                    <span className="sand-composer-chip-text">
-                      {agentRoutineCount > 0 ? `${agentRoutineCount} 个定时任务` : '定时任务'}
-                    </span>
-                  </button>
-                )}
-
-                {isGroupRoom && (
-                  <span className="sand-group-footer-hint">
-                    默认将由主控 @{primaryLead?.handle ?? 'boro'} 接话统筹 · 输入 @ 可直接指派专家
-                  </span>
-                )}
-              </div>
-
-              {isRunning && !draft.trim() ? (
-                <button
-                  type="button"
-                  className="sand-send-cta"
-                  aria-label="停止生成"
-                  title="暂停 Boro 当前处理"
-                  onClick={() => void runtime.interruptActiveRun()}
-                >
-                  <Icon name="stop" size="sm" />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="sand-send-cta"
-                  aria-label={isRunning ? '发送补充说明' : '发送消息'}
-                  disabled={!activeAgent || !draft.trim() || busy}
-                  onClick={() => void handleSend()}
-                >
-                  <Icon name="arrow-up" size="md" />
-                </button>
-              )}
+      {isGroupRoom && (transcript?.groupActiveMembers.length ?? 0) > 0 && (
+        <div className="sand-group-activity-dock">
+          <div className="sand-group-activity-bar" aria-live="polite">
+            <span className="sand-ephemeral-dot" />
+            <div className="sand-group-activity-list">
+              {transcript?.groupActiveMembers.map((act) => (
+                <span key={act.agent_id} className="sand-group-activity-chip">
+                  @{act.handle} · {act.detail || act.status}
+                </span>
+              ))}
             </div>
           </div>
         </div>
-      </div>
+      )}
+
+      <ChatComposer
+        textareaRef={textareaRef}
+        draft={draft}
+        onDraftChange={(val, cursor) => {
+          setDraft(val);
+          updateMentionDetector(val, cursor);
+        }}
+        stagedAttachments={stagedAttachments}
+        onRemoveAttachment={(localId) =>
+          setStagedAttachments((prev) => prev.filter((item) => item.localId !== localId))
+        }
+        onPickFiles={() => void handlePickFiles()}
+        onBrowserFilesSelected={(files) => void handleBrowserFiles(files)}
+        attachmentNotice={attachmentNotice}
+        onSend={() => void handleSend()}
+        onInterrupt={() => void runtime.interruptActiveRun()}
+        isRunning={isRunning}
+        disabled={!activeAgent}
+        busy={busy}
+        placeholder={
+          isGroupRoom
+            ? `在群聊中发言（输入 @ 指派专家，默认由 @${primaryLead?.handle ?? 'boro'} 统筹）…`
+            : isRunning
+              ? '补充说明或上传文件，随时发送…'
+              : `发送消息给 ${activeAgent?.name ?? 'Boro'}，或拖入 / 粘贴文件…`
+        }
+        isGroupRoom={isGroupRoom}
+        primaryLeadHandle={primaryLead?.handle}
+        mentionSuggestions={mentionSuggestions}
+        mentionCursor={mentionCursor}
+        onMentionCursorChange={setMentionCursor}
+        onApplyMention={applyMentionSuggestion}
+        onDismissMention={() => setMentionMatch(null)}
+        replyTarget={replyTarget}
+        onClearReply={() => setReplyTarget(null)}
+        onJumpToReply={scrollToRow}
+        activeModelLabel={activeModelLabel}
+        canConfigureModels={isSysAdmin}
+        onOpenModelSettings={() => runtime.openModal({ kind: 'settings', section: 'models' })}
+        onInsertMentionChar={
+          isGroupRoom
+            ? () => {
+                const ta = textareaRef.current;
+                const prefix = draft && !draft.endsWith(' ') ? `${draft} @` : `${draft}@`;
+                setDraft(prefix);
+                updateMentionDetector(prefix, prefix.length);
+                ta?.focus();
+              }
+            : undefined
+        }
+      />
+
+      {lightboxTarget && sessionImages.length > 0 && (
+        <MediaLightboxModal
+          sessionId={lightboxTarget.sessionId}
+          images={sessionImages}
+          activeId={lightboxTarget.activeId}
+          initialPreview={lightboxTarget.initialPreview}
+          loadPreview={(sid, aid) => runtime.getAttachmentPreview(sid, aid)}
+          onDownload={handleDownloadAttachment}
+          onClose={() => setLightboxTarget(null)}
+        />
+      )}
+
+      {fileStageTarget && (
+        <FileStageModal
+          sessionId={fileStageTarget.sessionId}
+          attachment={fileStageTarget.attachment}
+          loadPreview={(sid, aid) => runtime.getAttachmentPreview(sid, aid)}
+          onDownload={handleDownloadAttachment}
+          onClose={() => setFileStageTarget(null)}
+        />
+      )}
     </main>
   );
 };

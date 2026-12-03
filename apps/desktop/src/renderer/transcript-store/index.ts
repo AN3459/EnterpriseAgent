@@ -5,6 +5,7 @@
 import type {
   AgentMode,
   ApprovalCategory,
+  AttachmentRef,
   CheckpointRecord,
   DecisionKind,
   Event,
@@ -51,6 +52,8 @@ export type TranscriptItem =
       mode: AgentMode;
       author?: MessageAuthor;
       mentionedAgentIds?: string[];
+      attachments?: AttachmentRef[];
+      timestampMs?: number;
     }
   | {
       id: string;
@@ -64,6 +67,7 @@ export type TranscriptItem =
       status: 'running' | 'completed' | 'interrupted' | 'failed';
       error?: string;
       usage?: TurnUsage;
+      timestampMs?: number;
     }
   | { id: string; kind: 'approval'; approval: ApprovalEntry }
   | { id: string; kind: 'steer'; message: string }
@@ -163,7 +167,7 @@ function withSpeakerAssistantTurn(
     }
   }
 
-  const created: AssistantTurnEntry = {
+    const created: AssistantTurnEntry = {
     id: `a-${seq}-${turnId}-${targetKey ?? 'default'}`,
     kind: 'assistant-turn',
     turnId,
@@ -173,6 +177,7 @@ function withSpeakerAssistantTurn(
     tools: [],
     diffs: [],
     status: 'running',
+    timestampMs: Date.now(),
   };
   next.push(transform(created));
   return next;
@@ -241,6 +246,8 @@ export function reduceSessionEvent(
             mode: msg.mode,
             author: msg.author ?? undefined,
             mentionedAgentIds: msg.mentioned_agent_ids,
+            attachments: msg.attachments,
+            timestampMs: ev.timestamp_ms,
           },
           {
             id: `a-${ev.seq}-${msg.turn_id}`,
@@ -252,6 +259,7 @@ export function reduceSessionEvent(
             tools: [],
             diffs: [],
             status: 'running',
+            timestampMs: ev.timestamp_ms,
           },
         ],
       };
@@ -395,7 +403,13 @@ export function reduceSessionEvent(
         maxSeq,
         items: [
           ...prev.items,
-          { id: `u-steer-${ev.seq}`, kind: 'user', prompt: msg.message, mode: 'execute' },
+          {
+            id: `u-steer-${ev.seq}`,
+            kind: 'user',
+            prompt: msg.message,
+            mode: 'execute',
+            timestampMs: ev.timestamp_ms,
+          },
         ],
       };
 
@@ -460,4 +474,43 @@ export class TranscriptStoreRegistry {
   delete(sessionId: string): void {
     this.#stores.delete(sessionId);
   }
+}
+
+/**
+ * Extracts a concise sidebar preview snippet and timestamp from a transcript snapshot,
+ * matching Grok Bot's conversation row preview behavior.
+ */
+export function getConversationPreview(state: SessionTranscriptState | null | undefined): {
+  preview: string;
+  timestampMs: number | null;
+} {
+  if (!state || state.items.length === 0) {
+    return { preview: '', timestampMs: null };
+  }
+  for (let i = state.items.length - 1; i >= 0; i -= 1) {
+    const item = state.items[i];
+    if (item.kind === 'assistant-turn') {
+      const text = item.text.replace(/\s+/g, ' ').trim();
+      if (text) {
+        return { preview: text, timestampMs: item.timestampMs ?? null };
+      }
+      if (item.status === 'running') {
+        return { preview: '正在回复…', timestampMs: item.timestampMs ?? null };
+      }
+    }
+    if (item.kind === 'user') {
+      const text = item.prompt.replace(/\s+/g, ' ').trim();
+      if (text) {
+        return { preview: text, timestampMs: item.timestampMs ?? null };
+      }
+      if (item.attachments && item.attachments.length > 0) {
+        const label =
+          item.attachments.length === 1
+            ? `[文件] ${item.attachments[0].filename}`
+            : `[${item.attachments.length} 个文件]`;
+        return { preview: label, timestampMs: item.timestampMs ?? null };
+      }
+    }
+  }
+  return { preview: '', timestampMs: null };
 }

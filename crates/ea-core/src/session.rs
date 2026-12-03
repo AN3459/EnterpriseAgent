@@ -11,9 +11,9 @@ use ea_llm::{LlmClient, LlmError, LlmMessage, StreamChunk};
 use ea_mcp::McpHub;
 use ea_policy::{AuditStore, SentinelPolicy};
 use ea_protocol::{
-    AgentKind, AgentMode, AgentProfile, CheckpointRecord, DecisionKind, Event, EventMsg,
-    MessageAuthor, Op, PrincipalRecord, SecurityPreset, SessionMeta, Submission, TurnEndStatus,
-    TurnUsage, now_ms,
+    AgentKind, AgentMode, AgentProfile, AttachmentRef, CheckpointRecord, DecisionKind, Event,
+    EventMsg, MessageAuthor, Op, PrincipalRecord, SecurityPreset, SessionMeta, Submission,
+    TurnEndStatus, TurnUsage, now_ms,
 };
 use ea_sandbox::egress::EgressProxyBridge;
 use ea_scheduler::RoutineScheduler;
@@ -496,6 +496,7 @@ async fn run_session_actor(
                 author,
                 mentioned_agent_ids,
                 reply_to_seq: _,
+                attachments,
             } => {
                 let turn_id = format!("turn_{}", &Uuid::new_v4().to_string()[..8]);
                 let cancel = CancellationToken::new();
@@ -513,9 +514,13 @@ async fn run_session_actor(
                     author,
                     speaker: default_speaker.clone(),
                     mentioned_agent_ids,
+                    attachments: attachments.clone(),
                 });
 
-                history.push(LlmMessage::User { content: prompt.clone() });
+                let llm_user_content = format_user_turn_with_attachments(&prompt, &attachments);
+                history.push(LlmMessage::User {
+                    content: llm_user_content,
+                });
 
                 let mut total_usage = TurnUsage {
                     prompt_tokens: 0,
@@ -818,6 +823,65 @@ fn save_session_history(path: &Path, history: &[LlmMessage]) {
             let _ = std::fs::rename(&tmp, path);
         }
     }
+}
+
+/// Formats user prompt + uploaded session attachments for LLM consumption.
+/// Embeds small UTF-8 text/code files inline (up to 32 KB per file / 96 KB total) and exposes
+/// workspace-relative paths (`.ea_attachments/...`) so tools (`read_file`, shell) can inspect larger files.
+fn format_user_turn_with_attachments(prompt: &str, attachments: &[AttachmentRef]) -> String {
+    if attachments.is_empty() {
+        return prompt.to_string();
+    }
+    const MAX_INLINE_FILE_BYTES: usize = 32 * 1024;
+    const MAX_TOTAL_INLINE_BYTES: usize = 96 * 1024;
+
+    let mut lines = Vec::new();
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        lines.push("Please inspect the attached file(s).".to_string());
+    } else {
+        lines.push(prompt.to_string());
+    }
+
+    lines.push("\n<attached_files>".to_string());
+    let mut embedded_bytes = 0usize;
+    for att in attachments {
+        let path_hint = att
+            .workspace_rel_path
+            .as_deref()
+            .unwrap_or(att.storage_path.as_str());
+        lines.push(format!(
+            "  <file id=\"{}\" name=\"{}\" kind=\"{}\" mime=\"{}\" bytes=\"{}\" workspace_path=\"{}\" storage_path=\"{}\" />",
+            att.attachment_id,
+            att.filename,
+            att.kind,
+            att.mime_type,
+            att.byte_size,
+            path_hint,
+            att.storage_path
+        ));
+
+        if att.kind == "text"
+            && att.byte_size as usize <= MAX_INLINE_FILE_BYTES
+            && embedded_bytes < MAX_TOTAL_INLINE_BYTES
+            && let Ok(bytes) = std::fs::read(&att.storage_path)
+            && let Ok(text) = std::str::from_utf8(&bytes)
+        {
+            let take = bytes.len().min(MAX_TOTAL_INLINE_BYTES - embedded_bytes);
+            embedded_bytes += take;
+            let snippet = if take < bytes.len() {
+                format!("{}…", &text[..text.floor_char_boundary(take)])
+            } else {
+                text.to_string()
+            };
+            lines.push(format!(
+                "  <file_preview name=\"{}\">\n{}\n  </file_preview>",
+                att.filename, snippet
+            ));
+        }
+    }
+    lines.push("</attached_files>".to_string());
+    lines.join("\n")
 }
 
 #[allow(dead_code)]

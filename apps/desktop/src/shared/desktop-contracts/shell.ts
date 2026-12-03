@@ -1,8 +1,8 @@
 /** Shell & local host daemon supervision RPC contracts. */
 import { rpcMethod } from '../ipc/declaration.js';
-import { rpcBoolean, rpcString } from '../ipc/schema.js';
-import type { HostDaemonDiagnostics } from '../ea-types.js';
-import { themePreferenceField } from './fields.js';
+import { rpcBoolean, rpcOptional, rpcString } from '../ipc/schema.js';
+import type { HostDaemonDiagnostics, PickedAttachmentPayload } from '../ea-types.js';
+import { nonBlankString, themePreferenceField } from './fields.js';
 
 export function createShellMethods() {
   return {
@@ -10,6 +10,15 @@ export function createShellMethods() {
       url: rpcString(),
     }),
     pickWorkspaceDirectory: rpcMethod<string | null>().noArgs,
+    pickAttachmentFiles: rpcMethod<PickedAttachmentPayload[]>().noArgs,
+    readLocalFileForAttachment: rpcMethod<PickedAttachmentPayload | null>().args({
+      filePath: nonBlankString,
+    }),
+    saveAttachmentToDisk: rpcMethod<{ saved: boolean; savedPath?: string }>().args({
+      sessionId: nonBlankString,
+      attachmentId: nonBlankString,
+      suggestedName: rpcOptional(rpcString()),
+    }),
     getDefaultWorkspace: rpcMethod<string>().noArgs,
     getWindowState: rpcMethod<{ isMaximized: boolean; width: number; height: number }>().noArgs,
     minimizeWindow: rpcMethod<void>().noArgs,

@@ -6,6 +6,7 @@ import { BotConfigureDialog } from './views/modals/bot-configure-dialog.js';
 import { CommandPaletteModal } from './views/modals/command-palette-modal.js';
 import { CreateGroupModal } from './views/modals/create-group-modal.js';
 import { SettingsModal } from './views/modals/settings-modal.js';
+import { NewConversationStage } from './views/new-conversation-stage.js';
 import { SidebarPane } from './views/sidebar-pane.js';
 import { TranscriptStage } from './views/transcript-stage.js';
 
@@ -59,7 +60,7 @@ export const AppShell: React.FC = () => {
       data-sidebar-collapsed={sidebar.isCollapsed ? 'true' : 'false'}
     >
       <SidebarPane />
-      <TranscriptStage />
+      {state.composingNewChat ? <NewConversationStage /> : <TranscriptStage />}
       <BotDetailsPane />
 
       {state.modal?.kind === 'command-palette' && <CommandPaletteModal />}

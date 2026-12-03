@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use ea_core::{SessionHandle, SessionRuntimeConfig};
 use ea_protocol::{
-    AgentProfile, EventMsg, GroupMemberActivity, MessageAuthor, Op, Submission, TurnEndStatus,
-    TurnUsage,
+    AgentProfile, AttachmentRef, EventMsg, GroupMemberActivity, MessageAuthor, Op, Submission,
+    TurnEndStatus, TurnUsage,
 };
 use uuid::Uuid;
 
@@ -260,6 +260,7 @@ pub fn bridge_worker_event_into_room(
 }
 
 /// Spawns asynchronous execution of a human turn inside a composite Group Chat Room.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_group_user_turn(
     state: Arc<GatewayState>,
     room_handle: SessionHandle,
@@ -268,6 +269,7 @@ pub fn spawn_group_user_turn(
     prompt: String,
     author: Option<MessageAuthor>,
     mentioned_agent_ids: Vec<String>,
+    attachments: Vec<AttachmentRef>,
 ) {
     tokio::spawn(async move {
         let principal = state.agent_store.resolve_principal(&caller_id);
@@ -300,6 +302,7 @@ pub fn spawn_group_user_turn(
             author: Some(resolved_author.clone()),
             speaker: None,
             mentioned_agent_ids: explicit_ids,
+            attachments: attachments.clone(),
         });
 
         let targets: Vec<AgentProfile> = if has_explicit {
@@ -361,9 +364,10 @@ pub fn spawn_group_user_turn(
             let cid = caller_id.clone();
             let p_str = contextual_prompt.clone();
             let target_c = target.clone();
+            let atts_c = attachments.clone();
 
             futs.push(tokio::spawn(async move {
-                run_single_group_member_turn(st, rh, gp, target_c, ms, cid, p_str).await
+                run_single_group_member_turn(st, rh, gp, target_c, ms, cid, p_str, atts_c).await
             }));
         }
 
@@ -409,6 +413,7 @@ async fn run_single_group_member_turn(
     all_members: Vec<AgentProfile>,
     caller_id: String,
     prompt: String,
+    attachments: Vec<AttachmentRef>,
 ) -> anyhow::Result<TurnUsage> {
     let worker_h = ensure_group_worker_session(
         &state,
@@ -432,6 +437,7 @@ async fn run_single_group_member_turn(
             author: None,
             mentioned_agent_ids: Vec::new(),
             reply_to_seq: None,
+            attachments,
         },
     })?;
 

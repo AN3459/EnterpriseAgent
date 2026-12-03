@@ -4,6 +4,8 @@
 import type {
   AgentMode,
   AgentProfile,
+  AttachmentPreviewPayload,
+  AttachmentRef,
   CheckpointRecord,
   DecisionKind,
   MessageAuthor,
@@ -107,7 +109,13 @@ export function createCoordinatorHandlers(deps: {
 
     sendPrompt: async (args, signal) => {
       const sessionId = reqStr(args, 'sessionId');
-      const prompt = reqStr(args, 'prompt');
+      const prompt = typeof args.prompt === 'string' ? args.prompt : '';
+      const attachments = Array.isArray(args.attachments)
+        ? (args.attachments as AttachmentRef[])
+        : [];
+      if (!prompt.trim() && attachments.length === 0) {
+        throw new Error('Missing prompt and attachments for sendPrompt');
+      }
       const mentionedAgentIds = Array.isArray(args.mentionedAgentIds)
         ? args.mentionedAgentIds.filter((v): v is string => typeof v === 'string' && v.length > 0)
         : undefined;
@@ -125,6 +133,7 @@ export function createCoordinatorHandlers(deps: {
             ? { mentioned_agent_ids: mentionedAgentIds }
             : {}),
           ...(author ? { author } : {}),
+          ...(attachments.length > 0 ? { attachments } : {}),
         },
       };
       if (!ws.sendSubmission(sessionId, submission)) {
@@ -135,6 +144,48 @@ export function createCoordinatorHandlers(deps: {
         );
       }
       return { accepted: true };
+    },
+
+    uploadSessionAttachment: async (args, signal) => {
+      const sessionId = reqStr(args, 'sessionId');
+      const filename = reqStr(args, 'filename');
+      const dataBase64 = reqStr(args, 'dataBase64');
+      const mimeType = typeof args.mimeType === 'string' ? args.mimeType : undefined;
+      return http.post<AttachmentRef>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/attachments`,
+        {
+          filename,
+          ...(mimeType ? { mime_type: mimeType } : {}),
+          data_base64: dataBase64,
+        },
+        signal,
+      );
+    },
+
+    listSessionAttachments: async (args, signal) => {
+      const sessionId = reqStr(args, 'sessionId');
+      return http.get<AttachmentRef[]>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/attachments`,
+        signal,
+      );
+    },
+
+    getAttachmentPreview: async (args, signal) => {
+      const sessionId = reqStr(args, 'sessionId');
+      const attachmentId = reqStr(args, 'attachmentId');
+      return http.get<AttachmentPreviewPayload>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}/preview`,
+        signal,
+      );
+    },
+
+    deleteSessionAttachment: async (args, signal) => {
+      const sessionId = reqStr(args, 'sessionId');
+      const attachmentId = reqStr(args, 'attachmentId');
+      return http.delete<{ deleted: boolean }>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}`,
+        signal,
+      );
     },
 
     steerAgentRun: async (args, signal) => {

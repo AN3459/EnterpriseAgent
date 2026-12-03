@@ -42,7 +42,13 @@ export type IconName =
   | 'sun'
   | 'moon'
   | 'chat-bubble'
-  | 'reply';
+  | 'reply'
+  | 'paperclip'
+  | 'file-text'
+  | 'image'
+  | 'download'
+  | 'arrow-down'
+  | 'info';
 
 const SIZE_PX: Record<'xs' | 'sm' | 'md' | 'lg' | 'xl', number> = {
   xs: 12,
@@ -258,6 +264,40 @@ function renderGlyph(name: IconName): React.ReactNode {
         <>
           <path d="M9 14L4 9l5-5" />
           <path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v1.5" />
+        </>
+      );
+    case 'paperclip':
+      return (
+        <path d="M21.44 11.05l-8.49 8.49a5.5 5.5 0 0 1-7.78-7.78l8.49-8.49a3.5 3.5 0 0 1 4.95 4.95l-8.49 8.48a1.5 1.5 0 0 1-2.12-2.12l7.78-7.78" />
+      );
+    case 'file-text':
+      return (
+        <>
+          <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5z" />
+          <path d="M14 3v5h5M8.5 13h7M8.5 17h4.5" />
+        </>
+      );
+    case 'image':
+      return (
+        <>
+          <rect x="3" y="4" width="18" height="16" rx="2.5" />
+          <circle cx="8.5" cy="9.5" r="1.5" />
+          <path d="M21 15.5l-4.5-4.5L6.5 20" />
+        </>
+      );
+    case 'download':
+      return (
+        <>
+          <path d="M12 4v11M7 11l5 5 5-5M5 20h14" />
+        </>
+      );
+    case 'arrow-down':
+      return <path d="M12 5v14M6 13l6 6 6-6" />;
+    case 'info':
+      return (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 16v-4M12 8h.01" />
         </>
       );
   }

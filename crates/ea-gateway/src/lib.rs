@@ -1,4 +1,5 @@
 pub mod agents;
+pub mod attachments;
 pub mod bot_router_impl;
 pub mod group_room;
 pub mod routes_ext;
@@ -406,6 +407,7 @@ impl GatewayState {
                 ref prompt,
                 ref author,
                 ref mentioned_agent_ids,
+                ref attachments,
                 ..
             } = sub.op
             && let Some(aid) = &meta.agent_id
@@ -419,6 +421,7 @@ impl GatewayState {
                 prompt.clone(),
                 author.clone(),
                 mentioned_agent_ids.clone(),
+                attachments.clone(),
             );
             return Ok(());
         }
@@ -459,6 +462,7 @@ impl RoutineExecutor for GatewayState {
                     author: None,
                     mentioned_agent_ids: Vec::new(),
                     reply_to_seq: None,
+                    attachments: Vec::new(),
                 },
             })?;
         }
@@ -526,6 +530,19 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/sessions/{id}/worktree-diff",
             get(routes_ext::get_session_worktree_diff),
         )
+        .route(
+            "/api/sessions/{id}/attachments",
+            get(attachments::list_session_attachments).post(attachments::upload_session_attachment),
+        )
+        .route(
+            "/api/sessions/{id}/attachments/{attachment_id}",
+            get(attachments::download_session_attachment)
+                .delete(attachments::delete_session_attachment),
+        )
+        .route(
+            "/api/sessions/{id}/attachments/{attachment_id}/preview",
+            get(attachments::preview_session_attachment),
+        )
         .route("/api/sessions/{id}/submit", post(routes_ext::submit_session_op))
         .route("/api/audit", get(list_audit_handler))
         .route(
@@ -578,6 +595,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         )
         .route("/api/hooks/{id}", delete(routes_ext::delete_hook))
         .route("/ws", get(ws_handler))
+        .layer(axum::extract::DefaultBodyLimit::max(72 * 1024 * 1024))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -953,6 +971,7 @@ mod tests {
                 author: None,
                 mentioned_agent_ids: Vec::new(),
                 reply_to_seq: None,
+                attachments: Vec::new(),
             },
         };
         socket
@@ -1378,6 +1397,7 @@ mod tests {
                         author: None,
                         mentioned_agent_ids: Vec::new(),
                         reply_to_seq: None,
+                        attachments: Vec::new(),
                     },
                 })
                 .unwrap()
@@ -1469,6 +1489,7 @@ mod tests {
                         author: None,
                         mentioned_agent_ids: Vec::new(),
                         reply_to_seq: None,
+                        attachments: Vec::new(),
                     },
                 })
                 .unwrap()
@@ -1633,6 +1654,7 @@ mod tests {
                         author: None,
                         mentioned_agent_ids: Vec::new(),
                         reply_to_seq: None,
+                        attachments: Vec::new(),
                     },
                 })
                 .unwrap()
@@ -1745,6 +1767,7 @@ mod tests {
                         author: None,
                         mentioned_agent_ids: Vec::new(),
                         reply_to_seq: None,
+                        attachments: Vec::new(),
                     },
                 })
                 .unwrap()
@@ -1983,6 +2006,7 @@ mod tests {
                         }),
                         mentioned_agent_ids: Vec::new(),
                         reply_to_seq: None,
+                        attachments: Vec::new(),
                     },
                 })
                 .unwrap()
@@ -2033,6 +2057,7 @@ mod tests {
                         author: None,
                         mentioned_agent_ids: vec!["agt_team_release_steward".into()],
                         reply_to_seq: None,
+                        attachments: Vec::new(),
                     },
                 })
                 .unwrap()
@@ -2070,6 +2095,7 @@ mod tests {
                         author: None,
                         mentioned_agent_ids: vec!["agt_team_sec_fixer".into()],
                         reply_to_seq: None,
+                        attachments: Vec::new(),
                     },
                 })
                 .unwrap()
@@ -2374,5 +2400,248 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn attachments_upload_preview_and_turn_consumption_e2e() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+
+        let data = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let state = GatewayState::initialize(data.path().to_path_buf(), None).unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.provider = ProviderConfig::mock_default();
+        }
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // 1. Login as Alice and create a personal Boro session
+        let alice_auth: ea_protocol::AuthSessionInfo = client
+            .post(format!("http://{addr}/api/auth/login"))
+            .json(&serde_json::json!({
+                "employee_id": "E1001",
+                "password": "123456"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let sess: SessionMeta = client
+            .post(format!("http://{addr}/api/sessions"))
+            .header("X-EA-Session-Token", &alice_auth.session_token)
+            .json(&serde_json::json!({ "cwd": ws.path(), "agent_id": "agt_personal_muse" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // 2. Upload text attachment + PNG attachment
+        let txt_resp = client
+            .post(format!("http://{addr}/api/sessions/{}/attachments", sess.session_id))
+            .header("X-EA-Session-Token", &alice_auth.session_token)
+            .json(&serde_json::json!({
+                "filename": "notes.md",
+                "mime_type": "text/markdown",
+                "data_base64": STANDARD.encode(b"# Release Notes\nAll checks green.\n")
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(txt_resp.status(), StatusCode::CREATED);
+        let txt_att: ea_protocol::AttachmentRef = txt_resp.json().await.unwrap();
+        assert_eq!(txt_att.kind, "text");
+        let ws_rel = txt_att.workspace_rel_path.clone().unwrap();
+        assert!(ws.path().join(&ws_rel).is_file(), "attachment must materialize into workspace");
+
+        let png_bytes: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let png_resp = client
+            .post(format!("http://{addr}/api/sessions/{}/attachments", sess.session_id))
+            .header("X-EA-Session-Token", &alice_auth.session_token)
+            .json(&serde_json::json!({
+                "filename": "diagram.png",
+                "mime_type": "image/png",
+                "data_base64": STANDARD.encode(png_bytes)
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(png_resp.status(), StatusCode::CREATED);
+        let png_att: ea_protocol::AttachmentRef = png_resp.json().await.unwrap();
+        assert_eq!(png_att.kind, "image");
+
+        // 3. List + Preview + Download
+        let list: Vec<ea_protocol::AttachmentRef> = client
+            .get(format!("http://{addr}/api/sessions/{}/attachments", sess.session_id))
+            .header("X-EA-Session-Token", &alice_auth.session_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list.len(), 2);
+
+        let preview: serde_json::Value = client
+            .get(format!(
+                "http://{addr}/api/sessions/{}/attachments/{}/preview",
+                sess.session_id, txt_att.attachment_id
+            ))
+            .header("X-EA-Session-Token", &alice_auth.session_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(preview["text_preview"], "# Release Notes\nAll checks green.\n");
+
+        let raw_dl = client
+            .get(format!(
+                "http://{addr}/api/sessions/{}/attachments/{}",
+                sess.session_id, png_att.attachment_id
+            ))
+            .header("X-EA-Session-Token", &alice_auth.session_token)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(raw_dl.as_ref(), png_bytes);
+
+        // 4. Submit 1:1 UserTurn carrying attachments -> TurnStarted event carries attachments and completes cleanly
+        let ws_url = format!(
+            "ws://{addr}/ws?session_id={}&after_seq=0&principal_id=usr_alice",
+            sess.session_id
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        socket
+            .send(WsMsg::Text(
+                serde_json::to_string(&Submission {
+                    id: "sub_att_1".into(),
+                    session_id: sess.session_id.clone(),
+                    op: Op::UserTurn {
+                        prompt: "Plan Mode: Summarize these files".into(),
+                        author: None,
+                        mentioned_agent_ids: Vec::new(),
+                        reply_to_seq: None,
+                        attachments: vec![txt_att.clone(), png_att.clone()],
+                    },
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        let mut saw_turn_attachments = false;
+        while let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), socket.next()).await
+        {
+            if let WsMsg::Text(txt) = frame {
+                let ev: Event = serde_json::from_str(&txt).unwrap();
+                if let EventMsg::TurnStarted { attachments, .. } = &ev.msg
+                    && attachments.len() == 2
+                {
+                    saw_turn_attachments = true;
+                }
+                if matches!(ev.msg, EventMsg::TurnCompleted { .. }) {
+                    break;
+                }
+            }
+        }
+        assert!(saw_turn_attachments, "TurnStarted must emit attached file refs");
+
+        // Verify history.json recorded `<attached_files>` and inline `<file_preview>` for the bot
+        let hist_raw = std::fs::read_to_string(
+            data.path().join("sessions").join(&sess.session_id).join("history.json"),
+        )
+        .unwrap();
+        assert!(hist_raw.contains("<attached_files>"));
+        assert!(hist_raw.contains("notes.md"));
+        assert!(hist_raw.contains("All checks green."));
+
+        // 5. Group Chat Turn with attachments -> forwards to group room & worker turn
+        let grp: AgentProfile = client
+            .post(format!("http://{addr}/api/groups"))
+            .header("X-EA-Session-Token", &alice_auth.session_token)
+            .json(&serde_json::json!({
+                "name": "Attach Group",
+                "member_agent_ids": ["agt_personal_muse", "agt_team_release_steward"],
+                "primary_agent_id": "agt_personal_muse"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let grp_sess: SessionMeta = client
+            .post(format!("http://{addr}/api/agents/{}/sessions", grp.id))
+            .header("X-EA-Session-Token", &alice_auth.session_token)
+            .json(&serde_json::json!({ "cwd": ws.path() }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let grp_ws_url = format!(
+            "ws://{addr}/ws?session_id={}&after_seq=0&principal_id=usr_alice",
+            grp_sess.session_id
+        );
+        let (mut grp_socket, _) = tokio_tungstenite::connect_async(&grp_ws_url).await.unwrap();
+        grp_socket
+            .send(WsMsg::Text(
+                serde_json::to_string(&Submission {
+                    id: "sub_grp_att".into(),
+                    session_id: grp_sess.session_id.clone(),
+                    op: Op::UserTurn {
+                        prompt: "@release-steward [TEST_GROUP_DIRECT_MENTION] Inspect this attachment".into(),
+                        author: None,
+                        mentioned_agent_ids: vec!["agt_team_release_steward".into()],
+                        reply_to_seq: None,
+                        attachments: vec![txt_att],
+                    },
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        let mut grp_saw_att = false;
+        while let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(std::time::Duration::from_secs(6), grp_socket.next()).await
+        {
+            if let WsMsg::Text(txt) = frame {
+                let ev: Event = serde_json::from_str(&txt).unwrap();
+                if let EventMsg::TurnStarted { attachments, .. } = &ev.msg
+                    && attachments.len() == 1
+                {
+                    grp_saw_att = true;
+                }
+                if let EventMsg::TurnCompleted { turn_id, .. } = &ev.msg
+                    && turn_id.starts_with("gturn_")
+                {
+                    break;
+                }
+            }
+        }
+        assert!(grp_saw_att, "Group room TurnStarted must carry uploaded attachment ref");
     }
 }
