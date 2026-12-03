@@ -20,6 +20,7 @@ import {
   useSessionTranscript,
   useSidebarState,
 } from '../app-runtime/index.js';
+import { canConfigureSystem, canManageTeamBot } from '../bot-config-navigation/index.js';
 import {
   buildPromptWithReplyQuote,
   composerContentHeight,
@@ -76,6 +77,11 @@ export const TranscriptStage: React.FC = () => {
     resolvePrimaryBoroAgent(state.agents);
   const activeSession =
     state.sessions.find((s) => s.session_id === state.selectedSessionId) ?? null;
+
+  const currentPrincipal = state.authSession?.principal ?? null;
+  const isSysAdmin = canConfigureSystem(currentPrincipal);
+  const isTeamBot = activeAgent?.kind === 'team_bot';
+  const canTuneActiveBot = canManageTeamBot(activeAgent, currentPrincipal);
 
   const isGroupRoom = activeAgent?.kind === 'group';
   const groupMembers = useMemo<AgentProfile[]>(() => {
@@ -317,6 +323,35 @@ export const TranscriptStage: React.FC = () => {
                 </span>
               </span>
             </button>
+          ) : isTeamBot ? (
+            <button
+              type="button"
+              className="sand-title-island"
+              title={canTuneActiveBot ? '微调 Team Bot 参数与 Skill' : '查看 Team Bot 档案与运行状态'}
+              onClick={() =>
+                canTuneActiveBot
+                  ? runtime.openModal({
+                      kind: 'bot-config',
+                      agentId: activeAgent.id,
+                      initialTab: 'overview',
+                    })
+                  : runtime.toggleInfoPane()
+              }
+            >
+              <span
+                className="sand-speaker-dot"
+                style={{ background: activeAgent.avatar_color || '#6366f1' }}
+              >
+                {activeAgent.name.slice(0, 1).toUpperCase()}
+              </span>
+              <span className="sand-title-text">
+                <span className="sand-title-name">{activeAgent.name}</span>
+                <span className="sand-title-sub">
+                  @{activeAgent.handle} · 团队数字员工
+                  {canTuneActiveBot ? ' · 可调优' : ' · 只读使用'}
+                </span>
+              </span>
+            </button>
           ) : (
             <button
               type="button"
@@ -443,7 +478,7 @@ export const TranscriptStage: React.FC = () => {
       )}
 
       {/* Floating interactive 3D Boro companion badge when chatting (personal mode only) */}
-      {!isEmptyChat && !isGroupRoom && mountStageLive3D && showCornerMascot && (
+      {!isEmptyChat && !isGroupRoom && !isTeamBot && mountStageLive3D && showCornerMascot && (
         <div className="sand-boro-floating-orb" title="Boro · 3D 实时伴侣形象">
           <BoroCompanion3D size={86} mood={boroMood} theme={state.theme} />
         </div>
@@ -453,7 +488,66 @@ export const TranscriptStage: React.FC = () => {
         <div className="sand-transcript-column">
           {isEmptyChat ? (
             activeAgent ? (
-              isGroupRoom ? (
+              isTeamBot ? (
+                <div className="sand-group-welcome">
+                  <div
+                    className="sand-group-welcome-badge"
+                    style={{
+                      background: activeAgent.avatar_color || '#6366f1',
+                      color: '#ffffff',
+                      fontWeight: 700,
+                      fontSize: '18px',
+                    }}
+                  >
+                    {activeAgent.name.slice(0, 1).toUpperCase()}
+                  </div>
+                  <h2 className="sand-teammate-title">{activeAgent.name}</h2>
+                  <p className="sand-teammate-desc">
+                    {activeAgent.description || `团队数字员工 @${activeAgent.handle}`}
+                  </p>
+                  <div className="sand-group-roster-strip">
+                    <span className="sand-group-member-chip">
+                      <span>@{activeAgent.handle}</span>
+                      <small>{activeAgent.default_mode.toUpperCase()}</small>
+                    </span>
+                    {activeAgent.skill_names.map((sk) => (
+                      <span key={sk} className="sand-group-member-chip">
+                        <span>Skill: {sk}</span>
+                      </span>
+                    ))}
+                    {canTuneActiveBot && (
+                      <button
+                        type="button"
+                        className="sand-btn"
+                        data-size="sm"
+                        onClick={() =>
+                          runtime.openModal({
+                            kind: 'bot-config',
+                            agentId: activeAgent.id,
+                            initialTab: 'overview',
+                          })
+                        }
+                      >
+                        参数微调 &amp; Skill 配置
+                      </button>
+                    )}
+                  </div>
+                  {activeAgent.suggested_prompts.length > 0 && (
+                    <div className="sand-group-starters">
+                      {activeAgent.suggested_prompts.map((starter) => (
+                        <button
+                          key={starter}
+                          type="button"
+                          className="sand-starter-pill"
+                          onClick={() => void handleSend(starter)}
+                        >
+                          {starter}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : isGroupRoom ? (
                 <div className="sand-group-welcome">
                   <div className="sand-group-welcome-badge">
                     <Icon name="users" size="lg" />
@@ -902,15 +996,26 @@ export const TranscriptStage: React.FC = () => {
 
             <div className="sand-composer-footer">
               <div className="sand-composer-chips">
-                <button
-                  type="button"
-                  className="sand-composer-chip"
-                  title="自定义或切换大模型接口"
-                  onClick={() => runtime.openModal({ kind: 'settings', section: 'models' })}
-                >
-                  <Icon name="sparkles" size="xs" />
-                  <span className="sand-composer-chip-text">{activeModelLabel}</span>
-                </button>
+                {isSysAdmin ? (
+                  <button
+                    type="button"
+                    className="sand-composer-chip"
+                    title="自定义或切换大模型接口"
+                    onClick={() => runtime.openModal({ kind: 'settings', section: 'models' })}
+                  >
+                    <Icon name="sparkles" size="xs" />
+                    <span className="sand-composer-chip-text">{activeModelLabel}</span>
+                  </button>
+                ) : (
+                  <span
+                    className="sand-composer-chip"
+                    style={{ cursor: 'default', opacity: 0.78 }}
+                    title="模型端口由系统管理员统一配置"
+                  >
+                    <Icon name="sparkles" size="xs" />
+                    <span className="sand-composer-chip-text">{activeModelLabel}</span>
+                  </span>
+                )}
 
                 {!isGroupRoom && activeAgent && (
                   <button

@@ -229,8 +229,8 @@ impl GatewayState {
             last_seq: 0,
             agent_id: agent_profile.as_ref().map(|a| a.id.clone()),
             agent_kind: agent_profile.as_ref().map(|a| a.kind),
-            caller_id: Some(caller.id),
-            caller_display_name: Some(caller.display_name),
+            caller_id: Some(caller.id.clone()),
+            caller_display_name: Some(caller.display_name.clone()),
             source_repo_cwd,
         };
 
@@ -255,6 +255,7 @@ impl GatewayState {
                 is_group_session: false,
                 default_speaker: None,
                 group_roster_block: None,
+                caller_profile: Some(caller),
             },
             self.llm.clone(),
             Arc::new(move |updated| {
@@ -289,6 +290,10 @@ impl GatewayState {
             .as_deref()
             .map(|aid| self.agent_store.build_egress_header_map(aid))
             .unwrap_or_default();
+        let caller_profile = meta
+            .caller_id
+            .as_deref()
+            .map(|cid| self.agent_store.resolve_principal(cid));
         let store_ref = self.session_store.clone();
         let handle = SessionHandle::spawn(
             meta,
@@ -308,6 +313,7 @@ impl GatewayState {
                 is_group_session: false,
                 default_speaker: None,
                 group_roster_block: None,
+                caller_profile,
             },
             self.llm.clone(),
             Arc::new(move |updated| {
@@ -330,6 +336,22 @@ impl GatewayState {
     ) -> Result<(), String> {
         let meta = handle.meta.lock().clone();
         let is_group = meta.agent_kind == Some(AgentKind::Group) || handle.is_group_session();
+
+        if let Op::ConfigureSession {
+            provider: Some(_),
+            ..
+        } = &sub.op
+        {
+            let caller = self.agent_store.resolve_principal(caller_id);
+            if !caller.system_role.can_configure_system() {
+                let msg = format!(
+                    "System Administrator privileges required to modify session model provider (principal `{caller_id}` is `{}`).",
+                    caller.system_role.as_str()
+                );
+                handle.emit_error(msg.clone());
+                return Err(msg);
+            }
+        }
 
         if let Op::ApprovalDecision {
             approval_id,
@@ -447,6 +469,9 @@ impl RoutineExecutor for GatewayState {
 pub fn build_router(state: Arc<GatewayState>) -> Router {
     Router::new()
         .route("/api/health", get(health_handler))
+        .route("/api/auth/login", post(routes_ext::login_handler))
+        .route("/api/auth/me", get(routes_ext::auth_me_handler))
+        .route("/api/auth/logout", post(routes_ext::logout_handler))
         .route("/api/config", get(get_config_handler).put(put_config_handler))
         .route(
             "/api/principals",
@@ -469,6 +494,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/agents/{id}",
             get(routes_ext::get_agent)
                 .put(routes_ext::update_agent)
+                .patch(routes_ext::update_agent)
                 .delete(routes_ext::delete_agent),
         )
         .route("/api/agents/{id}/publish", post(routes_ext::publish_agent))
@@ -596,6 +622,13 @@ async fn put_config_handler(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
+    let caller = routes_ext::resolve_caller_principal(&state, &headers)?;
+    if !caller.system_role.can_configure_system() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "System Administrator privileges required to modify daemon or model configuration".to_string(),
+        ));
+    }
 
     let existing_key = state.config.read().provider.api_key.clone();
     // Preserve existing secret if UI sends back redacted `sk-1...abcd` or empty placeholder.
@@ -661,7 +694,7 @@ async fn create_session_handler(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
-    let caller_id = routes_ext::extract_caller_id(&headers);
+    let caller = routes_ext::resolve_caller_principal(&state, &headers)?;
     let meta = state
         .create_session_for_agent(
             req.title,
@@ -670,7 +703,7 @@ async fn create_session_handler(
             req.provider,
             req.security,
             req.agent_id,
-            Some(caller_id),
+            Some(caller.id),
             req.use_worktree,
         )
         .await
@@ -720,6 +753,7 @@ struct WsQuery {
     after_seq: u64,
     token: Option<String>,
     principal_id: Option<String>,
+    session_token: Option<String>,
 }
 
 async fn ws_handler(
@@ -734,10 +768,22 @@ async fn ws_handler(
     let Some(handle) = state.ensure_session_loaded(&q.session_id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let caller_id = q
-        .principal_id
+    let caller_id = if let Some(st) = q
+        .session_token
+        .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| routes_ext::extract_caller_id(&headers));
+        && let Ok(Some(info)) = state.agent_store.resolve_auth_session(st)
+    {
+        info.principal.id
+    } else if let Ok(p) = routes_ext::resolve_caller_principal(&state, &headers)
+        && headers.contains_key("x-ea-session-token")
+    {
+        p.id
+    } else {
+        q.principal_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| routes_ext::extract_caller_id(&headers))
+    };
     let after_seq = q.after_seq;
     ws.on_upgrade(move |socket| handle_ws_connection(socket, state, handle, after_seq, caller_id))
 }
@@ -2094,5 +2140,239 @@ mod tests {
         }
         assert!(saw_group_approval_lock);
         assert!(completed_apr_turn);
+    }
+
+    #[tokio::test]
+    async fn auth_directory_context_injection_and_rbac_tiers_e2e() {
+        let data = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("README.md"), "# Auth RBAC Workspace\n").unwrap();
+
+        let state = GatewayState::initialize(data.path().to_path_buf(), None).unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.provider = ProviderConfig::mock_default();
+        }
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // 1. Unauthenticated /api/auth/me without token/header -> 401
+        let unauth_me = client
+            .get(format!("http://{addr}/api/auth/me"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_me.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Wrong password -> 401
+        let bad_login = client
+            .post(format!("http://{addr}/api/auth/login"))
+            .json(&serde_json::json!({
+                "employee_id": "E1003",
+                "password": "wrong-password"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_login.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Regular employee E1003 (Bob Wu, Member) logs in -> receives session token + profile + capabilities
+        let bob_auth: ea_protocol::AuthSessionInfo = client
+            .post(format!("http://{addr}/api/auth/login"))
+            .json(&serde_json::json!({
+                "employee_id": "E1003",
+                "password": "123456",
+                "remember_me": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bob_auth.principal.id, "usr_bob");
+        assert_eq!(bob_auth.principal.employee_id, "E1003");
+        assert_eq!(bob_auth.principal.department, "Backend Engineering");
+        assert!(!bob_auth.capabilities.can_configure_system);
+        assert!(!bob_auth.capabilities.can_manage_team_bots);
+        assert!(!bob_auth.capabilities.can_manage_skills);
+
+        // Login provisioned personal Boro for Bob, while Alice's agt_personal_muse remains private
+        let bob_agents: Vec<AgentProfile> = client
+            .get(format!("http://{addr}/api/agents"))
+            .header("X-EA-Session-Token", &bob_auth.session_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(bob_agents.iter().any(|a| a.kind == AgentKind::Personal && a.owner_id == "usr_bob"));
+
+        let cfg_snapshot = state.config.read().clone();
+
+        // Bob (Member) is blocked (403) from daemon/model config, MCP changes, Skill creation, Principal edits, and Team Bot updates
+        let bob_put_cfg = client
+            .put(format!("http://{addr}/api/config"))
+            .header("X-EA-Session-Token", &bob_auth.session_token)
+            .json(&cfg_snapshot)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bob_put_cfg.status(), StatusCode::FORBIDDEN);
+
+        let bob_save_skill = client
+            .post(format!("http://{addr}/api/skills"))
+            .header("X-EA-Session-Token", &bob_auth.session_token)
+            .json(&serde_json::json!({
+                "name": "unauth-skill",
+                "description": "nope",
+                "instructions": "nope"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bob_save_skill.status(), StatusCode::FORBIDDEN);
+
+        let bob_patch_bot = client
+            .patch(format!("http://{addr}/api/agents/agt_team_sec_fixer"))
+            .header("X-EA-Session-Token", &bob_auth.session_token)
+            .json(&serde_json::json!({ "description": "hacked" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bob_patch_bot.status(), StatusCode::FORBIDDEN);
+
+        // 4. Logged-in user E1003 creates a session -> Block 1 context must contain `<current_user employee_id="E1003"...>`
+        let bob_sess: SessionMeta = client
+            .post(format!("http://{addr}/api/sessions"))
+            .header("X-EA-Session-Token", &bob_auth.session_token)
+            .json(&serde_json::json!({ "cwd": ws.path(), "agent_id": "agt_personal_usr_bob" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bob_sess.caller_id.as_deref(), Some("usr_bob"));
+
+        // Session-level ConfigureSession provider change also blocked (403) for Member
+        let bob_switch_model = client
+            .post(format!("http://{addr}/api/sessions/{}/submit", bob_sess.session_id))
+            .header("X-EA-Session-Token", &bob_auth.session_token)
+            .json(&Submission {
+                id: "sub_model_403".into(),
+                session_id: bob_sess.session_id.clone(),
+                op: Op::ConfigureSession {
+                    mode: None,
+                    security: None,
+                    provider: Some(ProviderConfig::mock_default()),
+                },
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bob_switch_model.status(), StatusCode::FORBIDDEN);
+
+        // 5. Team Bot Admin E1002 (Carol Lin) logs in -> still 403 on model/daemon config,
+        //    but 200 OK tuning Team Bot parameters & Skills!
+        let carol_auth: ea_protocol::AuthSessionInfo = client
+            .post(format!("http://{addr}/api/auth/login"))
+            .json(&serde_json::json!({
+                "employee_id": "E1002",
+                "password": "123456"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(carol_auth.principal.system_role, ea_protocol::SystemRole::TeamBotAdmin);
+        assert!(!carol_auth.capabilities.can_configure_system);
+        assert!(carol_auth.capabilities.can_manage_team_bots);
+        assert!(carol_auth.capabilities.can_manage_skills);
+
+        let carol_cfg = client
+            .put(format!("http://{addr}/api/config"))
+            .header("X-EA-Session-Token", &carol_auth.session_token)
+            .json(&cfg_snapshot)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(carol_cfg.status(), StatusCode::FORBIDDEN);
+
+        let carol_skill = client
+            .post(format!("http://{addr}/api/skills"))
+            .header("X-EA-Session-Token", &carol_auth.session_token)
+            .json(&serde_json::json!({
+                "name": "team-sec-triage",
+                "description": "Custom team triage SOP",
+                "instructions": "Always verify Cargo.lock and npm audit."
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(carol_skill.status(), StatusCode::OK);
+
+        let carol_patch_bot = client
+            .patch(format!("http://{addr}/api/agents/agt_team_sec_fixer"))
+            .header("X-EA-Session-Token", &carol_auth.session_token)
+            .json(&serde_json::json!({
+                "skill_names": ["oss-vuln-remediation", "team-sec-triage"],
+                "default_security": "strict_ask"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(carol_patch_bot.status(), StatusCode::OK);
+        let updated_bot: AgentProfile = carol_patch_bot.json().await.unwrap();
+        assert!(updated_bot.skill_names.contains(&"team-sec-triage".to_string()));
+        assert_eq!(updated_bot.default_security, SecurityPreset::StrictAsk);
+
+        // 6. System Admin E1001 (Alice Chen) can update daemon/model config (200 OK) and logout revokes token
+        let alice_auth: ea_protocol::AuthSessionInfo = client
+            .post(format!("http://{addr}/api/auth/login"))
+            .json(&serde_json::json!({
+                "employee_id": "E1001",
+                "password": "123456"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(alice_auth.capabilities.can_configure_system);
+
+        let alice_cfg = client
+            .put(format!("http://{addr}/api/config"))
+            .header("X-EA-Session-Token", &alice_auth.session_token)
+            .json(&cfg_snapshot)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_cfg.status(), StatusCode::OK);
+
+        let logout_resp = client
+            .post(format!("http://{addr}/api/auth/logout"))
+            .header("X-EA-Session-Token", &alice_auth.session_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout_resp.status(), StatusCode::OK);
+
+        let after_logout = client
+            .get(format!("http://{addr}/api/auth/me"))
+            .header("X-EA-Session-Token", &alice_auth.session_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
     }
 }

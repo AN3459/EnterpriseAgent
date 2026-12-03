@@ -104,6 +104,8 @@ export class GatewayWsManager {
       });
       const token = this.#ctx.getAuthToken().trim();
       if (token) query.set('token', token);
+      const sessionToken = this.#ctx.getSessionToken?.().trim() ?? '';
+      if (sessionToken) query.set('session_token', sessionToken);
 
       let settled = false;
       const finish = () => {

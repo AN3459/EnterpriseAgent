@@ -170,6 +170,7 @@ impl GatewayBotRouter {
                     is_group_session: true,
                     default_speaker: Some(group_room::agent_to_speaker(target)),
                     group_roster_block: None,
+                    caller_profile: Some(state.agent_store.resolve_principal(caller_principal_id)),
                 },
                 state.llm.clone(),
                 Arc::new(|_| {}),

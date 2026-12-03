@@ -12,7 +12,8 @@ use ea_mcp::McpHub;
 use ea_policy::{AuditStore, SentinelPolicy};
 use ea_protocol::{
     AgentKind, AgentMode, AgentProfile, CheckpointRecord, DecisionKind, Event, EventMsg,
-    MessageAuthor, Op, SecurityPreset, SessionMeta, Submission, TurnEndStatus, TurnUsage, now_ms,
+    MessageAuthor, Op, PrincipalRecord, SecurityPreset, SessionMeta, Submission, TurnEndStatus,
+    TurnUsage, now_ms,
 };
 use ea_sandbox::egress::EgressProxyBridge;
 use ea_scheduler::RoutineScheduler;
@@ -27,8 +28,8 @@ use xai_token_estimation::usage_percentage_truncated_u8;
 
 use crate::bot_router::BotRouter;
 use crate::context::{
-    assemble_messages_for_call, capture_workspace_bootstrap_for_agent_with_group,
-    estimate_history_tokens, maybe_compact_history, tool_definitions_for_session_with_filter,
+    assemble_messages_for_call, capture_workspace_bootstrap_full, estimate_history_tokens,
+    maybe_compact_history, tool_definitions_for_session_with_filter,
 };
 use crate::pty_manager::PtySessionManager;
 use crate::tools::{ApprovalWaiterFn, EmitFn, ToolExecEnv, execute_tool_batch};
@@ -55,6 +56,8 @@ pub struct SessionRuntimeConfig {
     pub default_speaker: Option<MessageAuthor>,
     /// Optional Block 1 `<group_roster>` XML injected strictly after `<agent_identity>`.
     pub group_roster_block: Option<String>,
+    /// Authenticated enterprise employee profile injected into Block 1 `<current_user>`.
+    pub caller_profile: Option<PrincipalRecord>,
 }
 
 #[derive(Clone)]
@@ -251,6 +254,7 @@ impl SessionHandle {
             is_group,
             runtime_cfg.default_speaker,
             runtime_cfg.group_roster_block,
+            runtime_cfg.caller_profile,
             runtime_cfg.data_dir,
             runtime_cfg.allow_private_egress_ips,
             policy,
@@ -373,6 +377,7 @@ async fn run_session_actor(
     is_group_session: bool,
     default_speaker: Option<MessageAuthor>,
     group_roster_block: Option<String>,
+    caller_profile: Option<PrincipalRecord>,
     data_dir: PathBuf,
     allow_private_egress_ips: bool,
     policy: Arc<SentinelPolicy>,
@@ -399,12 +404,13 @@ async fn run_session_actor(
         (m.cwd.clone(), m.session_id.clone())
     };
     let history_path = data_dir.join("sessions").join(&session_id).join("history.json");
-    let bootstrap = capture_workspace_bootstrap_for_agent_with_group(
+    let bootstrap = capture_workspace_bootstrap_full(
         &cwd,
         &data_dir,
         memory_store.as_deref(),
         agent_profile.as_ref(),
         group_roster_block.as_deref(),
+        caller_profile.as_ref(),
     );
     let mut history: Vec<LlmMessage> = load_session_history(&history_path);
     let mut last_tree_sha: Option<String> = None;

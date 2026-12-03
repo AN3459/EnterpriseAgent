@@ -2300,3 +2300,9 @@ code,
   color: #f87171;
   font-size: 12px;
 }
+
+.sand-team-bot-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}

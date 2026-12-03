@@ -68,6 +68,10 @@ export function createShellHandlers(host: MainHandlerHost) {
     getHostDaemonStatus: async () => host.supervisor.diagnosticsSnapshot(),
 
     restartHostDaemon: async () => {
+      const role = host.getCachedRole();
+      if (role && role !== 'system_admin') {
+        throw new Error('仅系统管理员（System Admin）可重启守护进程');
+      }
       const diag = await host.supervisor.restart();
       host.coordinator.notifyEndpointChanged();
       return diag;

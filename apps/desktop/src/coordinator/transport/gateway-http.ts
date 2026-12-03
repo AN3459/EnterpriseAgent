@@ -13,6 +13,7 @@ export interface GatewayConnectionContext {
   getBaseUrl(): string;
   getAuthToken(): string;
   getPrincipalId(): string;
+  getSessionToken?(): string;
 }
 
 export class GatewayHttpClient {
@@ -24,9 +25,11 @@ export class GatewayHttpClient {
 
   async request<T>(path: string, init: RequestInit = {}, signal?: AbortSignal): Promise<T> {
     const base = this.#ctx.getBaseUrl().replace(/\/+$/, '');
+    const sessionToken = this.#ctx.getSessionToken?.().trim() ?? '';
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       'X-EA-Principal': this.#ctx.getPrincipalId() || 'usr_alice',
+      ...(sessionToken ? { 'X-EA-Session-Token': sessionToken } : {}),
       ...(typeof init.headers === 'object' && init.headers !== null
         ? (init.headers as Record<string, string>)
         : {}),

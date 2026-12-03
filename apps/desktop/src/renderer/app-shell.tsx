@@ -1,6 +1,7 @@
 import React from 'react';
-import { useAppState, useSidebarState } from './app-runtime/index.js';
+import { useAppRuntime, useAppState, useSidebarState } from './app-runtime/index.js';
 import { BotDetailsPane } from './views/bot-details-pane.js';
+import { LoginPage } from './views/login/login-page.js';
 import { BotConfigureDialog } from './views/modals/bot-configure-dialog.js';
 import { CommandPaletteModal } from './views/modals/command-palette-modal.js';
 import { CreateGroupModal } from './views/modals/create-group-modal.js';
@@ -9,17 +10,46 @@ import { SidebarPane } from './views/sidebar-pane.js';
 import { TranscriptStage } from './views/transcript-stage.js';
 
 export const AppShell: React.FC = () => {
+  const runtime = useAppRuntime();
   const state = useAppState();
   const sidebar = useSidebarState();
 
+  const canConfigureSystem = Boolean(state.authSession?.capabilities.can_configure_system);
+
+  if (!state.authChecked) {
+    return (
+      <div className="boro-login-root boro-drafting-dot-grid" style={{ alignItems: 'center', justifyContent: 'center' }}>
+        <span style={{ fontSize: '13px', color: '#4C5568' }}>正在核验员工通行证与连接守护服务…</span>
+      </div>
+    );
+  }
+
+  if (!state.authSession) {
+    return (
+      <LoginPage
+        onAuthenticate={(req) => runtime.authenticateEmployee(req)}
+        onLoginComplete={(session) => void runtime.completeLogin(session)}
+      />
+    );
+  }
+
   const resolveSettingsSection = () => {
-    if (state.modal?.kind === 'settings') return state.modal.section ?? 'models';
+    if (state.modal?.kind === 'settings') {
+      const requested = state.modal.section ?? (canConfigureSystem ? 'models' : 'appearance');
+      if (
+        !canConfigureSystem &&
+        (requested === 'models' || requested === 'daemon' || requested === 'security' || requested === 'principals')
+      ) {
+        return 'appearance';
+      }
+      return requested;
+    }
     if (state.modal?.kind === 'infra') {
-      if (state.modal.section === 'principals') return 'principals';
-      if (state.modal.section === 'audit') return 'security';
+      if (state.modal.section === 'principals') return canConfigureSystem ? 'principals' : 'account';
+      if (state.modal.section === 'audit') return canConfigureSystem ? 'security' : 'account';
       return 'mcp';
     }
-    return 'models';
+    return canConfigureSystem ? 'models' : 'appearance';
   };
 
   return (

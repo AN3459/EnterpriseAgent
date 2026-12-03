@@ -3,7 +3,7 @@ use std::path::Path;
 use ea_extensions::{MemoryStore, SkillRegistry};
 use ea_llm::{LlmClient, LlmMessage, ToolDefinition};
 use ea_mcp::McpHub;
-use ea_protocol::{AgentKind, AgentMode, AgentProfile, ProviderConfig};
+use ea_protocol::{AgentKind, AgentMode, AgentProfile, PrincipalRecord, ProviderConfig};
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -373,7 +373,7 @@ pub fn capture_workspace_bootstrap_for_agent(
     capture_workspace_bootstrap_for_agent_with_group(workspace_cwd, data_dir, memory_store, agent, None)
 }
 
-/// Captures Block 1 (`<agent_identity>`, optional `<group_roster>`, `AGENTS.md`, tree, `<active_memory>`, `<available_skills>`)
+/// Captures Block 1 (`<agent_identity>`, `<current_user>`, optional `<group_roster>`, `AGENTS.md`, tree, `<active_memory>`, `<available_skills>`)
 /// once at session creation without touching immutable Block 0.
 pub fn capture_workspace_bootstrap_for_agent_with_group(
     workspace_cwd: &Path,
@@ -381,6 +381,25 @@ pub fn capture_workspace_bootstrap_for_agent_with_group(
     memory_store: Option<&MemoryStore>,
     agent: Option<&AgentProfile>,
     group_roster_block: Option<&str>,
+) -> String {
+    capture_workspace_bootstrap_full(
+        workspace_cwd,
+        data_dir,
+        memory_store,
+        agent,
+        group_roster_block,
+        None,
+    )
+}
+
+/// Captures Block 1 with full session context including the authenticated employee's directory profile (`<current_user>`).
+pub fn capture_workspace_bootstrap_full(
+    workspace_cwd: &Path,
+    data_dir: &Path,
+    memory_store: Option<&MemoryStore>,
+    agent: Option<&AgentProfile>,
+    group_roster_block: Option<&str>,
+    caller_profile: Option<&PrincipalRecord>,
 ) -> String {
     let mut sections = Vec::new();
     if let Some(a) = agent {
@@ -402,6 +421,36 @@ pub fn capture_workspace_bootstrap_for_agent_with_group(
             a.isolate_worktree,
             a.instructions.trim(),
             skills_hint
+        ));
+    }
+    if let Some(user) = caller_profile {
+        let mut lines = vec![format!("Name: {}", user.display_name)];
+        if !user.role_title.trim().is_empty() {
+            lines.push(format!("Title: {}", user.role_title.trim()));
+        }
+        if !user.department.trim().is_empty() {
+            lines.push(format!("Department: {}", user.department.trim()));
+        }
+        if !user.email.trim().is_empty() {
+            lines.push(format!("Email: {}", user.email.trim()));
+        }
+        if !user.location.trim().is_empty() {
+            lines.push(format!("Location: {}", user.location.trim()));
+        }
+        if !user.manager_name.trim().is_empty() {
+            lines.push(format!("Manager: {}", user.manager_name.trim()));
+        }
+        let emp_attr = if user.employee_id.trim().is_empty() {
+            user.id.as_str()
+        } else {
+            user.employee_id.trim()
+        };
+        sections.push(format!(
+            "<current_user employee_id=\"{}\" principal_id=\"{}\" system_role=\"{}\">\n{}\n</current_user>",
+            emp_attr,
+            user.id,
+            user.system_role.as_str(),
+            lines.join("\n")
         ));
     }
     if let Some(roster) = group_roster_block.filter(|s| !s.trim().is_empty()) {
@@ -648,5 +697,32 @@ mod tests {
         assert!(a.contains("\"use_tool\""));
         assert!(a.contains("\"pty_exec_or_open\""));
         assert!(a.contains("\"bot_send_prompt\""));
+    }
+
+    #[test]
+    fn block_one_injects_logged_in_employee_without_mutating_block_zero() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bob = PrincipalRecord {
+            id: "usr_bob".to_string(),
+            employee_id: "E1003".to_string(),
+            display_name: "Bob Wu".to_string(),
+            email: "bob@enterprise.local".to_string(),
+            role_title: "Senior Backend Engineer".to_string(),
+            department: "Backend Engineering".to_string(),
+            location: "Shenzhen · Lab 3".to_string(),
+            manager_name: "Carol Lin".to_string(),
+            system_role: ea_protocol::SystemRole::Member,
+        };
+        let block1 = capture_workspace_bootstrap_full(
+            tmp.path(),
+            tmp.path(),
+            None,
+            None,
+            None,
+            Some(&bob),
+        );
+        assert!(block1.contains("<current_user employee_id=\"E1003\" principal_id=\"usr_bob\" system_role=\"member\">"));
+        assert!(block1.contains("Department: Backend Engineering"));
+        assert!(block1.contains("Title: Senior Backend Engineer"));
     }
 }

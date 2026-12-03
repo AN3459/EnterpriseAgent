@@ -11,9 +11,13 @@ export interface WindowBounds {
   isMaximized?: boolean;
 }
 
+export const FIXED_DAEMON_PORT = 9800;
+export const FIXED_DAEMON_URL = `http://127.0.0.1:${FIXED_DAEMON_PORT}`;
+
 export interface HostSettings {
   daemonUrl: string;
   authToken: string;
+  authSessionToken: string;
   activePrincipalId: string;
   theme: 'dark' | 'light';
   sidebarCollapsed: boolean;
@@ -22,10 +26,11 @@ export interface HostSettings {
   windowBounds: WindowBounds;
 }
 
-export function defaultHostSettings(defaultPort = 9800): HostSettings {
+export function defaultHostSettings(defaultPort = FIXED_DAEMON_PORT): HostSettings {
   return {
     daemonUrl: `http://127.0.0.1:${defaultPort}`,
     authToken: '',
+    authSessionToken: '',
     activePrincipalId: 'usr_alice',
     theme: 'dark',
     sidebarCollapsed: false,
@@ -47,13 +52,22 @@ export class HostSettingsStore {
     this.#current = initial;
   }
 
-  static async load(userDataDir: string, defaultPort = 9800): Promise<HostSettingsStore> {
+  static async load(
+    userDataDir: string,
+    defaultPort = FIXED_DAEMON_PORT,
+    options?: { lockFixedPort?: boolean },
+  ): Promise<HostSettingsStore> {
     const filePath = path.join(userDataDir, 'enterprise-agent-settings.json');
     const defaults = defaultHostSettings(defaultPort);
     const loaded = await readDurableJson<Partial<HostSettings>>(filePath, {});
+    const lockedDaemonUrl = options?.lockFixedPort
+      ? process.env.EA_DAEMON_URL?.trim() || `http://127.0.0.1:${defaultPort}`
+      : (loaded.daemonUrl ?? defaults.daemonUrl);
     const merged: HostSettings = {
       ...defaults,
       ...loaded,
+      daemonUrl: lockedDaemonUrl,
+      authSessionToken: typeof loaded.authSessionToken === 'string' ? loaded.authSessionToken : '',
       windowBounds: {
         ...defaults.windowBounds,
         ...(loaded.windowBounds ?? {}),

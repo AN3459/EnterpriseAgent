@@ -17,6 +17,7 @@ import {
   useSessionTranscript,
   useSidebarState,
 } from '../app-runtime/index.js';
+import { canConfigureSystem, canManageTeamBot } from '../bot-config-navigation/index.js';
 import { CardItem, CardItems, Icon, IconButton } from '../components/index.js';
 
 export const BotDetailsPane: React.FC = () => {
@@ -32,12 +33,16 @@ export const BotDetailsPane: React.FC = () => {
     return null;
   }
 
+  const currentPrincipal = state.authSession?.principal ?? null;
+  const isSysAdmin = canConfigureSystem(currentPrincipal);
   const boro = resolvePrimaryBoroAgent(state.agents);
   const activeAgent = state.agents.find((a) => a.id === state.selectedAgentId) ?? boro;
   const activeSession =
     state.sessions.find((s) => s.session_id === state.selectedSessionId) ?? null;
 
   const isGroupRoom = activeAgent?.kind === 'group';
+  const isTeamBot = activeAgent?.kind === 'team_bot';
+  const canTuneTeamBot = canManageTeamBot(activeAgent, currentPrincipal);
   const groupMemberIds = activeAgent?.member_agent_ids ?? [];
   const groupMembers = groupMemberIds
     .map((id) => state.agents.find((a) => a.id === id))
@@ -76,7 +81,11 @@ export const BotDetailsPane: React.FC = () => {
     <aside className="sand-info-pane" data-details-pane="true">
       <div className="sand-info-header">
         <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--sand-text-secondary)' }}>
-          {isGroupRoom ? '群聊花名册与工作区' : 'Boro 助手空间'}
+          {isGroupRoom
+            ? '群聊花名册与工作区'
+            : isTeamBot
+              ? '团队数字员工 · 运行与配置'
+              : 'Boro 助手空间'}
         </span>
         <IconButton
           icon="close"
@@ -252,6 +261,80 @@ export const BotDetailsPane: React.FC = () => {
             )}
           </div>
         </div>
+      ) : isTeamBot && activeAgent ? (
+        <div className="sand-info-scroll">
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <span
+                className="sand-speaker-dot"
+                style={{ background: activeAgent.avatar_color || '#6366f1' }}
+              >
+                {activeAgent.name.slice(0, 1).toUpperCase()}
+              </span>
+              <div style={{ display: 'flex', flexDirection: 'column' }}>
+                <span style={{ fontSize: '15px', fontWeight: 600 }}>{activeAgent.name}</span>
+                <span style={{ fontSize: '11px', color: 'var(--sand-text-tertiary)' }}>
+                  @{activeAgent.handle} · {activeAgent.default_mode.toUpperCase()} ·{' '}
+                  {activeAgent.default_security}
+                </span>
+              </div>
+            </div>
+            {activeAgent.description && (
+              <p
+                style={{
+                  margin: '8px 0 0',
+                  fontSize: '12px',
+                  lineHeight: '17px',
+                  color: 'var(--sand-text-secondary)',
+                }}
+              >
+                {activeAgent.description}
+              </p>
+            )}
+          </div>
+
+          <CardItems title="Team Bot 管理与能力">
+            <CardItem
+              title="技能清单 (Skills)"
+              description={
+                activeAgent.skill_names.length > 0
+                  ? activeAgent.skill_names.join(', ')
+                  : '未绑定专属 Skill'
+              }
+              leading={<Icon name="lightbulb" size="md" />}
+              onClick={
+                canTuneTeamBot
+                  ? () =>
+                      runtime.openModal({
+                        kind: 'bot-config',
+                        agentId: activeAgent.id,
+                        initialTab: 'skills',
+                      })
+                  : undefined
+              }
+            />
+            {canTuneTeamBot ? (
+              <CardItem
+                title="参数微调 & MCP 策略"
+                description="编辑 Prompt SOP、安全预设、Worktree 隔离与 MCP 继承"
+                leading={<Icon name="sliders" size="md" />}
+                onClick={() =>
+                  runtime.openModal({
+                    kind: 'bot-config',
+                    agentId: activeAgent.id,
+                    initialTab: 'overview',
+                  })
+                }
+              />
+            ) : (
+              <CardItem
+                title="只读协作权限"
+                description="仅 Team Bot 管理员与系统管理员可微调参数或更改 Skill"
+                leading={<Icon name="shield" size="md" />}
+              />
+            )}
+          </CardItems>
+        </div>
       ) : !boro ? (
         <div className="sand-info-scroll">
           <span style={{ fontSize: '13px', color: 'var(--sand-text-tertiary)' }}>
@@ -331,10 +414,15 @@ export const BotDetailsPane: React.FC = () => {
               onClick={() => openTab('skills')}
             />
             <CardItem
-              title="自定义模型 & MCP"
-              description={activeModelLabel}
+              title={isSysAdmin ? '自定义模型 & MCP' : '员工通行证与外观'}
+              description={isSysAdmin ? activeModelLabel : '查看工号档案、权限边界与主题切换'}
               leading={<Icon name="sliders" size="md" />}
-              onClick={() => runtime.openModal({ kind: 'settings', section: 'models' })}
+              onClick={() =>
+                runtime.openModal({
+                  kind: 'settings',
+                  section: isSysAdmin ? 'models' : 'account',
+                })
+              }
             />
           </CardItems>
 

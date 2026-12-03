@@ -7,6 +7,7 @@ import {
   rpcObject,
   rpcOptional,
   rpcString,
+  rpcUnion,
 } from '../ipc/schema.js';
 
 export const nonBlankString = rpcNonBlankString();
@@ -19,6 +20,23 @@ export const securityPresetField = rpcEnum('SecurityPreset', [
   'strict_ask',
   'full_auto',
 ] as const);
+export const systemRoleField = rpcEnum('SystemRole', [
+  'system_admin',
+  'team_bot_admin',
+  'member',
+] as const);
+export const mcpInheritanceField = rpcUnion(
+  rpcObject({ mode: rpcEnum('McpModeAll', ['all'] as const) }),
+  rpcObject({ mode: rpcEnum('McpModeNone', ['none'] as const) }),
+  rpcObject({
+    mode: rpcEnum('McpModeNamed', ['named'] as const),
+    servers: rpcArray(rpcString()),
+  }),
+  rpcObject({
+    mode: rpcEnum('McpModeExcept', ['except'] as const),
+    servers: rpcArray(rpcString()),
+  }),
+);
 export const memoryScopeField = rpcEnum('MemoryScope', ['global', 'workspace', 'agent'] as const);
 export const themePreferenceField = rpcEnum('ThemePreference', ['dark', 'light'] as const);
 export const sidebarSectionField = rpcObject({

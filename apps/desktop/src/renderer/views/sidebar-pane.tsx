@@ -11,6 +11,11 @@ import {
   useSessionTranscript,
   useSidebarState,
 } from '../app-runtime/index.js';
+import {
+  canConfigureSystem,
+  canManageTeamBot,
+  getSystemRoleLabel,
+} from '../bot-config-navigation/index.js';
 import { AgentAvatar, Icon, IconButton } from '../components/index.js';
 
 export const SidebarPane: React.FC = () => {
@@ -19,19 +24,28 @@ export const SidebarPane: React.FC = () => {
   const sidebar = useSidebarState();
   const transcript = useSessionTranscript(state.selectedSessionId);
 
+  const currentPrincipal = state.authSession?.principal ?? null;
+  const isSysAdmin = canConfigureSystem(currentPrincipal);
+  const isBotAdminOrAbove =
+    isSysAdmin || currentPrincipal?.system_role === 'team_bot_admin';
+
   const boro = resolvePrimaryBoroAgent(state.agents);
   const activeAgent = state.agents.find((a) => a.id === state.selectedAgentId) ?? boro;
   const activeSession =
     state.sessions.find((s) => s.session_id === state.selectedSessionId) ?? null;
 
+  const teamBots = state.agents.filter((a) => a.kind === 'team_bot');
   const groupRooms = state.agents.filter((a) => a.kind === 'group');
   const isGroupSelected = activeAgent?.kind === 'group';
+  const isTeamSelected = activeAgent?.kind === 'team_bot';
   const isRunning = Boolean(transcript?.turnActive);
   const routineSessions: SessionMeta[] = state.sessions
     .filter((s) => (!boro || s.agent_id === boro.id) && s.title.startsWith('[Routine]'))
     .slice(0, 6);
   const viewingMainChat =
-    !isGroupSelected && (!activeSession || !activeSession.title.startsWith('[Routine]'));
+    !isGroupSelected &&
+    !isTeamSelected &&
+    (!activeSession || !activeSession.title.startsWith('[Routine]'));
 
   const memoryCount = state.memories.filter(
     (m) => !boro || !m.agent_id || m.agent_id === boro.id,
@@ -119,8 +133,13 @@ export const SidebarPane: React.FC = () => {
         <div className="sand-sidebar-footer" style={{ justifyContent: 'center' }}>
           <IconButton
             icon="settings-gear"
-            label="设置与模型配置"
-            onClick={() => runtime.openModal({ kind: 'settings', section: 'models' })}
+            label={isSysAdmin ? '设置与模型配置' : '通行证与外观设置'}
+            onClick={() =>
+              runtime.openModal({
+                kind: 'settings',
+                section: isSysAdmin ? 'models' : 'account',
+              })
+            }
           />
         </div>
       </aside>
@@ -242,16 +261,69 @@ export const SidebarPane: React.FC = () => {
             </>
           )}
 
-          <button
-            type="button"
-            className="sand-nav-item"
-            onClick={() => runtime.openModal({ kind: 'settings', section: 'mcp' })}
-          >
-            <Icon name="sliders" size="sm" />
-            <span className="sand-nav-item-label">MCP 连接器</span>
-            {mcpCount > 0 && <span className="sand-nav-badge">{mcpCount}</span>}
-          </button>
+          {isBotAdminOrAbove && (
+            <button
+              type="button"
+              className="sand-nav-item"
+              onClick={() => runtime.openModal({ kind: 'settings', section: 'mcp' })}
+            >
+              <Icon name="sliders" size="sm" />
+              <span className="sand-nav-item-label">MCP 连接器</span>
+              {mcpCount > 0 && <span className="sand-nav-badge">{mcpCount}</span>}
+            </button>
+          )}
         </div>
+
+        {/* Enterprise Team Bots (Digital Employees) */}
+        {teamBots.length > 0 && (
+          <div className="sand-section-group">
+            <div className="sand-section-head">
+              <span className="sand-section-label" style={{ cursor: 'default' }}>
+                <span>团队数字员工</span>
+                <span className="sand-section-count">{teamBots.length}</span>
+              </span>
+            </div>
+
+            {teamBots.map((bot) => {
+              const selected = activeAgent?.id === bot.id;
+              const canManage = canManageTeamBot(bot, currentPrincipal);
+              return (
+                <div key={bot.id} className="sand-team-bot-row" data-active={selected}>
+                  <button
+                    type="button"
+                    className="sand-nav-item"
+                    style={{ flex: 1, minWidth: 0 }}
+                    data-active={selected}
+                    onClick={() => void runtime.selectAgent(bot.id)}
+                  >
+                    <span
+                      className="sand-speaker-dot"
+                      style={{ background: bot.avatar_color || '#6366f1' }}
+                    >
+                      {bot.name.slice(0, 1).toUpperCase()}
+                    </span>
+                    <span className="sand-nav-item-label">{bot.name}</span>
+                    <span className="sand-nav-badge">@{bot.handle}</span>
+                  </button>
+                  {canManage && (
+                    <IconButton
+                      icon="sliders"
+                      label={`配置 ${bot.name} 参数与 Skill`}
+                      size="sm"
+                      onClick={() =>
+                        runtime.openModal({
+                          kind: 'bot-config',
+                          agentId: bot.id,
+                          initialTab: 'overview',
+                        })
+                      }
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
 
         {/* Multi-Bot Collaborative Group Rooms */}
         <div className="sand-section-group">
@@ -334,20 +406,25 @@ export const SidebarPane: React.FC = () => {
         )}
       </div>
 
-      {/* Bottom Footer: Live Custom Model Status + Preferences */}
+      {/* Bottom Footer: Logged-in Employee Profile, RBAC Tier & Preferences */}
       <div className="sand-sidebar-footer">
         <button
           type="button"
           className="sand-account-trigger"
-          title="切换或自定义大模型接口"
-          onClick={() => runtime.openModal({ kind: 'settings', section: 'models' })}
+          title="查看员工通行证信息与权限"
+          onClick={() =>
+            runtime.openModal({
+              kind: 'settings',
+              section: isSysAdmin ? 'models' : 'account',
+            })
+          }
         >
-          <AgentAvatar
-            size="xs"
-            name={boro?.name ?? 'Boro'}
-            theme={state.theme}
-            isWorking={isRunning}
-          />
+          <span
+            className="sand-speaker-dot"
+            style={{ background: isSysAdmin ? '#0d2ea0' : isBotAdminOrAbove ? '#7c3aed' : '#475569' }}
+          >
+            {(currentPrincipal?.display_name ?? 'U').slice(0, 1).toUpperCase()}
+          </span>
           <span style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column' }}>
             <span
               style={{
@@ -359,7 +436,8 @@ export const SidebarPane: React.FC = () => {
                 whiteSpace: 'nowrap',
               }}
             >
-              模型配置
+              {currentPrincipal?.display_name ?? '未登录'}{' '}
+              {currentPrincipal?.employee_id ? `(${currentPrincipal.employee_id})` : ''}
             </span>
             <span
               style={{
@@ -379,7 +457,8 @@ export const SidebarPane: React.FC = () => {
                 }
               />
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {activeModelLabel}
+                {getSystemRoleLabel(currentPrincipal)}
+                {isSysAdmin ? ` · ${activeModelLabel}` : ''}
               </span>
             </span>
           </span>
@@ -387,8 +466,18 @@ export const SidebarPane: React.FC = () => {
 
         <IconButton
           icon="settings-gear"
-          label="设置与模型配置"
-          onClick={() => runtime.openModal({ kind: 'settings', section: 'models' })}
+          label={isSysAdmin ? '设置与模型配置' : '通行证与外观设置'}
+          onClick={() =>
+            runtime.openModal({
+              kind: 'settings',
+              section: isSysAdmin ? 'models' : 'account',
+            })
+          }
+        />
+        <IconButton
+          icon="external-link"
+          label="退出当前员工登录"
+          onClick={() => void runtime.logout()}
         />
       </div>
     </aside>

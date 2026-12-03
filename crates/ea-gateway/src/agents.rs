@@ -5,33 +5,77 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use ea_extensions::SkillRegistry;
-use ea_protocol::{AgentKind, AgentMode, AgentProfile, BotSecretView, PrincipalRecord, SecurityPreset, now_ms};
+use ea_protocol::{
+    AgentKind, AgentMode, AgentProfile, AuthCapabilities, AuthSessionInfo, BotSecretView,
+    PrincipalRecord, SecurityPreset, SystemRole, now_ms,
+};
 use parking_lot::Mutex;
 use rusqlite::{Connection, params};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 /// Initial enterprise directory principals seeded into SQLite when `principals` is empty.
+/// Default demo password for all seeded directory employees is `123456`.
 fn default_principals() -> Vec<PrincipalRecord> {
     vec![
         PrincipalRecord {
             id: "usr_alice".to_string(),
+            employee_id: "E1001".to_string(),
             display_name: "Alice Chen".to_string(),
             email: "alice@enterprise.local".to_string(),
-            role_title: "SecOps Lead · Bot Owner".to_string(),
-        },
-        PrincipalRecord {
-            id: "usr_bob".to_string(),
-            display_name: "Bob Wu".to_string(),
-            email: "bob@enterprise.local".to_string(),
-            role_title: "Backend Engineer · Collaborator".to_string(),
+            role_title: "SecOps Lead · Platform Admin".to_string(),
+            department: "SecOps & AI Platform".to_string(),
+            location: "Shanghai · Bldg A".to_string(),
+            manager_name: "CTO Office".to_string(),
+            system_role: SystemRole::SystemAdmin,
         },
         PrincipalRecord {
             id: "usr_carol".to_string(),
+            employee_id: "E1002".to_string(),
             display_name: "Carol Lin".to_string(),
             email: "carol@enterprise.local".to_string(),
-            role_title: "SRE Manager · Approver".to_string(),
+            role_title: "SRE Manager · Team Bot Admin".to_string(),
+            department: "SRE & Reliability".to_string(),
+            location: "Shanghai · Bldg B".to_string(),
+            manager_name: "Alice Chen".to_string(),
+            system_role: SystemRole::TeamBotAdmin,
+        },
+        PrincipalRecord {
+            id: "usr_bob".to_string(),
+            employee_id: "E1003".to_string(),
+            display_name: "Bob Wu".to_string(),
+            email: "bob@enterprise.local".to_string(),
+            role_title: "Senior Backend Engineer".to_string(),
+            department: "Backend Engineering".to_string(),
+            location: "Shenzhen · Lab 3".to_string(),
+            manager_name: "Carol Lin".to_string(),
+            system_role: SystemRole::Member,
         },
     ]
+}
+
+const DEFAULT_DEMO_PASSWORD: &str = "123456";
+const SESSION_SHORT_TTL_MS: i64 = 12 * 60 * 60 * 1000;
+const SESSION_REMEMBER_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+fn hash_password(raw: &str) -> String {
+    let salt = Uuid::new_v4().simple().to_string();
+    let digest = Sha256::digest(format!("{salt}:{raw}").as_bytes());
+    let hex_digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("sha256${salt}${hex_digest}")
+}
+
+fn verify_password(stored_hash: &str, raw: &str) -> bool {
+    let parts: Vec<&str> = stored_hash.split('$').collect();
+    if parts.len() != 3 || parts[0] != "sha256" {
+        return false;
+    }
+    let salt = parts[1];
+    let expected_hex = parts[2];
+    let digest = Sha256::digest(format!("{salt}:{raw}").as_bytes());
+    let actual_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    actual_hex.as_bytes().ct_eq(expected_hex.as_bytes()).into()
 }
 
 pub struct AgentStore {
@@ -47,11 +91,25 @@ impl AgentStore {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS principals (
                  id TEXT PRIMARY KEY,
+                 employee_id TEXT NOT NULL DEFAULT '',
                  display_name TEXT NOT NULL,
                  email TEXT NOT NULL,
                  role_title TEXT NOT NULL,
+                 department TEXT NOT NULL DEFAULT '',
+                 location TEXT NOT NULL DEFAULT '',
+                 manager_name TEXT NOT NULL DEFAULT '',
+                 system_role TEXT NOT NULL DEFAULT 'member',
+                 password_hash TEXT NOT NULL DEFAULT '',
                  created_at_ms INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS auth_sessions (
+                 token TEXT PRIMARY KEY,
+                 principal_id TEXT NOT NULL,
+                 remember_me INTEGER NOT NULL DEFAULT 1,
+                 issued_at_ms INTEGER NOT NULL,
+                 expires_at_ms INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_auth_sessions_principal ON auth_sessions(principal_id);
              CREATE TABLE IF NOT EXISTS agents (
                  id TEXT PRIMARY KEY,
                  kind TEXT NOT NULL,
@@ -74,40 +132,115 @@ impl AgentStore {
              );
              CREATE INDEX IF NOT EXISTS idx_bot_secrets_agent ON bot_secrets(agent_id, updated_at_ms DESC);",
         )?;
+        Self::migrate_principals_schema(&conn)?;
         let store = Self {
             conn: Mutex::new(conn),
         };
-        store.seed_default_principals_if_empty()?;
+        store.seed_or_upgrade_default_principals()?;
         Ok(store)
     }
 
-    fn seed_default_principals_if_empty(&self) -> anyhow::Result<()> {
+    /// Ensures pre-existing `principals` tables gain employee directory, RBAC role, and password columns cleanly.
+    fn migrate_principals_schema(conn: &Connection) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("PRAGMA table_info(principals)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+
+        let additions = [
+            ("employee_id", "TEXT NOT NULL DEFAULT ''"),
+            ("department", "TEXT NOT NULL DEFAULT ''"),
+            ("location", "TEXT NOT NULL DEFAULT ''"),
+            ("manager_name", "TEXT NOT NULL DEFAULT ''"),
+            ("system_role", "TEXT NOT NULL DEFAULT 'member'"),
+            ("password_hash", "TEXT NOT NULL DEFAULT ''"),
+        ];
+        for (col, ddl) in additions {
+            if !cols.iter().any(|c| c == col) {
+                conn.execute(&format!("ALTER TABLE principals ADD COLUMN {col} {ddl}"), [])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn seed_or_upgrade_default_principals(&self) -> anyhow::Result<()> {
         let count: i64 = {
             let conn = self.conn.lock();
             conn.query_row("SELECT COUNT(*) FROM principals", [], |r| r.get(0))?
         };
-        if count > 0 {
+        if count == 0 {
+            for p in default_principals() {
+                self.upsert_principal_with_password(&p, Some(DEFAULT_DEMO_PASSWORD))?;
+            }
             return Ok(());
         }
+
+        // Backfill upgraded legacy DB rows for the seeded demo directory accounts.
+        let conn = self.conn.lock();
         for p in default_principals() {
-            self.upsert_principal(&p)?;
+            let existing: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT employee_id, password_hash FROM principals WHERE id = ?1",
+                    params![p.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .ok();
+            if let Some((emp_id, pw_hash)) = existing
+                && (emp_id.trim().is_empty() || pw_hash.trim().is_empty())
+            {
+                let next_hash = if pw_hash.trim().is_empty() {
+                    hash_password(DEFAULT_DEMO_PASSWORD)
+                } else {
+                    pw_hash
+                };
+                conn.execute(
+                    "UPDATE principals
+                     SET employee_id = ?2,
+                         department = ?3,
+                         location = ?4,
+                         manager_name = ?5,
+                         system_role = ?6,
+                         password_hash = ?7
+                     WHERE id = ?1",
+                    params![
+                        p.id,
+                        p.employee_id,
+                        p.department,
+                        p.location,
+                        p.manager_name,
+                        p.system_role.as_str(),
+                        next_hash,
+                    ],
+                )?;
+            }
         }
         Ok(())
+    }
+
+    fn row_to_principal(row: &rusqlite::Row<'_>) -> rusqlite::Result<PrincipalRecord> {
+        let role_str: String = row.get(8)?;
+        Ok(PrincipalRecord {
+            id: row.get(0)?,
+            employee_id: row.get(1)?,
+            display_name: row.get(2)?,
+            email: row.get(3)?,
+            role_title: row.get(4)?,
+            department: row.get(5)?,
+            location: row.get(6)?,
+            manager_name: row.get(7)?,
+            system_role: SystemRole::from_db_str(&role_str),
+        })
     }
 
     pub fn list_principals(&self) -> anyhow::Result<Vec<PrincipalRecord>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, display_name, email, role_title FROM principals ORDER BY created_at_ms ASC, id ASC",
+            "SELECT id, employee_id, display_name, email, role_title, department, location, manager_name, system_role
+             FROM principals ORDER BY created_at_ms ASC, id ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(PrincipalRecord {
-                id: row.get(0)?,
-                display_name: row.get(1)?,
-                email: row.get(2)?,
-                role_title: row.get(3)?,
-            })
-        })?;
+        let rows = stmt.query_map([], Self::row_to_principal)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -118,49 +251,227 @@ impl AgentStore {
     pub fn resolve_principal(&self, id: &str) -> PrincipalRecord {
         let conn = self.conn.lock();
         if let Ok(rec) = conn.query_row(
-            "SELECT id, display_name, email, role_title FROM principals WHERE id = ?1",
+            "SELECT id, employee_id, display_name, email, role_title, department, location, manager_name, system_role
+             FROM principals WHERE id = ?1 OR lower(employee_id) = lower(?1)",
             params![id],
-            |row| {
-                Ok(PrincipalRecord {
-                    id: row.get(0)?,
-                    display_name: row.get(1)?,
-                    email: row.get(2)?,
-                    role_title: row.get(3)?,
-                })
-            },
+            Self::row_to_principal,
         ) {
             return rec;
         }
         PrincipalRecord {
             id: id.to_string(),
+            employee_id: id.to_string(),
             display_name: id.to_string(),
             email: format!("{id}@enterprise.local"),
             role_title: "Collaborator".to_string(),
+            department: String::new(),
+            location: String::new(),
+            manager_name: String::new(),
+            system_role: SystemRole::Member,
         }
     }
 
     pub fn upsert_principal(&self, principal: &PrincipalRecord) -> anyhow::Result<()> {
+        self.upsert_principal_with_password(principal, None)
+    }
+
+    pub fn upsert_principal_with_password(
+        &self,
+        principal: &PrincipalRecord,
+        raw_password: Option<&str>,
+    ) -> anyhow::Result<()> {
         let conn = self.conn.lock();
+        let id = principal.id.trim();
+        let employee_id = if principal.employee_id.trim().is_empty() {
+            id
+        } else {
+            principal.employee_id.trim()
+        };
+        let existing_hash: Option<String> = conn
+            .query_row(
+                "SELECT password_hash FROM principals WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .ok();
+        let resolved_hash = match raw_password.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(pw) => hash_password(pw),
+            None => existing_hash
+                .filter(|h| !h.trim().is_empty())
+                .unwrap_or_else(|| hash_password(DEFAULT_DEMO_PASSWORD)),
+        };
+
         conn.execute(
-            "INSERT INTO principals (id, display_name, email, role_title, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO principals (
+                 id, employee_id, display_name, email, role_title, department, location, manager_name, system_role, password_hash, created_at_ms
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
+               employee_id = excluded.employee_id,
                display_name = excluded.display_name,
                email = excluded.email,
-               role_title = excluded.role_title",
+               role_title = excluded.role_title,
+               department = excluded.department,
+               location = excluded.location,
+               manager_name = excluded.manager_name,
+               system_role = excluded.system_role,
+               password_hash = excluded.password_hash",
             params![
-                principal.id.trim(),
+                id,
+                employee_id,
                 principal.display_name.trim(),
                 principal.email.trim(),
                 principal.role_title.trim(),
+                principal.department.trim(),
+                principal.location.trim(),
+                principal.manager_name.trim(),
+                principal.system_role.as_str(),
+                resolved_hash,
                 now_ms(),
             ],
         )?;
         Ok(())
     }
 
+    /// Authenticates an employee by `employee_id`, `id`, or `email` against the salted SHA-256 hash.
+    pub fn authenticate_local(
+        &self,
+        account: &str,
+        password: &str,
+    ) -> anyhow::Result<Option<PrincipalRecord>> {
+        let trimmed = account.trim();
+        if trimmed.is_empty() || password.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn.lock();
+        let row_opt = conn
+            .query_row(
+                "SELECT id, employee_id, display_name, email, role_title, department, location, manager_name, system_role, password_hash
+                 FROM principals
+                 WHERE lower(employee_id) = lower(?1) OR id = ?1 OR lower(email) = lower(?1)
+                 LIMIT 1",
+                params![trimmed],
+                |row| Ok((Self::row_to_principal(row)?, row.get::<_, String>(9)?)),
+            )
+            .ok();
+        let Some((principal, pw_hash)) = row_opt else {
+            return Ok(None);
+        };
+        if verify_password(&pw_hash, password) {
+            Ok(Some(principal))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn create_auth_session(
+        &self,
+        principal_id: &str,
+        remember_me: bool,
+        source: &str,
+    ) -> anyhow::Result<AuthSessionInfo> {
+        let principal = self.resolve_principal(principal_id);
+        let capabilities = self.compute_capabilities(&principal);
+        let token = format!("eas_{}", Uuid::new_v4().simple());
+        let issued_at_ms = now_ms();
+        let ttl = if remember_me {
+            SESSION_REMEMBER_TTL_MS
+        } else {
+            SESSION_SHORT_TTL_MS
+        };
+        let expires_at_ms = issued_at_ms + ttl;
+
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO auth_sessions (token, principal_id, remember_me, issued_at_ms, expires_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                token,
+                principal.id,
+                if remember_me { 1i64 } else { 0i64 },
+                issued_at_ms,
+                expires_at_ms,
+            ],
+        )?;
+
+        Ok(AuthSessionInfo {
+            session_token: token,
+            principal,
+            capabilities,
+            remember_me,
+            issued_at_ms,
+            expires_at_ms,
+            source: source.to_string(),
+        })
+    }
+
+    pub fn resolve_auth_session(&self, token: &str) -> anyhow::Result<Option<AuthSessionInfo>> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let row_opt: Option<(String, i64, i64, i64)> = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT principal_id, remember_me, issued_at_ms, expires_at_ms
+                 FROM auth_sessions WHERE token = ?1",
+                params![trimmed],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .ok()
+        };
+        let Some((principal_id, remember_flag, issued_at_ms, expires_at_ms)) = row_opt else {
+            return Ok(None);
+        };
+        if now_ms() > expires_at_ms {
+            let _ = self.revoke_auth_session(trimmed);
+            return Ok(None);
+        }
+        let principal = self.resolve_principal(&principal_id);
+        let capabilities = self.compute_capabilities(&principal);
+        Ok(Some(AuthSessionInfo {
+            session_token: trimmed.to_string(),
+            principal,
+            capabilities,
+            remember_me: remember_flag != 0,
+            issued_at_ms,
+            expires_at_ms,
+            source: "session_token".to_string(),
+        }))
+    }
+
+    pub fn revoke_auth_session(&self, token: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock();
+        let n = conn.execute("DELETE FROM auth_sessions WHERE token = ?1", params![token.trim()])?;
+        Ok(n > 0)
+    }
+
+    pub fn compute_capabilities(&self, principal: &PrincipalRecord) -> AuthCapabilities {
+        let agents = self.list_all().unwrap_or_default();
+        let managed_team_bot_ids: Vec<String> = agents
+            .into_iter()
+            .filter(|a| a.kind == AgentKind::TeamBot && a.can_manage_by(principal))
+            .map(|a| a.id)
+            .collect();
+        let manages_team_bot = !managed_team_bot_ids.is_empty();
+        AuthCapabilities {
+            can_configure_system: principal.system_role.can_configure_system(),
+            can_manage_team_bots: principal.system_role.can_manage_team_bots() || manages_team_bot,
+            can_manage_skills: principal.system_role.can_manage_skills() || manages_team_bot,
+            managed_team_bot_ids,
+        }
+    }
+
+    pub fn manages_any_team_bot(&self, principal: &PrincipalRecord) -> bool {
+        self.list_all()
+            .unwrap_or_default()
+            .iter()
+            .any(|a| a.kind == AgentKind::TeamBot && a.can_manage_by(principal))
+    }
+
     pub fn delete_principal(&self, id: &str) -> anyhow::Result<bool> {
         let conn = self.conn.lock();
+        let _ = conn.execute("DELETE FROM auth_sessions WHERE principal_id = ?1", params![id]);
         let n = conn.execute("DELETE FROM principals WHERE id = ?1", params![id])?;
         Ok(n > 0)
     }

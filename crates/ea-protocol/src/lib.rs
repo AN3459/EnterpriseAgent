@@ -593,14 +593,89 @@ pub struct HookRuleRecord {
 // Dual Enterprise Agent Archetypes (Personal Assistant & Team Digital Employee)
 // ===========================================================================
 
-/// Enterprise user/principal identity used for Team Bot ownership, manager RBAC,
-/// and approval escalation routing.
+/// Authorization tier assigned to an enterprise employee principal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemRole {
+    /// Full platform administrator: models, daemon settings, MCP, hooks, principals, and all bots.
+    SystemAdmin,
+    /// Team Bot & Skill administrator: can tune Team Bot parameters/prompts/security/skills, but cannot alter model endpoints or daemon settings.
+    TeamBotAdmin,
+    /// Standard employee: can converse with Boro, authorized Team Bots & Groups, and manage personal conversations.
+    #[default]
+    Member,
+}
+
+impl SystemRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SystemAdmin => "system_admin",
+            Self::TeamBotAdmin => "team_bot_admin",
+            Self::Member => "member",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "system_admin" | "admin" | "platform_admin" => Self::SystemAdmin,
+            "team_bot_admin" | "bot_admin" => Self::TeamBotAdmin,
+            _ => Self::Member,
+        }
+    }
+
+    pub fn can_configure_system(&self) -> bool {
+        matches!(self, Self::SystemAdmin)
+    }
+
+    pub fn can_manage_team_bots(&self) -> bool {
+        matches!(self, Self::SystemAdmin | Self::TeamBotAdmin)
+    }
+
+    pub fn can_manage_skills(&self) -> bool {
+        matches!(self, Self::SystemAdmin | Self::TeamBotAdmin)
+    }
+}
+
+/// Enterprise employee/principal identity stored in SQLite or external HR directory,
+/// injected into Block 1 session context and enforced by RBAC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrincipalRecord {
     pub id: String,
+    #[serde(default)]
+    pub employee_id: String,
     pub display_name: String,
     pub email: String,
     pub role_title: String,
+    #[serde(default)]
+    pub department: String,
+    #[serde(default)]
+    pub location: String,
+    #[serde(default)]
+    pub manager_name: String,
+    #[serde(default)]
+    pub system_role: SystemRole,
+}
+
+/// Effective RBAC capabilities computed authoritatively for a logged-in principal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AuthCapabilities {
+    pub can_configure_system: bool,
+    pub can_manage_team_bots: bool,
+    pub can_manage_skills: bool,
+    #[serde(default)]
+    pub managed_team_bot_ids: Vec<String>,
+}
+
+/// Authenticated login session payload returned by `/api/auth/login` and `/api/auth/me`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthSessionInfo {
+    pub session_token: String,
+    pub principal: PrincipalRecord,
+    pub capabilities: AuthCapabilities,
+    pub remember_me: bool,
+    pub issued_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub source: String,
 }
 
 /// Per-agent MCP server visibility & invocation inheritance policy.
@@ -724,6 +799,28 @@ impl AgentProfile {
     /// Only the owner or listed managers may modify a Team Bot or Group Room.
     pub fn can_manage(&self, principal_id: &str) -> bool {
         self.owner_id == principal_id || self.managers.iter().any(|m| m == principal_id)
+    }
+
+    /// Role-aware management check honoring `SystemRole` (`SystemAdmin` & `TeamBotAdmin`) in addition to per-bot managers.
+    pub fn can_manage_by(&self, principal: &PrincipalRecord) -> bool {
+        if principal.system_role.can_configure_system() {
+            return true;
+        }
+        match self.kind {
+            AgentKind::TeamBot => {
+                principal.system_role == SystemRole::TeamBotAdmin
+                    || self.owner_id == principal.id
+                    || self.managers.iter().any(|m| m == &principal.id)
+            }
+            AgentKind::Personal => {
+                self.owner_id == principal.id || self.id == "agt_personal_muse"
+            }
+            AgentKind::Group => {
+                principal.system_role == SystemRole::TeamBotAdmin
+                    || self.owner_id == principal.id
+                    || self.managers.iter().any(|m| m == &principal.id)
+            }
+        }
     }
 
     /// Determines whether `principal_id` is authorized to approve gated Sentinel operations.

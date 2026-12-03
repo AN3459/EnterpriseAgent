@@ -4,9 +4,18 @@
  * Daemon Supervisor, Appearance (Sand Dark / Sand Light), Security & Audit, MCP & Hooks, and Principals.
  */
 import React, { useEffect, useState } from 'react';
-import type { McpDoctorReport, ProviderKind, SecurityPreset } from '../../../shared/ea-types.js';
+import type {
+  McpDoctorReport,
+  ProviderKind,
+  SecurityPreset,
+  SystemRole,
+} from '../../../shared/ea-types.js';
 import type { SettingsSectionId } from '../../app-runtime/index.js';
 import { useAppRuntime, useAppState, useSidebarState } from '../../app-runtime/index.js';
+import {
+  canConfigureSystem,
+  getSystemRoleLabel,
+} from '../../bot-config-navigation/index.js';
 import {
   CardField,
   CardItem,
@@ -19,6 +28,7 @@ import {
 import type { IconName } from '../../components/index.js';
 
 const NAV_ITEMS: readonly { id: SettingsSectionId; label: string; icon: IconName }[] = [
+  { id: 'account', label: '员工通行证', icon: 'users' },
   { id: 'models', label: 'Models', icon: 'sparkles' },
   { id: 'daemon', label: 'Daemon', icon: 'cpu' },
   { id: 'appearance', label: 'Appearance', icon: 'sun' },
@@ -34,7 +44,22 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
   const state = useAppState();
   const sidebar = useSidebarState();
 
-  const [section, setSection] = useState<SettingsSectionId>(initialSection);
+  const currentPrincipal = state.authSession?.principal ?? null;
+  const isSysAdmin = canConfigureSystem(currentPrincipal);
+  const isBotAdminOrAbove =
+    isSysAdmin || currentPrincipal?.system_role === 'team_bot_admin';
+
+  const visibleNavItems = NAV_ITEMS.filter((item) => {
+    if (item.id === 'account' || item.id === 'appearance') return true;
+    if (item.id === 'mcp') return isBotAdminOrAbove;
+    return isSysAdmin;
+  });
+
+  const resolvedSection: SettingsSectionId = visibleNavItems.some((n) => n.id === initialSection)
+    ? initialSection
+    : (visibleNavItems[0]?.id ?? 'account');
+
+  const [section, setSection] = useState<SettingsSectionId>(resolvedSection);
 
   // Daemon endpoint state
   const [daemonUrl, setDaemonUrl] = useState(
@@ -76,9 +101,13 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
 
   // Principal form
   const [pId, setPId] = useState('');
+  const [pEmpId, setPEmpId] = useState('');
   const [pName, setPName] = useState('');
   const [pEmail, setPEmail] = useState('');
   const [pRole, setPRole] = useState('');
+  const [pDept, setPDept] = useState('');
+  const [pSysRole, setPSysRole] = useState<SystemRole>('member');
+  const [pPassword, setPPassword] = useState('');
   const [doctorBusyId, setDoctorBusyId] = useState<string | null>(null);
   const [doctorReports, setDoctorReports] = useState<Record<string, McpDoctorReport>>({});
 
@@ -255,26 +284,34 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
 
   const handleAddPrincipal = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pId.trim() || !pName.trim()) return;
+    if (!isSysAdmin || !pId.trim() || !pName.trim()) return;
     try {
       await runtime.mainRpc.upsertEnterprisePrincipal({
         id: pId.trim(),
+        employee_id: pEmpId.trim() || undefined,
         display_name: pName.trim(),
         email: pEmail.trim(),
-        role_title: pRole.trim(),
+        role_title: pRole.trim() || 'Employee',
+        department: pDept.trim() || undefined,
+        system_role: pSysRole,
+        password: pPassword.trim() || undefined,
       });
       const principals = await runtime.mainRpc.listEnterprisePrincipals();
       runtime.appStore.update((prev) => ({ ...prev, principals }));
       setPId('');
+      setPEmpId('');
       setPName('');
       setPEmail('');
       setPRole('');
+      setPDept('');
+      setPSysRole('member');
+      setPPassword('');
     } catch (err) {
       runtime.setError(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const currentNav = NAV_ITEMS.find((n) => n.id === section) ?? NAV_ITEMS[0];
+  const currentNav = visibleNavItems.find((n) => n.id === section) ?? visibleNavItems[0];
 
   return (
     <div className="sand-dialog-scrim" onClick={() => runtime.openModal(null)}>
@@ -286,7 +323,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
       >
         <nav className="sand-settings-nav" aria-label="Settings Navigation">
           <div className="sand-settings-nav-title">Settings</div>
-          {NAV_ITEMS.map((item) => (
+          {visibleNavItems.map((item) => (
             <button
               key={item.id}
               type="button"
@@ -314,7 +351,65 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
           />
 
           <div className="sand-dialog-body">
-            {section === 'models' && (
+            {section === 'account' && (
+              <>
+                <CardItems title="当前登录员工档案（已自动注入会话上下文）">
+                  <CardItem
+                    title={`${currentPrincipal?.display_name ?? '未知员工'} (${currentPrincipal?.employee_id || currentPrincipal?.id || '—'})`}
+                    description={`${currentPrincipal?.role_title || 'Employee'}${currentPrincipal?.department ? ` · ${currentPrincipal.department}` : ''}`}
+                    trailing={
+                      <span className="sand-lead-pill">
+                        {getSystemRoleLabel(currentPrincipal)}
+                      </span>
+                    }
+                  />
+                  {currentPrincipal?.email && (
+                    <CardItem
+                      title="企业邮箱"
+                      description={currentPrincipal.email}
+                    />
+                  )}
+                  {currentPrincipal?.location && (
+                    <CardItem
+                      title="办公地点 & 直属主管"
+                      description={`${currentPrincipal.location}${currentPrincipal.manager_name ? ` · 主管：${currentPrincipal.manager_name}` : ''}`}
+                    />
+                  )}
+                </CardItems>
+
+                <CardItems title="当前角色权限矩阵">
+                  <CardItem
+                    title="模型接口与 Daemon 端口配置"
+                    description={
+                      state.authSession?.capabilities.can_configure_system
+                        ? '已授权：可切换大模型接口、修改 MCP 与系统级配置'
+                        : '已锁定（只读）：模型与 9800 端口由系统管理员统一管控'
+                    }
+                  />
+                  <CardItem
+                    title="Team Bot 参数微调与 Skill 配置"
+                    description={
+                      state.authSession?.capabilities.can_manage_team_bots
+                        ? '已授权：可调整 Team Bot 提示词、安全策略、MCP 继承与 Skill'
+                        : '已锁定：仅 Team Bot 管理员与系统管理员可修改'
+                    }
+                  />
+                </CardItems>
+
+                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    className="sand-btn"
+                    data-variant="danger"
+                    onClick={() => void runtime.logout()}
+                  >
+                    退出当前账号并切换工号
+                  </button>
+                </div>
+              </>
+            )}
+
+            {section === 'models' && isSysAdmin && (
               <>
                 <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                   <button
@@ -432,16 +527,16 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
               </>
             )}
 
-            {section === 'daemon' && (
+            {section === 'daemon' && isSysAdmin && (
               <>
-                <CardItems title="Daemon Process">
+                <CardItems title="Daemon Process (Fixed Port 9800)">
                   <CardItem
                     title={
                       state.daemonStatus?.reachable
                         ? `Connected · PID ${state.daemonStatus.pid ?? 'external'}`
                         : `Unreachable · ${state.daemonStatus?.lastError ?? 'offline'}`
                     }
-                    description={state.daemonStatus?.binaryPath ?? 'Managed local ea-daemon'}
+                    description={`${state.daemonStatus?.binaryPath ?? 'Managed local ea-daemon'} · 本地守护端口已固定为 9800`}
                     trailing={
                       <button
                         type="button"
@@ -456,7 +551,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                 </CardItems>
 
                 <div className="sand-row-2">
-                  <CardField label="Daemon Endpoint URL" hint="Local or Mac mini">
+                  <CardField label="Daemon Endpoint URL" hint="Fixed default 127.0.0.1:9800">
                     <input value={daemonUrl} onChange={(e) => setDaemonUrl(e.target.value)} />
                   </CardField>
                   <PasswordField
@@ -541,7 +636,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
               </>
             )}
 
-            {section === 'security' && (
+            {section === 'security' && isSysAdmin && (
               <>
                 <div className="sand-row-2">
                   <CardField label="Default Security Preset">
@@ -616,7 +711,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
               </>
             )}
 
-            {section === 'mcp' && (
+            {section === 'mcp' && isBotAdminOrAbove && (
               <>
                 <CardItems title="MCP Connectors">
                   {state.mcpServers.length === 0 ? (
@@ -638,37 +733,43 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                           title={status.server.name}
                           description={descText}
                           trailing={
-                            <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
-                              <button
-                                type="button"
-                                className="sand-btn"
-                                data-size="sm"
-                                disabled={doctorBusyId === status.server.id}
-                                onClick={() => void runMcpDoctor(status.server.id)}
-                              >
-                                {doctorBusyId === status.server.id ? '诊断中…' : 'Doctor'}
-                              </button>
-                              <IconButton
-                                icon="refresh"
-                                label="Reconnect"
-                                size="sm"
-                                onClick={() =>
-                                  void runtime.mainRpc
-                                    .refreshMcpServer({ serverId: status.server.id })
-                                    .then(() => runtime.refreshGlobalIntegrations())
-                                }
-                              />
-                              <IconButton
-                                icon="trash"
-                                label="Remove"
-                                size="sm"
-                                onClick={() =>
-                                  void runtime.mainRpc
-                                    .deleteMcpServer({ serverId: status.server.id })
-                                    .then(() => runtime.refreshGlobalIntegrations())
-                                }
-                              />
-                            </div>
+                            isSysAdmin ? (
+                              <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+                                <button
+                                  type="button"
+                                  className="sand-btn"
+                                  data-size="sm"
+                                  disabled={doctorBusyId === status.server.id}
+                                  onClick={() => void runMcpDoctor(status.server.id)}
+                                >
+                                  {doctorBusyId === status.server.id ? '诊断中…' : 'Doctor'}
+                                </button>
+                                <IconButton
+                                  icon="refresh"
+                                  label="Reconnect"
+                                  size="sm"
+                                  onClick={() =>
+                                    void runtime.mainRpc
+                                      .refreshMcpServer({ serverId: status.server.id })
+                                      .then(() => runtime.refreshGlobalIntegrations())
+                                  }
+                                />
+                                <IconButton
+                                  icon="trash"
+                                  label="Remove"
+                                  size="sm"
+                                  onClick={() =>
+                                    void runtime.mainRpc
+                                      .deleteMcpServer({ serverId: status.server.id })
+                                      .then(() => runtime.refreshGlobalIntegrations())
+                                  }
+                                />
+                              </div>
+                            ) : (
+                              <span className="sand-nav-badge">
+                                {status.connected ? '可用' : '离线'}
+                              </span>
+                            )
                           }
                         />
                       );
@@ -676,10 +777,12 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                   )}
                 </CardItems>
 
-                <form
-                  onSubmit={(e) => void handleAddMcp(e)}
-                  style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
-                >
+                {isSysAdmin && (
+                  <>
+                    <form
+                      onSubmit={(e) => void handleAddMcp(e)}
+                      style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
+                    >
                   <div className="sand-row-3">
                     <CardField label="Connector Name">
                       <input
@@ -793,47 +896,41 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                     </button>
                   </div>
                 </form>
+                  </>
+                )}
               </>
             )}
 
-            {section === 'principals' && (
+            {section === 'principals' && isSysAdmin && (
               <>
-                <CardItems title="Enterprise Principals (SQLite)">
+                <CardItems title="Enterprise Directory Principals (SQLite)">
                   {state.principals.map((p) => (
                     <CardItem
                       key={p.id}
-                      title={p.display_name}
-                      description={`${p.role_title} · ${p.email} (${p.id})`}
+                      title={`${p.display_name} (${p.employee_id || p.id})`}
+                      description={`${p.role_title}${p.department ? ` · ${p.department}` : ''} · ${p.email} · ${getSystemRoleLabel(p)}`}
                       trailing={
                         <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-                          {p.id !== state.activePrincipalId ? (
-                            <button
-                              type="button"
-                              className="sand-btn"
-                              data-size="sm"
-                              onClick={() => void runtime.switchPrincipal(p.id)}
-                            >
-                              Switch
-                            </button>
-                          ) : (
+                          {p.id === state.activePrincipalId ? (
                             <span style={{ fontSize: '11px', color: 'var(--sand-success-bright)' }}>
-                              Active
+                              当前登录
                             </span>
-                          )}
-                          {state.principals.length > 1 && p.id !== state.activePrincipalId && (
-                            <IconButton
-                              icon="trash"
-                              label={`Remove ${p.display_name}`}
-                              size="sm"
-                              onClick={() => {
-                                void runtime.mainRpc
-                                  .deleteEnterprisePrincipal({ principalId: p.id })
-                                  .then(() => runtime.mainRpc.listEnterprisePrincipals())
-                                  .then((principals) =>
-                                    runtime.appStore.update((prev) => ({ ...prev, principals })),
-                                  );
-                              }}
-                            />
+                          ) : (
+                            state.principals.length > 1 && (
+                              <IconButton
+                                icon="trash"
+                                label={`Remove ${p.display_name}`}
+                                size="sm"
+                                onClick={() => {
+                                  void runtime.mainRpc
+                                    .deleteEnterprisePrincipal({ principalId: p.id })
+                                    .then(() => runtime.mainRpc.listEnterprisePrincipals())
+                                    .then((principals) =>
+                                      runtime.appStore.update((prev) => ({ ...prev, principals })),
+                                    );
+                                }}
+                              />
+                            )
                           )}
                         </div>
                       }
@@ -845,7 +942,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                   onSubmit={(e) => void handleAddPrincipal(e)}
                   style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
                 >
-                  <div className="sand-row-2">
+                  <div className="sand-row-3">
                     <CardField label="Principal ID">
                       <input
                         placeholder="usr_david"
@@ -853,7 +950,14 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                         onChange={(e) => setPId(e.target.value)}
                       />
                     </CardField>
-                    <CardField label="Display Name">
+                    <CardField label="工号 (Employee ID)">
+                      <input
+                        placeholder="E1004"
+                        value={pEmpId}
+                        onChange={(e) => setPEmpId(e.target.value)}
+                      />
+                    </CardField>
+                    <CardField label="姓名">
                       <input
                         placeholder="David Kim"
                         value={pName}
@@ -861,19 +965,46 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                       />
                     </CardField>
                   </div>
-                  <div className="sand-row-2">
-                    <CardField label="Email">
+                  <div className="sand-row-3">
+                    <CardField label="企业邮箱">
                       <input
                         placeholder="david@enterprise.local"
                         value={pEmail}
                         onChange={(e) => setPEmail(e.target.value)}
                       />
                     </CardField>
-                    <CardField label="Role Title">
+                    <CardField label="部门">
                       <input
-                        placeholder="Platform Engineer"
+                        placeholder="Platform Security"
+                        value={pDept}
+                        onChange={(e) => setPDept(e.target.value)}
+                      />
+                    </CardField>
+                    <CardField label="职位">
+                      <input
+                        placeholder="Staff Security Engineer"
                         value={pRole}
                         onChange={(e) => setPRole(e.target.value)}
+                      />
+                    </CardField>
+                  </div>
+                  <div className="sand-row-2">
+                    <CardField label="权限角色">
+                      <select
+                        value={pSysRole}
+                        onChange={(e) => setPSysRole(e.target.value as SystemRole)}
+                      >
+                        <option value="member">普通员工 (Member)</option>
+                        <option value="team_bot_admin">Team Bot 管理员 (TeamBotAdmin)</option>
+                        <option value="system_admin">系统管理员 (SystemAdmin)</option>
+                      </select>
+                    </CardField>
+                    <CardField label="初始密码（留空默认 123456）">
+                      <input
+                        type="password"
+                        placeholder="123456"
+                        value={pPassword}
+                        onChange={(e) => setPPassword(e.target.value)}
                       />
                     </CardField>
                   </div>

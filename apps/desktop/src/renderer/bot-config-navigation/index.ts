@@ -1,11 +1,73 @@
-import type { AgentProfile } from '../../shared/ea-types.js';
+import type { AgentProfile, PrincipalRecord, SystemRole } from '../../shared/ea-types.js';
 import type { BotConfigurationTab } from '../../shared/link-registry/index.js';
 
 export type { BotConfigurationTab };
 
 /**
- * Pure RBAC & navigation policy helpers matching Grok Bot's `team-bot-overview` & `bot-config-navigation`.
+ * Pure RBAC & navigation policy helpers matching Grok Bot's `team-bot-overview` & `bot-config-navigation`,
+ * extended with 3-tier enterprise roles (`system_admin` > `team_bot_admin` > `member`).
  */
+export function resolveSystemRole(
+  principalOrRole?: Pick<PrincipalRecord, 'system_role'> | SystemRole | null,
+): SystemRole {
+  if (!principalOrRole) return 'member';
+  if (typeof principalOrRole === 'string') return principalOrRole;
+  return principalOrRole.system_role ?? 'member';
+}
+
+export function getSystemRoleLabel(
+  principalOrRole?: Pick<PrincipalRecord, 'system_role'> | SystemRole | null,
+): string {
+  const role = resolveSystemRole(principalOrRole);
+  if (role === 'system_admin') return '系统管理员';
+  if (role === 'team_bot_admin') return 'Team Bot 管理员';
+  return '普通员工';
+}
+
+export function canConfigureSystem(
+  principal?: Pick<PrincipalRecord, 'system_role'> | null,
+): boolean {
+  return resolveSystemRole(principal) === 'system_admin';
+}
+
+export function canManageTeamBot(
+  agent: Pick<AgentProfile, 'kind' | 'owner_id' | 'managers'> | null | undefined,
+  principal: Pick<PrincipalRecord, 'id' | 'system_role'> | null | undefined,
+): boolean {
+  if (!agent || !principal) return false;
+  const role = resolveSystemRole(principal);
+  if (role === 'system_admin') return true;
+  if (agent.kind === 'team_bot') {
+    return (
+      role === 'team_bot_admin' ||
+      agent.owner_id === principal.id ||
+      agent.managers.includes(principal.id)
+    );
+  }
+  if (agent.kind === 'group') {
+    return (
+      role === 'team_bot_admin' ||
+      agent.owner_id === principal.id ||
+      agent.managers.includes(principal.id)
+    );
+  }
+  return agent.owner_id === principal.id;
+}
+
+export function canManageSkills(
+  principal: Pick<PrincipalRecord, 'id' | 'system_role'> | null | undefined,
+  agents: readonly Pick<AgentProfile, 'kind' | 'owner_id' | 'managers'>[] = [],
+): boolean {
+  if (!principal) return false;
+  const role = resolveSystemRole(principal);
+  if (role === 'system_admin' || role === 'team_bot_admin') return true;
+  return agents.some(
+    (a) =>
+      a.kind === 'team_bot' &&
+      (a.owner_id === principal.id || a.managers.includes(principal.id)),
+  );
+}
+
 export function canManageAgentProfile(
   agent: Pick<AgentProfile, 'owner_id' | 'managers'> | null | undefined,
   principalId: string,

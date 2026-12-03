@@ -154,6 +154,7 @@ pub async fn ensure_group_worker_session(
             is_group_session: true,
             default_speaker: Some(agent_to_speaker(member)),
             group_roster_block: Some(roster_block),
+            caller_profile: Some(state.agent_store.resolve_principal(caller_id)),
         },
         state.llm.clone(),
         Arc::new(|_| {}),

@@ -24,11 +24,35 @@ export interface DaemonConfig {
   notification_webhook_url?: string | null;
 }
 
+export type SystemRole = 'system_admin' | 'team_bot_admin' | 'member';
+
 export interface PrincipalRecord {
   id: string;
+  employee_id?: string;
   display_name: string;
   email: string;
   role_title: string;
+  department?: string;
+  location?: string;
+  manager_name?: string;
+  system_role?: SystemRole;
+}
+
+export interface AuthCapabilities {
+  can_configure_system: boolean;
+  can_manage_team_bots: boolean;
+  can_manage_skills: boolean;
+  managed_team_bot_ids: string[];
+}
+
+export interface AuthSessionInfo {
+  session_token: string;
+  principal: PrincipalRecord;
+  capabilities: AuthCapabilities;
+  remember_me: boolean;
+  issued_at_ms: number;
+  expires_at_ms: number;
+  source: string;
 }
 
 export type AgentKind = 'personal' | 'team_bot' | 'group';

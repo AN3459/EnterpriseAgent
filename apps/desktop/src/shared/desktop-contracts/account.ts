@@ -10,8 +10,8 @@ import {
   rpcOptional,
   rpcString,
 } from '../ipc/schema.js';
-import type { DaemonConfig, PrincipalRecord } from '../ea-types.js';
-import { nonBlankString, securityPresetField } from './fields.js';
+import type { AuthSessionInfo, DaemonConfig, PrincipalRecord } from '../ea-types.js';
+import { nonBlankString, securityPresetField, systemRoleField } from './fields.js';
 
 const providerConfigField = rpcObject({
   kind: rpcEnum('ProviderKind', ['deep_seek', 'open_ai_compat', 'mock'] as const),
@@ -25,6 +25,13 @@ const providerConfigField = rpcObject({
 
 export function createAccountMethods() {
   return {
+    loginWithEmployeeId: rpcMethod<AuthSessionInfo>().args({
+      employee_id: nonBlankString,
+      password: nonBlankString,
+      remember_me: rpcOptional(rpcBoolean()),
+    }),
+    getCurrentAuthSession: rpcMethod<AuthSessionInfo | null>().noArgs,
+    logoutAuthSession: rpcMethod<{ ok: boolean }>().noArgs,
     getActivePrincipal: rpcMethod<string>().noArgs,
     setActivePrincipal: rpcMethod<string>().args({
       principalId: nonBlankString,
@@ -32,9 +39,15 @@ export function createAccountMethods() {
     listEnterprisePrincipals: rpcMethod<PrincipalRecord[]>().noArgs,
     upsertEnterprisePrincipal: rpcMethod<PrincipalRecord>().args({
       id: nonBlankString,
+      employee_id: rpcOptional(rpcString()),
       display_name: nonBlankString,
       email: rpcString(),
       role_title: rpcString(),
+      department: rpcOptional(rpcString()),
+      location: rpcOptional(rpcString()),
+      manager_name: rpcOptional(rpcString()),
+      system_role: rpcOptional(systemRoleField),
+      password: rpcOptional(rpcString()),
     }),
     deleteEnterprisePrincipal: rpcMethod<{ deleted: boolean }>().args({
       principalId: nonBlankString,

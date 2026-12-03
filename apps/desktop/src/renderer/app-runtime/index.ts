@@ -9,12 +9,14 @@ import type {
   AgentMode,
   AgentProfile,
   AuditRecord,
+  AuthSessionInfo,
   BotSecretView,
   DaemonConfig,
   DecisionKind,
   HookRuleRecord,
   HostDaemonDiagnostics,
   McpDoctorReport,
+  McpInheritance,
   McpServerStatus,
   MemoryRecord,
   MemoryScope,
@@ -43,7 +45,13 @@ import type {
 import { TranscriptStoreRegistry } from '../transcript-store/index.js';
 
 export type SettingsSectionId =
-  'models' | 'daemon' | 'appearance' | 'security' | 'mcp' | 'principals';
+  | 'account'
+  | 'models'
+  | 'daemon'
+  | 'appearance'
+  | 'security'
+  | 'mcp'
+  | 'principals';
 
 export type ActiveModalState =
   | null
@@ -54,12 +62,12 @@ export type ActiveModalState =
   | { kind: 'create-group' };
 
 /**
- * Picks Boro (`@boro` / legacy `agt_personal_muse`) as the primary companion assistant.
+ * Picks Boro (`kind === 'personal'` / `@boro`) as the logged-in employee's primary personal companion.
  */
 export function resolvePrimaryBoroAgent(agents: readonly AgentProfile[]): AgentProfile | null {
   return (
-    agents.find((a) => a.handle === 'boro' || a.id === 'agt_personal_muse') ??
     agents.find((a) => a.kind === 'personal') ??
+    agents.find((a) => a.handle === 'boro' || a.id === 'agt_personal_muse') ??
     agents[0] ??
     null
   );
@@ -67,6 +75,8 @@ export function resolvePrimaryBoroAgent(agents: readonly AgentProfile[]): AgentP
 
 export interface AppStateSnapshot {
   booting: boolean;
+  authChecked: boolean;
+  authSession: AuthSessionInfo | null;
   errorBanner: string | null;
   transportState: TransportState;
   theme: 'dark' | 'light';
@@ -114,6 +124,8 @@ export class AppRuntime {
   readonly appStore: MutableStore<AppStateSnapshot> = createNamedStore<AppStateSnapshot>(
     {
       booting: true,
+      authChecked: false,
+      authSession: null,
       errorBanner: null,
       transportState: 'down',
       theme: 'dark',
@@ -159,7 +171,6 @@ export class AppRuntime {
         theme,
         defaultWorkspace,
         activePrincipalId,
-        principals,
         pinnedAgentIds,
         collapsed,
         endpointSettings,
@@ -168,7 +179,6 @@ export class AppRuntime {
         this.mainRpc.getThemePreference(),
         this.mainRpc.getDefaultWorkspace(),
         this.mainRpc.getActivePrincipal(),
-        this.mainRpc.listEnterprisePrincipals(),
         this.mainRpc.getHostPinnedAgents(),
         this.mainRpc.getSidebarCollapsedPref(),
         this.mainRpc.getEndpointSettings(),
@@ -186,21 +196,38 @@ export class AppRuntime {
         theme,
         defaultWorkspace,
         activePrincipalId,
-        principals,
         endpointSettings,
         daemonStatus,
       }));
 
       this.subscribeMainEvents();
       await this.connectCoordinator();
-      await this.refreshAll();
 
       if (this.desktop.isSmokeTest) {
+        const smokeAuth = await this.mainRpc.loginWithEmployeeId({
+          employee_id: 'E1001',
+          password: '123456',
+          remember_me: false,
+        });
+        await this.completeLogin(smokeAuth);
         await this.runSmokeSelfCheck(defaultWorkspace);
+        return;
+      }
+
+      const existingSession = await this.mainRpc.getCurrentAuthSession();
+      if (existingSession) {
+        await this.completeLogin(existingSession);
+      } else {
+        this.appStore.update((prev) => ({
+          ...prev,
+          authSession: null,
+          authChecked: true,
+        }));
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.setError(msg);
+      this.appStore.update((prev) => ({ ...prev, authChecked: true }));
       if (this.desktop.isSmokeTest) {
         this.desktop.notifySmokeReady({ ok: false, error: msg });
       }
@@ -209,11 +236,57 @@ export class AppRuntime {
     }
   }
 
+  /** Verifies employee credentials via IPC without leaving `<LoginPage />` before tear-off completes. */
+  async authenticateEmployee(input: {
+    employee_id: string;
+    password: string;
+    remember_me: boolean;
+  }): Promise<AuthSessionInfo> {
+    return this.mainRpc.loginWithEmployeeId(input);
+  }
+
+  /** Activates an authenticated employee session in the workspace and hydrates roster/RBAC state. */
+  async completeLogin(session: AuthSessionInfo): Promise<void> {
+    const principals = await this.mainRpc.listEnterprisePrincipals().catch(() => [session.principal]);
+    this.appStore.update((prev) => ({
+      ...prev,
+      authSession: session,
+      authChecked: true,
+      activePrincipalId: session.principal.id,
+      principals,
+      selectedAgentId: null,
+      selectedSessionId: null,
+      modal: null,
+      errorBanner: null,
+    }));
+    await this.refreshAll();
+  }
+
+  /** Signs out the current employee session and returns cleanly to `<LoginPage />`. */
+  async logout(): Promise<void> {
+    if (this.activeTailSessionId && this.coordinator) {
+      await this.coordinator.closeAgentTail(this.activeTailSessionId).catch(() => {});
+      this.activeTailSessionId = null;
+    }
+    await this.mainRpc.logoutAuthSession();
+    this.appStore.update((prev) => ({
+      ...prev,
+      authSession: null,
+      authChecked: true,
+      agents: [],
+      sessions: [],
+      selectedAgentId: null,
+      selectedSessionId: null,
+      modal: null,
+      errorBanner: null,
+    }));
+  }
+
   private subscribeMainEvents(): void {
     const unsub = this.mainRpc.subscribe?.({
       'principal-changed': (raw) => {
         const payload = raw as { principalId?: string } | null;
-        if (payload?.principalId) {
+        if (payload?.principalId && this.appStore.get().authSession) {
           const nextPrincipal = payload.principalId;
           this.appStore.update((prev) => ({ ...prev, activePrincipalId: nextPrincipal }));
           void this.refreshRosterAndSessions();
@@ -312,6 +385,41 @@ export class AppRuntime {
       await this.mainRpc.deleteGrokBotAgent({ agentId: smokeGroup.id });
     }
 
+    // Verify 3-tier RBAC across Member (E1003), TeamBotAdmin (E1002), and SystemAdmin (E1001)
+    const cfg = await this.mainRpc.getDaemonConfig();
+    const bobSession = await this.mainRpc.loginWithEmployeeId({
+      employee_id: 'E1003',
+      password: '123456',
+      remember_me: false,
+    });
+    if (bobSession.capabilities.can_configure_system || bobSession.capabilities.can_manage_team_bots) {
+      throw new Error('Smoke RBAC check failed: E1003 Member must not hold admin capabilities');
+    }
+    let bobConfigDenied = false;
+    try {
+      await this.mainRpc.updateDaemonConfig(cfg);
+    } catch {
+      bobConfigDenied = true;
+    }
+    if (!bobConfigDenied) {
+      throw new Error('Smoke RBAC check failed: Member was allowed to call updateDaemonConfig');
+    }
+
+    const carolSession = await this.mainRpc.loginWithEmployeeId({
+      employee_id: 'E1002',
+      password: '123456',
+      remember_me: false,
+    });
+    if (carolSession.capabilities.can_configure_system || !carolSession.capabilities.can_manage_team_bots) {
+      throw new Error('Smoke RBAC check failed: E1002 capabilities mismatch');
+    }
+    const aliceSession = await this.mainRpc.loginWithEmployeeId({
+      employee_id: 'E1001',
+      password: '123456',
+      remember_me: false,
+    });
+    await this.completeLogin(aliceSession);
+
     this.desktop.notifySmokeReady({ ok: true });
   }
 
@@ -399,13 +507,19 @@ export class AppRuntime {
     const { agents, sessions } = await coord.getServerAgentRoster();
     const prev = this.appStore.get();
     const primaryBoro = resolvePrimaryBoroAgent(agents);
-    const nextAgentId = primaryBoro?.id ?? null;
+    const nextAgentId =
+      prev.selectedAgentId && agents.some((a) => a.id === prev.selectedAgentId)
+        ? prev.selectedAgentId
+        : (primaryBoro?.id ?? null);
 
     const nonRoutineSessions = sessions.filter(
       (s) => s.agent_id === nextAgentId && !s.title.startsWith('[Routine]'),
     );
     let nextSessionId = prev.selectedSessionId;
-    if (nextSessionId && !sessions.some((s) => s.session_id === nextSessionId)) {
+    if (
+      nextSessionId &&
+      !sessions.some((s) => s.session_id === nextSessionId && s.agent_id === nextAgentId)
+    ) {
       nextSessionId = null;
     }
     if (!nextSessionId && nextAgentId) {
@@ -424,7 +538,12 @@ export class AppRuntime {
     }));
 
     // Automatically ensure a continuous 1:1 conversation exists for Boro without requiring "+ New Thread".
-    if (!nextSessionId && primaryBoro && !this.desktop.isSmokeTest) {
+    if (
+      !nextSessionId &&
+      primaryBoro &&
+      nextAgentId === primaryBoro.id &&
+      !this.desktop.isSmokeTest
+    ) {
       const created = await coord.createAgentSession({
         agentId: primaryBoro.id,
         cwd: prev.defaultWorkspace,
@@ -794,6 +913,8 @@ export class AppRuntime {
       service_account_label?: string;
       skill_names?: string[];
       mcp_server_ids?: string[];
+      mcp_inheritance?: McpInheritance;
+      allow_bot_collaboration?: boolean;
       allow_collaborator_routines?: boolean;
       approver_ids?: string[];
       suggested_prompts?: string[];
@@ -1012,7 +1133,10 @@ export const AppRuntimeProvider: React.FC<{
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key === ',') {
         event.preventDefault();
-        runtime.openModal({ kind: 'settings', section: 'models' });
+        const isSysAdmin = Boolean(
+          runtime.appStore.get().authSession?.capabilities.can_configure_system,
+        );
+        runtime.openModal({ kind: 'settings', section: isSysAdmin ? 'models' : 'appearance' });
       } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
         const cur = runtime.appStore.get().modal;

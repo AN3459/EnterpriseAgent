@@ -6,9 +6,10 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use ea_extensions::SkillRegistry;
 use ea_protocol::{
-    AgentKind, AgentMode, AgentProfile, BotSecretView, HookRuleRecord, McpServerStatus,
-    McpTransportSpec, MemoryRecord, MemoryScope, PrincipalRecord, ProviderConfig, RoutineRecord,
-    RoutineTrigger, SecurityPreset, SessionMeta, SkillRecord, Submission, now_ms,
+    AgentKind, AgentMode, AgentProfile, AuthSessionInfo, BotSecretView, HookRuleRecord,
+    McpServerStatus, McpTransportSpec, MemoryRecord, MemoryScope, PrincipalRecord, ProviderConfig,
+    RoutineRecord, RoutineTrigger, SecurityPreset, SessionMeta, SkillRecord, Submission,
+    SystemRole, now_ms,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -24,6 +25,259 @@ pub fn extract_caller_id(headers: &HeaderMap) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or("usr_alice")
         .to_string()
+}
+
+/// Resolves the authoritative authenticated principal from `X-EA-Session-Token` first,
+/// falling back to `X-EA-Principal` when no session token header was supplied.
+pub fn resolve_caller_principal(
+    state: &GatewayState,
+    headers: &HeaderMap,
+) -> Result<PrincipalRecord, (StatusCode, String)> {
+    if let Some(token) = headers
+        .get("x-ea-session-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return state
+            .agent_store
+            .resolve_auth_session(token)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map(|s| s.principal)
+            .ok_or_else(|| (StatusCode::UNAUTHORIZED, "Invalid or expired session token".to_string()));
+    }
+    Ok(state.agent_store.resolve_principal(&extract_caller_id(headers)))
+}
+
+// ===========================================================================
+// Employee Directory Authentication (Local SQLite & External HR/SSO Directory Hook)
+// ===========================================================================
+
+#[derive(Deserialize)]
+pub struct LoginRequest {
+    pub employee_id: String,
+    pub password: String,
+    #[serde(default = "default_true")]
+    pub remember_me: bool,
+}
+
+#[derive(Deserialize)]
+struct ExternalDirectoryAuthResponse {
+    #[serde(default)]
+    pub ok: bool,
+    pub id: Option<String>,
+    pub employee_id: Option<String>,
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+    pub role_title: Option<String>,
+    pub department: Option<String>,
+    pub location: Option<String>,
+    pub manager_name: Option<String>,
+    pub system_role: Option<SystemRole>,
+}
+
+/// Authenticates an employee by Employee ID + password against `EA_DIRECTORY_AUTH_URL`
+/// (if configured) or the local SQLite employee directory, provisions their personal Boro
+/// assistant profile if missing, and returns an `AuthSessionInfo` with authoritative RBAC capabilities.
+pub async fn login_handler(
+    State(state): State<Arc<GatewayState>>,
+    Json(req): Json<LoginRequest>,
+) -> Result<Json<AuthSessionInfo>, (StatusCode, String)> {
+    let account = req.employee_id.trim();
+    if account.is_empty() || req.password.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Employee ID and password are required".to_string(),
+        ));
+    }
+
+    let (principal, source) = if let Some(ext_url) = std::env::var("EA_DIRECTORY_AUTH_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+        let resp = client
+            .post(&ext_url)
+            .json(&json!({ "employee_id": account, "password": req.password }))
+            .send()
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Directory service error: {e}")))?;
+        if !resp.status().is_success() {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "Invalid employee ID or password".to_string(),
+            ));
+        }
+        let ext: ExternalDirectoryAuthResponse = resp
+            .json()
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Invalid directory response: {e}")))?;
+        if !ext.ok {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "Invalid employee ID or password".to_string(),
+            ));
+        }
+        let emp_id = ext.employee_id.unwrap_or_else(|| account.to_string());
+        let id = ext
+            .id
+            .unwrap_or_else(|| format!("usr_{}", sanitize_handle(&emp_id)));
+        let profile = PrincipalRecord {
+            id,
+            employee_id: emp_id.clone(),
+            display_name: ext.display_name.unwrap_or_else(|| emp_id.clone()),
+            email: ext
+                .email
+                .unwrap_or_else(|| format!("{}@enterprise.local", emp_id.to_ascii_lowercase())),
+            role_title: ext.role_title.unwrap_or_else(|| "Employee".to_string()),
+            department: ext.department.unwrap_or_default(),
+            location: ext.location.unwrap_or_default(),
+            manager_name: ext.manager_name.unwrap_or_default(),
+            system_role: ext.system_role.unwrap_or(SystemRole::Member),
+        };
+        state
+            .agent_store
+            .upsert_principal_with_password(&profile, Some(&req.password))
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        (profile, "external_directory")
+    } else {
+        let matched = state
+            .agent_store
+            .authenticate_local(account, &req.password)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .ok_or_else(|| {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    "工号或密码不正确".to_string(),
+                )
+            })?;
+        (matched, "local_sqlite")
+    };
+
+    ensure_personal_assistant_for_principal(&state, &principal)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let session = state
+        .agent_store
+        .create_auth_session(&principal.id, req.remember_me, source)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(session))
+}
+
+fn ensure_personal_assistant_for_principal(
+    state: &GatewayState,
+    principal: &PrincipalRecord,
+) -> anyhow::Result<()> {
+    let existing = state.agent_store.list_visible_for(&principal.id)?;
+    if existing.iter().any(|a| a.kind == AgentKind::Personal) {
+        return Ok(());
+    }
+    let now = now_ms();
+    let personal_id = if principal.id == "usr_alice" {
+        "agt_personal_muse".to_string()
+    } else {
+        format!("agt_personal_{}", principal.id)
+    };
+    let profile = AgentProfile {
+        id: personal_id,
+        kind: AgentKind::Personal,
+        name: "Boro · 波拉桑".to_string(),
+        handle: "boro".to_string(),
+        description: "你的贴身智能助手，像真人伙伴一样陪你自然交流、查阅资料、沉淀长期记忆与安排定时任务。".to_string(),
+        instructions: "你是 Boro（波拉桑），用户的私人智能助手。请用自然、真诚、简练的语气像真人助手一样交流：在后台静默完成文件查阅、记忆检索与保存（memory_save）、定时任务编排（schedule_routine）与各类操作，不在正文中暴露底层工具调用细节。".to_string(),
+        avatar_shape: "boro".to_string(),
+        avatar_color: "cobalt".to_string(),
+        owner_id: principal.id.clone(),
+        owner_display_name: principal.display_name.clone(),
+        managers: vec![],
+        published: false,
+        default_mode: AgentMode::Execute,
+        default_security: SecurityPreset::AutoSafe,
+        isolate_worktree: false,
+        service_account_label: None,
+        skill_names: vec!["daily-workspace-briefing".to_string()],
+        mcp_server_ids: vec![],
+        mcp_inheritance: ea_protocol::McpInheritance::default(),
+        allow_bot_collaboration: true,
+        allow_collaborator_routines: false,
+        approver_ids: vec![principal.id.clone()],
+        suggested_prompts: vec![
+            "帮我整理今天的工作简报与待办事项".to_string(),
+            "每天早上 9 点帮我汇总项目动态并提醒我".to_string(),
+            "帮我查阅当前工作区的核心架构并总结要点".to_string(),
+        ],
+        is_group: false,
+        member_agent_ids: vec![],
+        primary_agent_id: None,
+        human_member_ids: vec![],
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    state.agent_store.upsert(&profile)
+}
+
+pub async fn auth_me_handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+) -> Result<Json<AuthSessionInfo>, (StatusCode, String)> {
+    let token = headers
+        .get("x-ea-session-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(tok) = token {
+        let info = state
+            .agent_store
+            .resolve_auth_session(tok)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .ok_or_else(|| (StatusCode::UNAUTHORIZED, "Session expired".to_string()))?;
+        return Ok(Json(info));
+    }
+
+    if let Some(pid) = headers
+        .get("x-ea-principal")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let principal = state.agent_store.resolve_principal(pid);
+        let capabilities = state.agent_store.compute_capabilities(&principal);
+        let now = now_ms();
+        return Ok(Json(AuthSessionInfo {
+            session_token: String::new(),
+            principal,
+            capabilities,
+            remember_me: false,
+            issued_at_ms: now,
+            expires_at_ms: now,
+            source: "header_principal".to_string(),
+        }));
+    }
+
+    Err((
+        StatusCode::UNAUTHORIZED,
+        "Authentication required".to_string(),
+    ))
+}
+
+pub async fn logout_handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    if let Some(token) = headers
+        .get("x-ea-session-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = state.agent_store.revoke_auth_session(token);
+    }
+    Ok(Json(json!({ "ok": true })))
 }
 
 // ===========================================================================
@@ -86,12 +340,13 @@ pub async fn create_routine(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
-    let caller_id = extract_caller_id(&headers);
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let caller_id = caller.id.clone();
     if let Some(aid) = &req.agent_id
         && let Ok(Some(agent)) = state.agent_store.get(aid)
         && agent.kind == AgentKind::TeamBot
         && !agent.allow_collaborator_routines
-        && !agent.can_manage(&caller_id)
+        && !agent.can_manage_by(&caller)
     {
         return Err((
             StatusCode::FORBIDDEN,
@@ -254,6 +509,13 @@ pub async fn upsert_mcp_server(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    if !caller.system_role.can_configure_system() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "System Administrator privileges required to modify MCP servers".to_string(),
+        ));
+    }
     let status = state
         .mcp_hub
         .upsert_and_connect(req.id, req.name, req.enabled, req.spec)
@@ -269,6 +531,13 @@ pub async fn refresh_mcp_server(
 ) -> Result<Json<McpServerStatus>, (StatusCode, String)> {
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    if !caller.system_role.can_configure_system() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "System Administrator privileges required".to_string(),
+        ));
     }
     let status = state
         .mcp_hub
@@ -286,6 +555,13 @@ pub async fn doctor_mcp_server(
 ) -> Result<Json<ea_protocol::McpDoctorReport>, (StatusCode, String)> {
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    if !caller.system_role.can_configure_system() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "System Administrator privileges required".to_string(),
+        ));
     }
     let report = state
         .mcp_hub
@@ -315,14 +591,21 @@ pub async fn delete_mcp_server(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<Value>, (StatusCode, String)> {
     if !state.is_authorized(&headers, None) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    if !caller.system_role.can_configure_system() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "System Administrator privileges required to delete MCP servers".to_string(),
+        ));
     }
     let deleted = state
         .mcp_hub
         .remove_server(&id)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({ "deleted": deleted })))
 }
 
@@ -378,7 +661,8 @@ pub async fn upsert_memory(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
-    let caller_id = extract_caller_id(&headers);
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let caller_id = caller.id;
     let rec = state
         .memory_store
         .upsert_with_agent(
@@ -409,7 +693,8 @@ pub async fn promote_memory(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
-    let caller_id = extract_caller_id(&headers);
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let caller_id = caller.id;
     let agent = state
         .agent_store
         .get(&req.agent_id)
@@ -474,6 +759,13 @@ pub async fn save_skill(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    if !caller.system_role.can_manage_skills() && !state.agent_store.manages_any_team_bot(&caller) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Only Team Bot administrators or System Admins may create or update skills".to_string(),
+        ));
+    }
     let rec = SkillRegistry::save_skill(&state.data_dir, &req.name, &req.description, &req.instructions)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(rec))
@@ -512,6 +804,13 @@ pub async fn create_hook(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    if !caller.system_role.can_configure_system() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "System Administrator privileges required to add lifecycle hooks".to_string(),
+        ));
+    }
     let rec = state
         .hooks
         .add_rule(
@@ -530,14 +829,21 @@ pub async fn delete_hook(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<Value>, (StatusCode, String)> {
     if !state.is_authorized(&headers, None) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    if !caller.system_role.can_configure_system() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "System Administrator privileges required to delete lifecycle hooks".to_string(),
+        ));
     }
     let deleted = state
         .hooks
         .delete_rule(&id)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({ "deleted": deleted })))
 }
 
@@ -563,9 +869,21 @@ pub async fn list_principals(
 #[derive(Deserialize)]
 pub struct UpsertPrincipalRequest {
     pub id: String,
+    #[serde(default)]
+    pub employee_id: Option<String>,
     pub display_name: String,
     pub email: String,
     pub role_title: String,
+    #[serde(default)]
+    pub department: Option<String>,
+    #[serde(default)]
+    pub location: Option<String>,
+    #[serde(default)]
+    pub manager_name: Option<String>,
+    #[serde(default)]
+    pub system_role: Option<SystemRole>,
+    #[serde(default)]
+    pub password: Option<String>,
 }
 
 pub async fn upsert_principal(
@@ -576,21 +894,40 @@ pub async fn upsert_principal(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    if !caller.system_role.can_configure_system() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "System Administrator privileges required to manage directory principals".to_string(),
+        ));
+    }
     if req.id.trim().is_empty() || req.display_name.trim().is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             "principal id and display_name are required".to_string(),
         ));
     }
+    let emp_id = req
+        .employee_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(req.id.trim())
+        .to_string();
     let rec = PrincipalRecord {
         id: req.id.trim().to_string(),
+        employee_id: emp_id,
         display_name: req.display_name.trim().to_string(),
         email: req.email.trim().to_string(),
         role_title: req.role_title.trim().to_string(),
+        department: req.department.unwrap_or_default().trim().to_string(),
+        location: req.location.unwrap_or_default().trim().to_string(),
+        manager_name: req.manager_name.unwrap_or_default().trim().to_string(),
+        system_role: req.system_role.unwrap_or(SystemRole::Member),
     };
     state
         .agent_store
-        .upsert_principal(&rec)
+        .upsert_principal_with_password(&rec, req.password.as_deref())
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(rec))
 }
@@ -603,6 +940,13 @@ pub async fn delete_principal(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    if !caller.system_role.can_configure_system() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "System Administrator privileges required to delete directory principals".to_string(),
+        ));
+    }
     let deleted = state
         .agent_store
         .delete_principal(&id)
@@ -613,15 +957,15 @@ pub async fn delete_principal(
 pub async fn list_agents(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<AgentProfile>>, StatusCode> {
+) -> Result<Json<Vec<AgentProfile>>, (StatusCode, String)> {
     if !state.is_authorized(&headers, None) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
-    let caller_id = extract_caller_id(&headers);
+    let caller = resolve_caller_principal(&state, &headers)?;
     let list = state
         .agent_store
-        .list_visible_for(&caller_id)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .list_visible_for(&caller.id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(list))
 }
 
@@ -672,7 +1016,13 @@ pub async fn create_agent(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
-    let caller = state.agent_store.resolve_principal(&extract_caller_id(&headers));
+    let caller = resolve_caller_principal(&state, &headers)?;
+    if req.kind == AgentKind::TeamBot && !caller.system_role.can_manage_team_bots() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Team Bot Admin or System Admin privileges required to create a Team Bot".to_string(),
+        ));
+    }
     let now = now_ms();
     let prefix = match req.kind {
         AgentKind::Personal => "agt_personal",
@@ -811,7 +1161,7 @@ pub async fn create_group(
         ));
     }
 
-    let caller = state.agent_store.resolve_principal(&extract_caller_id(&headers));
+    let caller = resolve_caller_principal(&state, &headers)?;
     let mut human_members = req.human_member_ids;
     if !human_members.contains(&caller.id) {
         human_members.push(caller.id.clone());
@@ -880,7 +1230,7 @@ pub async fn update_group_members(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
-    let caller_id = extract_caller_id(&headers);
+    let caller = resolve_caller_principal(&state, &headers)?;
     let mut group = state
         .agent_store
         .get(&id)
@@ -889,7 +1239,7 @@ pub async fn update_group_members(
     if group.kind != AgentKind::Group && !group.is_group {
         return Err((StatusCode::BAD_REQUEST, "target agent is not a group".to_string()));
     }
-    if !group.can_manage(&caller_id) {
+    if !group.can_manage_by(&caller) {
         return Err((StatusCode::FORBIDDEN, "Only group managers may edit membership".to_string()));
     }
 
@@ -943,13 +1293,13 @@ pub async fn get_agent(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
-    let caller_id = extract_caller_id(&headers);
+    let caller = resolve_caller_principal(&state, &headers)?;
     let agent = state
         .agent_store
         .get(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
-    if !agent.is_visible_to(&caller_id) {
+    if !agent.is_visible_to(&caller.id) {
         return Err((StatusCode::FORBIDDEN, "agent is private".to_string()));
     }
     Ok(Json(agent))
@@ -987,16 +1337,16 @@ pub async fn update_agent(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
-    let caller_id = extract_caller_id(&headers);
+    let caller = resolve_caller_principal(&state, &headers)?;
     let mut agent = state
         .agent_store
         .get(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
-    if !agent.can_manage(&caller_id) {
+    if !agent.can_manage_by(&caller) {
         return Err((
             StatusCode::FORBIDDEN,
-            format!("Principal `{caller_id}` is not an owner or manager of `{}`", agent.name),
+            format!("Principal `{}` is not an owner or Team Bot administrator for `{}`", caller.id, agent.name),
         ));
     }
 
@@ -1080,16 +1430,22 @@ pub async fn publish_agent(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
-    let caller_id = extract_caller_id(&headers);
+    let caller = resolve_caller_principal(&state, &headers)?;
     let mut agent = state
         .agent_store
         .get(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
-    if !agent.can_manage(&caller_id) {
-        return Err((StatusCode::FORBIDDEN, "Only owner/managers may publish or unpublish".to_string()));
+    if !agent.can_manage_by(&caller) {
+        return Err((StatusCode::FORBIDDEN, "Only owner/Team Bot administrators may publish or unpublish".to_string()));
     }
     if req.promote_to_team.unwrap_or(false) {
+        if !caller.system_role.can_manage_team_bots() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Team Bot Admin privileges required to promote an agent to Team Bot".to_string(),
+            ));
+        }
         agent.kind = AgentKind::TeamBot;
         if !agent.managers.contains(&agent.owner_id) {
             agent.managers.push(agent.owner_id.clone());
@@ -1112,13 +1468,13 @@ pub async fn delete_agent(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
-    let caller_id = extract_caller_id(&headers);
+    let caller = resolve_caller_principal(&state, &headers)?;
     let agent = state
         .agent_store
         .get(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
-    if !agent.can_manage(&caller_id) {
+    if !agent.can_manage_by(&caller) {
         return Err((StatusCode::FORBIDDEN, "Only owner/managers may delete this agent".to_string()));
     }
     let deleted = state
@@ -1148,13 +1504,13 @@ pub async fn list_agent_secrets(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
-    let caller_id = extract_caller_id(&headers);
+    let caller = resolve_caller_principal(&state, &headers)?;
     let agent = state
         .agent_store
         .get(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
-    if !agent.is_visible_to(&caller_id) {
+    if !agent.is_visible_to(&caller.id) {
         return Err((StatusCode::FORBIDDEN, "forbidden".to_string()));
     }
     let rows = state
@@ -1173,13 +1529,13 @@ pub async fn put_agent_secret(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
-    let caller_id = extract_caller_id(&headers);
+    let caller = resolve_caller_principal(&state, &headers)?;
     let agent = state
         .agent_store
         .get(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
-    if !agent.can_manage(&caller_id) {
+    if !agent.can_manage_by(&caller) {
         return Err((StatusCode::FORBIDDEN, "Only owner/managers may modify Team Bot secrets".to_string()));
     }
     let rec = state
@@ -1204,13 +1560,13 @@ pub async fn delete_agent_secret(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
-    let caller_id = extract_caller_id(&headers);
+    let caller = resolve_caller_principal(&state, &headers)?;
     let agent = state
         .agent_store
         .get(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
-    if !agent.can_manage(&caller_id) {
+    if !agent.can_manage_by(&caller) {
         return Err((StatusCode::FORBIDDEN, "Only owner/managers may delete Team Bot secrets".to_string()));
     }
     let deleted = state
@@ -1241,7 +1597,7 @@ pub async fn create_agent_session(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
-    let caller_id = extract_caller_id(&headers);
+    let caller = resolve_caller_principal(&state, &headers)?;
     let meta = state
         .create_session_for_agent(
             req.title,
@@ -1250,7 +1606,7 @@ pub async fn create_agent_session(
             req.provider,
             req.security,
             Some(agent_id),
-            Some(caller_id),
+            Some(caller.id),
             req.use_worktree,
         )
         .await
@@ -1299,12 +1655,12 @@ pub async fn submit_session_op(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
-    let caller_id = extract_caller_id(&headers);
+    let caller = resolve_caller_principal(&state, &headers)?;
     let Some(handle) = state.ensure_session_loaded(&id).await else {
         return Err((StatusCode::NOT_FOUND, "session not found".to_string()));
     };
     state
-        .submit_with_rbac(&handle, &caller_id, sub)
+        .submit_with_rbac(&handle, &caller.id, sub)
         .map_err(|e| (StatusCode::FORBIDDEN, e))?;
     Ok(Json(json!({ "accepted": true })))
 }

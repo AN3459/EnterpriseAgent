@@ -1,14 +1,70 @@
 import type { MainArguments } from '../../shared/desktop-contracts/edges.js';
-import type { DaemonConfig, PrincipalRecord } from '../../shared/ea-types.js';
+import type { AuthSessionInfo, DaemonConfig, PrincipalRecord } from '../../shared/ea-types.js';
 import type { MainHandlerHost } from './types.js';
 
 export function createAccountHandlers(host: MainHandlerHost) {
   const { http } = host.coordinator;
 
+  const requireSystemAdmin = () => {
+    const role = host.getCachedRole();
+    if (role && role !== 'system_admin') {
+      throw new Error('仅系统管理员（System Admin）可以修改模型接口或守护进程设置');
+    }
+  };
+
   return {
+    loginWithEmployeeId: async ({
+      employee_id,
+      password,
+      remember_me,
+    }: MainArguments<'loginWithEmployeeId'>) => {
+      const remember = remember_me ?? true;
+      const session = await http.post<AuthSessionInfo>('/api/auth/login', {
+        employee_id,
+        password,
+        remember_me: remember,
+      });
+      await host.setSessionToken(session.session_token, remember, session.principal.id);
+      host.setCachedRole(session.principal.system_role ?? 'member');
+      host.coordinator.notifyEndpointChanged();
+      host.emitMainEvent('principal-changed', { principalId: session.principal.id });
+      return session;
+    },
+
+    getCurrentAuthSession: async (): Promise<AuthSessionInfo | null> => {
+      if (!host.getSessionToken()) {
+        return null;
+      }
+      try {
+        const info = await http.get<AuthSessionInfo>('/api/auth/me');
+        host.setCachedRole(info.principal.system_role ?? 'member');
+        await host.settings.update({ activePrincipalId: info.principal.id });
+        return info;
+      } catch {
+        await host.setSessionToken('', true);
+        host.setCachedRole(null);
+        return null;
+      }
+    },
+
+    logoutAuthSession: async () => {
+      try {
+        if (host.getSessionToken()) {
+          await http.post<{ ok: boolean }>('/api/auth/logout');
+        }
+      } catch {
+        // Ignore network errors while logging out
+      }
+      await host.setSessionToken('', true);
+      host.setCachedRole(null);
+      host.coordinator.notifyEndpointChanged();
+      return { ok: true };
+    },
+
     getActivePrincipal: async () => host.settings.get().activePrincipalId,
 
     setActivePrincipal: async ({ principalId }: MainArguments<'setActivePrincipal'>) => {
+      requireSystemAdmin();
       await host.settings.update({ activePrincipalId: principalId });
       host.coordinator.notifyEndpointChanged();
       host.emitMainEvent('principal-changed', { principalId });
@@ -31,6 +87,7 @@ export function createAccountHandlers(host: MainHandlerHost) {
     },
 
     setEndpointSettings: async ({ daemonUrl, authToken }: MainArguments<'setEndpointSettings'>) => {
+      requireSystemAdmin();
       await host.settings.update({ daemonUrl, authToken });
       host.supervisor.setEndpoint(daemonUrl, authToken);
       await host.supervisor.ensureStarted();

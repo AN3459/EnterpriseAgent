@@ -20,7 +20,8 @@ import { serveMainEdge } from './ipc/main-edge.js';
 import { restrictWindowNavigation } from './ipc/sender-trust.js';
 import { buildMainEdgeHandlers } from './ipc-handlers/index.js';
 import { LocalDaemonSupervisor } from './local-exec-health/index.js';
-import { HostSettingsStore } from './settings/index.js';
+import { FIXED_DAEMON_PORT, HostSettingsStore } from './settings/index.js';
+import type { SystemRole } from '../shared/ea-types.js';
 
 const isSmokeTest = process.argv.includes('--smoke-test');
 const appBuildRoot = path.resolve(__dirname, '..');
@@ -44,15 +45,20 @@ async function bootstrap(): Promise<void> {
   const smokePort = Number(process.env.EA_SMOKE_PORT || '19800');
   const settings = await HostSettingsStore.load(
     app.getPath('userData'),
-    isSmokeTest ? smokePort : 9800,
+    isSmokeTest ? smokePort : FIXED_DAEMON_PORT,
+    { lockFixedPort: !isSmokeTest },
   );
   if (isSmokeTest) {
     await settings.update({
       daemonUrl: `http://127.0.0.1:${smokePort}`,
       authToken: '',
+      authSessionToken: '',
       activePrincipalId: 'usr_alice',
     });
   }
+
+  let activeSessionToken = isSmokeTest ? '' : settings.get().authSessionToken;
+  let cachedRole: SystemRole | null = null;
 
   const supervisor = new LocalDaemonSupervisor({
     repoRoot,
@@ -74,6 +80,7 @@ async function bootstrap(): Promise<void> {
       getBaseUrl: () => settings.get().daemonUrl,
       getAuthToken: () => settings.get().authToken,
       getPrincipalId: () => settings.get().activePrincipalId,
+      getSessionToken: () => activeSessionToken,
     },
   });
 
@@ -101,6 +108,18 @@ async function bootstrap(): Promise<void> {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send(rpcEventChannel(mainEdgeDeclaration.edge, event), payload);
         }
+      },
+      getSessionToken: () => activeSessionToken,
+      setSessionToken: async (token, persist, principalId) => {
+        activeSessionToken = token;
+        await settings.update({
+          authSessionToken: persist ? token : '',
+          ...(principalId ? { activePrincipalId: principalId } : {}),
+        });
+      },
+      getCachedRole: () => cachedRole,
+      setCachedRole: (role) => {
+        cachedRole = role;
       },
     }),
   );
