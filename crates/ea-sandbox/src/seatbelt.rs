@@ -153,8 +153,10 @@ pub fn build_seatbelt_sbpl(
     let vscode = sbpl_escape(&workspace_canon.join(".vscode").to_string_lossy());
 
     let net_rule = match egress_proxy_port {
+        // macOS Seatbelt `(remote tcp ...)` only accepts `*` or `localhost` (which covers loopback 127.0.0.1 / ::1);
+        // passing a literal IP like "127.0.0.1:{port}" causes `sandbox-exec: host must be * or localhost` (exit 65).
         Some(port) => format!(
-            "(allow network-outbound (remote tcp \"localhost:{port}\") (remote tcp \"127.0.0.1:{port}\"))\n\
+            "(allow network-outbound (remote tcp \"localhost:{port}\"))\n\
              (allow network-outbound (literal \"/private/var/run/mDNSResponder\"))"
         ),
         None => "(deny network*)".to_string(),
@@ -408,5 +410,44 @@ mod tests {
             .await
             .unwrap();
         assert!(env_res.llm_output.contains("SCRUBBED"));
+    }
+
+    #[tokio::test]
+    async fn macos_seatbelt_with_egress_proxy_allows_loopback_and_avoids_exit_65() {
+        let ws = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+
+        let sbpl = build_seatbelt_sbpl(ws.path(), data.path(), ws.path(), ws.path(), Some(12345));
+        assert!(sbpl.contains("(remote tcp \"localhost:12345\")"));
+        assert!(
+            !sbpl.contains("127.0.0.1:"),
+            "Seatbelt SBPL rejects literal 127.0.0.1 host with exit 65"
+        );
+
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+
+        let policy = std::sync::Arc::new(ea_policy::SentinelPolicy::new(
+            ea_protocol::SecurityPreset::AutoSafe,
+            vec![],
+            None,
+        ));
+        let bridge = EgressProxyBridge::start(policy, false).await.unwrap();
+
+        let req = ShellExecRequest {
+            call_id: "t_proxy_tcp".into(),
+            command: "echo SANDBOX_PROXY_READY && python3 -c \"import os,socket,urllib.parse; p=urllib.parse.urlparse(os.environ['HTTP_PROXY']); s=socket.create_connection((p.hostname,p.port),2); s.close(); print('PROXY_TCP_OK')\"".into(),
+            workspace_cwd: ws.path().to_path_buf(),
+            data_dir: data.path().to_path_buf(),
+            timeout: std::time::Duration::from_secs(10),
+        };
+        let res = run_sandboxed_shell(req, Some(&bridge), None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(res.exit_code, 0, "output: {}", res.llm_output);
+        assert!(res.llm_output.contains("SANDBOX_PROXY_READY"));
+        assert!(res.llm_output.contains("PROXY_TCP_OK"));
+        assert!(!res.llm_output.contains("host must be"));
     }
 }
