@@ -14,6 +14,7 @@ import type {
   RoutineRecord,
   RoutineTrigger,
   SecurityPreset,
+  ServerWorkspaceEntry,
   SessionMeta,
   SkillRecord,
   WorktreeApplyOutcome,
@@ -55,11 +56,14 @@ export function createCoordinatorHandlers(deps: {
       return http.get<SessionMeta[]>(`/api/sessions${q}`, signal);
     },
 
+    listServerWorkspaces: async (_args, signal) =>
+      http.get<ServerWorkspaceEntry[]>('/api/workspaces', signal),
+
     createAgentSession: async (args, signal) => {
-      const cwd = reqStr(args, 'cwd');
+      const cwd = typeof args.cwd === 'string' ? args.cwd : undefined;
       const agentId = typeof args.agentId === 'string' && args.agentId ? args.agentId : null;
       const body = {
-        cwd,
+        ...(cwd !== undefined ? { cwd } : {}),
         title: typeof args.title === 'string' ? args.title : null,
         mode: args.mode as AgentMode | undefined,
         security: args.security as SecurityPreset | undefined,

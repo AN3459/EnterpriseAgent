@@ -11,6 +11,9 @@ pub struct ShellExecRequest {
     pub workspace_cwd: PathBuf,
     pub data_dir: PathBuf,
     pub timeout: Duration,
+    /// Session-scoped read-only directories (e.g. session attachments / spilled MCP outputs)
+    /// exempted from `<data_dir>` read denial without exposing sibling sessions or DB files.
+    pub extra_read_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]

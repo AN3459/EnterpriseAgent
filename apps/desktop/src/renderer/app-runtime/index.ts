@@ -29,6 +29,7 @@ import type {
   RoutineRecord,
   RoutineTrigger,
   SecurityPreset,
+  ServerWorkspaceEntry,
   SessionMeta,
   SkillRecord,
   StagedAttachment,
@@ -635,7 +636,7 @@ export class AppRuntime {
     ) {
       const created = await coord.createAgentSession({
         agentId: primaryBoro.id,
-        cwd: prev.defaultWorkspace,
+        cwd: '',
         title: 'Boro',
         mode: 'execute',
         security: primaryBoro.default_security ?? 'auto_safe',
@@ -828,9 +829,13 @@ export class AppRuntime {
     await this.refreshRosterAndSessions();
   }
 
+  async listServerWorkspaces(): Promise<ServerWorkspaceEntry[]> {
+    return this.requireCoordinator().listServerWorkspaces();
+  }
+
   async createSession(input: {
     agentId: string;
-    cwd: string;
+    cwd?: string;
     title?: string;
     mode?: AgentMode;
     security?: SecurityPreset;
@@ -838,7 +843,7 @@ export class AppRuntime {
   }): Promise<SessionMeta> {
     const created = await this.requireCoordinator().createAgentSession({
       agentId: input.agentId,
-      cwd: input.cwd,
+      cwd: input.cwd ?? '',
       title: input.title || null,
       mode: input.mode,
       security: input.security,
@@ -896,6 +901,7 @@ export class AppRuntime {
       mentionedAgentIds?: string[];
       stagedAttachments?: StagedAttachment[];
       targetAgentId?: string;
+      workspaceCwd?: string;
     },
   ): Promise<void> {
     const text = prompt.trim();
@@ -921,7 +927,7 @@ export class AppRuntime {
       } else {
         const created = await this.createSession({
           agentId: agent.id,
-          cwd: state.defaultWorkspace,
+          cwd: options?.workspaceCwd ?? '',
           title: agent.kind === 'group' ? agent.name : agent.name,
           mode: agent.kind === 'group' ? agent.default_mode : 'execute',
           security: agent.default_security,
@@ -980,6 +986,7 @@ export class AppRuntime {
     primaryAgentId?: string | null;
     prompt: string;
     stagedAttachments?: StagedAttachment[];
+    workspaceCwd?: string;
   }): Promise<void> {
     const ids = Array.from(new Set(input.recipientAgentIds)).filter(Boolean);
     if (ids.length === 0) return;
@@ -987,11 +994,36 @@ export class AppRuntime {
     const state = this.appStore.get();
     if (ids.length === 1) {
       const targetId = ids[0];
-      await this.selectAgent(targetId);
+      if (input.workspaceCwd) {
+        // An explicit server/local workspace means "start a thread here" rather than
+        // silently reusing the agent's previous continuous chat in another directory.
+        const existing = state.sessions.find(
+          (s) =>
+            s.agent_id === targetId &&
+            s.cwd === input.workspaceCwd &&
+            !s.title.startsWith('[Routine]'),
+        );
+        if (existing) {
+          await this.selectSession(existing.session_id);
+        } else {
+          const agent = state.agents.find((a) => a.id === targetId);
+          await this.createSession({
+            agentId: targetId,
+            cwd: input.workspaceCwd,
+            title: agent?.name,
+            mode: agent?.kind === 'group' ? agent.default_mode : 'execute',
+            security: agent?.default_security,
+            useWorktree: false,
+          });
+        }
+      } else {
+        await this.selectAgent(targetId);
+      }
       if (input.prompt.trim() || (input.stagedAttachments?.length ?? 0) > 0) {
         await this.sendOrCreateAndSend(input.prompt, {
           targetAgentId: targetId,
           stagedAttachments: input.stagedAttachments,
+          workspaceCwd: input.workspaceCwd,
         });
       }
       return;
@@ -1007,6 +1039,7 @@ export class AppRuntime {
       primary_agent_id:
         input.primaryAgentId && ids.includes(input.primaryAgentId) ? input.primaryAgentId : ids[0],
       human_member_ids: [state.activePrincipalId],
+      workspaceCwd: input.workspaceCwd,
     });
     this.cancelNewConversation();
 
@@ -1034,7 +1067,7 @@ export class AppRuntime {
     }
     await this.createSession({
       agentId: boro.id,
-      cwd: state.defaultWorkspace,
+      cwd: '',
       title: 'Boro',
       mode: 'execute',
       security: boro.default_security,
@@ -1057,7 +1090,7 @@ export class AppRuntime {
     }
     await this.createSession({
       agentId: boro.id,
-      cwd: state.defaultWorkspace,
+      cwd: '',
       title: 'Boro',
       mode: 'execute',
       security: boro.default_security,
@@ -1304,6 +1337,7 @@ export class AppRuntime {
     human_member_ids?: string[];
     default_mode?: AgentMode;
     default_security?: SecurityPreset;
+    workspaceCwd?: string;
   }): Promise<AgentProfile> {
     const created = await this.mainRpc.createGrokBotGroup(input);
     const state = this.appStore.get();
@@ -1316,7 +1350,7 @@ export class AppRuntime {
     }));
     await this.createSession({
       agentId: created.id,
-      cwd: state.defaultWorkspace,
+      cwd: input.workspaceCwd ?? '',
       title: created.name,
       mode: created.default_mode,
       security: created.default_security,

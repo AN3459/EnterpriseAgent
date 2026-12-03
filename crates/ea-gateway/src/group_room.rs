@@ -140,6 +140,13 @@ pub async fn ensure_group_worker_session(
         worker_meta,
         SessionRuntimeConfig {
             data_dir: state.data_dir.clone(),
+            extra_read_roots: vec![
+                state
+                    .data_dir
+                    .join("sessions")
+                    .join(&room_meta.session_id)
+                    .join("attachments"),
+            ],
             allowed_egress_hosts: cfg.allowed_egress_hosts,
             allow_private_egress_ips: cfg.allow_private_egress_ips,
             audit_store: Some(state.audit_store.clone()),

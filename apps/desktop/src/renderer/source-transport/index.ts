@@ -25,6 +25,7 @@ import type {
   RoutineRecord,
   RoutineTrigger,
   SecurityPreset,
+  ServerWorkspaceEntry,
   SessionMeta,
   SkillRecord,
   WorktreeApplyOutcome,
@@ -75,10 +76,11 @@ export interface CoordinatorSource {
     sessions: SessionMeta[];
   }>;
   listAgentSessions(agentId?: string, options?: CallOptions): Promise<SessionMeta[]>;
+  listServerWorkspaces(options?: CallOptions): Promise<ServerWorkspaceEntry[]>;
   createAgentSession(
     args: {
       agentId?: string | null;
-      cwd: string;
+      cwd?: string;
       title?: string | null;
       mode?: AgentMode;
       security?: SecurityPreset;
@@ -366,6 +368,7 @@ export function createCoordinatorSource(port: CoordinatorPortClient): Coordinato
     getServerAgentRoster: (opt) => port.call('getServerAgentRoster', {}, opt),
     listAgentSessions: (agentId, opt) =>
       port.call('listAgentSessions', agentId ? { agentId } : {}, opt),
+    listServerWorkspaces: (opt) => port.call('listServerWorkspaces', {}, opt),
     createAgentSession: (args, opt) => port.call('createAgentSession', args, opt),
     renameSession: (sessionId, title, opt) => port.call('renameSession', { sessionId, title }, opt),
     deleteSession: (sessionId, opt) => port.call('deleteSession', { sessionId }, opt),

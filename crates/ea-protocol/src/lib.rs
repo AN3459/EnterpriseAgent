@@ -130,6 +130,9 @@ pub struct DaemonConfig {
     pub allow_private_egress_ips: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notification_webhook_url: Option<String>,
+    /// Host directories on the daemon server scanned for selectable Git repositories / project workspaces.
+    #[serde(default)]
+    pub workspace_roots: Vec<PathBuf>,
 }
 
 impl Default for DaemonConfig {
@@ -149,6 +152,7 @@ impl Default for DaemonConfig {
             ],
             allow_private_egress_ips: false,
             notification_webhook_url: None,
+            workspace_roots: Vec::new(),
         }
     }
 }
@@ -249,7 +253,8 @@ pub struct AttachmentRef {
     pub byte_size: u64,
     /// Host path under `<data_dir>/sessions/<session_id>/attachments/`.
     pub storage_path: String,
-    /// Workspace-relative copy under `.ea_attachments/<id>_<name>` so tools (`read_file`/shell) can inspect it directly.
+    /// Legacy workspace-relative copy retained only for backward-compatible rollout deserialization.
+    /// New uploads always store bytes under `storage_path` and set this to `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_rel_path: Option<String>,
     /// Classified UI category: `"image"` | `"text"` | `"pdf"` | `"file"`.

@@ -22,6 +22,8 @@
 | **G4** | **多人提相同需求时零感知、双倍算力盲跑** | 两人各自在 1v1 窗口对同一仓库提【修复当前仓库 oss 的漏洞】时，网关没有任何活跃任务账本；Mac Studio 盲跑两份完全相同的扫描与推理，员工彼此不知情。 | 新增进程内 **`RepoTaskLedger`（仓库级活跃任务账本）** + `EventMsg::RepoPeerActivity` + 尾部 `<system-reminder>` 同伴任务感知。 |
 | **G5** | **裸目录模式（`isolate_worktree = false`）并发写踩踏** | `tools.rs:118` 的 `RwLock` 仅作用于单会话单批次内；若两个会话以 `use_worktree = false` 指向同一物理目录，会并发覆写文件、争抢构建锁、并在 `ShadowGit` `git add -A` 时把对方的半成品打进自己的回滚快照。 | 实现 **细粒度物理目录写互斥锁（`RawDirWriteLock`）** + **基于文件摘要的 `CONCURRENT_MODIFICATION`（Stale-Read 乐观锁校验）**。 |
 | **G6** | **Worktree 缺少安全合入与三方冲突检测闭环** | 目前仅有只读的 `GET /api/sessions/{id}/worktree-diff`，缺少将隔离 worktree 修改安全落回 `source_repo_cwd` 的 API；两人改了同一份 `Cargo.lock` / `package.json` 时极易在下游手工合入时炸冲突。 | 新增 **`POST /api/sessions/{id}/worktree-apply`**（基于 `git apply --check --3way` 预检冲突）与桌面端同伴任务横幅 + 一键安全合入 UI。 |
+| **G7** | **上传附件双写 `.ea_attachments/` 污染代码库** | `crates/ea-gateway/src/attachments.rs:235-243` 为了绕过沙箱限制，将上传文件额外写了一份到 `<meta.cwd>/.ea_attachments/`，导致开发态/共享仓库工作树直接被用户上传的附件污染。 | 对齐 `grok-build`：移除 `.ea_attachments/` 双写，附件仅保存在守护进程 `<data_dir>/sessions/<id>/attachments/`，并在 `read_file` 与 Seatbelt 沙箱精准放行该会话附件子目录只读权限（严密保护 `enterprise_agent.db`）。 |
+| **G8** | **跨机部署 Mac Mini 时客户端 `cwd` 路径错位报错** | `apps/desktop` 默认把员工客户端本机的 `host.repoRoot`（打包后为员工 MacBook 上的路径）传给服务端当 `cwd`；当 `ea-daemon` 独立部署在远程 Mac Mini 上时，因服务器不存在员工本机路径，创建会话直接报 `workspace cwd is not a directory`。 | 支持服务端托管默认隔离沙箱（`cwd` 可选/空串自动分配 `<data_dir>/workspaces/...`）+ 新增 `GET /api/workspaces` 枚举服务器托管仓库列表 + 桌面端按本机/远程连接自适应选择工作区。 |
 
 ---
 
@@ -280,9 +282,117 @@
 
 ---
 
-## 6. Phase 5：必过验收测试清单（Acceptance Criteria）
+## 6. Phase 6：对齐 `grok-build` 的零污染附件隔离与跨机部署工作区解耦（G7 / G8）
 
-完成上述 4 个阶段后，请新增以下自动化测试并确保全量套件通过：
+> **背景说明**：若前序 Phase 1–5 已在当前工作区落地，本节（Phase 6）可作为独立增量阶段直接执行，且同样必须保持前序所有测试 100% 绿灯。
+
+### 6.1 移除 `.ea_attachments/` 工作区双写，改为会话目录单点存储 + 沙箱精准只读放行（G7）
+
+对标 `/Users/zhangchenhao/Documents/Gemini/OSS/grok-build`（`persist_user_images` 与 `attach_file.rs` 将附件收拢在 `<session_dir>/assets` 及 `attachments/` 下，永不污染业务 Git 仓库）：
+
+1. **改造 `crates/ea-gateway/src/attachments.rs`（移除工作区双写）**：
+   - 在 `upload_session_attachment`（约 228–255 行）中：
+     - 保留写入守护进程数据目录 `<data_dir>/sessions/<session_id>/attachments/<short_id>_<safe_name>`（在 Unix 下将该目录权限设为 `0o700` owner-only）；
+     - **彻底删除** `meta.cwd.join(".ea_attachments")` 的目录创建与二次写文件逻辑；
+     - 将返回的 `AttachmentRef.workspace_rel_path` 固定设为 `None`（结构体字段定义保留 `Option<String>`，确保历史 `rollout.jsonl` 反序列化 100% 兼容）。
+   - 在 `delete_session_attachment`（若有清理 `.ea_attachments` 的逻辑）同步移除对工作区目录的操作。
+
+2. **改造 `crates/ea-core/src/session.rs`（Prompt 附件路径指引）**：
+   - 在 `format_user_turn_with_attachments`（约 930–985 行）中，将 `<file ... />` 元信息中的路径统一指向守护进程上的真实落盘路径 `path="<att.storage_path>"`（旧记录若非空可兼容），明确告知模型可通过 `read_file` 或 `run_shell` 直接读取该宿主机路径。
+
+3. **改造 `crates/ea-workspace/src/lib.rs` & `fs_tools.rs`（`read_file` 只读根目录白名单）**：
+   - 在 `crates/ea-workspace/src/lib.rs` 新增只读路径解析函数：
+     ```rust
+     pub fn resolve_readable_path(
+         workspace_root: &Path,
+         extra_read_roots: &[PathBuf],
+         raw_path: &str,
+     ) -> Result<PathBuf, WorkspaceError>
+     ```
+     - 优先调用现有的 `resolve_workspace_path(workspace_root, raw_path, false)`；
+     - 若返回 `WorkspaceError::PathEscape` 且 `Path::new(raw_path.trim()).is_absolute()`：将目标路径做 `lexical_normalize` + `canonicalize_with_nonexistent_tail` 后，检查其是否严格位于任一已存在且 `dunce::canonicalize` 后的 `extra_read_roots` 目录内部（`resolved.starts_with(&canon_extra)`）。若是则放行返回 `Ok(resolved)`，否则仍返回 `PathEscape`！
+     - **红线**：`edit_file` 与 `apply_patch` 严禁使用 `extra_read_roots`，写操作依旧严格限制在 `workspace_root` 内。
+   - 在 `fs_tools.rs` 新增 `read_file_lines_with_roots(workspace_root, extra_read_roots, path, start_line, end_line)` 并在 `crates/ea-core/src/tools.rs` 的 `"read_file"` 分支接入 `env.extra_read_roots`。
+
+4. **改造 `crates/ea-sandbox/src/lib.rs` & `seatbelt.rs`（macOS Seatbelt 子路径精准豁免，严防 `enterprise_agent.db` 泄露！）**：
+   - **关键安全细节**：当前 `crates/ea-sandbox/src/seatbelt.rs:170` 含有：
+     `(deny file-read* (subpath "{ssh}") (subpath "{aws}") (subpath "{gnupg}") (subpath "{data}"))`
+     该规则用于阻止 Shell 子进程读取 `<data_dir>/enterprise_agent.db` 中的 `bot_secrets` 与登录 Token。移除 `.ea_attachments` 后，若不在 `{data}` 下对当前会话的附件目录做精准豁免，`run_shell`（如 `python3` 解析表格/PDF）读取 `<data_dir>/sessions/<session_id>/attachments/...` 会被 `sandbox-exec` 拒绝！
+   - **实现方案**：
+     - 在 `ShellExecRequest`（`crates/ea-sandbox/src/lib.rs`）中新增 `#[serde(default)] pub extra_read_dirs: Vec<PathBuf>`；
+     - 在 `build_seatbelt_sbpl`（`seatbelt.rs`）中，紧跟在 `(deny file-read* ... (subpath "{data}"))` **下一行**（利用 macOS SBPL“后出现的更具体子路径规则覆盖前序规则”的语义），对 `extra_read_dirs` 中每个路径（经 `canon_or_self` + `sbpl_escape` 处理后）生成：
+       `(allow file-read* (subpath "{escaped_extra_dir}"))`；
+     - 在 `ToolExecEnv`（`crates/ea-core/src/tools.rs`）中增加 `pub extra_read_roots: Vec<PathBuf>`，并在 `session.rs` 组装时填入：
+       1. `data_dir.join("sessions").join(&session_id).join("attachments")`（覆盖用户上传附件以及 `bot_send_prompt` 投递过来的 `<delivery_id>/` 跨 Bot 附件！）；
+       2. `data_dir.join("sessions").join(&session_id).join("mcp")`（覆盖超 20KB 落盘的 MCP 大输出 JSON！）；
+       3. **群聊房间共享附件兼容**：在 `crates/ea-gateway/src/group_room.rs` 创建群成员 Worker 会话（`gw_xxx`）时，通过 `SessionRuntimeConfig` 额外把所属群房间会话的附件目录 `data_dir.join("sessions").join(&room_session_id).join("attachments")` 一并塞入该 Worker 的 `extra_read_roots`，确保员工在群聊里上传的文件能被群内任意专员 Bot 直接读取！
+     - **安全校验**：`<data_dir>/enterprise_agent.db` 以及其他无关 `session_id` 的目录**绝对不能**出现在 `extra_read_dirs` 中，继续保持 `deny file-read*`。
+
+5. **同步更新既有附件集成测试断言**：
+   - 在 `crates/ea-gateway/src/lib.rs`（原约 2507–2508 行的附件上传 E2E 测试）中，将旧断言 `let ws_rel = txt_att.workspace_rel_path.clone().unwrap(); assert!(ws.path().join(&ws_rel).is_file());` 更新为：
+     ```rust
+     assert!(txt_att.workspace_rel_path.is_none());
+     assert!(!ws.path().join(".ea_attachments").exists(), "must never pollute user workspace");
+     assert!(std::path::Path::new(&txt_att.storage_path).is_file(), "must persist in daemon session storage");
+     ```
+
+---
+
+### 6.2 跨机部署就绪：服务端默认隔离沙箱 + 服务端托管仓库列表（G8）
+
+当 `ea-daemon` 部署在独立的 **Mac Mini 服务器**（例如 `http://mac-mini.local:9800`），而员工在各自 **MacBook** 上打开 Electron 桌面工作台连接时，必须彻底消除“拿员工客户端本机路径去服务器建会话”的错位设计：
+
+1. **`DaemonConfig` 新增服务端仓库扫描根目录（`crates/ea-protocol/src/lib.rs` & `ea-types.ts`）**：
+   - 在 `DaemonConfig` 中增加向后兼容字段：
+     ```rust
+     /// Host directories on the daemon server scanned for selectable Git repositories / project workspaces.
+     #[serde(default)]
+     pub workspace_roots: Vec<PathBuf>,
+     ```
+     同步在 `apps/desktop/src/shared/ea-types.ts` 的 `DaemonConfig` 中补充 `workspace_roots?: string[];`（管理员可在设置页或 `config.toml` / 环境变量 `EA_WORKSPACE_ROOTS` 配置 Mac Mini 上的代码托管目录，如 `/Users/bot/repos`）。
+
+2. **会话创建接口 `cwd` 可选化与服务端默认隔离沙箱分配（`crates/ea-gateway`）**：
+   - 修改 `CreateSessionRequest`（`lib.rs`）、`CreateAgentSessionRequest`（`routes_ext.rs`）与建群会话请求：将 `pub cwd: PathBuf` 升级为向后兼容的可选路径 `#[serde(default)] pub cwd: Option<PathBuf>`。
+   - 在 `GatewayState::create_session_for_agent`（或统一入口辅助函数 `resolve_or_provision_session_cwd`）中：
+     - **当 `cwd` 为 `None` 或空字符串 `""` 时**：由运行 `ea-daemon` 的服务器自动创建并分配**服务端托管隔离沙箱目录**：
+       `<data_dir>/workspaces/<sanitized_caller_id>/<session_id>`（自动执行 `std::fs::create_dir_all`，且该会话无需再套一层 Git worktree）；
+     - **当 `cwd` 为显式非空路径时**：完全保留现有的 `dunce::canonicalize(&cwd)` + `is_dir()` 严格校验与 `isolate_worktree` 逻辑（100% 兼容所有显式传 `cwd` 的 API 调用与单元测试）。
+
+3. **新增服务端工作区枚举接口 `GET /api/workspaces`（`crates/ea-gateway/src/routes_ext.rs`）**：
+   - 返回结构 `ServerWorkspaceEntry`（同步至 `ea-types.ts`）：
+     ```rust
+     #[derive(Debug, Clone, Serialize, Deserialize)]
+     pub struct ServerWorkspaceEntry {
+         /// Empty string `""` denotes the daemon-managed per-session isolated sandbox.
+         pub path: String,
+         pub name: String,
+         /// `"managed_sandbox"` | `"git_repo"` | `"directory"`
+         pub kind: String,
+         pub is_git_repo: bool,
+     }
+     ```
+   - 列表生成逻辑：
+     1. 第 0 项固定返回服务端托管隔离沙箱：`{ path: "", name: "Managed Sandbox (服务端隔离沙箱 · 日常对话/文档分析)", kind: "managed_sandbox", is_git_repo: false }`；
+     2. 合并 `config.workspace_roots` 与环境变量 `EA_WORKSPACE_ROOTS`（按系统路径分隔符拆分），扫描每个根目录自身及其下一级子目录（去重、跳过隐藏目录），标记是否包含 `.git` 并按名称排序返回；
+     3. 若上述列表为空且守护进程进程当前目录包含 `.git`（方便本机单机开发调试），将其作为一条可选的 `"git_repo"` 条目附在列表末尾（但**不再强制作为个人聊天的默认目录**）。
+
+4. **桌面工作台远程/本机自适应改造（`apps/desktop`）**：
+   - **Coordinator 接线**（`apps/desktop/src/coordinator/agent-dispatch/index.ts`）：
+     - 新增 `listServerWorkspaces`: `GET /api/workspaces`；
+     - 修改 `createAgentSession` / `createSession` 允许传空字符串 `cwd: ""`（或省略 `cwd`）。
+   - **日常聊天与群聊默认使用服务端隔离沙箱（消除项目目录污染与跨机报错！）**：
+     - 在 `apps/desktop/src/renderer/app-runtime/index.ts` 的 `sendOrCreateAndSend`（约 880 行）等自动创建会话逻辑中：当目标为 `Personal` 个人助手（如 `@boro`）或未显式绑定代码库的 `Group` 群聊时，默认传 `cwd: ""`（交由守护进程分配 `<data_dir>/workspaces/<caller_id>/<session_id>`），不再默认塞入客户端本机的 `state.defaultWorkspace`！
+   - **新建会话页 / 弹窗工作区选择器升级（`new-conversation-stage.tsx` 等）**：
+     - 进入新建会话页时调用 `listServerWorkspaces()`，提供下拉/卡片列表让员工直接选择 **服务端隔离沙箱** 或 **Mac Mini 服务器上已托管的 Git 仓库**；
+     - 判断当前 `endpointSettings.daemonUrl` 是否为本机回环地址（`127.0.0.1` / `localhost` / `::1`）：
+       - **本机模式**：保留「浏览本机目录…」按钮；
+       - **远程服务器模式（如连接 `http://mac-mini.local:9800`）**：隐藏客户端本机文件夹选择器（避免员工误选自己 MacBook 本地路径发往服务器），展示「已连接远程守护进程：请选择服务器托管仓库或输入服务器路径」。
+
+---
+
+## 7. 必过验收测试清单（Acceptance Criteria）
+
+完成全部增量阶段后，请确保包含以下自动化测试且全仓构建通过：
 
 1. **`crates/ea-extensions` & `crates/ea-core` 记忆归口单测**：
    - `worktree_sessions_share_workspace_memories_via_source_repo_cwd`：验证两个拥有不同 `agent_worktrees/sess_*` 但相同 `source_repo_cwd` 的会话，其中一个调用 `memory_save(scope="workspace", ...)` 后，另一个新会话的 `bootstrap` 和运行中会话的 `memory_search` 均能准确读到；
@@ -292,13 +402,16 @@
 3. **`crates/ea-core` 裸目录并发写锁与 Stale-Read 乐观锁单测**：
    - `shared_raw_cwd_detects_concurrent_modification_after_read`：验证同一物理目录（`source_repo_cwd = None`）下，会话 B 调用 `read_file("lib.rs")` 后，会话 A 修改了 `lib.rs`，随后会话 B 尝试对旧内容调用 `edit_file("lib.rs", ...)` 时收到 `CONCURRENT_MODIFICATION` 提示而不会静默损坏文件，且 `ShadowGit` 快照树完整无损。
 4. **`crates/ea-gateway` 双员工同时修 OSS 漏洞与 Worktree 三方合入 E2E 测试**：
-   - `concurrent_teammates_same_repo_emit_peer_activity_and_safe_worktree_apply_e2e`：
-     1. 初始化带漏洞 `package.json` 的临时 Git 仓库；
-     2. `usr_alice` 与 `usr_bob` 同时创建 `@sec-fixer` 隔离 worktree 会话并发起相同漏洞修复指令；
-     3. 断言后发起或并发执行的会话在 WebSocket 事件流中收到 `EventMsg::RepoPeerActivity`（含同伴身份与 `overlap_hint`）；
-     4. `usr_alice` 调用 `POST /api/sessions/{alice_sid}/worktree-apply`（`dry_run: false`），断言 `applied == true` 且原仓库 `package.json` 已更新为安全版本；
-     5. 在 `usr_bob` 的 worktree 中模拟改出不兼容的同文件版本（如 `"4.17.20"` vs Alice 已合入的 `"4.17.21"`），再调用 `POST /api/sessions/{bob_sid}/worktree-apply`，断言返回 `applied == false, conflict == true, conflicting_files.contains("package.json")`，且原仓库中的 `"4.17.21"` 未被破坏！
-5. **全仓回归校验命令**：
+   - `concurrent_teammates_same_repo_emit_peer_activity_and_safe_worktree_apply_e2e`：验证双人同仓库并发触发 `EventMsg::RepoPeerActivity`，先合入者 `worktree-apply` 成功，后合入者若产生冲突行则返回 `applied == false, conflict == true` 且零污染原仓库。
+5. **`crates/ea-gateway` & `crates/ea-sandbox` 零污染附件只读挂载与跨机托管沙箱测试（Phase 6 新增）**：
+   - `attachments_stay_out_of_workspace_and_remain_readable_in_tools_and_seatbelt`：
+     1. 上传附件后，断言业务仓库目录内**不存在** `.ea_attachments` 目录，附件仅存在于 `<data_dir>/sessions/<session_id>/attachments/`；
+     2. 验证该会话内 `read_file` 与 `run_shell`（macOS Seatbelt 下执行 `cat <storage_path>`）均能正常读取该会话附件；
+     3. **安全负向断言**：验证同一会话内调用 `read_file` 或 `run_shell` 尝试读取 `<data_dir>/enterprise_agent.db` 或另一会话 `<data_dir>/sessions/other_sess/attachments/secret.txt` 时被严格拒绝！
+   - `remote_client_empty_cwd_provisions_managed_sandbox_and_lists_server_workspaces`：
+     1. 配置 `DaemonConfig.workspace_roots` 指向含模拟 Git 仓库的目录，调用 `GET /api/workspaces`，断言返回 `managed_sandbox` 与该 `git_repo`；
+     2. 客户端不传 `cwd`（或传 `cwd: ""`）调用 `POST /api/sessions` / `POST /api/agents/{id}/sessions`，断言成功在 `<data_dir>/workspaces/<caller_id>/<session_id>` 下创建隔离工作区并完成对话与附件上传。
+6. **全仓回归校验命令**：
    ```bash
    cargo test --workspace
    cd apps/desktop && npm test && npm run build

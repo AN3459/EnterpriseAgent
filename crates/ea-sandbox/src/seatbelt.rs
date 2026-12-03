@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Instant;
 
@@ -49,7 +49,14 @@ pub async fn run_sandboxed_shell(
     };
 
     let proxy_port = proxy_cred.as_ref().map(|(addr, _)| addr.port());
-    let sbpl = build_seatbelt_sbpl(&ws_canon, &data_canon, &tmp_canon, &home_canon, proxy_port);
+    let sbpl = build_seatbelt_sbpl_with_reads(
+        &ws_canon,
+        &data_canon,
+        &tmp_canon,
+        &home_canon,
+        proxy_port,
+        &req.extra_read_dirs,
+    );
 
     let use_seatbelt = cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").exists();
     let mut cmd = if use_seatbelt {
@@ -142,6 +149,33 @@ pub fn build_seatbelt_sbpl(
     home_canon: &Path,
     egress_proxy_port: Option<u16>,
 ) -> String {
+    build_seatbelt_sbpl_with_reads(
+        workspace_canon,
+        data_dir_canon,
+        tmp_canon,
+        home_canon,
+        egress_proxy_port,
+        &[],
+    )
+}
+
+/// Builds a strict macOS Seatbelt SBPL profile allowing read-only access to the workspace and
+/// explicitly whitelisted session subdirectories (never exposing `<data_dir>` root or SQLite DB).
+pub fn build_seatbelt_sbpl_with_reads(
+    workspace_canon: &Path,
+    data_dir_canon: &Path,
+    tmp_canon: &Path,
+    home_canon: &Path,
+    egress_proxy_port: Option<u16>,
+    extra_read_dirs: &[PathBuf],
+) -> String {
+    // Accept raw temp paths from tests/callers as well as pre-canonicalized paths from
+    // `run_sandboxed_shell`; macOS resolves `/var` to `/private/var`, which would otherwise
+    // break precise session-subpath exemptions.
+    let workspace_canon = canon_or_self(workspace_canon);
+    let data_dir_canon = canon_or_self(data_dir_canon);
+    let workspace_canon = workspace_canon.as_path();
+    let data_dir_canon = data_dir_canon.as_path();
     let ws = sbpl_escape(&workspace_canon.to_string_lossy());
     let data = sbpl_escape(&data_dir_canon.to_string_lossy());
     let tmp = sbpl_escape(&tmp_canon.to_string_lossy());
@@ -151,6 +185,37 @@ pub fn build_seatbelt_sbpl(
     let git_hooks = sbpl_escape(&workspace_canon.join(".git/hooks").to_string_lossy());
     let git_config = sbpl_escape(&workspace_canon.join(".git/config").to_string_lossy());
     let vscode = sbpl_escape(&workspace_canon.join(".vscode").to_string_lossy());
+
+    let mut read_exemptions = format!("         (allow file-read* (subpath \"{ws}\"))\n");
+    let mut seen_exemptions = std::collections::HashSet::new();
+    seen_exemptions.insert(workspace_canon.to_path_buf());
+    let sessions_root = data_dir_canon.join("sessions");
+    for dir in extra_read_dirs {
+        let canon = canon_or_self(dir);
+        // Defense in depth: only `<data_dir>/sessions/<session_id>/{attachments,mcp}[/...]` may be
+        // exempted. Never expose the SQLite DB, the data root, the sessions root, a whole session
+        // directory, or another unrelated path even if a caller passes one by mistake.
+        let Ok(relative) = canon.strip_prefix(&sessions_root) else {
+            continue;
+        };
+        let mut components = relative.components();
+        let Some(Component::Normal(_session_id)) = components.next() else {
+            continue;
+        };
+        let allowed_scope = matches!(
+            components.next(),
+            Some(Component::Normal(scope)) if scope == "attachments" || scope == "mcp"
+        );
+        if !allowed_scope || canon == data_dir_canon || canon == sessions_root {
+            continue;
+        }
+        if seen_exemptions.insert(canon.clone()) {
+            let escaped = sbpl_escape(&canon.to_string_lossy());
+            read_exemptions.push_str(&format!(
+                "         (allow file-read* (subpath \"{escaped}\"))\n"
+            ));
+        }
+    }
 
     let net_rule = match egress_proxy_port {
         // macOS Seatbelt `(remote tcp ...)` only accepts `*` or `localhost` (which covers loopback 127.0.0.1 / ::1);
@@ -168,6 +233,7 @@ pub fn build_seatbelt_sbpl(
          (allow process* signal sysctl-read mach-lookup ipc-posix-shm* pseudo-tty)\n\
          (allow file-read*)\n\
          (deny file-read* (subpath \"{ssh}\") (subpath \"{aws}\") (subpath \"{gnupg}\") (subpath \"{data}\"))\n\
+{read_exemptions}\
          (allow file-write* (subpath \"{ws}\") (subpath \"{tmp}\") (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n\
          (deny file-write* (subpath \"{git_hooks}\") (literal \"{git_config}\") (subpath \"{vscode}\"))\n\
          {net_rule}\n"
@@ -209,7 +275,27 @@ fn configure_child_env(
 }
 
 fn canon_or_self(path: &Path) -> PathBuf {
-    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    if let Ok(c) = dunce::canonicalize(path) {
+        return c;
+    }
+    // Canonicalize the deepest existing ancestor so non-existent session subdirs still resolve `/var` -> `/private/var`.
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            return path.to_path_buf();
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return path.to_path_buf();
+        };
+        cur = parent;
+    }
+    let mut base = dunce::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    base
 }
 
 fn sbpl_escape(s: &str) -> String {
@@ -345,6 +431,67 @@ fn format_dual_output(
 mod tests {
     use super::*;
 
+    #[test]
+    fn seatbelt_filters_exemptions_to_session_attachment_and_mcp_subpaths() {
+        let ws = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let session = data.path().join("sessions/sess_current");
+        let attachments = session.join("attachments");
+        let mcp = session.join("mcp");
+        let other = data.path().join("sessions/sess_other/attachments");
+        std::fs::create_dir_all(&attachments).unwrap();
+        std::fs::create_dir_all(&mcp).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(data.path().join("enterprise_agent.db"), b"secret sqlite").unwrap();
+
+        let sbpl = build_seatbelt_sbpl_with_reads(
+            ws.path(),
+            data.path(),
+            ws.path(),
+            ws.path(),
+            None,
+            &[
+                attachments.clone(),
+                mcp.clone(),
+                data.path().to_path_buf(),
+                data.path().join("sessions").to_path_buf(),
+                session.clone(),
+                data.path().join("enterprise_agent.db"),
+            ],
+        );
+
+        assert!(sbpl.contains(&format!(
+            "(allow file-read* (subpath \"{}\"))",
+            sbpl_escape(&canon_or_self(&attachments).to_string_lossy())
+        )));
+        assert!(sbpl.contains(&format!(
+            "(allow file-read* (subpath \"{}\"))",
+            sbpl_escape(&canon_or_self(&mcp).to_string_lossy())
+        )));
+        let escaped_data = sbpl_escape(&canon_or_self(data.path()).to_string_lossy());
+        let escaped_sessions =
+            sbpl_escape(&canon_or_self(&data.path().join("sessions")).to_string_lossy());
+        let escaped_session = sbpl_escape(&canon_or_self(&session).to_string_lossy());
+        let escaped_other = sbpl_escape(&canon_or_self(&other).to_string_lossy());
+        assert!(
+            !sbpl.contains(&format!("(allow file-read* (subpath \"{escaped_data}\"))")),
+            "data_dir root must never be re-allowed"
+        );
+        assert!(
+            !sbpl.contains(&format!("(allow file-read* (subpath \"{escaped_sessions}\"))")),
+            "sessions root must never be re-allowed"
+        );
+        assert!(
+            !sbpl.contains(&format!("(allow file-read* (subpath \"{escaped_session}\"))")),
+            "whole session directory must never be re-allowed"
+        );
+        assert!(
+            !sbpl.contains(&format!("(allow file-read* (subpath \"{escaped_other}\"))")),
+            "another session's attachments must never be re-allowed"
+        );
+        assert!(sbpl.contains("(deny file-read*"));
+    }
+
     #[tokio::test]
     async fn macos_seatbelt_allows_workspace_and_blocks_protected_paths() {
         if !cfg!(target_os = "macos") {
@@ -362,6 +509,7 @@ mod tests {
             workspace_cwd: ws.path().to_path_buf(),
             data_dir: data.path().to_path_buf(),
             timeout: std::time::Duration::from_secs(10),
+            extra_read_dirs: Vec::new(),
         };
         let ok_res = run_sandboxed_shell(ok_req, None, None, CancellationToken::new())
             .await
@@ -376,6 +524,7 @@ mod tests {
             workspace_cwd: ws.path().to_path_buf(),
             data_dir: data.path().to_path_buf(),
             timeout: std::time::Duration::from_secs(10),
+            extra_read_dirs: Vec::new(),
         };
         let hook_res = run_sandboxed_shell(hook_req, None, None, CancellationToken::new())
             .await
@@ -391,6 +540,7 @@ mod tests {
             workspace_cwd: ws.path().to_path_buf(),
             data_dir: data.path().to_path_buf(),
             timeout: std::time::Duration::from_secs(10),
+            extra_read_dirs: Vec::new(),
         };
         let esc_res = run_sandboxed_shell(esc_req, None, None, CancellationToken::new())
             .await
@@ -405,6 +555,7 @@ mod tests {
             workspace_cwd: ws.path().to_path_buf(),
             data_dir: data.path().to_path_buf(),
             timeout: std::time::Duration::from_secs(10),
+            extra_read_dirs: Vec::new(),
         };
         let env_res = run_sandboxed_shell(env_req, None, None, CancellationToken::new())
             .await
@@ -441,6 +592,7 @@ mod tests {
             workspace_cwd: ws.path().to_path_buf(),
             data_dir: data.path().to_path_buf(),
             timeout: std::time::Duration::from_secs(10),
+            extra_read_dirs: Vec::new(),
         };
         let res = run_sandboxed_shell(req, Some(&bridge), None, CancellationToken::new())
             .await

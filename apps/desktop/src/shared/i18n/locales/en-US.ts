@@ -325,6 +325,10 @@ export const enUS = {
       restart: 'Restart',
       endpoint: 'Daemon endpoint URL',
       endpointHint: 'Fixed default 127.0.0.1:9800',
+      workspaceRoots: 'Server workspace roots',
+      workspaceRootsHint:
+        'One host path per line. These directories are scanned by GET /api/workspaces for the new-conversation picker.',
+      workspaceRootsPlaceholder: '/Users/bot/repos\n/Volumes/Projects',
       token: 'Bearer auth token',
       tokenPlaceholder: 'Optional LAN token',
       save: 'Save endpoint',
@@ -613,6 +617,19 @@ export const enUS = {
     runRoutine: 'Run routine now: {name}',
     routine: 'Scheduled routine',
     paused: 'Paused',
+  },
+
+  workspace: {
+    label: 'Workspace',
+    loading: 'Loading server workspaces…',
+    browseLocal: 'Browse local folder…',
+    localHint: 'Choose the managed sandbox, a server workspace, or a local folder.',
+    remoteHint:
+      'Connected to a remote daemon. Choose a server-hosted repository or enter a server path.',
+    customPlaceholder: '/path/on/daemon',
+    usePath: 'Use path',
+    selectAria: 'Workspace for this conversation',
+    managedName: 'Managed Sandbox',
   },
   groupModal: {
     title: 'Create a multi-bot group',

@@ -1,10 +1,10 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
 use similar::TextDiff;
 
-use crate::{WorkspaceError, relative_display, resolve_workspace_path};
+use crate::{WorkspaceError, relative_display, resolve_readable_path, resolve_workspace_path};
 
 pub fn read_file_lines(
     workspace_root: &Path,
@@ -12,7 +12,18 @@ pub fn read_file_lines(
     start_line: Option<usize>,
     end_line: Option<usize>,
 ) -> Result<String, WorkspaceError> {
-    let full = resolve_workspace_path(workspace_root, path, false)?;
+    read_file_lines_with_roots(workspace_root, &[], path, start_line, end_line)
+}
+
+/// Reads bounded lines from a file inside `workspace_root` or an allowed external read root.
+pub fn read_file_lines_with_roots(
+    workspace_root: &Path,
+    extra_read_roots: &[PathBuf],
+    path: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Result<String, WorkspaceError> {
+    let full = resolve_readable_path(workspace_root, extra_read_roots, path)?;
     let bytes = std::fs::read(&full)?;
     let content = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = content.lines().collect();

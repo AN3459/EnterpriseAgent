@@ -373,7 +373,6 @@ pub fn apply_worktree_to_source_repo(
             "--name-only",
             "--",
             ".",
-            ":!.ea_attachments",
         ])
         .output()?;
     if !names_out.status.success() {
@@ -409,7 +408,6 @@ pub fn apply_worktree_to_source_repo(
             "--full-index",
             "--",
             ".",
-            ":!.ea_attachments",
         ])
         .output()?;
     if !diff_out.status.success() {

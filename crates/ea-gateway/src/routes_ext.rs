@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Json;
@@ -1576,12 +1577,125 @@ pub async fn delete_agent_secret(
     Ok(Json(json!({ "deleted": deleted })))
 }
 
+// --- Server Workspace Discovery (remote desktop clients) ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerWorkspaceEntry {
+    /// Empty string `""` denotes the daemon-managed per-session isolated sandbox.
+    pub path: String,
+    pub name: String,
+    /// `"managed_sandbox"` | `"git_repo"` | `"directory"`
+    pub kind: String,
+    pub is_git_repo: bool,
+}
+
+fn workspace_entry(path: &Path) -> Option<ServerWorkspaceEntry> {
+    let canonical = dunce::canonicalize(path).ok()?;
+    if !canonical.is_dir() {
+        return None;
+    }
+    let name = canonical
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| canonical.to_string_lossy().to_string());
+    let is_git_repo = canonical.join(".git").exists();
+    Some(ServerWorkspaceEntry {
+        path: canonical.to_string_lossy().to_string(),
+        name,
+        kind: if is_git_repo { "git_repo" } else { "directory" }.to_string(),
+        is_git_repo,
+    })
+}
+
+fn collect_server_workspaces(state: &GatewayState) -> Vec<ServerWorkspaceEntry> {
+    let mut roots = state.config.read().workspace_roots.clone();
+    if let Some(raw) = std::env::var_os("EA_WORKSPACE_ROOTS") {
+        roots.extend(std::env::split_paths(&raw));
+    }
+
+    let mut seen = HashSet::new();
+    let mut discovered = Vec::new();
+    for root in roots {
+        let Ok(canonical_root) = dunce::canonicalize(&root) else {
+            continue;
+        };
+        if !canonical_root.is_dir() {
+            continue;
+        }
+
+        let mut candidates = vec![canonical_root.clone()];
+        if let Ok(children) = std::fs::read_dir(&canonical_root) {
+            for child in children.flatten() {
+                let path = child.path();
+                let is_hidden = path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+                if is_hidden {
+                    continue;
+                }
+                if child.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    candidates.push(path);
+                }
+            }
+        }
+
+        for candidate in candidates {
+            let Some(entry) = workspace_entry(&candidate) else {
+                continue;
+            };
+            if seen.insert(entry.path.clone()) {
+                discovered.push(entry);
+            }
+        }
+    }
+
+    // Local single-host development convenience: expose the daemon's own Git repo only when no
+    // server-managed roots produced anything (never the forced default for personal chat).
+    if discovered.is_empty()
+        && let Ok(cwd) = std::env::current_dir()
+        && cwd.join(".git").exists()
+        && let Some(entry) = workspace_entry(&cwd)
+    {
+        discovered.push(entry);
+    }
+
+    discovered.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    let mut entries = vec![ServerWorkspaceEntry {
+        path: String::new(),
+        name: "Managed Sandbox (服务端隔离沙箱 · 日常对话/文档分析)".to_string(),
+        kind: "managed_sandbox".to_string(),
+        is_git_repo: false,
+    }];
+    entries.extend(discovered);
+    entries
+}
+
+/// `GET /api/workspaces`: lists the daemon-managed sandbox plus server-hosted Git repositories /
+/// project directories so remote Electron clients never send their own local `cwd`.
+pub async fn list_server_workspaces(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ServerWorkspaceEntry>>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    Ok(Json(collect_server_workspaces(&state)))
+}
+
 // --- Agent Session Spawning, Worktree Diff & Submission RBAC ---
 
 #[derive(Deserialize)]
 pub struct CreateAgentSessionRequest {
     pub title: Option<String>,
-    pub cwd: PathBuf,
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
     pub mode: Option<AgentMode>,
     pub provider: Option<ProviderConfig>,
     pub security: Option<SecurityPreset>,

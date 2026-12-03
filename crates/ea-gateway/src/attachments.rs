@@ -185,14 +185,14 @@ async fn resolve_authorized_session(
     Ok(meta)
 }
 
-/// `POST /api/sessions/{id}/attachments`: uploads a base64 file into session storage and `.ea_attachments/`.
+/// `POST /api/sessions/{id}/attachments`: uploads a base64 file into owner-only session storage.
 pub async fn upload_session_attachment(
     State(state): State<Arc<GatewayState>>,
     AxumPath(session_id): AxumPath<String>,
     headers: HeaderMap,
     Json(req): Json<UploadAttachmentRequest>,
 ) -> Result<(StatusCode, Json<AttachmentRef>), (StatusCode, String)> {
-    let meta = resolve_authorized_session(&state, &headers, &session_id).await?;
+    let _meta = resolve_authorized_session(&state, &headers, &session_id).await?;
     let safe_name = sanitize_filename(&req.filename);
     let (mime_type, kind) = classify_mime_and_kind(&safe_name, req.mime_type.as_deref());
 
@@ -228,20 +228,18 @@ pub async fn upload_session_attachment(
     let store_dir = attachments_dir(&state.data_dir, &session_id);
     std::fs::create_dir_all(&store_dir)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let storage_path = store_dir.join(&stored_filename);
-    std::fs::write(&storage_path, &bytes)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    // Materialize inside the session workspace `.ea_attachments/` so the Bot's `read_file` / shell tools can access it cleanly.
-    let mut workspace_rel_path = None;
-    let ws_attach_dir = meta.cwd.join(".ea_attachments");
-    if std::fs::create_dir_all(&ws_attach_dir).is_ok() {
-        let ws_file = ws_attach_dir.join(&stored_filename);
-        if std::fs::write(&ws_file, &bytes).is_ok() {
-            workspace_rel_path = Some(format!(".ea_attachments/{stored_filename}"));
-        }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o700));
     }
+    let raw_storage_path = store_dir.join(&stored_filename);
+    std::fs::write(&raw_storage_path, &bytes)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let storage_path = dunce::canonicalize(&raw_storage_path).unwrap_or(raw_storage_path);
 
+    // Zero workspace pollution: keep attachments strictly under `<data_dir>/sessions/<id>/attachments/`
+    // (never materialize `.ea_attachments/` inside the user Git repository or workspace).
     let record = AttachmentRef {
         attachment_id,
         session_id: session_id.clone(),
@@ -249,7 +247,7 @@ pub async fn upload_session_attachment(
         mime_type,
         byte_size: bytes.len() as u64,
         storage_path: storage_path.to_string_lossy().to_string(),
-        workspace_rel_path,
+        workspace_rel_path: None,
         kind,
         created_at_ms: now_ms(),
     };
@@ -349,7 +347,7 @@ pub async fn delete_session_attachment(
     AxumPath((session_id, attachment_id)): AxumPath<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, String)> {
-    let meta = resolve_authorized_session(&state, &headers, &session_id).await?;
+    resolve_authorized_session(&state, &headers, &session_id).await?;
     let mut items = read_index(&state.data_dir, &session_id);
     let idx = items
         .iter()
@@ -357,9 +355,6 @@ pub async fn delete_session_attachment(
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Attachment not found".to_string()))?;
     let removed = items.remove(idx);
     let _ = std::fs::remove_file(&removed.storage_path);
-    if let Some(rel) = &removed.workspace_rel_path {
-        let _ = std::fs::remove_file(meta.cwd.join(rel));
-    }
     write_index(&state.data_dir, &session_id, &items)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 

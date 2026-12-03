@@ -22,6 +22,17 @@ export interface DaemonConfig {
   allowed_egress_hosts: string[];
   allow_private_egress_ips: boolean;
   notification_webhook_url?: string | null;
+  /** Host directories on the daemon server scanned for selectable repositories/workspaces. */
+  workspace_roots?: string[];
+}
+
+export interface ServerWorkspaceEntry {
+  /** Empty string `""` denotes the daemon-managed per-session isolated sandbox. */
+  path: string;
+  name: string;
+  /** `managed_sandbox` | `git_repo` | `directory` */
+  kind: 'managed_sandbox' | 'git_repo' | 'directory';
+  is_git_repo: boolean;
 }
 
 export type SystemRole = 'system_admin' | 'team_bot_admin' | 'member';

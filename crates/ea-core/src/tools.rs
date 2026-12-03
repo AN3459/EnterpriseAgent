@@ -52,6 +52,8 @@ pub struct ToolExecEnv {
     /// Anchor directory for shared Workspace Memory and scheduled routines (`source_repo_cwd` for worktrees).
     pub memory_workspace_cwd: PathBuf,
     pub data_dir: PathBuf,
+    /// Session-scoped read-only roots (attachments, spilled MCP output, parent group attachments).
+    pub extra_read_roots: Vec<PathBuf>,
     pub mode: AgentMode,
     pub policy: Arc<SentinelPolicy>,
     pub egress: Option<Arc<EgressProxyBridge>>,
@@ -232,11 +234,19 @@ async fn execute_tool_dispatch(
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let start = args.get("start_line").and_then(|v| v.as_u64()).map(|n| n as usize);
             let end = args.get("end_line").and_then(|v| v.as_u64()).map(|n| n as usize);
-            match ea_workspace::fs_tools::read_file_lines(&env.workspace_cwd, path, start, end) {
+            match ea_workspace::fs_tools::read_file_lines_with_roots(
+                &env.workspace_cwd,
+                &env.extra_read_roots,
+                path,
+                start,
+                end,
+            ) {
                 Ok(text) => {
-                    if let Ok(full) =
-                        ea_workspace::resolve_workspace_path(&env.workspace_cwd, path, false)
-                        && let Ok(bytes) = std::fs::read(&full)
+                    if let Ok(full) = ea_workspace::resolve_readable_path(
+                        &env.workspace_cwd,
+                        &env.extra_read_roots,
+                        path,
+                    ) && let Ok(bytes) = std::fs::read(&full)
                     {
                         env.read_file_hashes
                             .insert(full, content_blake3_u64(&bytes));
@@ -420,6 +430,7 @@ async fn execute_tool_dispatch(
                 command: command.to_string(),
                 workspace_cwd: env.workspace_cwd.clone(),
                 data_dir: env.data_dir.clone(),
+                extra_read_dirs: env.extra_read_roots.clone(),
                 timeout: Duration::from_secs(120),
             };
             let res = run_sandboxed_shell(req, env.egress.as_deref(), Some(ui_tx), env.cancel.clone()).await;
@@ -1456,6 +1467,7 @@ mod tests {
             workspace_cwd: ws_dir.to_path_buf(),
             memory_workspace_cwd: ws_dir.to_path_buf(),
             data_dir: data_dir.to_path_buf(),
+            extra_read_roots: Vec::new(),
             mode: AgentMode::Execute,
             policy: Arc::new(SentinelPolicy::new(SecurityPreset::FullAuto, vec![], None)),
             egress: None,
@@ -1773,4 +1785,49 @@ rl.on('line', (line) => {
         assert!(disk_final.contains("alice_edit"));
         assert!(disk_final.contains("bob_edit"));
     }
+
+    #[tokio::test]
+    async fn read_file_honors_session_extra_roots_and_rejects_data_dir() {
+        let data = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let attachments = data.path().join("sessions/sess_test/attachments");
+        let other = data.path().join("sessions/sess_other/attachments");
+        std::fs::create_dir_all(&attachments).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let attachment = attachments.join("notes.md");
+        let sibling = other.join("secret.txt");
+        let db = data.path().join("enterprise_agent.db");
+        std::fs::write(&attachment, "# attachment body\n").unwrap();
+        std::fs::write(&sibling, "other session secret\n").unwrap();
+        std::fs::write(&db, "SQLite format 3\0bot-secret").unwrap();
+
+        let mut env = make_test_env(data.path(), ws.path(), None, McpInheritance::All);
+        env.extra_read_roots = vec![attachments.clone()];
+
+        let (text, modified) = execute_tool_dispatch(
+            &env,
+            &ToolCallSpec { id: "read_att".into(), name: "read_file".into(), arguments: "{}".into() },
+            &json!({ "path": attachment.to_string_lossy() }),
+        )
+        .await;
+        assert!(!modified);
+        assert!(text.contains("attachment body"), "unexpected read_file output: {text}");
+
+        for denied in [&sibling, &db] {
+            let (out, modified) = execute_tool_dispatch(
+                &env,
+                &ToolCallSpec { id: "read_denied".into(), name: "read_file".into(), arguments: "{}".into() },
+                &json!({ "path": denied.to_string_lossy() }),
+            )
+            .await;
+            assert!(!modified);
+            assert!(
+                out.contains("read_file error"),
+                "non-whitelisted path must be rejected: {out}"
+            );
+            assert!(!out.contains("other session secret"));
+            assert!(!out.contains("bot-secret"));
+        }
+    }
+
 }

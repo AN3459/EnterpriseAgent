@@ -731,6 +731,7 @@ dependencies = [
  "ea-mcp",
  "ea-policy",
  "ea-protocol",
+ "ea-sandbox",
  "ea-scheduler",
  "ea-workspace",
  "futures",

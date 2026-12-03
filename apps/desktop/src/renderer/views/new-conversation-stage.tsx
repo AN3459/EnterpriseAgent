@@ -8,6 +8,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AgentProfile,
   PickedAttachmentPayload,
+  ServerWorkspaceEntry,
   StagedAttachment,
 } from '../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../app-runtime/index.js';
@@ -26,6 +27,16 @@ import {
   RepoPeerActivityBanner,
 } from '../components/index.js';
 import { useI18n } from '../i18n/index.js';
+
+function isLoopbackDaemonUrl(raw: string | null | undefined): boolean {
+  if (!raw) return true;
+  try {
+    const host = new URL(raw).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  } catch {
+    return true;
+  }
+}
 
 export const NewConversationStage: React.FC = () => {
   const runtime = useAppRuntime();
@@ -46,15 +57,62 @@ export const NewConversationStage: React.FC = () => {
   const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [serverWorkspaces, setServerWorkspaces] = useState<ServerWorkspaceEntry[]>([]);
+  const [workspacePath, setWorkspacePath] = useState('');
+  const [customWorkspacePath, setCustomWorkspacePath] = useState('');
+  const [workspaceLoading, setWorkspaceLoading] = useState(true);
 
   const dragDepthRef = useRef(0);
   const isSysAdmin = canConfigureSystem(state.authSession?.principal ?? null);
+  const isLocalDaemon = isLoopbackDaemonUrl(state.endpointSettings?.daemonUrl);
 
   useEffect(() => {
-    if (state.defaultWorkspace) {
-      void runtime.refreshRepoActiveClaims(state.defaultWorkspace);
+    let cancelled = false;
+    setWorkspaceLoading(true);
+    void runtime
+      .listServerWorkspaces()
+      .then((list) => {
+        if (cancelled) return;
+        setServerWorkspaces(list);
+      })
+      .catch(() => {
+        if (!cancelled) setServerWorkspaces([]);
+      })
+      .finally(() => {
+        if (!cancelled) setWorkspaceLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [runtime, t]);
+
+  useEffect(() => {
+    if (workspacePath) {
+      void runtime.refreshRepoActiveClaims(workspacePath);
     }
-  }, [runtime, state.defaultWorkspace]);
+  }, [runtime, workspacePath]);
+
+  const workspaceOptions = useMemo<ServerWorkspaceEntry[]>(() => {
+    const managed: ServerWorkspaceEntry = {
+      path: '',
+      name: t('workspace.managedName'),
+      kind: 'managed_sandbox',
+      is_git_repo: false,
+    };
+    const base = serverWorkspaces.length > 0 ? serverWorkspaces : [managed];
+    if (workspacePath && !base.some((entry) => entry.path === workspacePath)) {
+      return [
+        ...base,
+        {
+          path: workspacePath,
+          name: workspacePath,
+          kind: 'directory',
+          is_git_repo: false,
+        },
+      ];
+    }
+    return base;
+  }, [serverWorkspaces, workspacePath, t]);
 
   const selectedBots = useMemo(
     () =>
@@ -112,6 +170,23 @@ export const NewConversationStage: React.FC = () => {
     }
   };
 
+  const handleBrowseLocalWorkspace = async () => {
+    try {
+      const picked = await runtime.mainRpc.pickWorkspaceDirectory();
+      if (picked) {
+        setWorkspacePath(picked);
+        setCustomWorkspacePath(picked);
+      }
+    } catch (err) {
+      runtime.setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleApplyCustomWorkspace = () => {
+    const trimmed = customWorkspacePath.trim();
+    if (trimmed) setWorkspacePath(trimmed);
+  };
+
   const handleLaunch = async () => {
     if (recipientIds.length === 0 || busy) return;
     setBusy(true);
@@ -122,6 +197,7 @@ export const NewConversationStage: React.FC = () => {
         primaryAgentId: isCreatingGroup ? resolvedPrimaryId : undefined,
         prompt: draft,
         stagedAttachments,
+        workspaceCwd: workspacePath,
       });
     } catch (err) {
       runtime.setError(err instanceof Error ? err.message : String(err));
@@ -256,6 +332,67 @@ export const NewConversationStage: React.FC = () => {
             onChange={(e) => setQuery(e.target.value)}
           />
         </div>
+      </div>
+
+      <div className="sand-new-chat-workspace-bar">
+        <span className="sand-new-chat-to-label">{t('workspace.label')}</span>
+        <select
+          className="sand-new-chat-workspace-select"
+          aria-label={t('workspace.selectAria')}
+          value={workspacePath}
+          disabled={workspaceLoading}
+          onChange={(e) => setWorkspacePath(e.target.value)}
+        >
+          {workspaceOptions.map((workspace) => (
+            <option key={workspace.path || 'managed'} value={workspace.path}>
+              {workspace.kind === 'managed_sandbox'
+                ? t('workspace.managedName')
+                : workspace.name}
+            </option>
+          ))}
+        </select>
+        {isLocalDaemon && (
+          <button
+            type="button"
+            className="sand-btn"
+            data-size="sm"
+            onClick={() => void handleBrowseLocalWorkspace()}
+          >
+            {t('workspace.browseLocal')}
+          </button>
+        )}
+        {!isLocalDaemon && (
+          <div className="sand-new-chat-workspace-custom">
+            <input
+              type="text"
+              placeholder={t('workspace.customPlaceholder')}
+              value={customWorkspacePath}
+              onChange={(e) => setCustomWorkspacePath(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleApplyCustomWorkspace();
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="sand-btn"
+              data-size="sm"
+              disabled={!customWorkspacePath.trim()}
+              onClick={handleApplyCustomWorkspace}
+            >
+              {t('workspace.usePath')}
+            </button>
+          </div>
+        )}
+        <span className="sand-new-chat-workspace-hint">
+          {workspaceLoading
+            ? t('workspace.loading')
+            : isLocalDaemon
+              ? t('workspace.localHint')
+              : t('workspace.remoteHint')}
+        </span>
       </div>
 
       {state.activeRepoPeers.length > 0 && (

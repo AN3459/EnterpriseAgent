@@ -29,11 +29,11 @@ pub fn static_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: "read_file".to_string(),
-            description: "Read a file in the workspace with 1-based line numbers.".to_string(),
+            description: "Read a file in the workspace or an allowed session attachment/MCP path with 1-based line numbers.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Workspace-relative file path." },
+                    "path": { "type": "string", "description": "Workspace-relative file path, or the absolute session storage path shown in <attached_files>." },
                     "start_line": { "type": "integer", "description": "Optional 1-based start line." },
                     "end_line": { "type": "integer", "description": "Optional 1-based inclusive end line." }
                 },

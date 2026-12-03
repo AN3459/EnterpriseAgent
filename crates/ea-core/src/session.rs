@@ -37,6 +37,9 @@ use crate::tools::{ApprovalWaiterFn, EmitFn, ToolExecEnv, execute_tool_batch};
 
 pub struct SessionRuntimeConfig {
     pub data_dir: PathBuf,
+    /// Extra read-only roots merged with the session's own `attachments/` and `mcp/` directories
+    /// (e.g. the parent group room's attachments for delegated worker sessions).
+    pub extra_read_roots: Vec<PathBuf>,
     pub allowed_egress_hosts: Vec<String>,
     pub allow_private_egress_ips: bool,
     pub audit_store: Option<Arc<AuditStore>>,
@@ -88,6 +91,12 @@ impl SessionHandle {
         let session_dir = runtime_cfg.data_dir.join("sessions").join(&meta.session_id);
         std::fs::create_dir_all(&session_dir)?;
         let rollout_path = session_dir.join("rollout.jsonl");
+
+        let mut extra_read_roots = vec![
+            session_dir.join("attachments"),
+            session_dir.join("mcp"),
+        ];
+        extra_read_roots.extend(runtime_cfg.extra_read_roots.iter().cloned());
 
         let policy = Arc::new(SentinelPolicy::new(
             meta.security,
@@ -259,6 +268,7 @@ impl SessionHandle {
             runtime_cfg.group_roster_block,
             runtime_cfg.caller_profile,
             runtime_cfg.data_dir,
+            extra_read_roots,
             runtime_cfg.allow_private_egress_ips,
             policy,
             egress,
@@ -383,6 +393,7 @@ async fn run_session_actor(
     group_roster_block: Option<String>,
     caller_profile: Option<PrincipalRecord>,
     data_dir: PathBuf,
+    extra_read_roots: Vec<PathBuf>,
     allow_private_egress_ips: bool,
     policy: Arc<SentinelPolicy>,
     egress: Option<Arc<EgressProxyBridge>>,
@@ -784,6 +795,7 @@ async fn run_session_actor(
                         workspace_cwd: cwd.clone(),
                         memory_workspace_cwd: memory_workspace_cwd.clone(),
                         data_dir: data_dir.clone(),
+                        extra_read_roots: extra_read_roots.clone(),
                         mode: current_mode,
                         policy: policy.clone(),
                         egress: egress.clone(),
@@ -943,8 +955,9 @@ fn save_session_history(path: &Path, history: &[LlmMessage]) {
 }
 
 /// Formats user prompt + uploaded session attachments for LLM consumption.
-/// Embeds small UTF-8 text/code files inline (up to 32 KB per file / 96 KB total) and exposes
-/// workspace-relative paths (`.ea_attachments/...`) so tools (`read_file`, shell) can inspect larger files.
+/// Embeds small UTF-8 text/code files inline (up to 32 KB per file / 96 KB total) and exposes the
+/// daemon-side absolute storage path so `read_file` / `run_shell` can inspect larger files without
+/// ever materializing an `.ea_attachments/` copy inside the user workspace.
 fn format_user_turn_with_attachments(prompt: &str, attachments: &[AttachmentRef]) -> String {
     if attachments.is_empty() {
         return prompt.to_string();
@@ -963,18 +976,13 @@ fn format_user_turn_with_attachments(prompt: &str, attachments: &[AttachmentRef]
     lines.push("\n<attached_files>".to_string());
     let mut embedded_bytes = 0usize;
     for att in attachments {
-        let path_hint = att
-            .workspace_rel_path
-            .as_deref()
-            .unwrap_or(att.storage_path.as_str());
         lines.push(format!(
-            "  <file id=\"{}\" name=\"{}\" kind=\"{}\" mime=\"{}\" bytes=\"{}\" workspace_path=\"{}\" storage_path=\"{}\" />",
+            "  <file id=\"{}\" name=\"{}\" kind=\"{}\" mime=\"{}\" bytes=\"{}\" path=\"{}\" />",
             att.attachment_id,
             att.filename,
             att.kind,
             att.mime_type,
             att.byte_size,
-            path_hint,
             att.storage_path
         ));
 

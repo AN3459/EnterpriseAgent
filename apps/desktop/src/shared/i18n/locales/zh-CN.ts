@@ -316,6 +316,9 @@ export const zhCN = {
       restart: '重启',
       endpoint: '守护进程地址',
       endpointHint: '默认固定为 127.0.0.1:9800',
+      workspaceRoots: '服务端工作区根目录',
+      workspaceRootsHint: '每行一个宿主机路径。新建对话工作区选择器会通过 GET /api/workspaces 扫描这些目录。',
+      workspaceRootsPlaceholder: '/Users/bot/repos\n/Volumes/Projects',
       token: 'Bearer 访问令牌',
       tokenPlaceholder: '可选的局域网令牌',
       save: '保存地址',
@@ -599,6 +602,18 @@ export const zhCN = {
     runRoutine: '立即运行定时任务：{name}',
     routine: '定时任务',
     paused: '已暂停',
+  },
+
+  workspace: {
+    label: '工作区',
+    loading: '正在加载服务端工作区…',
+    browseLocal: '浏览本机目录…',
+    localHint: '可选择服务端隔离沙箱、服务端工作区或本机目录。',
+    remoteHint: '已连接远程守护进程：请选择服务器托管仓库，或输入服务器路径。',
+    customPlaceholder: '/服务器上的/项目路径',
+    usePath: '使用该路径',
+    selectAria: '本对话使用的工作区',
+    managedName: '服务端隔离沙箱',
   },
   groupModal: {
     title: '新建跨 Bot 协作群聊',

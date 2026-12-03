@@ -64,6 +64,7 @@ export function createAccountMethods() {
       allowed_egress_hosts: rpcArray(rpcString()),
       allow_private_egress_ips: rpcBoolean(),
       notification_webhook_url: rpcOptional(rpcNullable(rpcString())),
+      workspace_roots: rpcOptional(rpcArray(rpcString())),
     }),
   };
 }

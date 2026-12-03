@@ -69,6 +69,9 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
   );
   const [authToken, setAuthToken] = useState(state.endpointSettings?.authToken ?? '');
   const [logs, setLogs] = useState<string[]>(state.daemonStatus?.logs ?? []);
+  const [workspaceRoots, setWorkspaceRoots] = useState(
+    (state.daemonConfig?.workspace_roots ?? []).join('\n'),
+  );
 
   // Custom Model & Provider state
   const cfg = state.daemonConfig;
@@ -203,6 +206,10 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
           .filter(Boolean),
         allow_private_egress_ips: allowPrivateIps,
         notification_webhook_url: webhookUrl.trim() || null,
+        workspace_roots: workspaceRoots
+          .split(/\r?\n/)
+          .map((value) => value.trim())
+          .filter(Boolean),
       });
       if (state.selectedSessionId) {
         await runtime.configureActiveSession({
@@ -571,6 +578,20 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                     onChange={setAuthToken}
                   />
                 </div>
+
+                <CardField
+                  label={t('settings.daemon.workspaceRoots')}
+                  hint={t('settings.daemon.workspaceRootsHint')}
+                  asTextarea
+                >
+                  <textarea
+                    className="sand-field-textarea"
+                    rows={3}
+                    placeholder={t('settings.daemon.workspaceRootsPlaceholder')}
+                    value={workspaceRoots}
+                    onChange={(e) => setWorkspaceRoots(e.target.value)}
+                  />
+                </CardField>
 
                 <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                   <button

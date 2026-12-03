@@ -323,6 +323,9 @@ export const jaJP = {
       restart: '再起動',
       endpoint: 'デーモンエンドポイント URL',
       endpointHint: '既定値は 127.0.0.1:9800 に固定',
+      workspaceRoots: 'サーバーワークスペースのルート',
+      workspaceRootsHint: '1 行に 1 つのホストパス。新規会話のワークスペース選択肢として GET /api/workspaces がスキャンします。',
+      workspaceRootsPlaceholder: '/Users/bot/repos\n/Volumes/Projects',
       token: 'Bearer 認証トークン',
       tokenPlaceholder: '任意の LAN トークン',
       save: 'エンドポイントを保存',
@@ -611,6 +614,19 @@ export const jaJP = {
     runRoutine: '定期実行を今すぐ開始：{name}',
     routine: '定期実行',
     paused: '一時停止中',
+  },
+
+  workspace: {
+    label: 'ワークスペース',
+    loading: 'サーバーワークスペースを読み込んでいます…',
+    browseLocal: 'ローカルフォルダーを参照…',
+    localHint: '管理サンドボックス、サーバーワークスペース、またはローカルフォルダーを選択します。',
+    remoteHint:
+      'リモートデーモンに接続中です。サーバー上のリポジトリを選択するか、サーバーのパスを入力してください。',
+    customPlaceholder: '/サーバー上の/プロジェクトパス',
+    usePath: 'このパスを使用',
+    selectAria: 'この会話のワークスペース',
+    managedName: '管理サンドボックス',
   },
   groupModal: {
     title: 'マルチ Bot グループを作成',

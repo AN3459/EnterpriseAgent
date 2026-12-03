@@ -94,6 +94,12 @@ $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"
 node node_modules\electron\install.js
 ```
 
+### Remote Workspaces & Managed Sandboxes
+
+Personal and group chats no longer send the employee machine's local `cwd` to the daemon. When no workspace is chosen, the daemon provisions an isolated per-session sandbox under `<data_dir>/workspaces/<caller_id>/<session_id>`. The new-conversation page calls `GET /api/workspaces` and lets users pick that sandbox or a server-hosted repository; local folder browsing remains available only when the daemon endpoint is loopback. Configure discoverable server roots in **Settings → Daemon → Server workspace roots** (one path per line), in `config.toml` (`workspace_roots = ["/Users/bot/repos"]`), or via the daemon-side `EA_WORKSPACE_ROOTS` environment variable (path-separator separated).
+
+Attachments are stored only under `<data_dir>/sessions/<session_id>/attachments/`; the daemon grants the session's `read_file` and macOS Seatbelt shell command read-only access to that directory and the session `mcp/` spill directory without exposing `enterprise_agent.db` or sibling sessions.
+
 ## Connecting Mac Studio (`Qwen 3.8 Next`) + Migrating Daemon to Mac mini
 
 1. **On Mac Studio (Mother-ship Inference)**: Start your OpenAI-compatible server (MLX / vLLM / SGLang) listening on LAN, e.g. `http://mac-studio.local:8000/v1`.

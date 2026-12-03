@@ -140,7 +140,7 @@ impl GatewayState {
     ) -> anyhow::Result<SessionMeta> {
         self.create_session_for_agent(
             title,
-            cwd,
+            Some(cwd),
             Some(mode),
             provider_override,
             security_override,
@@ -157,7 +157,7 @@ impl GatewayState {
     pub async fn create_session_for_agent(
         &self,
         title: Option<String>,
-        cwd: PathBuf,
+        cwd: Option<PathBuf>,
         mode_override: Option<AgentMode>,
         provider_override: Option<ProviderConfig>,
         security_override: Option<SecurityPreset>,
@@ -165,11 +165,6 @@ impl GatewayState {
         caller_id: Option<String>,
         use_worktree_override: Option<bool>,
     ) -> anyhow::Result<SessionMeta> {
-        let canonical_cwd = dunce::canonicalize(&cwd)?;
-        if !canonical_cwd.is_dir() {
-            anyhow::bail!("workspace cwd is not a directory: {}", canonical_cwd.display());
-        }
-
         let agent_profile: Option<AgentProfile> = match &agent_id {
             Some(aid) => Some(
                 self.agent_store
@@ -195,17 +190,47 @@ impl GatewayState {
         let session_id = format!("sess_{}", &Uuid::new_v4().to_string()[..12]);
         let now = now_ms();
 
-        let isolate_wt = use_worktree_override
-            .unwrap_or_else(|| agent_profile.as_ref().is_some_and(|a| a.isolate_worktree));
+        // `None` or an empty path means the remote/headless daemon owns the workspace location:
+        // allocate `<data_dir>/workspaces/<caller>/<session_id>` instead of trusting a client path.
+        let explicit_cwd = cwd
+            .as_ref()
+            .map(|p| p.to_string_lossy().trim().to_string())
+            .filter(|p| !p.is_empty());
+        let (base_cwd, managed_sandbox) = if let Some(raw) = explicit_cwd {
+            let canonical_cwd = dunce::canonicalize(Path::new(&raw))?;
+            if !canonical_cwd.is_dir() {
+                anyhow::bail!(
+                    "workspace cwd is not a directory: {}",
+                    canonical_cwd.display()
+                );
+            }
+            (canonical_cwd, false)
+        } else {
+            let caller_dir = sanitize_workspace_component(&caller.id);
+            let managed = self
+                .data_dir
+                .join("workspaces")
+                .join(caller_dir)
+                .join(&session_id);
+            std::fs::create_dir_all(&managed)?;
+            let managed = dunce::canonicalize(&managed).unwrap_or(managed);
+            (managed, true)
+        };
+
+        // A daemon-managed sandbox is already isolated per session and must never be wrapped
+        // in another Git worktree (it is intentionally not a user repository).
+        let isolate_wt = !managed_sandbox
+            && use_worktree_override
+                .unwrap_or_else(|| agent_profile.as_ref().is_some_and(|a| a.isolate_worktree));
         let (effective_cwd, source_repo_cwd) = if isolate_wt {
             let wt = ea_workspace::checkpoint::create_persistent_session_worktree(
-                &canonical_cwd,
+                &base_cwd,
                 &self.data_dir,
                 &session_id,
             )?;
-            (wt, Some(canonical_cwd.clone()))
+            (wt, Some(base_cwd.clone()))
         } else {
-            (canonical_cwd.clone(), None)
+            (base_cwd.clone(), None)
         };
 
         let effective_mode = mode_override
@@ -217,7 +242,8 @@ impl GatewayState {
 
         let default_title = match &agent_profile {
             Some(a) => format!("@{} · {}", a.handle, caller.display_name),
-            None => canonical_cwd
+            None if managed_sandbox => format!("Managed Sandbox · {}", caller.display_name),
+            None => base_cwd
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "Workspace".to_string()),
@@ -252,6 +278,7 @@ impl GatewayState {
             meta.clone(),
             SessionRuntimeConfig {
                 data_dir: self.data_dir.clone(),
+                extra_read_roots: Vec::new(),
                 allowed_egress_hosts: cfg.allowed_egress_hosts,
                 allow_private_egress_ips: cfg.allow_private_egress_ips,
                 audit_store: Some(self.audit_store.clone()),
@@ -311,6 +338,7 @@ impl GatewayState {
             meta,
             SessionRuntimeConfig {
                 data_dir: self.data_dir.clone(),
+                extra_read_roots: Vec::new(),
                 allowed_egress_hosts: cfg.allowed_egress_hosts,
                 allow_private_egress_ips: cfg.allow_private_egress_ips,
                 audit_store: Some(self.audit_store.clone()),
@@ -454,7 +482,7 @@ impl RoutineExecutor for GatewayState {
         let meta = self
             .create_session_for_agent(
                 Some(title),
-                routine.cwd.clone(),
+                Some(routine.cwd.clone()),
                 Some(routine.mode),
                 None,
                 None,
@@ -490,6 +518,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/api/auth/me", get(routes_ext::auth_me_handler))
         .route("/api/auth/logout", post(routes_ext::logout_handler))
         .route("/api/config", get(get_config_handler).put(put_config_handler))
+        .route("/api/workspaces", get(routes_ext::list_server_workspaces))
         .route(
             "/api/principals",
             get(routes_ext::list_principals).post(routes_ext::upsert_principal),
@@ -656,11 +685,14 @@ async fn get_config_handler(
 async fn put_config_handler(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
-    Json(mut incoming): Json<DaemonConfig>,
+    Json(body): Json<serde_json::Value>,
 ) -> Result<Json<DaemonConfig>, (StatusCode, String)> {
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
+    let workspace_roots_supplied = body.get("workspace_roots").is_some();
+    let mut incoming: DaemonConfig = serde_json::from_value(body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid daemon config: {e}")))?;
     let caller = routes_ext::resolve_caller_principal(&state, &headers)?;
     if !caller.system_role.can_configure_system() {
         return Err((
@@ -670,6 +702,12 @@ async fn put_config_handler(
     }
 
     let existing_key = state.config.read().provider.api_key.clone();
+    let existing_workspace_roots = state.config.read().workspace_roots.clone();
+    // Older desktop clients do not send `workspace_roots`; preserve admin-managed scan roots
+    // instead of silently wiping them with serde's empty default.
+    if !workspace_roots_supplied {
+        incoming.workspace_roots = existing_workspace_roots;
+    }
     // Preserve existing secret if UI sends back redacted `sk-1...abcd` or empty placeholder.
     if let Some(k) = &incoming.provider.api_key {
         let trimmed = k.trim();
@@ -694,7 +732,8 @@ async fn put_config_handler(
 #[derive(Deserialize)]
 struct CreateSessionRequest {
     title: Option<String>,
-    cwd: PathBuf,
+    #[serde(default)]
+    cwd: Option<PathBuf>,
     mode: Option<AgentMode>,
     provider: Option<ProviderConfig>,
     security: Option<SecurityPreset>,
@@ -916,6 +955,25 @@ async fn handle_ws_connection(
     }
 
     send_task.abort();
+}
+
+fn sanitize_workspace_component(value: &str) -> String {
+    let sanitized: String = value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('_');
+    if trimmed.is_empty() {
+        "anonymous".to_string()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
 }
 
 fn load_or_init_config(data_dir: &Path) -> anyhow::Result<DaemonConfig> {
@@ -2504,8 +2562,15 @@ mod tests {
         assert_eq!(txt_resp.status(), StatusCode::CREATED);
         let txt_att: ea_protocol::AttachmentRef = txt_resp.json().await.unwrap();
         assert_eq!(txt_att.kind, "text");
-        let ws_rel = txt_att.workspace_rel_path.clone().unwrap();
-        assert!(ws.path().join(&ws_rel).is_file(), "attachment must materialize into workspace");
+        assert!(txt_att.workspace_rel_path.is_none());
+        assert!(
+            !ws.path().join(".ea_attachments").exists(),
+            "must never pollute user workspace"
+        );
+        assert!(
+            std::path::Path::new(&txt_att.storage_path).is_file(),
+            "must persist in daemon session storage"
+        );
 
         let png_bytes: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
         let png_resp = client
@@ -2687,6 +2752,339 @@ mod tests {
             }
         }
         assert!(grp_saw_att, "Group room TurnStarted must carry uploaded attachment ref");
+    }
+
+    #[tokio::test]
+    async fn attachments_stay_out_of_workspace_and_remain_readable_in_tools_and_seatbelt() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let data = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let state = GatewayState::initialize(data.path().to_path_buf(), None).unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.provider = ProviderConfig::mock_default();
+        }
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        let alice_auth: ea_protocol::AuthSessionInfo = client
+            .post(format!("http://{addr}/api/auth/login"))
+            .json(&serde_json::json!({
+                "employee_id": "E1001",
+                "password": "123456"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let sess: SessionMeta = client
+            .post(format!("http://{addr}/api/sessions"))
+            .header("X-EA-Session-Token", &alice_auth.session_token)
+            .json(&serde_json::json!({
+                "cwd": ws.path(),
+                "agent_id": "agt_personal_muse",
+                "title": "Attachment isolation"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let att: ea_protocol::AttachmentRef = client
+            .post(format!("http://{addr}/api/sessions/{}/attachments", sess.session_id))
+            .header("X-EA-Session-Token", &alice_auth.session_token)
+            .json(&serde_json::json!({
+                "filename": "notes.md",
+                "mime_type": "text/markdown",
+                "data_base64": STANDARD.encode(b"# isolated attachment\n")
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        assert!(att.workspace_rel_path.is_none());
+        assert!(
+            !ws.path().join(".ea_attachments").exists(),
+            "upload must never create a workspace .ea_attachments directory"
+        );
+        let storage = std::path::PathBuf::from(&att.storage_path);
+        assert!(storage.is_file(), "attachment must persist on daemon storage");
+        assert!(
+            storage.starts_with(data.path().join("sessions").join(&sess.session_id).join("attachments"))
+                || storage.starts_with(
+                    dunce::canonicalize(data.path().join("sessions"))
+                        .unwrap()
+                        .join(&sess.session_id)
+                        .join("attachments")
+                ),
+            "unexpected attachment storage path: {}",
+            storage.display()
+        );
+
+        let attachments_dir = storage.parent().unwrap().to_path_buf();
+        let read_out = ea_workspace::fs_tools::read_file_lines_with_roots(
+            ws.path(),
+            std::slice::from_ref(&attachments_dir),
+            &att.storage_path,
+            None,
+            None,
+        )
+        .expect("read_file must read the session attachment via extra read roots");
+        assert!(read_out.contains("isolated attachment"));
+
+        let other_sess_dir = data
+            .path()
+            .join("sessions")
+            .join("sess_other")
+            .join("attachments");
+        std::fs::create_dir_all(&other_sess_dir).unwrap();
+        let sibling_secret = other_sess_dir.join("secret.txt");
+        std::fs::write(&sibling_secret, "other session secret\n").unwrap();
+        let db_path = data.path().join("enterprise_agent.db");
+        std::fs::write(&db_path, b"SQLite format 3\0bot-secret").unwrap();
+
+        for denied in [&sibling_secret, &db_path] {
+            let err = ea_workspace::fs_tools::read_file_lines_with_roots(
+                ws.path(),
+                std::slice::from_ref(&attachments_dir),
+                denied.to_string_lossy().as_ref(),
+                None,
+                None,
+            )
+            .expect_err("read_file must reject sibling sessions and the SQLite DB");
+            assert!(matches!(err, ea_workspace::WorkspaceError::PathEscape(_)));
+        }
+
+        if cfg!(target_os = "macos") && std::path::Path::new("/usr/bin/sandbox-exec").exists() {
+            let run = |command: String| {
+                let req = ea_sandbox::ShellExecRequest {
+                    call_id: "att_sandbox".into(),
+                    command,
+                    workspace_cwd: ws.path().to_path_buf(),
+                    data_dir: data.path().to_path_buf(),
+                    extra_read_dirs: vec![attachments_dir.clone()],
+                    timeout: std::time::Duration::from_secs(10),
+                };
+                ea_sandbox::seatbelt::run_sandboxed_shell(
+                    req,
+                    None,
+                    None,
+                    tokio_util::sync::CancellationToken::new(),
+                )
+            };
+
+            let allowed = run(format!("cat \"{}\"", att.storage_path))
+                .await
+                .unwrap();
+            assert_eq!(allowed.exit_code, 0, "output: {}", allowed.llm_output);
+            assert!(allowed.llm_output.contains("isolated attachment"));
+
+            let denied_db = run(format!("cat \"{}\"", db_path.display())).await.unwrap();
+            assert_ne!(denied_db.exit_code, 0, "Seatbelt must deny enterprise_agent.db");
+            assert!(!denied_db.llm_output.contains("bot-secret"));
+
+            let denied_sibling = run(format!("cat \"{}\"", sibling_secret.display()))
+                .await
+                .unwrap();
+            assert_ne!(
+                denied_sibling.exit_code, 0,
+                "Seatbelt must deny another session's attachments"
+            );
+            assert!(!denied_sibling.llm_output.contains("other session secret"));
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_client_empty_cwd_provisions_managed_sandbox_and_lists_server_workspaces() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let data = tempfile::tempdir().unwrap();
+        let roots = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(roots.path().join("alpha-repo/.git")).unwrap();
+        std::fs::create_dir_all(roots.path().join("zeta-dir")).unwrap();
+        std::fs::create_dir_all(roots.path().join(".hidden-repo/.git")).unwrap();
+
+        let state = GatewayState::initialize(data.path().to_path_buf(), None).unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.provider = ProviderConfig::mock_default();
+        }
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        let alice_auth: ea_protocol::AuthSessionInfo = client
+            .post(format!("http://{addr}/api/auth/login"))
+            .json(&serde_json::json!({
+                "employee_id": "E1001",
+                "password": "123456"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // 0. Persist server workspace roots through the admin config API.
+        let mut cfg: DaemonConfig = client
+            .get(format!("http://{addr}/api/config"))
+            .header("X-EA-Session-Token", &alice_auth.session_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        cfg.workspace_roots = vec![roots.path().to_path_buf()];
+        let put_status = client
+            .put(format!("http://{addr}/api/config"))
+            .header("X-EA-Session-Token", &alice_auth.session_token)
+            .json(&cfg)
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(put_status, StatusCode::OK);
+
+        // 1. GET /api/workspaces exposes managed sandbox + configured server roots.
+        let listed: Vec<routes_ext::ServerWorkspaceEntry> = client
+            .get(format!("http://{addr}/api/workspaces"))
+            .header("X-EA-Session-Token", &alice_auth.session_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(listed[0].path, "");
+        assert_eq!(listed[0].kind, "managed_sandbox");
+        let alpha = listed
+            .iter()
+            .find(|entry| entry.name == "alpha-repo")
+            .expect("configured Git repo must be listed");
+        assert!(alpha.is_git_repo);
+        assert_eq!(alpha.kind, "git_repo");
+        assert!(listed.iter().any(|entry| entry.name == "zeta-dir"));
+        assert!(
+            !listed.iter().any(|entry| entry.name == ".hidden-repo"),
+            "hidden server directories must not be exposed"
+        );
+
+        // 2. Empty `cwd` on POST /api/sessions provisions `<data>/workspaces/<caller>/<session_id>`.
+        let managed: SessionMeta = client
+            .post(format!("http://{addr}/api/sessions"))
+            .header("X-EA-Session-Token", &alice_auth.session_token)
+            .json(&serde_json::json!({
+                "cwd": "",
+                "agent_id": "agt_personal_muse",
+                "title": "Managed sandbox"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let canonical_data = dunce::canonicalize(data.path()).unwrap();
+        let expected_cwd = canonical_data
+            .join("workspaces")
+            .join("usr_alice")
+            .join(&managed.session_id);
+        assert!(managed.source_repo_cwd.is_none());
+        assert_eq!(dunce::canonicalize(&managed.cwd).unwrap(), expected_cwd);
+        assert!(managed.cwd.is_dir());
+
+        // 3. Agent-scoped endpoint accepts a missing `cwd` as well.
+        let managed_agent: SessionMeta = client
+            .post(format!("http://{addr}/api/agents/agt_personal_muse/sessions"))
+            .header("X-EA-Session-Token", &alice_auth.session_token)
+            .json(&serde_json::json!({ "title": "Agent-managed sandbox" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(managed_agent.source_repo_cwd.is_none());
+        assert_eq!(
+            dunce::canonicalize(&managed_agent.cwd).unwrap(),
+            canonical_data
+                .join("workspaces")
+                .join("usr_alice")
+                .join(&managed_agent.session_id)
+        );
+
+        // 4. Upload and conversation both work inside the managed sandbox.
+        let att_status = client
+            .post(format!(
+                "http://{addr}/api/sessions/{}/attachments",
+                managed.session_id
+            ))
+            .header("X-EA-Session-Token", &alice_auth.session_token)
+            .json(&serde_json::json!({
+                "filename": "managed.txt",
+                "mime_type": "text/plain",
+                "data_base64": STANDARD.encode(b"managed sandbox attachment")
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(att_status, StatusCode::CREATED);
+        assert!(!managed.cwd.join(".ea_attachments").exists());
+
+        let handle = state
+            .ensure_session_loaded(&managed.session_id)
+            .await
+            .expect("managed session handle");
+        let mut rx = handle.subscribe();
+        handle
+            .submit(Submission {
+                id: "managed_turn_1".into(),
+                session_id: managed.session_id.clone(),
+                op: Op::UserTurn {
+                    prompt: "[TEST_GROUP_SEC_CHECK] managed sandbox conversation".into(),
+                    author: None,
+                    mentioned_agent_ids: Vec::new(),
+                    reply_to_seq: None,
+                    attachments: Vec::new(),
+                    client_turn_id: None,
+                },
+            })
+            .unwrap();
+        let completed = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) if matches!(ev.msg, EventMsg::TurnCompleted { .. }) => break true,
+                    Ok(_) => {}
+                    Err(_) => break false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(completed, "managed sandbox session must complete a conversation turn");
     }
 
     #[tokio::test]
