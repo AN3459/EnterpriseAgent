@@ -3,23 +3,34 @@ import type { AgentProfile, RoutineTrigger } from '../../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import { canCreateAgentRoutine, canManageAgentProfile } from '../../bot-config-navigation/index.js';
 import { CardField, CardItem, CardItems, IconButton } from '../../components/index.js';
+import { useI18n } from '../../i18n/index.js';
+import type { Locale } from '../../i18n/index.js';
+import { translate } from '../../../shared/i18n/index.js';
 
-function formatTrigger(trigger: RoutineTrigger): string {
+function formatTrigger(trigger: RoutineTrigger, locale: Locale): string {
   switch (trigger.kind) {
     case 'cron':
       return `cron (${trigger.expr})`;
     case 'interval':
-      return `every ${trigger.seconds}s`;
+      return translate(locale, 'tabs.automations.everySeconds', {
+        seconds: trigger.seconds,
+      });
     case 'once':
-      return `once @ ${new Date(trigger.run_at_ms).toLocaleString()}`;
+      return translate(locale, 'tabs.automations.onceAt', {
+        time: new Intl.DateTimeFormat(locale, {
+          dateStyle: 'medium',
+          timeStyle: 'short',
+        }).format(trigger.run_at_ms),
+      });
     case 'webhook':
-      return 'webhook trigger';
+      return translate(locale, 'tabs.automations.webhookTrigger');
   }
 }
 
 export const AutomationsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
   const runtime = useAppRuntime();
   const state = useAppState();
+  const { t, locale } = useI18n();
   const canCreate = canCreateAgentRoutine(agent, state.activePrincipalId);
   const canManage = canManageAgentProfile(agent, state.activePrincipalId);
 
@@ -60,23 +71,25 @@ export const AutomationsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => 
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-      <CardItems title="Scheduled & Webhook Routines">
+      <CardItems title={t('tabs.automations.title')}>
         {agentRoutines.length === 0 ? (
           <CardItem
-            title="No routines configured"
-            description={`Add an automated run for @${agent.handle}.`}
+            title={t('tabs.automations.emptyTitle')}
+            description={t('tabs.automations.emptyDesc', { handle: agent.handle })}
           />
         ) : (
           agentRoutines.map((routine) => (
             <div key={routine.id} style={{ display: 'flex', flexDirection: 'column' }}>
               <CardItem
                 title={routine.name}
-                description={`${formatTrigger(routine.trigger)} · ${routine.mode} · ${routine.enabled ? 'Enabled' : 'Paused'}`}
+                description={`${formatTrigger(routine.trigger, locale)} · ${routine.mode} · ${
+                  routine.enabled ? t('tabs.automations.enabled') : t('tabs.automations.paused')
+                }`}
                 trailing={
                   <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
                     <IconButton
                       icon="play"
-                      label={`Run ${routine.name} now`}
+                      label={t('tabs.automations.runNow', { name: routine.name })}
                       size="sm"
                       onClick={() => void runtime.runRoutineNow(routine)}
                     />
@@ -86,12 +99,12 @@ export const AutomationsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => 
                       data-size="sm"
                       onClick={() => void runtime.toggleRoutineEnabled(routine)}
                     >
-                      {routine.enabled ? 'Pause' : 'Enable'}
+                      {routine.enabled ? t('tabs.automations.pause') : t('tabs.automations.enable')}
                     </button>
                     {canManage && (
                       <IconButton
                         icon="trash"
-                        label={`Delete ${routine.name}`}
+                        label={t('tabs.automations.delete', { name: routine.name })}
                         size="sm"
                         onClick={() => void runtime.deleteRoutine(routine)}
                       />
@@ -112,39 +125,37 @@ export const AutomationsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => 
       </CardItems>
 
       {!canCreate ? (
-        <div className="sand-readonly-note">
-          Collaborator routine creation is disabled by this Team Bot’s policy.
-        </div>
+        <div className="sand-readonly-note">{t('tabs.automations.readonly')}</div>
       ) : (
         <form
           onSubmit={(e) => void handleCreate(e)}
           style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
         >
-          <CardField label="Routine Name">
+          <CardField label={t('tabs.automations.routineName')}>
             <input
-              placeholder="Daily CVE Lockfile Scan"
+              placeholder={t('tabs.automations.namePlaceholder')}
               value={name}
               onChange={(e) => setName(e.target.value)}
             />
           </CardField>
           <div className="sand-row-2">
-            <CardField label="Trigger Type">
+            <CardField label={t('tabs.automations.triggerType')}>
               <select
                 value={triggerKind}
                 onChange={(e) => setTriggerKind(e.target.value as 'interval' | 'cron' | 'webhook')}
               >
-                <option value="cron">Cron Schedule</option>
-                <option value="interval">Interval (Seconds)</option>
-                <option value="webhook">Incoming Webhook</option>
+                <option value="cron">{t('tabs.automations.cron')}</option>
+                <option value="interval">{t('tabs.automations.interval')}</option>
+                <option value="webhook">{t('tabs.automations.webhook')}</option>
               </select>
             </CardField>
             {triggerKind === 'cron' && (
-              <CardField label="Cron (6-field sec min hr…)">
+              <CardField label={t('tabs.automations.cronLabel')}>
                 <input value={cronExpr} onChange={(e) => setCronExpr(e.target.value)} />
               </CardField>
             )}
             {triggerKind === 'interval' && (
-              <CardField label="Interval (Seconds)">
+              <CardField label={t('tabs.automations.intervalLabel')}>
                 <input
                   type="number"
                   min={10}
@@ -154,18 +165,18 @@ export const AutomationsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => 
               </CardField>
             )}
           </div>
-          <CardField label="Automated Prompt" asTextarea>
+          <CardField label={t('tabs.automations.automatedPrompt')} asTextarea>
             <textarea
               className="sand-field-textarea"
               rows={3}
-              placeholder="Prompt executed automatically in an isolated session…"
+              placeholder={t('tabs.automations.promptPlaceholder')}
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
             />
           </CardField>
           <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
             <button type="submit" className="sand-btn" data-variant="primary" data-size="sm">
-              Create Routine
+              {t('tabs.automations.create')}
             </button>
           </div>
         </form>

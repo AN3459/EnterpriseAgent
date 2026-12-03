@@ -1,10 +1,12 @@
 import React from 'react';
 import { useAppRuntime, useAppState, useSessionTranscript } from '../../app-runtime/index.js';
 import { CardItem, CardItems, IconButton, WorktreeApplyCard } from '../../components/index.js';
+import { useI18n } from '../../i18n/index.js';
 
 export const CheckpointsTab: React.FC = () => {
   const runtime = useAppRuntime();
   const state = useAppState();
+  const { t, formatDate } = useI18n();
   const transcript = useSessionTranscript(state.selectedSessionId);
 
   const activeSession =
@@ -12,10 +14,10 @@ export const CheckpointsTab: React.FC = () => {
 
   if (!activeSession) {
     return (
-      <CardItems title="Shadow Git & Worktree Diff">
+      <CardItems title={t('tabs.checkpoints.emptyTitle')}>
         <CardItem
-          title="No active thread selected"
-          description="Select or start a thread to inspect Shadow Git checkpoints and branch diffs."
+          title={t('tabs.checkpoints.noThread')}
+          description={t('tabs.checkpoints.noThreadDesc')}
         />
       </CardItems>
     );
@@ -27,11 +29,11 @@ export const CheckpointsTab: React.FC = () => {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
       <CardItems
-        title="Shadow Git Checkpoints"
+        title={t('tabs.checkpoints.title')}
         action={
           <IconButton
             icon="refresh"
-            label="Refresh checkpoints and diff"
+            label={t('tabs.checkpoints.refresh')}
             size="sm"
             onClick={() => void runtime.refreshSelectedSessionArtifacts(activeSession.session_id)}
           />
@@ -39,15 +41,17 @@ export const CheckpointsTab: React.FC = () => {
       >
         {checkpoints.length === 0 ? (
           <CardItem
-            title="Clean timeline"
-            description="No file mutation checkpoints created in this thread yet."
+            title={t('tabs.checkpoints.cleanTitle')}
+            description={t('tabs.checkpoints.noCheckpoints')}
           />
         ) : (
           checkpoints.map((cp) => (
             <CardItem
               key={cp.checkpoint_id}
               title={cp.label || cp.checkpoint_id}
-              description={`${cp.files_changed.length} file(s) · ${new Date(cp.created_at_ms).toLocaleTimeString()}`}
+              description={`${t('details.fileChanges', {
+                count: cp.files_changed.length,
+              })} · ${formatDate(cp.created_at_ms, { timeStyle: 'short' })}`}
               trailing={
                 <button
                   type="button"
@@ -55,7 +59,7 @@ export const CheckpointsTab: React.FC = () => {
                   data-size="sm"
                   onClick={() => void runtime.rollbackToCheckpoint(cp.checkpoint_id)}
                 >
-                  Undo to Here
+                  {t('tabs.checkpoints.undo')}
                 </button>
               }
             />
@@ -65,7 +69,9 @@ export const CheckpointsTab: React.FC = () => {
 
       <div className="sand-card-group">
         <span className="sand-card-group-title">
-          {diff?.isolated ? 'Cumulative Worktree Diff' : 'Working Tree Status'}
+          {diff?.isolated
+            ? t('tabs.checkpoints.cumulativeDiff')
+            : t('tabs.checkpoints.workingTree')}
         </span>
         <WorktreeApplyCard
           sessionId={activeSession.session_id}
@@ -75,15 +81,15 @@ export const CheckpointsTab: React.FC = () => {
           onApply={(dryRun) => runtime.applySessionWorktree(activeSession.session_id, dryRun)}
           onAskBotRegenerate={async (files) => {
             await runtime.sendOrCreateAndSend(
-              `原仓库中以下文件已发生变更导致合入冲突：${files.join(', ')}。请对比原仓库最新状态重新读取并重新生成无冲突的补丁。`,
+              t('details.regenerateRequest', { files: files.join(', ') }),
             );
           }}
         />
         <pre className="sand-mono-box" style={{ maxHeight: '320px' }}>
           {!diff
-            ? 'Diff unavailable for this directory.'
+            ? t('tabs.checkpoints.diffUnavailable')
             : !diff.diff.trim()
-              ? 'Clean working tree (no uncommitted changes).'
+              ? t('tabs.checkpoints.cleanTree')
               : diff.diff}
         </pre>
       </div>

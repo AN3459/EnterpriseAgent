@@ -8,6 +8,7 @@ import React, { useEffect, useRef } from 'react';
 import type { AgentProfile, StagedAttachment } from '../../shared/ea-types.js';
 import type { ReplyTarget } from '../chat-composer-input/index.js';
 import { composerContentHeight } from '../chat-composer-input/index.js';
+import { useI18n } from '../i18n/index.js';
 import { StagedAttachmentStrip } from './attachment-cards.js';
 import { Icon, IconButton } from './icons.js';
 
@@ -78,6 +79,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   onInsertMentionChar,
   textareaRef: externalTextareaRef,
 }) => {
+  const { t } = useI18n();
   const internalTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const textareaRef = externalTextareaRef ?? internalTextareaRef;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -114,7 +116,11 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
           }}
         >
           {isGroupRoom && mentionSuggestions.length > 0 && onApplyMention && (
-            <div className="sand-mention-popover" role="listbox" aria-label="指派群成员">
+            <div
+              className="sand-mention-popover"
+              role="listbox"
+              aria-label={t('composer.mentionAria')}
+            >
               {mentionSuggestions.map((member, idx) => (
                 <button
                   key={member.id}
@@ -139,7 +145,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                     <small>@{member.handle}</small>
                   </span>
                   {primaryLeadHandle === member.handle && (
-                    <span className="sand-lead-pill">Lead</span>
+                    <span className="sand-lead-pill">{t('common.lead')}</span>
                   )}
                 </button>
               ))}
@@ -161,11 +167,21 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
               >
                 <Icon name="reply" size="xs" />
                 <span>
-                  回复 {replyTarget.author === 'boro' ? 'Boro' : '自己'}：
+                  {t('composer.replyTo', {
+                    who:
+                      replyTarget.author === 'boro'
+                        ? t('chat.quoteWhoBoro')
+                        : t('chat.quoteWhoSelf'),
+                  })}
                   {replyTarget.quote.replace(/\s+/g, ' ').slice(0, 72)}
                 </span>
               </button>
-              <IconButton icon="close" label="取消引用" size="sm" onClick={onClearReply} />
+              <IconButton
+                icon="close"
+                label={t('composer.cancelQuote')}
+                size="sm"
+                onClick={onClearReply}
+              />
             </div>
           )}
 
@@ -237,8 +253,8 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
               <button
                 type="button"
                 className="sand-prompt-attach"
-                aria-label="添加文件或图片"
-                title="添加文件或图片"
+                aria-label={t('composer.addFile')}
+                title={t('composer.addFile')}
                 disabled={disabled || busy}
                 onClick={onPickFiles}
               >
@@ -249,7 +265,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                 <button
                   type="button"
                   className="sand-composer-chip"
-                  title="切换或配置大模型"
+                  title={t('composer.switchModel')}
                   onClick={onOpenModelSettings}
                 >
                   <Icon name="sparkles" size="xs" />
@@ -259,7 +275,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                 <span
                   className="sand-composer-chip"
                   data-readonly="true"
-                  title="当前模型由系统管理员配置"
+                  title={t('composer.modelLocked')}
                 >
                   <Icon name="sparkles" size="xs" />
                   <span className="sand-composer-chip-text">{activeModelLabel}</span>
@@ -270,10 +286,10 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                 <button
                   type="button"
                   className="sand-composer-chip"
-                  title="输入 @ 指派群成员专家"
+                  title={t('composer.insertMention')}
                   onClick={onInsertMentionChar}
                 >
-                  <span className="sand-composer-chip-text">@ 指派成员</span>
+                  <span className="sand-composer-chip-text">{t('composer.mentionChip')}</span>
                 </button>
               )}
             </div>
@@ -282,8 +298,8 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
               <button
                 type="button"
                 className="sand-prompt-send"
-                aria-label="停止生成"
-                title="停止当前回复"
+                aria-label={t('composer.stopGenerating')}
+                title={t('composer.stopTitle')}
                 onClick={onInterrupt}
               >
                 <Icon name="stop" size="sm" />
@@ -292,7 +308,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
               <button
                 type="button"
                 className="sand-prompt-send"
-                aria-label={isRunning ? '发送补充内容' : '发送消息'}
+                aria-label={isRunning ? t('composer.sendFollowUp') : t('composer.send')}
                 disabled={disabled || busy || !hasPayload}
                 onClick={onSend}
               >

@@ -6,6 +6,7 @@
 import React from 'react';
 import type { AgentProfile } from '../../shared/ea-types.js';
 import { BoroCompanion3D, type MascotMoodId } from '../boro-3d/index.js';
+import { useI18n } from '../i18n/index.js';
 
 export interface TeamBotTeammateIntroProps {
   agent: AgentProfile;
@@ -22,6 +23,7 @@ export const TeamBotTeammateIntro: React.FC<TeamBotTeammateIntroProps> = ({
   mountLive3D,
   onPickPrompt,
 }) => {
+  const { t } = useI18n();
   return (
     <div className="sand-teammate-intro">
       {mountLive3D && (
@@ -32,10 +34,7 @@ export const TeamBotTeammateIntro: React.FC<TeamBotTeammateIntroProps> = ({
 
       <div className="sand-teammate-heading">
         <h2 className="sand-teammate-title">{agent.name}</h2>
-        <p className="sand-teammate-desc">
-          {agent.description ||
-            '像和同事聊天一样直接发送需求，也可以拖入或粘贴文件交给我处理。'}
-        </p>
+        <p className="sand-teammate-desc">{agent.description || t('chat.teammateDesc')}</p>
       </div>
 
       {agent.suggested_prompts.length > 0 && (

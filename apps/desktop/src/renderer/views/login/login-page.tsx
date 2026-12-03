@@ -6,6 +6,8 @@
 import React, { type FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import type { AuthSessionInfo } from '../../../shared/ea-types.js';
 import { BoroFallbackSvg } from '../../boro-3d/boroAvatarSprites.js';
+import { getSystemRoleLabel } from '../../bot-config-navigation/index.js';
+import { useI18n } from '../../i18n/index.js';
 import { BoroPeekHead } from './boro-peek-head.js';
 import {
   DEMO_EMPLOYEE_ACCOUNTS,
@@ -28,14 +30,86 @@ export interface LoginPageProps {
 }
 
 const TEAR_FLECKS = [
-  { id: 'f1', x: '12%', dx: '-16px', dy: '-22px', rotate: '-45deg', delay: '40ms', color: '#F5F3EA', size: 6 },
-  { id: 'f2', x: '24%', dx: '-10px', dy: '24px', rotate: '38deg', delay: '80ms', color: '#0D2EA0', size: 4 },
-  { id: 'f3', x: '37%', dx: '6px', dy: '-26px', rotate: '-70deg', delay: '130ms', color: '#F5F3EA', size: 5 },
-  { id: 'f4', x: '50%', dx: '-4px', dy: '28px', rotate: '52deg', delay: '180ms', color: '#EAE6DB', size: 6 },
-  { id: 'f5', x: '62%', dx: '12px', dy: '-20px', rotate: '85deg', delay: '220ms', color: '#0D2EA0', size: 4 },
-  { id: 'f6', x: '74%', dx: '16px', dy: '22px', rotate: '-62deg', delay: '270ms', color: '#F5F3EA', size: 5 },
-  { id: 'f7', x: '86%', dx: '20px', dy: '-18px', rotate: '42deg', delay: '310ms', color: '#EAE6DB', size: 6 },
-  { id: 'f8', x: '94%', dx: '24px', dy: '16px', rotate: '95deg', delay: '350ms', color: '#16B378', size: 4 },
+  {
+    id: 'f1',
+    x: '12%',
+    dx: '-16px',
+    dy: '-22px',
+    rotate: '-45deg',
+    delay: '40ms',
+    color: '#F5F3EA',
+    size: 6,
+  },
+  {
+    id: 'f2',
+    x: '24%',
+    dx: '-10px',
+    dy: '24px',
+    rotate: '38deg',
+    delay: '80ms',
+    color: '#0D2EA0',
+    size: 4,
+  },
+  {
+    id: 'f3',
+    x: '37%',
+    dx: '6px',
+    dy: '-26px',
+    rotate: '-70deg',
+    delay: '130ms',
+    color: '#F5F3EA',
+    size: 5,
+  },
+  {
+    id: 'f4',
+    x: '50%',
+    dx: '-4px',
+    dy: '28px',
+    rotate: '52deg',
+    delay: '180ms',
+    color: '#EAE6DB',
+    size: 6,
+  },
+  {
+    id: 'f5',
+    x: '62%',
+    dx: '12px',
+    dy: '-20px',
+    rotate: '85deg',
+    delay: '220ms',
+    color: '#0D2EA0',
+    size: 4,
+  },
+  {
+    id: 'f6',
+    x: '74%',
+    dx: '16px',
+    dy: '22px',
+    rotate: '-62deg',
+    delay: '270ms',
+    color: '#F5F3EA',
+    size: 5,
+  },
+  {
+    id: 'f7',
+    x: '86%',
+    dx: '20px',
+    dy: '-18px',
+    rotate: '42deg',
+    delay: '310ms',
+    color: '#EAE6DB',
+    size: 6,
+  },
+  {
+    id: 'f8',
+    x: '94%',
+    dx: '24px',
+    dy: '16px',
+    rotate: '95deg',
+    delay: '350ms',
+    color: '#16B378',
+    size: 4,
+  },
 ] as const;
 
 function BrotherBlueWordmark() {
@@ -108,7 +182,17 @@ function ThermalSawtoothEdge() {
 
 function CheckGlyph() {
   return (
-    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
       <polyline points="20 6 9 17 4 12" />
     </svg>
   );
@@ -116,13 +200,33 @@ function CheckGlyph() {
 
 function EyeGlyph({ off }: { off: boolean }) {
   return off ? (
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
       <path d="M17.94 17.94A10.94 10.94 0 0 1 12 20c-7 0-11-8-11-8a21.77 21.77 0 0 1 5.06-5.94" />
       <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a21.78 21.78 0 0 1-2.16 3.19" />
       <line x1="1" y1="1" x2="23" y2="23" />
     </svg>
   ) : (
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
       <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
       <circle cx="12" cy="12" r="3" />
     </svg>
@@ -131,7 +235,18 @@ function EyeGlyph({ off }: { off: boolean }) {
 
 function InfoGlyph() {
   return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, marginTop: '1px' }}>
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      style={{ flexShrink: 0, marginTop: '1px' }}
+    >
       <circle cx="12" cy="12" r="10" />
       <line x1="12" y1="16" x2="12" y2="12" />
       <line x1="12" y1="8" x2="12.01" y2="8" />
@@ -141,17 +256,25 @@ function InfoGlyph() {
 
 function CloseGlyph() {
   return (
-    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
       <line x1="18" y1="6" x2="6" y2="18" />
       <line x1="6" y1="6" x2="18" y2="18" />
     </svg>
   );
 }
 
-export const LoginPage: React.FC<LoginPageProps> = ({
-  onAuthenticate,
-  onLoginComplete,
-}) => {
+export const LoginPage: React.FC<LoginPageProps> = ({ onAuthenticate, onLoginComplete }) => {
+  const { t } = useI18n();
   const [account, setAccount] = useState('');
   const [password, setPassword] = useState('');
   const [rememberMe, setRememberMe] = useState(true);
@@ -193,13 +316,9 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     authPhase === 'stamped' || authPhase === 'tearing' || authPhase === 'detached';
 
   const effectiveGazeX =
-    focusedField === 'none' && authPhase === 'idle' && !patActive
-      ? pointerGaze.x
-      : peekState.gazeX;
+    focusedField === 'none' && authPhase === 'idle' && !patActive ? pointerGaze.x : peekState.gazeX;
   const effectiveGazeY =
-    focusedField === 'none' && authPhase === 'idle' && !patActive
-      ? pointerGaze.y
-      : peekState.gazeY;
+    focusedField === 'none' && authPhase === 'idle' && !patActive ? pointerGaze.y : peekState.gazeY;
 
   useEffect(() => {
     const onPointerMove = (e: PointerEvent) => {
@@ -250,10 +369,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     }, 1100);
   };
 
-  const runTearOffAndComplete = (
-    method: 'password' | 'microsoft',
-    session: AuthSessionInfo,
-  ) => {
+  const runTearOffAndComplete = (method: 'password' | 'microsoft', session: AuthSessionInfo) => {
     authTimersRef.current.forEach((id) => window.clearTimeout(id));
     authTimersRef.current = [];
 
@@ -317,7 +433,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       setAuthPhase('idle');
       setSubmittingMethod(null);
       const rawMsg = err instanceof Error ? err.message : String(err);
-      const cleanMsg = rawMsg.replace(/^HTTP \d+:\s*/, '').trim() || '登录验证失败，请核对工号与密码';
+      const cleanMsg = rawMsg.replace(/^HTTP \d+:\s*/, '').trim() || t('login.loginFailed');
       setAuthError(cleanMsg);
     }
   };
@@ -358,21 +474,14 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       {/* Centerpiece Vertical Printer Slot -> Paper Pass -> Side-Peek Boro */}
       <main className="boro-login-main">
         {/* 1. Flush Top-Edge Brother Thermal Printer Output Bezel with Centered Official Blue Wordmark */}
-        <div
-          aria-label="Brother 热敏出纸口模块"
-          className="boro-printer-bezel"
-        >
+        <div aria-label={t('login.printerAria')} className="boro-printer-bezel">
           <BrotherBlueWordmark />
 
           <div className="boro-printer-slot-wrap">
             <div aria-hidden="true" className="boro-printer-hairline" />
             <div className="boro-printer-slit-row">
               <div aria-hidden="true" className="boro-printer-slit" />
-              <span
-                aria-hidden="true"
-                className="boro-printer-led"
-                data-tone={peekState.ledTone}
-              />
+              <span aria-hidden="true" className="boro-printer-led" data-tone={peekState.ledTone} />
             </div>
           </div>
         </div>
@@ -465,19 +574,19 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                           <span aria-hidden="true" className="boro-verified-ring" />
                           <span className="boro-verified-badge">
                             <CheckGlyph />
-                            <span>VERIFIED</span>
+                            <span>{t('login.verifiedStamp')}</span>
                           </span>
                         </div>
                       )}
                     </div>
 
-                    <h1 className="boro-login-heading">员工通行认证</h1>
+                    <h1 className="boro-login-heading">{t('login.heading')}</h1>
 
                     {/* Method 1: Employee ID + Password Form */}
                     <form noValidate onSubmit={handlePasswordSubmit} className="boro-login-form">
                       <div>
                         <label htmlFor="login-account" className="boro-field-label">
-                          工号 / 企业邮箱
+                          {t('login.accountLabel')}
                         </label>
                         <input
                           id="login-account"
@@ -494,7 +603,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                               setErrors((prev) => ({ ...prev, account: undefined }));
                             }
                           }}
-                          placeholder="例如：E1001 / E1002 / E1003"
+                          placeholder={t('login.accountPlaceholder')}
                           aria-invalid={Boolean(errors.account)}
                           aria-describedby={errors.account ? 'login-account-error' : undefined}
                           disabled={isBusy}
@@ -511,14 +620,14 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                       <div>
                         <div className="boro-field-head">
                           <label htmlFor="login-password" className="boro-field-label">
-                            密码
+                            {t('login.passwordLabel')}
                           </label>
                           <button
                             type="button"
                             onClick={() => setShowResetHelp((prev) => !prev)}
                             className="boro-help-toggle"
                           >
-                            示例工号与密码？
+                            {t('login.exampleToggle')}
                           </button>
                         </div>
                         <div className="boro-password-wrap">
@@ -537,7 +646,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                                 setErrors((prev) => ({ ...prev, password: undefined }));
                               }
                             }}
-                            placeholder="请输入 6 位以上密码"
+                            placeholder={t('login.passwordPlaceholder')}
                             aria-invalid={Boolean(errors.password)}
                             aria-describedby={errors.password ? 'login-password-error' : undefined}
                             disabled={isBusy}
@@ -548,7 +657,9 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                             type="button"
                             onMouseDown={(e) => e.preventDefault()}
                             onClick={() => setShowPassword((prev) => !prev)}
-                            aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                            aria-label={
+                              showPassword ? t('login.hidePassword') : t('login.showPassword')
+                            }
                             className="boro-eye-btn"
                           >
                             <EyeGlyph off={showPassword} />
@@ -563,7 +674,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                           <div className="boro-help-box">
                             <InfoGlyph />
                             <div className="boro-help-content">
-                              <p>目录内置员工账号（默认密码均为 <code>123456</code>，点击可快速填充）：</p>
+                              <p>{t('login.demoHelp')}</p>
                               <div className="boro-demo-chips">
                                 {DEMO_EMPLOYEE_ACCOUNTS.map((emp) => (
                                   <button
@@ -577,7 +688,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                                       setAuthError(null);
                                     }}
                                   >
-                                    <strong>{emp.employeeId}</strong> · {emp.displayName} ({emp.roleBadge})
+                                    <strong>{emp.employeeId}</strong> · {emp.displayName} (
+                                    {getSystemRoleLabel(emp.systemRole)})
                                   </button>
                                 ))}
                               </div>
@@ -602,7 +714,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                           className="boro-remember-check"
                         />
                         <label htmlFor="login-remember" className="boro-remember-label">
-                          7 天内保持登录状态
+                          {t('login.remember')}
                         </label>
                       </div>
 
@@ -616,15 +728,17 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                         {submittingMethod === 'password' && authPhase === 'submitting' ? (
                           <>
                             <span className="boro-spinner" aria-hidden="true" />
-                            <span>正在核验工号与权限…</span>
+                            <span>{t('login.submitting')}</span>
                           </>
                         ) : submittingMethod === 'password' && isVerifiedVisual ? (
                           <>
                             <CheckGlyph />
-                            <span>{authPhase === 'stamped' ? '已盖章验证' : '正在撕取通行证…'}</span>
+                            <span>
+                              {authPhase === 'stamped' ? t('login.stamped') : t('login.tearing')}
+                            </span>
                           </>
                         ) : (
-                          <span>验证并进入工作台</span>
+                          <span>{t('login.submit')}</span>
                         )}
                       </button>
                     </form>
@@ -646,7 +760,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                       className="boro-ms-btn"
                     >
                       <MicrosoftMark />
-                      <span>使用 Microsoft Entra 企业账号登录</span>
+                      <span>{t('login.sso')}</span>
                     </button>
                   </div>
                 </div>
@@ -669,7 +783,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Microsoft 账号授权登录"
+          aria-label={t('login.msModalAria')}
           className="boro-ms-scrim"
           onClick={() => {
             if (!isBusy) setMsModalOpen(false);
@@ -685,7 +799,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                 type="button"
                 disabled={isBusy}
                 onClick={() => setMsModalOpen(false)}
-                aria-label="关闭 Microsoft 登录窗口"
+                aria-label={t('login.msClose')}
                 className="boro-ms-close"
               >
                 <CloseGlyph />
@@ -694,8 +808,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({
 
             <div className="boro-ms-body">
               <div>
-                <h2>选择企业员工账号</h2>
-                <p>授权 Brother · Boro 桌面工作台读取工号、部门与角色权限矩阵。</p>
+                <h2>{t('login.msTitle')}</h2>
+                <p>{t('login.msDesc')}</p>
               </div>
 
               <div className="boro-ms-list">
@@ -712,15 +826,15 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                     >
                       <div className="boro-ms-account-meta">
                         <strong>
-                          {msAcc.displayName} ({msAcc.employeeId} · {msAcc.roleBadge})
+                          {msAcc.displayName} ({msAcc.employeeId} ·{' '}
+                          {getSystemRoleLabel(msAcc.systemRole)})
                         </strong>
                         <span>{msAcc.email}</span>
-                        <small>{msAcc.tenantLabel}</small>
+                        <small>
+                          {msAcc.tenantLabel} · {getSystemRoleLabel(msAcc.systemRole)}
+                        </small>
                       </div>
-                      <div
-                        className="boro-ms-radio"
-                        data-selected={isSelected ? 'true' : 'false'}
-                      >
+                      <div className="boro-ms-radio" data-selected={isSelected ? 'true' : 'false'}>
                         {isSelected && <CheckGlyph />}
                       </div>
                     </button>
@@ -738,13 +852,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                   <>
                     <span className="boro-spinner" aria-hidden="true" />
                     <span>
-                      {isVerifiedVisual
-                        ? '已授权，正在撕取通行证…'
-                        : '正在通过 Microsoft Entra ID 验证…'}
+                      {isVerifiedVisual ? t('login.msVerified') : t('login.msAuthorizing')}
                     </span>
                   </>
                 ) : (
-                  <span>确认授权并登录</span>
+                  <span>{t('login.msConfirm')}</span>
                 )}
               </button>
             </div>

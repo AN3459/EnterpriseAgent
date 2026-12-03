@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import type { TurnUsage } from '../../shared/ea-types.js';
 import type { FileDiffEntry, ToolCallEntry } from '../transcript-store/index.js';
+import { useI18n } from '../i18n/index.js';
 import { Icon } from './icons.js';
 
 export const ToolStreamCard: React.FC<{ tool: ToolCallEntry }> = ({ tool }) => {
@@ -97,18 +98,22 @@ export const SettledMessageCard: React.FC<{
   toolCount: number;
   diffCount: number;
 }> = ({ status, usage, toolCount, diffCount }) => {
+  const { t, formatNumber } = useI18n();
   if (status === 'running' || !usage) return null;
 
   return (
     <div className="sand-settled-card">
       <span className="sand-status-dot" data-tone={status === 'completed' ? 'success' : 'warn'} />
       <span>
-        {status === 'completed' ? 'Completed' : status}
-        {toolCount > 0 ? ` · ${toolCount} tool${toolCount === 1 ? '' : 's'}` : ''}
-        {diffCount > 0 ? ` · ${diffCount} diff${diffCount === 1 ? '' : 's'}` : ''}
+        {status === 'completed' ? t('usage.completed') : t(`usage.${status}`)}
+        {toolCount > 0 ? ` · ${t('usage.tools', { count: toolCount })}` : ''}
+        {diffCount > 0 ? ` · ${t('usage.diffs', { count: diffCount })}` : ''}
       </span>
       <span style={{ color: 'var(--sand-text-quaternary)' }}>
-        {usage.prompt_tokens.toLocaleString()} in / {usage.completion_tokens.toLocaleString()} out
+        {t('usage.tokens', {
+          input: formatNumber(usage.prompt_tokens),
+          output: formatNumber(usage.completion_tokens),
+        })}
       </span>
     </div>
   );

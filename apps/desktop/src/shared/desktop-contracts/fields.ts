@@ -9,6 +9,7 @@ import {
   rpcString,
   rpcUnion,
 } from '../ipc/schema.js';
+import { SUPPORTED_LOCALES } from '../i18n/index.js';
 
 export const nonBlankString = rpcNonBlankString();
 export const agentIdField = nonBlankString;
@@ -39,6 +40,7 @@ export const mcpInheritanceField = rpcUnion(
 );
 export const memoryScopeField = rpcEnum('MemoryScope', ['global', 'workspace', 'agent'] as const);
 export const themePreferenceField = rpcEnum('ThemePreference', ['dark', 'light'] as const);
+export const localePreferenceField = rpcEnum('Locale', SUPPORTED_LOCALES);
 export const sidebarSectionField = rpcObject({
   id: rpcString(),
   name: rpcString(),

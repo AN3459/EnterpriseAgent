@@ -12,12 +12,20 @@ import {
   formatAttachmentBytes,
   formatAttachmentExtension,
 } from '../chat-composer-draft-flow/attachments.js';
+import { useI18n } from '../i18n/index.js';
 import { Icon, IconButton } from './icons.js';
 
 function fileBadgeColor(kind: string, ext: string): string {
   if (kind === 'pdf' || ext === 'PDF') return '#e5484d';
   if (ext === 'JSON' || ext === 'TOML' || ext === 'YAML' || ext === 'YML') return '#d97706';
-  if (ext === 'TS' || ext === 'TSX' || ext === 'JS' || ext === 'JSX' || ext === 'RS' || ext === 'PY') {
+  if (
+    ext === 'TS' ||
+    ext === 'TSX' ||
+    ext === 'JS' ||
+    ext === 'JSX' ||
+    ext === 'RS' ||
+    ext === 'PY'
+  ) {
     return '#2563eb';
   }
   if (ext === 'MD' || ext === 'TXT' || ext === 'CSV') return '#0e9f5a';
@@ -37,10 +45,11 @@ export const StagedAttachmentStrip: React.FC<StagedAttachmentStripProps> = ({
   items,
   onRemove,
 }) => {
+  const { t } = useI18n();
   if (items.length === 0) return null;
 
   return (
-    <div className="sand-prompt-attachments" role="list" aria-label="待发送附件">
+    <div className="sand-prompt-attachments" role="list" aria-label={t('attachments.pendingAria')}>
       {items.map((item) => {
         const ext = formatAttachmentExtension(item.filename);
         const sizeLabel = formatAttachmentBytes(item.byteSize);
@@ -60,7 +69,7 @@ export const StagedAttachmentStrip: React.FC<StagedAttachmentStripProps> = ({
               <button
                 type="button"
                 className="sand-prompt-attachment__remove"
-                aria-label={`移除 ${item.filename}`}
+                aria-label={t('attachments.remove', { name: item.filename })}
                 onClick={() => onRemove(item.localId)}
               >
                 <Icon name="close" size="xs" />
@@ -91,7 +100,7 @@ export const StagedAttachmentStrip: React.FC<StagedAttachmentStripProps> = ({
             <button
               type="button"
               className="sand-prompt-attachment__remove"
-              aria-label={`移除 ${item.filename}`}
+              aria-label={t('attachments.remove', { name: item.filename })}
               onClick={() => onRemove(item.localId)}
             >
               <Icon name="close" size="xs" />
@@ -118,6 +127,7 @@ const AttachmentImageTile: React.FC<{
   loadPreview: (sessionId: string, attachmentId: string) => Promise<AttachmentPreviewPayload>;
   onOpen: (att: AttachmentRef, preview: AttachmentPreviewPayload | null) => void;
 }> = ({ sessionId, att, loadPreview, onOpen }) => {
+  const { t } = useI18n();
   const [preview, setPreview] = useState<AttachmentPreviewPayload | null>(null);
   const [failed, setFailed] = useState(false);
 
@@ -140,15 +150,11 @@ const AttachmentImageTile: React.FC<{
       type="button"
       className="sand-attachment__image-button"
       onClick={() => onOpen(att, preview)}
-      title={`查看图片 ${att.filename}`}
+      title={t('attachments.viewImage', { name: att.filename })}
     >
       <div className="sand-attachment__image-frame">
         {preview?.data_url ? (
-          <img
-            src={preview.data_url}
-            alt={att.filename}
-            className="sand-attachment__image"
-          />
+          <img src={preview.data_url} alt={att.filename} className="sand-attachment__image" />
         ) : failed ? (
           <div className="sand-attachment__image-error">
             <Icon name="image" size="md" />
@@ -174,6 +180,7 @@ export const MessageAttachmentGrid: React.FC<MessageAttachmentGridProps> = ({
   onOpenAttachment,
   onDownloadAttachment,
 }) => {
+  const { t } = useI18n();
   if (attachments.length === 0) return null;
 
   const images = attachments.filter((a) => a.kind === 'image');
@@ -206,7 +213,7 @@ export const MessageAttachmentGrid: React.FC<MessageAttachmentGridProps> = ({
                   type="button"
                   className="sand-file-card__main"
                   onClick={() => onOpenAttachment(file, null)}
-                  title={`预览 ${file.filename}`}
+                  title={t('attachments.preview', { name: file.filename })}
                 >
                   <span
                     className="sand-attachment-chip__badge"
@@ -223,7 +230,7 @@ export const MessageAttachmentGrid: React.FC<MessageAttachmentGridProps> = ({
                 </button>
                 <IconButton
                   icon="download"
-                  label={`下载 ${file.filename}`}
+                  label={t('attachments.download', { name: file.filename })}
                   size="sm"
                   onClick={() => onDownloadAttachment(file)}
                 />

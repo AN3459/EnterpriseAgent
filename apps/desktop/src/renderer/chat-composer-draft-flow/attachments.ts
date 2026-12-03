@@ -7,6 +7,9 @@ import type {
   PickedAttachmentPayload,
   StagedAttachment,
 } from '../../shared/ea-types.js';
+import { LOCALE_META, translate } from '../../shared/i18n/index.js';
+import type { Locale } from '../../shared/i18n/index.js';
+import { getActiveLocale } from '../i18n/index.js';
 
 export const MAX_IMAGE_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 export const MAX_FILE_ATTACHMENT_BYTES = 50 * 1024 * 1024;
@@ -81,9 +84,14 @@ export function formatAttachmentBytes(bytes: number): string {
 }
 
 /** Extracts lowercase uppercase file extension label for badge pills (e.g., `PDF`, `MD`, `JSON`). */
-export function formatAttachmentExtension(filename: string): string {
+export function formatAttachmentExtension(
+  filename: string,
+  locale: Locale = getActiveLocale(),
+): string {
   const idx = filename.lastIndexOf('.');
-  if (idx <= 0 || idx === filename.length - 1) return 'FILE';
+  if (idx <= 0 || idx === filename.length - 1) {
+    return translate(locale, 'attachments.noExtension');
+  }
   return filename.slice(idx + 1, idx + 7).toUpperCase();
 }
 
@@ -104,6 +112,7 @@ export function bytesToBase64(bytes: Uint8Array): string {
 export function admitPickedAttachments(
   existing: readonly StagedAttachment[],
   incoming: readonly PickedAttachmentPayload[],
+  locale: Locale = getActiveLocale(),
 ): {
   next: StagedAttachment[];
   notice: string | null;
@@ -113,15 +122,21 @@ export function admitPickedAttachments(
 
   for (const item of incoming) {
     if (next.length >= MAX_STAGED_ATTACHMENTS_PER_TURN) {
-      notices.push(`单次最多附加 ${MAX_STAGED_ATTACHMENTS_PER_TURN} 个文件`);
+      notices.push(
+        translate(locale, 'attachments.maxCount', {
+          count: MAX_STAGED_ATTACHMENTS_PER_TURN,
+        }),
+      );
       break;
     }
     const kind = item.kind || classifyAttachmentKind(item.filename, item.mimeType);
-    const limit =
-      kind === 'image' ? MAX_IMAGE_ATTACHMENT_BYTES : MAX_FILE_ATTACHMENT_BYTES;
+    const limit = kind === 'image' ? MAX_IMAGE_ATTACHMENT_BYTES : MAX_FILE_ATTACHMENT_BYTES;
     if (item.byteSize > limit) {
       notices.push(
-        `“${item.filename}” 超过 ${Math.round(limit / (1024 * 1024))} MB 上限，已跳过`,
+        translate(locale, 'attachments.tooLarge', {
+          name: item.filename,
+          size: Math.round(limit / (1024 * 1024)),
+        }),
       );
       continue;
     }
@@ -129,9 +144,7 @@ export function admitPickedAttachments(
     const duplicate = next.some(
       (cur) =>
         (item.sourcePath && cur.sourcePath === item.sourcePath) ||
-        (!item.sourcePath &&
-          cur.filename === item.filename &&
-          cur.byteSize === item.byteSize),
+        (!item.sourcePath && cur.filename === item.filename && cur.byteSize === item.byteSize),
     );
     if (duplicate) continue;
 
@@ -150,11 +163,22 @@ export function admitPickedAttachments(
 }
 
 /** Builds a clean auto-generated group chat title from selected member display names. */
-export function buildDefaultGroupName(memberNames: readonly string[]): string {
+export function buildDefaultGroupName(
+  memberNames: readonly string[],
+  locale: Locale = getActiveLocale(),
+): string {
   const cleaned = memberNames.map((n) => n.trim()).filter(Boolean);
-  if (cleaned.length === 0) return '新建协作群聊';
-  if (cleaned.length <= 3) return cleaned.join('、');
-  return `${cleaned.slice(0, 2).join('、')} 等 ${cleaned.length} 位`;
+  if (cleaned.length === 0) return translate(locale, 'group.defaultName');
+  const listFormat = new Intl.ListFormat(LOCALE_META[locale].intlTag, {
+    style: 'narrow',
+    type: 'conjunction',
+  });
+  if (cleaned.length <= 3) return listFormat.format(cleaned);
+  return translate(locale, 'group.nameOverflow', {
+    names: listFormat.format(cleaned.slice(0, 2)),
+    count: cleaned.length,
+    more: cleaned.length - 2,
+  });
 }
 
 /** Reads browser `File` instances (from clipboard paste or `<input type="file">`) into `PickedAttachmentPayload[]`. */
@@ -162,6 +186,7 @@ export async function readBrowserFilesAsPayloads(
   files: readonly File[],
   resolvePath?: (file: File) => string,
   readLocalPath?: (filePath: string) => Promise<PickedAttachmentPayload | null>,
+  locale: Locale = getActiveLocale(),
 ): Promise<PickedAttachmentPayload[]> {
   const results: PickedAttachmentPayload[] = [];
   for (const file of files) {
@@ -174,11 +199,13 @@ export async function readBrowserFilesAsPayloads(
       }
     }
     const kind = classifyAttachmentKind(file.name, file.type);
-    const limit =
-      kind === 'image' ? MAX_IMAGE_ATTACHMENT_BYTES : MAX_FILE_ATTACHMENT_BYTES;
+    const limit = kind === 'image' ? MAX_IMAGE_ATTACHMENT_BYTES : MAX_FILE_ATTACHMENT_BYTES;
     if (file.size > limit) {
       throw new Error(
-        `文件 “${file.name}” 超过 ${Math.round(limit / (1024 * 1024))} MB 上限`,
+        translate(locale, 'attachments.fileTooLarge', {
+          name: file.name,
+          size: Math.round(limit / (1024 * 1024)),
+        }),
       );
     }
     const buf = new Uint8Array(await file.arrayBuffer());

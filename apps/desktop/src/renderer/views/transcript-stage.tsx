@@ -53,19 +53,26 @@ import {
   resolveAssistantActivityLabel,
 } from '../transcript-row-actions/index.js';
 import { getVisibleTranscriptItems } from '../transcript-store/index.js';
+import { useI18n } from '../i18n/index.js';
+import type { Locale } from '../i18n/index.js';
+import { translate } from '../../shared/i18n/index.js';
 
-function formatTimeSeparator(tsMs: number): string {
+function formatTimeSeparator(tsMs: number, locale: Locale): string {
   const d = new Date(tsMs);
   const now = new Date();
-  const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  const hhmm = new Intl.DateTimeFormat(locale, {
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(d);
   if (
     d.getFullYear() === now.getFullYear() &&
     d.getMonth() === now.getMonth() &&
     d.getDate() === now.getDate()
   ) {
-    return `今天 ${hhmm}`;
+    return translate(locale, 'time.today', { time: hhmm });
   }
-  return `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`;
+  const day = new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' }).format(d);
+  return `${day} ${hhmm}`;
 }
 
 export const TranscriptStage: React.FC = () => {
@@ -73,6 +80,7 @@ export const TranscriptStage: React.FC = () => {
   const state = useAppState();
   const sidebar = useSidebarState();
   const transcript = useSessionTranscript(state.selectedSessionId);
+  const { t, locale } = useI18n();
 
   const [draft, setDraft] = useState('');
   const [stagedAttachments, setStagedAttachments] = useState<StagedAttachment[]>([]);
@@ -139,9 +147,7 @@ export const TranscriptStage: React.FC = () => {
   const primaryLead = useMemo<AgentProfile | null>(() => {
     if (!isGroupRoom || !activeAgent) return null;
     return (
-      groupMembers.find((m) => m.id === activeAgent.primary_agent_id) ??
-      groupMembers[0] ??
-      null
+      groupMembers.find((m) => m.id === activeAgent.primary_agent_id) ?? groupMembers[0] ?? null
     );
   }, [isGroupRoom, activeAgent, groupMembers]);
 
@@ -163,9 +169,7 @@ export const TranscriptStage: React.FC = () => {
 
   const peerSignature = useMemo(
     () =>
-      visiblePeers
-        .map((p) => `${p.session_id}:${p.status}:${p.touched_files.length}`)
-        .join('|'),
+      visiblePeers.map((p) => `${p.session_id}:${p.status}:${p.touched_files.length}`).join('|'),
     [visiblePeers],
   );
 
@@ -239,8 +243,7 @@ export const TranscriptStage: React.FC = () => {
           isComposing: event.isComposing,
           activeTagName: activeEl?.tagName,
           isContentEditable: activeEl?.isContentEditable,
-          modalOpen:
-            state.modal !== null || lightboxTarget !== null || fileStageTarget !== null,
+          modalOpen: state.modal !== null || lightboxTarget !== null || fileStageTarget !== null,
         })
       ) {
         const ta = textareaRef.current;
@@ -282,9 +285,9 @@ export const TranscriptStage: React.FC = () => {
 
   const sessionImages = useMemo<AttachmentRef[]>(() => {
     const sid = activeSession?.session_id;
-    const fromSession = sid ? state.sessionAttachments[sid] ?? [] : [];
+    const fromSession = sid ? (state.sessionAttachments[sid] ?? []) : [];
     const fromTurns = visibleItems.flatMap((it) =>
-      it.kind === 'user' ? it.attachments ?? [] : [],
+      it.kind === 'user' ? (it.attachments ?? []) : [],
     );
     const map = new Map<string, AttachmentRef>();
     for (const att of [...fromSession, ...fromTurns]) {
@@ -427,7 +430,7 @@ export const TranscriptStage: React.FC = () => {
   };
 
   const activeModelLabel =
-    activeSession?.provider.model ?? state.daemonConfig?.provider.model ?? 'Configure Model';
+    activeSession?.provider.model ?? state.daemonConfig?.provider.model ?? t('chat.configureModel');
   const isEmptyChat = visibleItems.length === 0;
   const isRoutineView = Boolean(activeSession?.title.startsWith('[Routine]'));
   const mountStageLive3D = !sidebar.infoPaneOpen;
@@ -467,7 +470,7 @@ export const TranscriptStage: React.FC = () => {
     >
       {dragOver && (
         <div className="sand-chat-drop-overlay" aria-hidden="true">
-          <div className="sand-chat-drop-overlay__badge">松开即可添加文件到当前对话</div>
+          <div className="sand-chat-drop-overlay__badge">{t('chat.dropOverlay')}</div>
         </div>
       )}
 
@@ -477,7 +480,7 @@ export const TranscriptStage: React.FC = () => {
             <button
               type="button"
               className="sand-title-island sand-chat-header__identity"
-              title="查看群成员、主控设置与共享文件"
+              title={t('chat.groupInfoTitle')}
               onClick={() => {
                 if (!sidebar.infoPaneOpen) runtime.toggleInfoPane();
               }}
@@ -486,7 +489,10 @@ export const TranscriptStage: React.FC = () => {
               <span className="sand-title-text">
                 <span className="sand-title-name">{activeAgent.name}</span>
                 <span className="sand-title-sub">
-                  {groupMembers.length} 位成员 · 主控 @{primaryLead?.handle ?? 'boro'}
+                  {t('chat.groupMembersLead', {
+                    count: groupMembers.length,
+                    handle: primaryLead?.handle ?? 'boro',
+                  })}
                 </span>
               </span>
             </button>
@@ -494,7 +500,7 @@ export const TranscriptStage: React.FC = () => {
             <button
               type="button"
               className="sand-title-island sand-chat-header__identity"
-              title={canTuneActiveBot ? '配置 Team Bot 参数与 Skill' : '查看对话详情'}
+              title={canTuneActiveBot ? t('chat.configureTeamBot') : t('chat.viewDetails')}
               onClick={() =>
                 canTuneActiveBot
                   ? runtime.openModal({
@@ -515,7 +521,7 @@ export const TranscriptStage: React.FC = () => {
                 <span className="sand-title-name">{activeAgent.name}</span>
                 <span className="sand-title-sub">
                   @{activeAgent.handle}
-                  {canTuneActiveBot ? ' · 可配置' : ''}
+                  {canTuneActiveBot ? t('chat.configurable') : ''}
                 </span>
               </span>
             </button>
@@ -523,7 +529,7 @@ export const TranscriptStage: React.FC = () => {
             <button
               type="button"
               className="sand-title-island sand-chat-header__identity"
-              title="查看对话与助手详情"
+              title={t('chat.viewAssistantDetails')}
               onClick={() => runtime.toggleInfoPane()}
             >
               <AgentAvatar
@@ -539,15 +545,15 @@ export const TranscriptStage: React.FC = () => {
                   {isRoutineView && activeSession
                     ? activeSession.title.replace(/^\[Routine\]\s*/i, '')
                     : isRunning
-                      ? '正在输入…'
-                      : '在线'}
+                      ? t('chat.typing')
+                      : t('common.online')}
                 </span>
               </span>
             </button>
           )
         ) : (
           <span className="sand-title-name" style={{ paddingLeft: '8px' }}>
-            Boro · 波拉桑
+            {t('app.boroName')}
           </span>
         )}
 
@@ -559,13 +565,13 @@ export const TranscriptStage: React.FC = () => {
               data-size="sm"
               onClick={() => void runtime.openPrimaryChat()}
             >
-              返回对话
+              {t('chat.backToChat')}
             </button>
           )}
 
           <IconButton
             icon="magnifying-glass"
-            label="在对话中查找 (⌘F)"
+            label={t('chat.findTitle')}
             onClick={() => {
               setFindOpen((prev) => !prev);
               if (!findOpen) {
@@ -578,7 +584,7 @@ export const TranscriptStage: React.FC = () => {
 
           <IconButton
             icon="sidebar-right"
-            label={sidebar.infoPaneOpen ? '收起详情' : '打开详情'}
+            label={sidebar.infoPaneOpen ? t('chat.closeDetails') : t('chat.openDetails')}
             onClick={() => runtime.toggleInfoPane()}
           />
         </div>
@@ -589,7 +595,7 @@ export const TranscriptStage: React.FC = () => {
           <Icon name="magnifying-glass" size="xs" />
           <input
             ref={findInputRef}
-            placeholder="搜索历史对话内容…"
+            placeholder={t('chat.findPlaceholder')}
             value={findQuery}
             onChange={(e) => setFindQuery(e.target.value)}
             onKeyDown={(e) => {
@@ -602,13 +608,13 @@ export const TranscriptStage: React.FC = () => {
           {findQuery && (
             <span className="sand-find-count">
               {matchingIds.length === 0
-                ? '0 处匹配'
+                ? t('chat.noMatches')
                 : `${(findMatchIdx % matchingIds.length) + 1} / ${matchingIds.length}`}
             </span>
           )}
           <IconButton
             icon="close"
-            label="关闭搜索"
+            label={t('chat.closeSearch')}
             size="sm"
             onClick={() => {
               setFindOpen(false);
@@ -623,7 +629,7 @@ export const TranscriptStage: React.FC = () => {
           <span>{state.errorBanner}</span>
           <IconButton
             icon="close"
-            label="关闭提示"
+            label={t('chat.closeNotice')}
             size="sm"
             onClick={() => runtime.setError(null)}
           />
@@ -667,7 +673,8 @@ export const TranscriptStage: React.FC = () => {
                   </div>
                   <h2 className="sand-teammate-title">{activeAgent.name}</h2>
                   <p className="sand-teammate-desc">
-                    {activeAgent.description || `团队数字员工 @${activeAgent.handle}`}
+                    {activeAgent.description ||
+                      t('chat.teamBotDefaultDesc', { handle: activeAgent.handle })}
                   </p>
                   {activeAgent.suggested_prompts.length > 0 && (
                     <div className="sand-group-starters">
@@ -690,7 +697,10 @@ export const TranscriptStage: React.FC = () => {
                   <h2 className="sand-teammate-title">{activeAgent.name}</h2>
                   <p className="sand-teammate-desc">
                     {activeAgent.description ||
-                      `共 ${groupMembers.length} 位成员。默认由 @${primaryLead?.handle ?? 'boro'} 牵头统筹，或输入 @ 直接指派专家。`}
+                      t('chat.groupWelcome', {
+                        count: groupMembers.length,
+                        lead: primaryLead?.handle ?? 'boro',
+                      })}
                   </p>
                   <div className="sand-group-roster-strip">
                     {groupMembers.map((m) => (
@@ -702,15 +712,17 @@ export const TranscriptStage: React.FC = () => {
                         <span>{m.name}</span>
                         <small>@{m.handle}</small>
                         {m.id === primaryLead?.id && (
-                          <span className="sand-lead-pill">Lead</span>
+                          <span className="sand-lead-pill">{t('common.lead')}</span>
                         )}
                       </span>
                     ))}
                   </div>
                   <div className="sand-group-starters">
                     {[
-                      '请各位成员同步当前工作区状态并明确协作分工',
-                      `@${primaryLead?.handle ?? 'boro'} 请牵头梳理待办并分配任务`,
+                      t('chat.groupStarter1'),
+                      t('chat.groupStarter2', {
+                        lead: primaryLead?.handle ?? 'boro',
+                      }),
                     ].map((starter) => (
                       <button
                         key={starter}
@@ -734,8 +746,8 @@ export const TranscriptStage: React.FC = () => {
               )
             ) : (
               <div className="sand-teammate-intro">
-                <h2 className="sand-teammate-title">Boro · 波拉桑</h2>
-                <p className="sand-teammate-desc">正在连接助手服务…</p>
+                <h2 className="sand-teammate-title">{t('app.boroName')}</h2>
+                <p className="sand-teammate-desc">{t('chat.assistantConnecting')}</p>
               </div>
             )
           ) : (
@@ -784,7 +796,7 @@ export const TranscriptStage: React.FC = () => {
                           <div className="sand-message-hover-actions" data-align="right">
                             <IconButton
                               icon="reply"
-                              label="引用回复"
+                              label={t('chat.quoteReply')}
                               size="sm"
                               onClick={() => {
                                 setReplyTarget({
@@ -797,7 +809,7 @@ export const TranscriptStage: React.FC = () => {
                             />
                             <IconButton
                               icon={copiedId === item.id ? 'check' : 'copy'}
-                              label="复制"
+                              label={t('common.copy')}
                               size="sm"
                               onClick={() => handleCopy(item.id, item.prompt)}
                             />
@@ -812,32 +824,28 @@ export const TranscriptStage: React.FC = () => {
 
                 case 'assistant-turn': {
                   const liveStatus = resolveAssistantActivityLabel(item);
-                  const agentSpeaker =
-                    item.speaker?.kind === 'agent' ? item.speaker : null;
+                  const agentSpeaker = item.speaker?.kind === 'agent' ? item.speaker : null;
                   const speakerAgent = agentSpeaker
                     ? state.agents.find((a) => a.id === agentSpeaker.agent_id)
                     : activeAgent;
                   const speakerName = agentSpeaker
                     ? (speakerAgent?.name ?? agentSpeaker.name)
-                    : (activeAgent?.name ?? 'Boro');
-                  const speakerHandle = agentSpeaker
-                    ? agentSpeaker.handle
-                    : speakerAgent?.handle;
+                    : (activeAgent?.name ?? t('app.boroName'));
+                  const speakerHandle = agentSpeaker ? agentSpeaker.handle : speakerAgent?.handle;
                   const isBoroSpeaker =
                     !speakerAgent ||
                     speakerAgent.kind === 'personal' ||
                     speakerAgent.handle === 'boro';
                   const isLeadSpeaker = Boolean(
                     isGroupRoom &&
-                      primaryLead &&
-                      agentSpeaker &&
-                      agentSpeaker.agent_id === primaryLead.id,
+                    primaryLead &&
+                    agentSpeaker &&
+                    agentSpeaker.agent_id === primaryLead.id,
                   );
                   const isSpecialistSpeaker = Boolean(
                     isGroupRoom && agentSpeaker && !isLeadSpeaker,
                   );
-                  const waitingForText =
-                    item.status === 'running' && item.text.trim().length === 0;
+                  const waitingForText = item.status === 'running' && item.text.trim().length === 0;
 
                   rowContent = (
                     <div
@@ -884,15 +892,17 @@ export const TranscriptStage: React.FC = () => {
                           {isGroupRoom && speakerHandle && (
                             <span className="sand-sender-handle">@{speakerHandle}</span>
                           )}
-                          {isLeadSpeaker && <span className="sand-lead-pill">Lead</span>}
+                          {isLeadSpeaker && (
+                            <span className="sand-lead-pill">{t('common.lead')}</span>
+                          )}
                           {isSpecialistSpeaker && (
-                            <span className="sand-collab-pill">协作委派</span>
+                            <span className="sand-collab-pill">{t('chat.collabDelegate')}</span>
                           )}
                           {item.status !== 'running' && item.text.trim().length > 0 && (
                             <div className="sand-message-hover-actions" data-align="left">
                               <IconButton
                                 icon="reply"
-                                label="引用回复"
+                                label={t('chat.quoteReply')}
                                 size="sm"
                                 onClick={() => {
                                   setReplyTarget({
@@ -905,7 +915,7 @@ export const TranscriptStage: React.FC = () => {
                               />
                               <IconButton
                                 icon={copiedId === item.id ? 'check' : 'copy'}
-                                label="复制回复"
+                                label={t('chat.copyReply')}
                                 size="sm"
                                 onClick={() => handleCopy(item.id, item.text)}
                               />
@@ -984,18 +994,18 @@ export const TranscriptStage: React.FC = () => {
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                           <Icon name="shield" size="sm" />
                           <strong style={{ fontSize: '13px' }}>
-                            需要你的确认 · {ap.title}
+                            {t('chat.approvalNeeded', { title: ap.title })}
                           </strong>
                         </div>
                         {ap.speaker?.kind === 'agent' && (
                           <span className="sand-sender-handle">
-                            发起方：@{ap.speaker.handle}
+                            {t('chat.requester', { handle: ap.speaker.handle })}
                           </span>
                         )}
                       </div>
                       {standingDisabled && (
                         <div className="sand-standing-lock-badge">
-                          群聊安全策略：禁止持久化会话授权，仅限单次人工审批
+                          {t('chat.groupApprovalPolicy')}
                         </div>
                       )}
                       {ap.detail && (
@@ -1012,7 +1022,7 @@ export const TranscriptStage: React.FC = () => {
                           disabled={isResolving}
                           onClick={() => decideApproval({ kind: 'approve_once' })}
                         >
-                          允许本次
+                          {t('chat.allowOnce')}
                         </button>
                         {!standingDisabled && (
                           <button
@@ -1022,7 +1032,7 @@ export const TranscriptStage: React.FC = () => {
                             disabled={isResolving}
                             onClick={() => decideApproval({ kind: 'allow_for_session' })}
                           >
-                            本对话始终允许
+                            {t('chat.allowAlways')}
                           </button>
                         )}
                         <button
@@ -1032,10 +1042,10 @@ export const TranscriptStage: React.FC = () => {
                           data-size="sm"
                           disabled={isResolving}
                           onClick={() =>
-                            decideApproval({ kind: 'deny', reason: 'User declined' })
+                            decideApproval({ kind: 'deny', reason: t('chat.denyReason') })
                           }
                         >
-                          暂不允许
+                          {t('chat.deny')}
                         </button>
                       </div>
                     </div>
@@ -1053,7 +1063,7 @@ export const TranscriptStage: React.FC = () => {
                 <React.Fragment key={item.id}>
                   {showTimeSep && curTs && (
                     <div className="sand-transcript-time-separator">
-                      {formatTimeSeparator(curTs)}
+                      {formatTimeSeparator(curTs, locale)}
                     </div>
                   )}
                   {rowContent}
@@ -1068,8 +1078,8 @@ export const TranscriptStage: React.FC = () => {
         <button
           type="button"
           className="sand-scroll-bottom-btn"
-          aria-label="滚动到最新消息"
-          title="滚动到最新消息"
+          aria-label={t('chat.scrollLatest')}
+          title={t('chat.scrollLatest')}
           onClick={() => {
             const el = scrollRef.current;
             if (el) {
@@ -1119,10 +1129,10 @@ export const TranscriptStage: React.FC = () => {
         busy={busy}
         placeholder={
           isGroupRoom
-            ? `在群聊中发言（输入 @ 指派专家，默认由 @${primaryLead?.handle ?? 'boro'} 统筹）…`
+            ? t('chat.composerGroup', { lead: primaryLead?.handle ?? 'boro' })
             : isRunning
-              ? '补充说明或上传文件，随时发送…'
-              : `发送消息给 ${activeAgent?.name ?? 'Boro'}，或拖入 / 粘贴文件…`
+              ? t('chat.composerRunning')
+              : t('chat.composerIdle', { name: activeAgent?.name ?? t('app.boroName') })
         }
         isGroupRoom={isGroupRoom}
         primaryLeadHandle={primaryLead?.handle}

@@ -2,6 +2,8 @@
  * Stage lighting, camera presets, 8 LED expressions, and live conversation mood mapping
  * for the Boro (波拉桑) 3D mascot inside EnterpriseAgent Desktop.
  */
+import type { MessageKey } from '../../shared/i18n/index.js';
+
 export type CameraPresetId = 'hero' | 'front' | 'side' | 'back' | 'closeup';
 export type MascotMoodId =
   'smile' | 'happy' | 'love' | 'wink' | 'think' | 'listen' | 'surprised' | 'sleep';
@@ -15,7 +17,7 @@ export interface Vec3Tuple {
 
 export interface CameraPreset {
   id: CameraPresetId;
-  label: string;
+  labelKey: MessageKey;
   position: Vec3Tuple;
   target: Vec3Tuple;
   fov: number;
@@ -23,8 +25,8 @@ export interface CameraPreset {
 
 export interface StageConfig {
   id: StagePresetId;
-  label: string;
-  description: string;
+  labelKey: MessageKey;
+  descriptionKey: MessageKey;
   backgroundColor: string | null;
   fogColor: string | null;
   isDark: boolean;
@@ -42,9 +44,9 @@ export interface StageConfig {
 
 export interface MoodOption {
   id: MascotMoodId;
-  label: string;
-  shortLabel: string;
-  description: string;
+  labelKey: MessageKey;
+  shortLabelKey: MessageKey;
+  descriptionKey: MessageKey;
 }
 
 export interface ExplodedOffsets {
@@ -57,35 +59,35 @@ export interface ExplodedOffsets {
 export const CAMERA_PRESETS: ReadonlyArray<CameraPreset> = [
   {
     id: 'hero',
-    label: '3/4 悬浮',
+    labelKey: 'boro3d.camera.hero',
     position: { x: 0.72, y: 0.2, z: 3.42 },
     target: { x: 0, y: 0.04, z: 0 },
     fov: 31,
   },
   {
     id: 'front',
-    label: '正面凝视',
+    labelKey: 'boro3d.camera.front',
     position: { x: 0, y: 0.12, z: 3.5 },
     target: { x: 0, y: 0.04, z: 0 },
     fov: 31,
   },
   {
     id: 'side',
-    label: '侧面耳轮',
+    labelKey: 'boro3d.camera.side',
     position: { x: 3.6, y: 0.14, z: 0.35 },
     target: { x: 0, y: 0.04, z: 0 },
     fov: 31,
   },
   {
     id: 'back',
-    label: '背面轮廓',
+    labelKey: 'boro3d.camera.back',
     position: { x: -0.95, y: 0.22, z: -3.65 },
     target: { x: 0, y: 0.04, z: 0 },
     fov: 31,
   },
   {
     id: 'closeup',
-    label: '面罩特写',
+    labelKey: 'boro3d.camera.closeup',
     position: { x: 0.25, y: 0.08, z: 2.55 },
     target: { x: 0, y: 0.02, z: 0.1 },
     fov: 30,
@@ -95,8 +97,8 @@ export const CAMERA_PRESETS: ReadonlyArray<CameraPreset> = [
 export const STAGE_PRESETS: ReadonlyArray<StageConfig> = [
   {
     id: 'grokbot-dark',
-    label: '暗夜桌面',
-    description: 'Sand Dark 曜石舞台，搭配暖琥珀轮廓光与 2800K 面罩辉光',
+    labelKey: 'boro3d.stage.dark.label',
+    descriptionKey: 'boro3d.stage.dark.description',
     backgroundColor: null,
     fogColor: null,
     isDark: true,
@@ -113,8 +115,8 @@ export const STAGE_PRESETS: ReadonlyArray<StageConfig> = [
   },
   {
     id: 'studio-light',
-    label: '极简棚拍',
-    description: 'Sand Light 柔光摄影棚，突出瓷白微哑与皇家钴蓝帽冠曲线',
+    labelKey: 'boro3d.stage.light.label',
+    descriptionKey: 'boro3d.stage.light.description',
     backgroundColor: null,
     fogColor: null,
     isDark: false,
@@ -131,8 +133,8 @@ export const STAGE_PRESETS: ReadonlyArray<StageConfig> = [
   },
   {
     id: 'electron-alpha',
-    label: 'Electron 透明悬浮',
-    description: '透明背景融合桌面聊天框，鼠标移动可触发视线追踪',
+    labelKey: 'boro3d.stage.alpha.label',
+    descriptionKey: 'boro3d.stage.alpha.description',
     backgroundColor: null,
     fogColor: null,
     isDark: false,
@@ -152,51 +154,51 @@ export const STAGE_PRESETS: ReadonlyArray<StageConfig> = [
 export const MOOD_OPTIONS: ReadonlyArray<MoodOption> = [
   {
     id: 'smile',
-    label: '微笑待机',
-    shortLabel: '微笑',
-    description: '2800K 暖琥珀椭圆眼与柔和微笑，自然眨眼与视线跟随',
+    labelKey: 'boro3d.mood.smile.label',
+    shortLabelKey: 'boro3d.mood.smile.short',
+    descriptionKey: 'boro3d.mood.smile.description',
   },
   {
     id: 'happy',
-    label: '开心大笑',
-    shortLabel: '开心',
-    description: '弯月笑眼 ^ ^ 搭配发光笑颜与轻盈悬浮弹跳',
+    labelKey: 'boro3d.mood.happy.label',
+    shortLabelKey: 'boro3d.mood.happy.short',
+    descriptionKey: 'boro3d.mood.happy.description',
   },
   {
     id: 'love',
-    label: '爱心喜欢',
-    shortLabel: '喜欢',
-    description: '双眸化作律动跳动的暖金爱心',
+    labelKey: 'boro3d.mood.love.label',
+    shortLabelKey: 'boro3d.mood.love.short',
+    descriptionKey: 'boro3d.mood.love.description',
   },
   {
     id: 'wink',
-    label: '俏皮眨眼',
-    shortLabel: '眨眼',
-    description: '单眼轻眨并微偏头致意',
+    labelKey: 'boro3d.mood.wink.label',
+    shortLabelKey: 'boro3d.mood.wink.short',
+    descriptionKey: 'boro3d.mood.wink.description',
   },
   {
     id: 'think',
-    label: '思考加载',
-    shortLabel: '思考',
-    description: '目光微抬并呈现三点波浪光效，双侧精密耳轮缓缓转动',
+    labelKey: 'boro3d.mood.think.label',
+    shortLabelKey: 'boro3d.mood.think.short',
+    descriptionKey: 'boro3d.mood.think.description',
   },
   {
     id: 'listen',
-    label: '声波回复',
-    shortLabel: '声波',
-    description: '面罩切换为 7 段对称暖琥珀声波均衡器',
+    labelKey: 'boro3d.mood.listen.label',
+    shortLabelKey: 'boro3d.mood.listen.short',
+    descriptionKey: 'boro3d.mood.listen.description',
   },
   {
     id: 'surprised',
-    label: '惊喜惊叹',
-    shortLabel: '惊喜',
-    description: '环形发亮惊叹圆眼与 O 型小嘴',
+    labelKey: 'boro3d.mood.surprised.label',
+    shortLabelKey: 'boro3d.mood.surprised.short',
+    descriptionKey: 'boro3d.mood.surprised.description',
   },
   {
     id: 'sleep',
-    label: '晚安休眠',
-    shortLabel: '休眠',
-    description: '双眸轻阖进入低功耗深呼吸漂浮模式',
+    labelKey: 'boro3d.mood.sleep.label',
+    shortLabelKey: 'boro3d.mood.sleep.short',
+    descriptionKey: 'boro3d.mood.sleep.description',
   },
 ];
 

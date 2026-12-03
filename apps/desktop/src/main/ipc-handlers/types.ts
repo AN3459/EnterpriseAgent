@@ -4,6 +4,7 @@ import type { CoordinatorRuntime } from '../../coordinator/orchestration/index.j
 import type { SystemRole } from '../../shared/ea-types.js';
 import type { LocalDaemonSupervisor } from '../local-exec-health/index.js';
 import type { HostSettingsStore } from '../settings/index.js';
+import type { Locale } from '../../shared/i18n/index.js';
 
 export interface MainHandlerHost {
   repoRoot: string;
@@ -16,4 +17,6 @@ export interface MainHandlerHost {
   setSessionToken(token: string, persist: boolean, principalId?: string): Promise<void>;
   getCachedRole(): SystemRole | null;
   setCachedRole(role: SystemRole | null): void;
+  /** Re-localizes native surfaces (application menu) after a language change. */
+  onLocaleChanged?(locale: Locale): void;
 }

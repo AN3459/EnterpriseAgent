@@ -3,10 +3,12 @@ import type { AgentProfile } from '../../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import { canManageAgentProfile } from '../../bot-config-navigation/index.js';
 import { CardItem, CardItems } from '../../components/index.js';
+import { useI18n } from '../../i18n/index.js';
 
 export const AccessTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
   const runtime = useAppRuntime();
   const state = useAppState();
+  const { t } = useI18n();
   const editable = canManageAgentProfile(agent, state.activePrincipalId);
 
   const [managers, setManagers] = useState<string[]>(agent.managers);
@@ -42,21 +44,20 @@ export const AccessTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-      <CardItems title="Ownership">
+      <CardItems title={t('tabs.access.ownership')}>
         <CardItem
           title={agent.owner_display_name}
-          description={`Owner principal ID: ${agent.owner_id}`}
+          description={t('tabs.access.ownerId', { id: agent.owner_id })}
         />
       </CardItems>
 
       {agent.kind === 'personal' ? (
         <div style={{ fontSize: '13px', color: 'var(--sand-text-secondary)' }}>
-          Personal Assistants are private 1:1 workspaces. Use “Promote to Team Bot” in Overview to
-          collaborate with teammates.
+          {t('tabs.access.personalNote')}
         </div>
       ) : (
         <>
-          <CardItems title="Co-Managers">
+          <CardItems title={t('tabs.access.coManagers')}>
             {state.principals.map((p) => {
               const isOwner = p.id === agent.owner_id;
               return (
@@ -77,7 +78,7 @@ export const AccessTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
             })}
           </CardItems>
 
-          <CardItems title="Designated Approvers">
+          <CardItems title={t('tabs.access.approvers')}>
             {state.principals.map((p) => (
               <CardItem
                 key={`apr-${p.id}`}
@@ -102,7 +103,7 @@ export const AccessTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
               checked={allowCollabRoutines}
               onChange={(e) => setAllowCollabRoutines(e.target.checked)}
             />
-            <span>Allow any collaborator to register scheduled or webhook routines</span>
+            <span>{t('tabs.access.allowRoutines')}</span>
           </label>
 
           {editable && (
@@ -114,7 +115,7 @@ export const AccessTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
                 disabled={saving}
                 onClick={() => void handleSave()}
               >
-                {saving ? 'Saving…' : 'Save Permissions'}
+                {saving ? t('tabs.access.saving') : t('tabs.access.save')}
               </button>
             </div>
           )}

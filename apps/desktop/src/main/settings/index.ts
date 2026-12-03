@@ -1,6 +1,8 @@
 /** Persistent host settings store backed by atomic JSON storage under `app.getPath('userData')`. */
 import path from 'node:path';
 import type { SidebarSectionConfig } from '../../shared/ea-types.js';
+import { FALLBACK_LOCALE, isLocale, resolveLocaleFromLanguages } from '../../shared/i18n/index.js';
+import type { Locale } from '../../shared/i18n/index.js';
 import { readDurableJson, writeDurableJson } from '../durable-file/index.js';
 
 export interface WindowBounds {
@@ -20,19 +22,24 @@ export interface HostSettings {
   authSessionToken: string;
   activePrincipalId: string;
   theme: 'dark' | 'light';
+  locale: Locale;
   sidebarCollapsed: boolean;
   pinnedAgentIds: string[];
   sidebarSections: SidebarSectionConfig[];
   windowBounds: WindowBounds;
 }
 
-export function defaultHostSettings(defaultPort = FIXED_DAEMON_PORT): HostSettings {
+export function defaultHostSettings(
+  defaultPort = FIXED_DAEMON_PORT,
+  locale: Locale = FALLBACK_LOCALE,
+): HostSettings {
   return {
     daemonUrl: `http://127.0.0.1:${defaultPort}`,
     authToken: '',
     authSessionToken: '',
     activePrincipalId: 'usr_alice',
     theme: 'dark',
+    locale,
     sidebarCollapsed: false,
     pinnedAgentIds: ['agt_personal_muse', 'agt_team_sec_fixer'],
     sidebarSections: [],
@@ -55,10 +62,13 @@ export class HostSettingsStore {
   static async load(
     userDataDir: string,
     defaultPort = FIXED_DAEMON_PORT,
-    options?: { lockFixedPort?: boolean },
+    options?: { lockFixedPort?: boolean; systemLanguages?: readonly string[] },
   ): Promise<HostSettingsStore> {
     const filePath = path.join(userDataDir, 'enterprise-agent-settings.json');
-    const defaults = defaultHostSettings(defaultPort);
+    const defaults = defaultHostSettings(
+      defaultPort,
+      resolveLocaleFromLanguages(options?.systemLanguages),
+    );
     const loaded = await readDurableJson<Partial<HostSettings>>(filePath, {});
     const lockedDaemonUrl = options?.lockFixedPort
       ? process.env.EA_DAEMON_URL?.trim() || `http://127.0.0.1:${defaultPort}`
@@ -67,6 +77,7 @@ export class HostSettingsStore {
       ...defaults,
       ...loaded,
       daemonUrl: lockedDaemonUrl,
+      locale: isLocale(loaded.locale) ? loaded.locale : defaults.locale,
       authSessionToken: typeof loaded.authSessionToken === 'string' ? loaded.authSessionToken : '',
       windowBounds: {
         ...defaults.windowBounds,

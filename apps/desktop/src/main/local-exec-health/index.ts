@@ -8,12 +8,16 @@ import type { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { HealthStatus, HostDaemonDiagnostics } from '../../shared/ea-types.js';
+import { FALLBACK_LOCALE, translate } from '../../shared/i18n/index.js';
+import type { Locale } from '../../shared/i18n/index.js';
 
 export interface DaemonSupervisorOptions {
   repoRoot: string;
   dataDirOverride?: string;
   authToken?: string;
   daemonUrl: string;
+  /** Returns the currently selected UI locale so diagnostics are readable in-app. */
+  getLocale?: () => Locale;
 }
 
 export class LocalDaemonSupervisor {
@@ -24,7 +28,9 @@ export class LocalDaemonSupervisor {
   #proc: ChildProcess | null = null;
   #managedByApp = false;
   #binaryPath: string | null = null;
-  #lastError: string | null = null;
+  #lastErrorKey: Parameters<typeof translate>[1] | null = null;
+  #lastErrorParams: Parameters<typeof translate>[2];
+  readonly #getLocale: () => Locale;
   readonly #logs: string[] = [];
 
   constructor(options: DaemonSupervisorOptions) {
@@ -32,6 +38,17 @@ export class LocalDaemonSupervisor {
     this.#dataDirOverride = options.dataDirOverride;
     this.#authToken = options.authToken ?? '';
     this.#daemonUrl = options.daemonUrl;
+    this.#getLocale = options.getLocale ?? (() => FALLBACK_LOCALE);
+  }
+
+  #setError(key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]): void {
+    this.#lastErrorKey = key;
+    this.#lastErrorParams = params;
+  }
+
+  #translateError(): string | null {
+    if (!this.#lastErrorKey) return null;
+    return translate(this.#getLocale(), this.#lastErrorKey, this.#lastErrorParams);
   }
 
   setEndpoint(daemonUrl: string, authToken: string): void {
@@ -73,7 +90,8 @@ export class LocalDaemonSupervisor {
   async ensureStarted(): Promise<HostDaemonDiagnostics> {
     const existing = await this.checkHealth();
     if (existing) {
-      this.#lastError = null;
+      this.#lastErrorKey = null;
+      this.#lastErrorParams = undefined;
       return this.getDiagnostics(existing);
     }
 
@@ -81,7 +99,7 @@ export class LocalDaemonSupervisor {
     try {
       parsed = new URL(this.#daemonUrl);
     } catch {
-      this.#lastError = `Invalid daemon URL: ${this.#daemonUrl}`;
+      this.#setError('daemon.errors.invalidUrl', { url: this.#daemonUrl });
       return this.getDiagnostics(null);
     }
 
@@ -91,14 +109,14 @@ export class LocalDaemonSupervisor {
       parsed.hostname === '::1';
 
     if (!isLoopback) {
-      this.#lastError = `Remote daemon ${this.#daemonUrl} is unreachable`;
+      this.#setError('daemon.errors.remoteUnreachable', { url: this.#daemonUrl });
       return this.getDiagnostics(null);
     }
 
     const bin = this.findBinary();
     this.#binaryPath = bin;
     if (!bin) {
-      this.#lastError = 'ea-daemon binary not built yet (run cargo build --release -p ea-daemon)';
+      this.#setError('daemon.errors.binaryMissing');
       return this.getDiagnostics(null);
     }
 
@@ -140,13 +158,14 @@ export class LocalDaemonSupervisor {
     for (let attempt = 0; attempt < 40; attempt += 1) {
       const health = await this.checkHealth();
       if (health) {
-        this.#lastError = null;
+        this.#lastErrorKey = null;
+        this.#lastErrorParams = undefined;
         return this.getDiagnostics(health);
       }
       await new Promise((r) => setTimeout(r, 150));
     }
 
-    this.#lastError = 'ea-daemon health check timed out after 6s';
+    this.#setError('daemon.errors.healthTimeout');
     return this.getDiagnostics(null);
   }
 
@@ -180,7 +199,7 @@ export class LocalDaemonSupervisor {
       managedByApp: this.#managedByApp,
       pid: this.#proc?.pid ?? null,
       binaryPath: this.#binaryPath ?? this.findBinary(),
-      lastError: this.#lastError,
+      lastError: this.#translateError(),
       health,
       logs: this.getLogs(),
     };

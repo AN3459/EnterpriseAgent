@@ -1,5 +1,6 @@
 import type { MainArguments } from '../../shared/desktop-contracts/edges.js';
 import type { AuthSessionInfo, DaemonConfig, PrincipalRecord } from '../../shared/ea-types.js';
+import { translate } from '../../shared/i18n/index.js';
 import type { MainHandlerHost } from './types.js';
 
 export function createAccountHandlers(host: MainHandlerHost) {
@@ -8,7 +9,7 @@ export function createAccountHandlers(host: MainHandlerHost) {
   const requireSystemAdmin = () => {
     const role = host.getCachedRole();
     if (role && role !== 'system_admin') {
-      throw new Error('仅系统管理员（System Admin）可以修改模型接口或守护进程设置');
+      throw new Error(translate(host.settings.get().locale, 'dialogs.adminConfigOnly'));
     }
   };
 

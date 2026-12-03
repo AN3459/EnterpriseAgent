@@ -2,10 +2,12 @@ import React, { useState } from 'react';
 import type { AgentProfile, MemoryScope } from '../../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import { CardField, CardItem, CardItems, IconButton } from '../../components/index.js';
+import { useI18n } from '../../i18n/index.js';
 
 export const MemoriesTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
   const runtime = useAppRuntime();
   const state = useAppState();
+  const { t } = useI18n();
 
   const [scope, setScope] = useState<MemoryScope>('agent');
   const [memKey, setMemKey] = useState('');
@@ -39,11 +41,11 @@ export const MemoriesTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-      <CardItems title="Active Memory Entries">
+      <CardItems title={t('tabs.memories.title')}>
         {state.memories.length === 0 ? (
           <CardItem
-            title="No memories yet"
-            description="Saved facts are injected into future runs."
+            title={t('tabs.memories.emptyTitle')}
+            description={t('tabs.memories.emptyDesc')}
           />
         ) : (
           state.memories.map((mem) => (
@@ -69,12 +71,12 @@ export const MemoriesTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
                         void runtime.promoteMemoryToTeam(mem.id, promoteTargetId || teamBots[0].id)
                       }
                     >
-                      Promote
+                      {t('tabs.memories.promote')}
                     </button>
                   )}
                   <IconButton
                     icon="trash"
-                    label={`Delete ${mem.key}`}
+                    label={t('tabs.memories.delete', { key: mem.key })}
                     size="sm"
                     onClick={() => void runtime.deleteMemory(mem.id)}
                   />
@@ -86,7 +88,7 @@ export const MemoriesTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
       </CardItems>
 
       {agent.kind === 'personal' && teamBots.length > 0 && state.memories.length > 0 && (
-        <CardField label="Promotion Target Team Bot">
+        <CardField label={t('tabs.memories.target')}>
           <select
             value={promoteTargetId || teamBots[0].id}
             onChange={(e) => setPromoteTargetId(e.target.value)}
@@ -105,33 +107,33 @@ export const MemoriesTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
         style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
       >
         <div className="sand-row-2">
-          <CardField label="Scope">
+          <CardField label={t('tabs.memories.scope')}>
             <select value={scope} onChange={(e) => setScope(e.target.value as MemoryScope)}>
-              <option value="agent">Agent</option>
-              <option value="workspace">Workspace</option>
-              <option value="global">Global</option>
+              <option value="agent">{t('tabs.memories.scopeAgent')}</option>
+              <option value="workspace">{t('tabs.memories.scopeWorkspace')}</option>
+              <option value="global">{t('tabs.memories.scopeGlobal')}</option>
             </select>
           </CardField>
-          <CardField label="Key">
+          <CardField label={t('tabs.memories.key')}>
             <input
-              placeholder="repo-conventions"
+              placeholder={t('tabs.memories.keyPlaceholder')}
               value={memKey}
               onChange={(e) => setMemKey(e.target.value)}
             />
           </CardField>
         </div>
-        <CardField label="Memory Content" asTextarea>
+        <CardField label={t('tabs.memories.content')} asTextarea>
           <textarea
             className="sand-field-textarea"
             rows={3}
-            placeholder="Fact injected into future runs…"
+            placeholder={t('tabs.memories.contentPlaceholder')}
             value={content}
             onChange={(e) => setContent(e.target.value)}
           />
         </CardField>
         <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
           <button type="submit" className="sand-btn" data-variant="primary" data-size="sm">
-            Save Memory
+            {t('tabs.memories.save')}
           </button>
         </div>
       </form>

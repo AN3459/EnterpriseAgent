@@ -4,6 +4,9 @@
  *   (never showing raw tool schemas, diffs, or developer tokens in the conversation).
  * - Provides inline `⌘F` transcript search matching and `⌘K` Command Palette state helpers.
  */
+import { translate } from '../../shared/i18n/index.js';
+import type { Locale } from '../../shared/i18n/index.js';
+import { getActiveLocale } from '../i18n/index.js';
 import type { TranscriptItem } from '../transcript-store/index.js';
 
 export type PaletteState = 'closed' | 'open';
@@ -38,6 +41,7 @@ export function showPaletteNoMatches({
  */
 export function resolveAssistantActivityLabel(
   turn: Extract<TranscriptItem, { kind: 'assistant-turn' }>,
+  locale: Locale = getActiveLocale(),
 ): string | null {
   if (turn.status !== 'running') {
     return null;
@@ -46,27 +50,27 @@ export function resolveAssistantActivityLabel(
   if (latestTool) {
     const name = latestTool.toolName.toLowerCase();
     if (name === 'read_file' || name === 'list_dir' || name === 'search_files') {
-      return '正在查阅资料…';
+      return translate(locale, 'activity.reading');
     }
     if (name === 'memory_search' || name === 'memory_save') {
-      return '正在整理记忆…';
+      return translate(locale, 'activity.memory');
     }
     if (name === 'schedule_routine' || name === 'list_routines') {
-      return '正在安排定时任务…';
+      return translate(locale, 'activity.scheduling');
     }
     if (name === 'web_fetch') {
-      return '正在浏览网页信息…';
+      return translate(locale, 'activity.web');
     }
     if (name === 'edit_file' || name === 'apply_patch' || name === 'run_shell') {
-      return '正在后台处理…';
+      return translate(locale, 'activity.processing');
     }
     if (name === 'activate_skill' || name === 'save_skill') {
-      return '正在加载技能手册…';
+      return translate(locale, 'activity.skill');
     }
-    return '正在使用连接器处理…';
+    return translate(locale, 'activity.connector');
   }
   if (turn.text.trim().length === 0) {
-    return '正在思考…';
+    return translate(locale, 'activity.thinking');
   }
   return null;
 }

@@ -3,6 +3,7 @@
  * `SegmentedControl`, `CardDialog`, `SettingsPaneHeader`).
  */
 import React, { useState } from 'react';
+import { useI18n } from '../i18n/index.js';
 import { Icon, IconButton } from './icons.js';
 
 export const CardItems: React.FC<{
@@ -94,6 +95,7 @@ export const PasswordField: React.FC<{
   disabled?: boolean;
   onChange: (value: string) => void;
 }> = ({ id, label, hint, placeholder, value, disabled, onChange }) => {
+  const { t } = useI18n();
   const [revealed, setRevealed] = useState(false);
   return (
     <CardField label={label} hint={hint} htmlFor={id}>
@@ -107,7 +109,7 @@ export const PasswordField: React.FC<{
       />
       <IconButton
         icon={revealed ? 'eye-slash' : 'eye'}
-        label={revealed ? `Hide ${label}` : `Reveal ${label}`}
+        label={t(revealed ? 'common.hideField' : 'common.revealField', { label })}
         size="sm"
         onClick={() => setRevealed((prev) => !prev)}
       />
@@ -162,24 +164,32 @@ export const CardDialog: React.FC<{
   footer?: React.ReactNode;
   onClose: () => void;
   children: React.ReactNode;
-}> = ({ title, size = 'md', tabs, footer, onClose, children }) => (
-  <div className="sand-dialog-scrim" onClick={onClose}>
-    <div
-      className="sand-card-dialog"
-      data-size={size}
-      role="dialog"
-      aria-modal="true"
-      onClick={(e) => e.stopPropagation()}
-    >
-      <div className="sand-dialog-header">
-        <div className="sand-dialog-titlebar">
-          <h2 className="sand-dialog-title">{title}</h2>
-          <IconButton icon="close" label="Close dialog" shape="circle" onClick={onClose} />
+}> = ({ title, size = 'md', tabs, footer, onClose, children }) => {
+  const { t } = useI18n();
+  return (
+    <div className="sand-dialog-scrim" onClick={onClose}>
+      <div
+        className="sand-card-dialog"
+        data-size={size}
+        role="dialog"
+        aria-modal="true"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="sand-dialog-header">
+          <div className="sand-dialog-titlebar">
+            <h2 className="sand-dialog-title">{title}</h2>
+            <IconButton
+              icon="close"
+              label={t('common.closeDialog')}
+              shape="circle"
+              onClick={onClose}
+            />
+          </div>
+          {tabs ?? null}
         </div>
-        {tabs ?? null}
+        <div className="sand-dialog-body">{children}</div>
+        {footer ? <div className="sand-dialog-footer">{footer}</div> : null}
       </div>
-      <div className="sand-dialog-body">{children}</div>
-      {footer ? <div className="sand-dialog-footer">{footer}</div> : null}
     </div>
-  </div>
-);
+  );
+};

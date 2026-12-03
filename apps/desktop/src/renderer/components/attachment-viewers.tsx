@@ -8,6 +8,7 @@ import {
   formatAttachmentBytes,
   formatAttachmentExtension,
 } from '../chat-composer-draft-flow/attachments.js';
+import { useI18n } from '../i18n/index.js';
 import { Icon, IconButton } from './icons.js';
 
 export interface MediaLightboxProps {
@@ -29,10 +30,9 @@ export const MediaLightboxModal: React.FC<MediaLightboxProps> = ({
   onDownload,
   onClose,
 }) => {
+  const { t } = useI18n();
   const [currentId, setCurrentId] = useState(activeId);
-  const [preview, setPreview] = useState<AttachmentPreviewPayload | null>(
-    initialPreview ?? null,
-  );
+  const [preview, setPreview] = useState<AttachmentPreviewPayload | null>(initialPreview ?? null);
   const [loading, setLoading] = useState(!initialPreview?.data_url);
 
   const currentIdx = Math.max(
@@ -111,11 +111,16 @@ export const MediaLightboxModal: React.FC<MediaLightboxProps> = ({
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
           <IconButton
             icon="download"
-            label="下载图片"
+            label={t('attachments.downloadImage')}
             shape="circle"
             onClick={() => onDownload(current)}
           />
-          <IconButton icon="close" label="关闭预览" shape="circle" onClick={onClose} />
+          <IconButton
+            icon="close"
+            label={t('attachments.closePreview')}
+            shape="circle"
+            onClick={onClose}
+          />
         </div>
       </div>
 
@@ -123,7 +128,7 @@ export const MediaLightboxModal: React.FC<MediaLightboxProps> = ({
         {images.length > 1 && (
           <IconButton
             icon="chevron-left"
-            label="上一张"
+            label={t('attachments.previous')}
             shape="circle"
             className="sand-media-viewer__nav"
             onClick={() => {
@@ -133,20 +138,16 @@ export const MediaLightboxModal: React.FC<MediaLightboxProps> = ({
           />
         )}
         {loading ? (
-          <div className="sand-media-viewer__state">正在加载原图…</div>
+          <div className="sand-media-viewer__state">{t('attachments.loadingImage')}</div>
         ) : preview?.data_url ? (
-          <img
-            src={preview.data_url}
-            alt={current.filename}
-            className="sand-media-viewer__image"
-          />
+          <img src={preview.data_url} alt={current.filename} className="sand-media-viewer__image" />
         ) : (
-          <div className="sand-media-viewer__state">无法预览该图片</div>
+          <div className="sand-media-viewer__state">{t('attachments.unavailable')}</div>
         )}
         {images.length > 1 && (
           <IconButton
             icon="chevron-right"
-            label="下一张"
+            label={t('attachments.next')}
             shape="circle"
             className="sand-media-viewer__nav"
             onClick={() => {
@@ -175,6 +176,7 @@ export const FileStageModal: React.FC<FileStageModalProps> = ({
   onDownload,
   onClose,
 }) => {
+  const { t } = useI18n();
   const [preview, setPreview] = useState<AttachmentPreviewPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [copied, setCopied] = useState(false);
@@ -234,7 +236,7 @@ export const FileStageModal: React.FC<FileStageModalProps> = ({
             {preview?.text_preview && (
               <IconButton
                 icon={copied ? 'check' : 'copy'}
-                label="复制文件内容"
+                label={t('attachments.copyContent')}
                 onClick={() => {
                   void navigator.clipboard?.writeText(preview.text_preview ?? '').catch(() => {});
                   setCopied(true);
@@ -244,29 +246,27 @@ export const FileStageModal: React.FC<FileStageModalProps> = ({
             )}
             <IconButton
               icon="download"
-              label="保存到本地"
+              label={t('attachments.saveLocal')}
               onClick={() => onDownload(attachment)}
             />
-            <IconButton icon="close" label="关闭预览" onClick={onClose} />
+            <IconButton icon="close" label={t('attachments.closePreview')} onClick={onClose} />
           </div>
         </div>
 
         <div className="sand-file-stage__body">
           {loading ? (
-            <div className="sand-file-viewer__state">正在读取文件内容…</div>
+            <div className="sand-file-viewer__state">{t('attachments.loadingFile')}</div>
           ) : preview?.text_preview !== undefined && preview.text_preview !== null ? (
             <>
               <pre className="sand-file-stage__code">{preview.text_preview}</pre>
               {preview.truncated && (
-                <div className="sand-file-stage__truncated">
-                  内容较大，仅展示前 128 KB，请下载查看完整文件。
-                </div>
+                <div className="sand-file-stage__truncated">{t('attachments.truncated')}</div>
               )}
             </>
           ) : (
             <div className="sand-file-viewer__state">
               <Icon name="file-text" size="xl" />
-              <span>该文件格式暂不支持纯文本预览，可点击右上角下载或让助手分析。</span>
+              <span>{t('attachments.noTextPreview')}</span>
               <button
                 type="button"
                 className="sand-btn"
@@ -274,7 +274,7 @@ export const FileStageModal: React.FC<FileStageModalProps> = ({
                 onClick={() => onDownload(attachment)}
               >
                 <Icon name="download" size="sm" />
-                <span>下载 {attachment.filename}</span>
+                <span>{t('attachments.downloadNamed', { name: attachment.filename })}</span>
               </button>
             </div>
           )}

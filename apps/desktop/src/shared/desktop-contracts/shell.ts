@@ -2,7 +2,8 @@
 import { rpcMethod } from '../ipc/declaration.js';
 import { rpcBoolean, rpcOptional, rpcString } from '../ipc/schema.js';
 import type { HostDaemonDiagnostics, PickedAttachmentPayload } from '../ea-types.js';
-import { nonBlankString, themePreferenceField } from './fields.js';
+import type { Locale } from '../i18n/index.js';
+import { localePreferenceField, nonBlankString, themePreferenceField } from './fields.js';
 
 export function createShellMethods() {
   return {
@@ -27,6 +28,10 @@ export function createShellMethods() {
     getThemePreference: rpcMethod<'dark' | 'light'>().noArgs,
     setThemePreference: rpcMethod<'dark' | 'light'>().args({
       theme: themePreferenceField,
+    }),
+    getLocalePreference: rpcMethod<Locale>().noArgs,
+    setLocalePreference: rpcMethod<Locale>().args({
+      locale: localePreferenceField,
     }),
     getHostDaemonStatus: rpcMethod<HostDaemonDiagnostics>().noArgs,
     restartHostDaemon: rpcMethod<HostDaemonDiagnostics>().noArgs,

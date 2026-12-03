@@ -7,6 +7,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { useI18n } from '../i18n/index.js';
 import { BoroFallbackSvg } from './boroAvatarSprites.js';
 import { buildBoroModel, type BoroModelController } from './buildBoroModel.js';
 import { createProceduralTextures } from './proceduralTextures.js';
@@ -46,6 +47,7 @@ export const BoroCompanion3D: React.FC<BoroCompanion3DProps> = ({
   className,
   onPat,
 }) => {
+  const { t } = useI18n();
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [webglUnavailable, setWebglUnavailable] = useState(false);
 
@@ -91,7 +93,6 @@ export const BoroCompanion3D: React.FC<BoroCompanion3DProps> = ({
     renderer.domElement.style.display = 'block';
     renderer.domElement.style.width = '100%';
     renderer.domElement.style.height = '100%';
-    renderer.domElement.setAttribute('aria-label', 'Boro 波拉桑 3D 助手形象');
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
 
@@ -309,8 +310,10 @@ export const BoroCompanion3D: React.FC<BoroCompanion3DProps> = ({
     <div
       ref={mountRef}
       className={className}
+      role="img"
+      aria-label={t('chat.boroCompanionAria')}
       data-boro-mood={mood}
-      title="点击摸摸 Boro，移动鼠标触发视线跟随"
+      title={t('chat.patTitle')}
       style={{
         width: size,
         height: size,

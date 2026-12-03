@@ -36,39 +36,45 @@ test('boroGeometryMath SDF cap rays converge cleanly and visor points stay symme
 
 test('resolveAssistantActivityLabel exposes calm transient labels only while running', () => {
   assert.equal(
-    resolveAssistantActivityLabel({
-      id: 't1',
-      kind: 'assistant-turn',
-      turnId: 'turn_1',
-      reasoning: '',
-      text: '',
-      tools: [],
-      diffs: [],
-      status: 'running',
-    }),
+    resolveAssistantActivityLabel(
+      {
+        id: 't1',
+        kind: 'assistant-turn',
+        turnId: 'turn_1',
+        reasoning: '',
+        text: '',
+        tools: [],
+        diffs: [],
+        status: 'running',
+      },
+      'zh-CN',
+    ),
     '正在思考…',
   );
 
   assert.equal(
-    resolveAssistantActivityLabel({
-      id: 't2',
-      kind: 'assistant-turn',
-      turnId: 'turn_2',
-      reasoning: '',
-      text: '',
-      tools: [
-        {
-          callId: 'c1',
-          toolName: 'schedule_routine',
-          argsSummary: '{"cron":"0 9 * * *"}',
-          isMutating: false,
-          output: '',
-          stderr: '',
-        },
-      ],
-      diffs: [],
-      status: 'running',
-    }),
+    resolveAssistantActivityLabel(
+      {
+        id: 't2',
+        kind: 'assistant-turn',
+        turnId: 'turn_2',
+        reasoning: '',
+        text: '',
+        tools: [
+          {
+            callId: 'c1',
+            toolName: 'schedule_routine',
+            argsSummary: '{"cron":"0 9 * * *"}',
+            isMutating: false,
+            output: '',
+            stderr: '',
+          },
+        ],
+        diffs: [],
+        status: 'running',
+      },
+      'zh-CN',
+    ),
     '正在安排定时任务…',
   );
 
@@ -126,11 +132,15 @@ test('chat-composer-input and transcript search helpers behave like Grok Bot ass
     false,
   );
 
-  const quoted = buildPromptWithReplyQuote('收到，按这个来', {
-    id: 'a1',
-    author: 'boro',
-    quote: '明天上午 9 点我会发给你工作简报',
-  });
+  const quoted = buildPromptWithReplyQuote(
+    '收到，按这个来',
+    {
+      id: 'a1',
+      author: 'boro',
+      quote: '明天上午 9 点我会发给你工作简报',
+    },
+    'zh-CN',
+  );
   assert.match(quoted, /^> 引用 Boro：/);
   assert.match(quoted, /收到，按这个来$/);
 

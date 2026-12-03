@@ -1,5 +1,8 @@
 import type { AgentProfile, PrincipalRecord, SystemRole } from '../../shared/ea-types.js';
 import type { BotConfigurationTab } from '../../shared/link-registry/index.js';
+import { translate } from '../../shared/i18n/index.js';
+import type { Locale, MessageKey } from '../../shared/i18n/index.js';
+import { getActiveLocale } from '../i18n/index.js';
 
 export type { BotConfigurationTab };
 
@@ -17,11 +20,10 @@ export function resolveSystemRole(
 
 export function getSystemRoleLabel(
   principalOrRole?: Pick<PrincipalRecord, 'system_role'> | SystemRole | null,
+  locale: Locale = getActiveLocale(),
 ): string {
   const role = resolveSystemRole(principalOrRole);
-  if (role === 'system_admin') return '系统管理员';
-  if (role === 'team_bot_admin') return 'Team Bot 管理员';
-  return '普通员工';
+  return translate(locale, `roles.${role}` as const);
 }
 
 export function canConfigureSystem(
@@ -63,8 +65,7 @@ export function canManageSkills(
   if (role === 'system_admin' || role === 'team_bot_admin') return true;
   return agents.some(
     (a) =>
-      a.kind === 'team_bot' &&
-      (a.owner_id === principal.id || a.managers.includes(principal.id)),
+      a.kind === 'team_bot' && (a.owner_id === principal.id || a.managers.includes(principal.id)),
   );
 }
 
@@ -102,12 +103,12 @@ export function canCreateAgentRoutine(
   return agent.allow_collaborator_routines || canManageAgentProfile(agent, principalId);
 }
 
-export const BOT_CONFIG_TABS: readonly { id: BotConfigurationTab; label: string }[] = [
-  { id: 'overview', label: 'Overview' },
-  { id: 'skills', label: 'Skills' },
-  { id: 'memories', label: 'Memories' },
-  { id: 'automations', label: 'Automations' },
-  { id: 'secrets', label: 'Secrets' },
-  { id: 'access', label: 'Access' },
-  { id: 'checkpoints', label: 'Diff / Git' },
+export const BOT_CONFIG_TABS: readonly { id: BotConfigurationTab; labelKey: MessageKey }[] = [
+  { id: 'overview', labelKey: 'botConfig.tabs.teamOverview' },
+  { id: 'skills', labelKey: 'botConfig.tabs.skillsConfig' },
+  { id: 'memories', labelKey: 'botConfig.tabs.sharedMemories' },
+  { id: 'automations', labelKey: 'botConfig.tabs.automations' },
+  { id: 'secrets', labelKey: 'botConfig.tabs.secrets' },
+  { id: 'access', labelKey: 'botConfig.tabs.access' },
+  { id: 'checkpoints', labelKey: 'botConfig.tabs.checkpoints' },
 ];

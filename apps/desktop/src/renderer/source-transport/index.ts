@@ -3,6 +3,8 @@
  * AbortSignal -> `cancel` frames, and typed event subscriptions).
  * Modeled on `src/renderer/source-transport/session.ts`.
  */
+import { translate } from '../../shared/i18n/index.js';
+import { getActiveLocale } from '../i18n/index.js';
 import type { BridgedMessagePort } from '../../preload/port-adapter.js';
 import {
   COORDINATOR_PROTOCOL_VERSION,
@@ -255,14 +257,22 @@ export function createPortSession(port: BridgedMessagePort): CoordinatorPortClie
         reason: 'protocol-error',
         detail: parsed.rejection.detail,
       });
-      settle(`protocol breach: ${parsed.rejection.detail}`);
+      settle(
+        translate(getActiveLocale(), 'app.errors.protocolBreach', {
+          detail: parsed.rejection.detail,
+        }),
+      );
       return;
     }
     const frame = parsed.frame;
     if (frame.kind === 'lifecycle') {
       if (frame.phase === 'ready') {
         if (frame.protocolVersion !== COORDINATOR_PROTOCOL_VERSION) {
-          settle(`unsupported protocolVersion ${frame.protocolVersion}`);
+          settle(
+            translate(getActiveLocale(), 'app.errors.unsupportedProtocol', {
+              version: frame.protocolVersion,
+            }),
+          );
           return;
         }
         phase = 'serving';
@@ -282,7 +292,7 @@ export function createPortSession(port: BridgedMessagePort): CoordinatorPortClie
   });
 
   port.addEventListener('close', () => {
-    settle('coordinator port closed');
+    settle(translate(getActiveLocale(), 'app.errors.coordinatorPortClosed'));
   });
 
   port.start();
@@ -299,7 +309,7 @@ export function createPortSession(port: BridgedMessagePort): CoordinatorPortClie
         return Promise.reject(
           new CoordinatorCallError(method, {
             code: 'coordinator/cancelled',
-            message: 'Request aborted before dispatch',
+            message: translate(getActiveLocale(), 'app.errors.requestAborted'),
           }),
         );
       }
@@ -307,7 +317,7 @@ export function createPortSession(port: BridgedMessagePort): CoordinatorPortClie
         return Promise.reject(
           new CoordinatorCallError(method, {
             code: 'coordinator/settled',
-            message: 'Coordinator port is closed',
+            message: translate(getActiveLocale(), 'app.errors.coordinatorPortClosed'),
           }),
         );
       }

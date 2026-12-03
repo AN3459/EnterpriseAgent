@@ -68,12 +68,12 @@ const secFixerBot: AgentProfile = {
 };
 
 test('validateEmployeeLogin enforces employee ID / email & password length', () => {
-  assert.equal(validateEmployeeLogin('', '123456').valid, false);
-  assert.equal(validateEmployeeLogin('E1', '123456').valid, false);
-  assert.equal(validateEmployeeLogin('bad@domain', '123456').valid, false);
-  assert.equal(validateEmployeeLogin('E1003', '123').valid, false);
-  assert.equal(validateEmployeeLogin('E1003', '123456').valid, true);
-  assert.equal(validateEmployeeLogin('bob@enterprise.local', '123456').valid, true);
+  assert.equal(validateEmployeeLogin('', '123456', 'zh-CN').valid, false);
+  assert.equal(validateEmployeeLogin('E1', '123456', 'zh-CN').valid, false);
+  assert.equal(validateEmployeeLogin('bad@domain', '123456', 'zh-CN').valid, false);
+  assert.equal(validateEmployeeLogin('E1003', '123', 'zh-CN').valid, false);
+  assert.equal(validateEmployeeLogin('E1003', '123456', 'zh-CN').valid, true);
+  assert.equal(validateEmployeeLogin('bob@enterprise.local', '123456', 'zh-CN').valid, true);
 });
 
 test('computeBoroPeekState transitions expression, gaze, and printer LED cleanly', () => {
@@ -109,9 +109,11 @@ test('computeBoroPeekState transitions expression, gaze, and printer LED cleanly
 });
 
 test('Enterprise 3-tier RBAC enforces system config, Team Bot tuning, and Skill permissions', () => {
-  assert.equal(getSystemRoleLabel(sysAdmin), '系统管理员');
-  assert.equal(getSystemRoleLabel(botAdmin), 'Team Bot 管理员');
-  assert.equal(getSystemRoleLabel(member), '普通员工');
+  assert.equal(getSystemRoleLabel(sysAdmin, 'zh-CN'), '系统管理员');
+  assert.equal(getSystemRoleLabel(botAdmin, 'zh-CN'), 'Team Bot 管理员');
+  assert.equal(getSystemRoleLabel(member, 'zh-CN'), '普通员工');
+  assert.equal(getSystemRoleLabel(sysAdmin, 'en-US'), 'System Admin');
+  assert.equal(getSystemRoleLabel(botAdmin, 'ja-JP'), 'Team Bot 管理者');
 
   assert.equal(canConfigureSystem(sysAdmin), true);
   assert.equal(canConfigureSystem(botAdmin), false);

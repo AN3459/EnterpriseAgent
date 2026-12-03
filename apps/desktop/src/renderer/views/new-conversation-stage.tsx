@@ -5,11 +5,12 @@
  * using the `To:` recipient token bar + unified bottom composer with attachment upload!
  */
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import type { AgentProfile, PickedAttachmentPayload, StagedAttachment } from '../../shared/ea-types.js';
-import {
-  useAppRuntime,
-  useAppState,
-} from '../app-runtime/index.js';
+import type {
+  AgentProfile,
+  PickedAttachmentPayload,
+  StagedAttachment,
+} from '../../shared/ea-types.js';
+import { useAppRuntime, useAppState } from '../app-runtime/index.js';
 import { canConfigureSystem } from '../bot-config-navigation/index.js';
 import {
   admitPickedAttachments,
@@ -24,10 +25,12 @@ import {
   IconButton,
   RepoPeerActivityBanner,
 } from '../components/index.js';
+import { useI18n } from '../i18n/index.js';
 
 export const NewConversationStage: React.FC = () => {
   const runtime = useAppRuntime();
   const state = useAppState();
+  const { t } = useI18n();
 
   const selectableBots = useMemo(
     () => state.agents.filter((a) => a.kind !== 'group'),
@@ -63,9 +66,7 @@ export const NewConversationStage: React.FC = () => {
 
   const isCreatingGroup = selectedBots.length >= 2;
   const resolvedPrimaryId =
-    primaryId && recipientIds.includes(primaryId)
-      ? primaryId
-      : (recipientIds[0] ?? null);
+    primaryId && recipientIds.includes(primaryId) ? primaryId : (recipientIds[0] ?? null);
 
   const filteredCandidates = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -129,7 +130,7 @@ export const NewConversationStage: React.FC = () => {
     }
   };
 
-  const activeModelLabel = state.daemonConfig?.provider.model ?? 'Configure Model';
+  const activeModelLabel = state.daemonConfig?.provider.model ?? t('chat.configureModel');
 
   return (
     <main
@@ -162,7 +163,7 @@ export const NewConversationStage: React.FC = () => {
     >
       {dragOver && (
         <div className="sand-chat-drop-overlay" aria-hidden="true">
-          <div className="sand-chat-drop-overlay__badge">松开即可添加文件到新对话</div>
+          <div className="sand-chat-drop-overlay__badge">{t('newChat.dropOverlay')}</div>
         </div>
       )}
 
@@ -188,14 +189,16 @@ export const NewConversationStage: React.FC = () => {
           )}
           <div className="sand-title-text">
             <span className="sand-title-name">
-              {isCreatingGroup ? groupName.trim() || '新建群聊' : '发起新对话'}
+              {isCreatingGroup
+                ? groupName.trim() || t('sidebar.newGroupTitle')
+                : t('newChat.title')}
             </span>
             <span className="sand-title-sub">
               {selectedBots.length === 0
-                ? '选择 1 位 Bot 单聊，或选择 2 位及以上组成协作群聊'
+                ? t('newChat.subtitleEmpty')
                 : isCreatingGroup
-                  ? `已选 ${selectedBots.length} 位成员 · 输入首条消息或直接创建群聊`
-                  : `即将向 ${selectedBots[0]?.name} 发消息`}
+                  ? t('newChat.subtitleGroup', { count: selectedBots.length })
+                  : t('newChat.subtitleDm', { name: selectedBots[0]?.name ?? '' })}
             </span>
           </div>
         </div>
@@ -210,12 +213,12 @@ export const NewConversationStage: React.FC = () => {
               disabled={busy}
               onClick={() => void handleLaunch()}
             >
-              直接创建群聊
+              {t('newChat.createGroup')}
             </button>
           )}
           <IconButton
             icon="close"
-            label="取消新建对话"
+            label={t('newChat.cancel')}
             onClick={() => runtime.cancelNewConversation()}
           />
         </div>
@@ -223,24 +226,21 @@ export const NewConversationStage: React.FC = () => {
 
       {/* `To:` Recipient bar modeled on Grok Bot's new-chat / new-group header */}
       <div className="sand-new-chat-to-bar">
-        <span className="sand-new-chat-to-label">发送给:</span>
+        <span className="sand-new-chat-to-label">{t('newChat.sendTo')}</span>
         <div className="sand-new-chat-to-tokens">
           {selectedBots.map((bot) => (
             <span key={bot.id} className="sand-recipient-pill">
               <span
                 className="sand-recipient-pill__dot"
                 style={{
-                  background:
-                    bot.kind === 'personal' ? '#1884fc' : bot.avatar_color || '#6366f1',
+                  background: bot.kind === 'personal' ? '#1884fc' : bot.avatar_color || '#6366f1',
                 }}
               />
               <span>{bot.name}</span>
               <button
                 type="button"
-                aria-label={`移除 ${bot.name}`}
-                onClick={() =>
-                  setRecipientIds((prev) => prev.filter((id) => id !== bot.id))
-                }
+                aria-label={t('newChat.remove', { name: bot.name })}
+                onClick={() => setRecipientIds((prev) => prev.filter((id) => id !== bot.id))}
               >
                 <Icon name="close" size="xs" />
               </button>
@@ -250,9 +250,7 @@ export const NewConversationStage: React.FC = () => {
             type="text"
             className="sand-new-chat-to-input"
             placeholder={
-              selectedBots.length === 0
-                ? '搜索 Boro 或团队数字员工添加到对话…'
-                : '继续添加成员组成群聊…'
+              selectedBots.length === 0 ? t('newChat.searchEmpty') : t('newChat.searchMore')
             }
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -273,12 +271,14 @@ export const NewConversationStage: React.FC = () => {
           <input
             type="text"
             className="sand-new-group-name-input"
-            placeholder={`群聊名称（默认：${buildDefaultGroupName(selectedBots.map((b) => b.name))}）`}
+            placeholder={t('newChat.groupNamePlaceholder', {
+              name: buildDefaultGroupName(selectedBots.map((b) => b.name)),
+            })}
             value={groupName}
             onChange={(e) => setGroupName(e.target.value)}
           />
           <div className="sand-new-group-lead-strip">
-            <span className="sand-new-group-lead-label">主控 Lead:</span>
+            <span className="sand-new-group-lead-label">{t('newChat.lead')}</span>
             {selectedBots.map((bot) => (
               <button
                 key={bot.id}
@@ -297,7 +297,7 @@ export const NewConversationStage: React.FC = () => {
       <div className="sand-new-chat-body">
         <div className="sand-new-chat-suggestions">
           <div className="sand-new-chat-section-label">
-            {filteredCandidates.length > 0 ? '可添加到对话的成员' : '所有成员已加入'}
+            {filteredCandidates.length > 0 ? t('newChat.availableMembers') : t('newChat.allJoined')}
           </div>
           <div className="sand-new-chat-roster">
             {filteredCandidates.map((bot) => (
@@ -349,10 +349,10 @@ export const NewConversationStage: React.FC = () => {
         busy={busy}
         placeholder={
           recipientIds.length === 0
-            ? '请先在上方“发送给:”中至少选择一位 Bot…'
+            ? t('newChat.placeholderEmpty')
             : isCreatingGroup
-              ? '输入首条消息或附上文件，立即发起群聊协作…'
-              : `向 ${selectedBots[0]?.name} 发送消息…`
+              ? t('newChat.placeholderGroup')
+              : t('newChat.placeholderDm', { name: selectedBots[0]?.name ?? '' })
         }
         activeModelLabel={activeModelLabel}
         canConfigureModels={isSysAdmin}

@@ -14,6 +14,9 @@ import type {
   RepoPeerActivityState,
   TurnUsage,
 } from '../../shared/ea-types.js';
+import { translate } from '../../shared/i18n/index.js';
+import type { Locale } from '../../shared/i18n/index.js';
+import { getActiveLocale } from '../i18n/index.js';
 import { createNamedStore } from '../reactive-store/index.js';
 import type { MutableStore } from '../reactive-store/index.js';
 
@@ -170,7 +173,7 @@ function withSpeakerAssistantTurn(
     }
   }
 
-    const created: AssistantTurnEntry = {
+  const created: AssistantTurnEntry = {
     id: `a-${seq}-${turnId}-${targetKey ?? 'default'}`,
     kind: 'assistant-turn',
     turnId,
@@ -198,7 +201,10 @@ function finalizeTurnItems(
   for (let i = next.length - 1; i >= 0; i -= 1) {
     const entry = next[i];
     if (entry.kind === 'user') break;
-    if (entry.kind === 'assistant-turn' && (entry.turnId === turnId || entry.status === 'running')) {
+    if (
+      entry.kind === 'assistant-turn' &&
+      (entry.turnId === turnId || entry.status === 'running')
+    ) {
       next[i] = {
         ...entry,
         status,
@@ -519,7 +525,10 @@ export function getVisibleTranscriptItems(items: readonly TranscriptItem[]): Tra
  * Extracts a concise sidebar preview snippet and timestamp from a transcript snapshot,
  * matching Grok Bot's conversation row preview behavior.
  */
-export function getConversationPreview(state: SessionTranscriptState | null | undefined): {
+export function getConversationPreview(
+  state: SessionTranscriptState | null | undefined,
+  locale: Locale = getActiveLocale(),
+): {
   preview: string;
   timestampMs: number | null;
 } {
@@ -534,7 +543,10 @@ export function getConversationPreview(state: SessionTranscriptState | null | un
         return { preview: text, timestampMs: item.timestampMs ?? null };
       }
       if (item.status === 'running') {
-        return { preview: '正在回复…', timestampMs: item.timestampMs ?? null };
+        return {
+          preview: translate(locale, 'transcriptPreview.replying'),
+          timestampMs: item.timestampMs ?? null,
+        };
       }
     }
     if (item.kind === 'user') {
@@ -545,8 +557,12 @@ export function getConversationPreview(state: SessionTranscriptState | null | un
       if (item.attachments && item.attachments.length > 0) {
         const label =
           item.attachments.length === 1
-            ? `[文件] ${item.attachments[0].filename}`
-            : `[${item.attachments.length} 个文件]`;
+            ? translate(locale, 'transcriptPreview.file', {
+                name: item.attachments[0].filename,
+              })
+            : translate(locale, 'transcriptPreview.files', {
+                count: item.attachments.length,
+              });
         return { preview: label, timestampMs: item.timestampMs ?? null };
       }
     }

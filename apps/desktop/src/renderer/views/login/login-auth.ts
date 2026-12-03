@@ -4,6 +4,9 @@
  */
 import type { SystemRole } from '../../../shared/ea-types.js';
 import type { MascotMoodId } from '../../boro-3d/sceneConfig.js';
+import { translate } from '../../../shared/i18n/index.js';
+import type { Locale } from '../../../shared/i18n/index.js';
+import { getActiveLocale } from '../../i18n/index.js';
 
 export interface LoginValidationErrors {
   account?: string;
@@ -20,24 +23,25 @@ const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 export function validateEmployeeLogin(
   account: string,
   password: string,
+  locale: Locale = getActiveLocale(),
 ): LoginValidationResult {
   const errors: LoginValidationErrors = {};
   const trimmedAccount = account.trim();
 
   if (!trimmedAccount) {
-    errors.account = '请输入员工工号或企业邮箱';
+    errors.account = translate(locale, 'login.errors.accountRequired');
   } else if (trimmedAccount.includes('@')) {
     if (!EMAIL_PATTERN.test(trimmedAccount)) {
-      errors.account = '请输入有效的企业邮箱地址';
+      errors.account = translate(locale, 'login.errors.emailInvalid');
     }
   } else if (trimmedAccount.length < 3) {
-    errors.account = '工号或账号长度至少为 3 位';
+    errors.account = translate(locale, 'login.errors.accountTooShort');
   }
 
   if (!password) {
-    errors.password = '请输入登录密码';
+    errors.password = translate(locale, 'login.errors.passwordRequired');
   } else if (password.length < 6) {
-    errors.password = '密码长度至少为 6 位';
+    errors.password = translate(locale, 'login.errors.passwordTooShort');
   }
 
   return {
@@ -52,7 +56,6 @@ export interface DemoEmployeeAccount {
   department: string;
   roleTitle: string;
   systemRole: SystemRole;
-  roleBadge: string;
 }
 
 export const DEMO_EMPLOYEE_ACCOUNTS: ReadonlyArray<DemoEmployeeAccount> = [
@@ -62,7 +65,6 @@ export const DEMO_EMPLOYEE_ACCOUNTS: ReadonlyArray<DemoEmployeeAccount> = [
     department: 'SecOps & AI Platform',
     roleTitle: 'SecOps Lead · Platform Admin',
     systemRole: 'system_admin',
-    roleBadge: '系统管理员',
   },
   {
     employeeId: 'E1002',
@@ -70,7 +72,6 @@ export const DEMO_EMPLOYEE_ACCOUNTS: ReadonlyArray<DemoEmployeeAccount> = [
     department: 'SRE & Reliability',
     roleTitle: 'SRE Manager · Team Bot Admin',
     systemRole: 'team_bot_admin',
-    roleBadge: 'Team Bot 管理员',
   },
   {
     employeeId: 'E1003',
@@ -78,7 +79,6 @@ export const DEMO_EMPLOYEE_ACCOUNTS: ReadonlyArray<DemoEmployeeAccount> = [
     department: 'Backend Engineering',
     roleTitle: 'Senior Backend Engineer',
     systemRole: 'member',
-    roleBadge: '普通员工',
   },
 ];
 
@@ -88,7 +88,7 @@ export interface MicrosoftSsoAccount {
   displayName: string;
   email: string;
   tenantLabel: string;
-  roleBadge: string;
+  systemRole: SystemRole;
 }
 
 export const MICROSOFT_SSO_ACCOUNTS: ReadonlyArray<MicrosoftSsoAccount> = [
@@ -97,34 +97,29 @@ export const MICROSOFT_SSO_ACCOUNTS: ReadonlyArray<MicrosoftSsoAccount> = [
     employeeId: 'E1001',
     displayName: 'Alice Chen',
     email: 'alice@enterprise.local',
-    tenantLabel: 'Brother Workspace · Microsoft Entra ID (System Admin)',
-    roleBadge: '系统管理员',
+    tenantLabel: 'Brother Workspace · Microsoft Entra ID',
+    systemRole: 'system_admin',
   },
   {
     id: 'ms-bot-admin',
     employeeId: 'E1002',
     displayName: 'Carol Lin',
     email: 'carol@enterprise.local',
-    tenantLabel: 'Brother Workspace · Microsoft Entra ID (Team Bot Admin)',
-    roleBadge: 'Team Bot 管理员',
+    tenantLabel: 'Brother Workspace · Microsoft Entra ID',
+    systemRole: 'team_bot_admin',
   },
   {
     id: 'ms-member',
     employeeId: 'E1003',
     displayName: 'Bob Wu',
     email: 'bob@enterprise.local',
-    tenantLabel: 'Brother Workspace · Microsoft Entra ID (Member)',
-    roleBadge: '普通员工',
+    tenantLabel: 'Brother Workspace · Microsoft Entra ID',
+    systemRole: 'member',
   },
 ];
 
 export type LoginFocusedField = 'none' | 'account' | 'password';
-export type LoginAuthPhase =
-  | 'idle'
-  | 'submitting'
-  | 'stamped'
-  | 'tearing'
-  | 'detached';
+export type LoginAuthPhase = 'idle' | 'submitting' | 'stamped' | 'tearing' | 'detached';
 export type PrinterLedTone = 'blue' | 'amber' | 'emerald';
 
 export interface BoroPeekState {

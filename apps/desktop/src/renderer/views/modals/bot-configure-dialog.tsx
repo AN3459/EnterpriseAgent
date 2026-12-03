@@ -9,6 +9,8 @@ import type { BotConfigurationTab } from '../../../shared/link-registry/index.js
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import { canManageTeamBot } from '../../bot-config-navigation/index.js';
 import { AgentAvatar, CardDialog } from '../../components/index.js';
+import { useI18n } from '../../i18n/index.js';
+import type { MessageKey } from '../../i18n/index.js';
 import { AccessTab } from '../tabs/access-tab.js';
 import { AutomationsTab } from '../tabs/automations-tab.js';
 import { MemoriesTab } from '../tabs/memories-tab.js';
@@ -16,20 +18,20 @@ import { OverviewTab } from '../tabs/overview-tab.js';
 import { SecretsTab } from '../tabs/secrets-tab.js';
 import { SkillsTab } from '../tabs/skills-tab.js';
 
-const PERSONAL_TABS: readonly { id: BotConfigurationTab; label: string }[] = [
-  { id: 'overview', label: '性格设定' },
-  { id: 'automations', label: '定时任务' },
-  { id: 'memories', label: '长期记忆' },
-  { id: 'skills', label: '技能手册' },
+const PERSONAL_TABS: readonly { id: BotConfigurationTab; labelKey: MessageKey }[] = [
+  { id: 'overview', labelKey: 'botConfig.tabs.personalOverview' },
+  { id: 'automations', labelKey: 'botConfig.tabs.automations' },
+  { id: 'memories', labelKey: 'botConfig.tabs.memories' },
+  { id: 'skills', labelKey: 'botConfig.tabs.skills' },
 ];
 
-const TEAM_BOT_TABS: readonly { id: BotConfigurationTab; label: string }[] = [
-  { id: 'overview', label: '参数微调' },
-  { id: 'skills', label: '技能配置 (Skill)' },
-  { id: 'automations', label: '定时任务' },
-  { id: 'memories', label: '共享记忆' },
-  { id: 'secrets', label: '服务凭据' },
-  { id: 'access', label: '审批与权限' },
+const TEAM_BOT_TABS: readonly { id: BotConfigurationTab; labelKey: MessageKey }[] = [
+  { id: 'overview', labelKey: 'botConfig.tabs.teamOverview' },
+  { id: 'skills', labelKey: 'botConfig.tabs.skillsConfig' },
+  { id: 'automations', labelKey: 'botConfig.tabs.automations' },
+  { id: 'memories', labelKey: 'botConfig.tabs.sharedMemories' },
+  { id: 'secrets', labelKey: 'botConfig.tabs.secrets' },
+  { id: 'access', labelKey: 'botConfig.tabs.access' },
 ];
 
 export const BotConfigureDialog: React.FC<{
@@ -38,6 +40,7 @@ export const BotConfigureDialog: React.FC<{
 }> = ({ agentId, initialTab = 'overview' }) => {
   const runtime = useAppRuntime();
   const state = useAppState();
+  const { t } = useI18n();
   const currentPrincipal = state.authSession?.principal ?? null;
 
   const agent = state.agents.find((a) => a.id === agentId);
@@ -75,7 +78,7 @@ export const BotConfigureDialog: React.FC<{
             <AgentAvatar size="sm" name={agent.name} theme={state.theme} />
           )}
           <span>
-            {agent.name} · {isTeamBot ? 'Team Bot 参数与 Skill 工作台' : '助手设置'}
+            {agent.name} · {isTeamBot ? t('botConfig.teamSuffix') : t('botConfig.personalSuffix')}
           </span>
         </span>
       }
@@ -92,7 +95,7 @@ export const BotConfigureDialog: React.FC<{
                 className="sand-seg-item"
                 onClick={() => setTab(item.id)}
               >
-                {item.label}
+                {t(item.labelKey)}
               </button>
             ))}
           </div>

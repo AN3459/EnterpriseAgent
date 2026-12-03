@@ -3,6 +3,8 @@ import path from 'node:path';
 import { dialog, shell } from 'electron';
 import type { MainArguments } from '../../shared/desktop-contracts/edges.js';
 import type { AttachmentKind, PickedAttachmentPayload } from '../../shared/ea-types.js';
+import { translate } from '../../shared/i18n/index.js';
+import type { Locale } from '../../shared/i18n/index.js';
 import type { MainHandlerHost } from './types.js';
 
 const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
@@ -61,14 +63,22 @@ function inferAttachmentMimeAndKind(filename: string): { mimeType: string; kind:
   }
 }
 
-async function readPickedLocalFile(filePath: string): Promise<PickedAttachmentPayload | null> {
+async function readPickedLocalFile(
+  filePath: string,
+  locale: Locale,
+): Promise<PickedAttachmentPayload | null> {
   const stat = await fs.stat(filePath).catch(() => null);
   if (!stat || !stat.isFile()) return null;
   const filename = path.basename(filePath);
   const { mimeType, kind } = inferAttachmentMimeAndKind(filename);
   const limit = kind === 'image' ? MAX_IMAGE_BYTES : MAX_FILE_BYTES;
   if (stat.size > limit) {
-    throw new Error(`文件 “${filename}” 超过 ${Math.round(limit / (1024 * 1024))} MB 上限`);
+    throw new Error(
+      translate(locale, 'dialogs.attachmentTooLarge', {
+        name: filename,
+        size: Math.round(limit / (1024 * 1024)),
+      }),
+    );
   }
   const buf = await fs.readFile(filePath);
   const bytesBase64 = buf.toString('base64');
@@ -88,6 +98,9 @@ async function readPickedLocalFile(filePath: string): Promise<PickedAttachmentPa
 }
 
 export function createShellHandlers(host: MainHandlerHost) {
+  const tr = (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) =>
+    translate(host.settings.get().locale, key, params);
+
   return {
     openExternal: async ({ url }: MainArguments<'openExternal'>) => {
       const parsed = new URL(url);
@@ -103,11 +116,11 @@ export function createShellHandlers(host: MainHandlerHost) {
       const res = win
         ? await dialog.showOpenDialog(win, {
             properties: ['openDirectory', 'createDirectory'],
-            title: 'Select Enterprise Workspace Folder',
+            title: tr('dialogs.pickWorkspaceTitle'),
           })
         : await dialog.showOpenDialog({
             properties: ['openDirectory', 'createDirectory'],
-            title: 'Select Enterprise Workspace Folder',
+            title: tr('dialogs.pickWorkspaceTitle'),
           });
       if (res.canceled || res.filePaths.length === 0) return null;
       return res.filePaths[0] ?? null;
@@ -117,7 +130,7 @@ export function createShellHandlers(host: MainHandlerHost) {
       const win = host.getWindow();
       const options: Electron.OpenDialogOptions = {
         properties: ['openFile', 'multiSelections'],
-        title: '选择要附加到对话的文件',
+        title: tr('dialogs.pickAttachmentsTitle'),
       };
       const res = win
         ? await dialog.showOpenDialog(win, options)
@@ -125,7 +138,7 @@ export function createShellHandlers(host: MainHandlerHost) {
       if (res.canceled || res.filePaths.length === 0) return [];
       const out: PickedAttachmentPayload[] = [];
       for (const fp of res.filePaths) {
-        const picked = await readPickedLocalFile(fp);
+        const picked = await readPickedLocalFile(fp, host.settings.get().locale);
         if (picked) out.push(picked);
       }
       return out;
@@ -134,7 +147,7 @@ export function createShellHandlers(host: MainHandlerHost) {
     readLocalFileForAttachment: async ({
       filePath,
     }: MainArguments<'readLocalFileForAttachment'>) => {
-      return readPickedLocalFile(filePath);
+      return readPickedLocalFile(filePath, host.settings.get().locale);
     },
 
     saveAttachmentToDisk: async ({
@@ -154,13 +167,13 @@ export function createShellHandlers(host: MainHandlerHost) {
 
       const resp = await fetch(url, { headers });
       if (!resp.ok) {
-        throw new Error(`下载附件失败 (HTTP ${resp.status})`);
+        throw new Error(tr('dialogs.downloadFailed', { status: resp.status }));
       }
       const bytes = Buffer.from(await resp.arrayBuffer());
       const defaultPath = suggestedName?.trim() || `${attachmentId}.bin`;
       const win = host.getWindow();
       const saveOpts: Electron.SaveDialogOptions = {
-        title: '保存附件',
+        title: tr('dialogs.saveAttachmentTitle'),
         defaultPath,
       };
       const res = win
@@ -210,12 +223,20 @@ export function createShellHandlers(host: MainHandlerHost) {
       return theme;
     },
 
+    getLocalePreference: async () => host.settings.get().locale,
+
+    setLocalePreference: async ({ locale }: MainArguments<'setLocalePreference'>) => {
+      await host.settings.update({ locale });
+      host.onLocaleChanged?.(locale);
+      return locale;
+    },
+
     getHostDaemonStatus: async () => host.supervisor.diagnosticsSnapshot(),
 
     restartHostDaemon: async () => {
       const role = host.getCachedRole();
       if (role && role !== 'system_admin') {
-        throw new Error('仅系统管理员（System Admin）可重启守护进程');
+        throw new Error(tr('dialogs.adminRestartOnly'));
       }
       const diag = await host.supervisor.restart();
       host.coordinator.notifyEndpointChanged();

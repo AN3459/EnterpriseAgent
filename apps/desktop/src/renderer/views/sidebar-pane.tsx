@@ -20,12 +20,15 @@ import {
   getSystemRoleLabel,
 } from '../bot-config-navigation/index.js';
 import { AgentAvatar, GroupAvatar, Icon, IconButton } from '../components/index.js';
+import { useI18n } from '../i18n/index.js';
+import type { Locale } from '../i18n/index.js';
+import { translate } from '../../shared/i18n/index.js';
 import { getConversationPreview } from '../transcript-store/index.js';
 
-function formatShortTime(tsMs: number | null | undefined): string {
+function formatShortTime(tsMs: number | null | undefined, locale: Locale): string {
   if (!tsMs) return '';
   const diff = Date.now() - tsMs;
-  if (diff < 60_000) return '刚刚';
+  if (diff < 60_000) return translate(locale, 'time.justNow');
   const d = new Date(tsMs);
   const now = new Date();
   if (
@@ -42,9 +45,12 @@ function formatShortTime(tsMs: number | null | undefined): string {
     d.getMonth() === yesterday.getMonth() &&
     d.getDate() === yesterday.getDate()
   ) {
-    return '昨天';
+    return translate(locale, 'time.yesterday');
   }
-  return `${d.getMonth() + 1}/${d.getDate()}`;
+  return new Intl.DateTimeFormat(locale, {
+    month: 'short',
+    day: 'numeric',
+  }).format(d);
 }
 
 export const SidebarPane: React.FC = () => {
@@ -52,14 +58,14 @@ export const SidebarPane: React.FC = () => {
   const state = useAppState();
   const sidebar = useSidebarState();
   const transcript = useSessionTranscript(state.selectedSessionId);
+  const { t, locale } = useI18n();
 
   const [filterOpen, setFilterOpen] = useState(false);
   const [filterQuery, setFilterQuery] = useState('');
 
   const currentPrincipal = state.authSession?.principal ?? null;
   const isSysAdmin = canConfigureSystem(currentPrincipal);
-  const isBotAdminOrAbove =
-    isSysAdmin || currentPrincipal?.system_role === 'team_bot_admin';
+  const isBotAdminOrAbove = isSysAdmin || currentPrincipal?.system_role === 'team_bot_admin';
 
   const boro = resolvePrimaryBoroAgent(state.agents);
   const activeAgent = state.agents.find((a) => a.id === state.selectedAgentId) ?? boro;
@@ -82,9 +88,7 @@ export const SidebarPane: React.FC = () => {
       state.agents.filter(
         (a) =>
           a.kind === 'group' &&
-          (!q ||
-            a.name.toLowerCase().includes(q) ||
-            a.description.toLowerCase().includes(q)),
+          (!q || a.name.toLowerCase().includes(q) || a.description.toLowerCase().includes(q)),
       ),
     [state.agents, q],
   );
@@ -96,7 +100,9 @@ export const SidebarPane: React.FC = () => {
     [state.sessions, boro],
   );
 
-  const getAgentPreview = (agent: AgentProfile): { preview: string; time: string; active: boolean } => {
+  const getAgentPreview = (
+    agent: AgentProfile,
+  ): { preview: string; time: string; active: boolean } => {
     const matchingSessions = state.sessions
       .filter((s) => s.agent_id === agent.id && !s.title.startsWith('[Routine]'))
       .sort((a, b) => b.updated_at_ms - a.updated_at_ms);
@@ -107,7 +113,7 @@ export const SidebarPane: React.FC = () => {
       if (preview) {
         return {
           preview,
-          time: formatShortTime(timestampMs ?? topSession.updated_at_ms),
+          time: formatShortTime(timestampMs ?? topSession.updated_at_ms, locale),
           active: snap.turnActive,
         };
       }
@@ -115,9 +121,11 @@ export const SidebarPane: React.FC = () => {
         return {
           preview:
             agent.kind === 'group'
-              ? `${(agent.member_agent_ids ?? []).length} 位成员协作`
+              ? t('sidebar.groupMembers', {
+                  count: (agent.member_agent_ids ?? []).length,
+                })
               : agent.description || `@${agent.handle}`,
-          time: formatShortTime(topSession.updated_at_ms),
+          time: formatShortTime(topSession.updated_at_ms, locale),
           active: false,
         };
       }
@@ -125,15 +133,16 @@ export const SidebarPane: React.FC = () => {
     return {
       preview:
         agent.kind === 'group'
-          ? `${(agent.member_agent_ids ?? []).length} 位成员`
+          ? t('sidebar.groupMembersShort', {
+              count: (agent.member_agent_ids ?? []).length,
+            })
           : agent.description || `@${agent.handle}`,
       time: '',
       active: false,
     };
   };
 
-  const activeModelLabel =
-    state.daemonConfig?.provider.model ?? 'Configure Model';
+  const activeModelLabel = state.daemonConfig?.provider.model ?? t('chat.configureModel');
   const collapsed = sidebar.isCollapsed;
   const isRunning = Boolean(transcript?.turnActive);
 
@@ -143,7 +152,7 @@ export const SidebarPane: React.FC = () => {
         <div className="sand-sidebar-titlebar">
           <IconButton
             icon="sidebar-left"
-            label="展开侧边栏"
+            label={t('sidebar.expand')}
             className="sand-no-drag"
             onClick={() => void runtime.toggleSidebarCollapsed()}
           />
@@ -152,7 +161,7 @@ export const SidebarPane: React.FC = () => {
         <div className="sand-sidebar-rail">
           <IconButton
             icon="pencil-square"
-            label="发起新对话 / 新建群聊"
+            label={t('sidebar.newChat')}
             shape="circle"
             variant="secondary"
             onClick={() => runtime.startNewConversation()}
@@ -220,7 +229,7 @@ export const SidebarPane: React.FC = () => {
         <div className="sand-sidebar-footer" style={{ justifyContent: 'center' }}>
           <IconButton
             icon="settings-gear"
-            label={isSysAdmin ? '设置与模型配置' : '通行证与外观设置'}
+            label={isSysAdmin ? t('sidebar.settingsAdmin') : t('sidebar.settingsUser')}
             onClick={() =>
               runtime.openModal({
                 kind: 'settings',
@@ -239,13 +248,13 @@ export const SidebarPane: React.FC = () => {
         <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
           <IconButton
             icon="sidebar-left"
-            label="收起侧边栏"
+            label={t('sidebar.collapse')}
             className="sand-no-drag"
             onClick={() => void runtime.toggleSidebarCollapsed()}
           />
           <IconButton
             icon="magnifying-glass"
-            label="筛选对话或打开快捷面板 (⌘K)"
+            label={t('sidebar.search')}
             className="sand-no-drag"
             onClick={() => setFilterOpen((v) => !v)}
           />
@@ -254,7 +263,7 @@ export const SidebarPane: React.FC = () => {
         <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
           <IconButton
             icon="pencil-square"
-            label="发起新对话 / 新建群聊"
+            label={t('sidebar.newChat')}
             className="sand-no-drag"
             onClick={() => runtime.startNewConversation()}
           />
@@ -267,14 +276,14 @@ export const SidebarPane: React.FC = () => {
             <Icon name="magnifying-glass" size="xs" />
             <input
               type="text"
-              placeholder="筛选对话与群聊…"
+              placeholder={t('sidebar.filterPlaceholder')}
               value={filterQuery}
               onChange={(e) => setFilterQuery(e.target.value)}
             />
             {filterQuery && (
               <IconButton
                 icon="close"
-                label="清除筛选"
+                label={t('sidebar.clearFilter')}
                 size="sm"
                 onClick={() => setFilterQuery('')}
               />
@@ -285,58 +294,62 @@ export const SidebarPane: React.FC = () => {
 
       <div className="sand-sidebar-scroll sand-agents-list">
         {/* Pinned Personal Companion: Boro */}
-        {boro && (!q || boro.name.toLowerCase().includes(q) || 'boro'.includes(q)) && (() => {
-          const info = getAgentPreview(boro);
-          const selected = !state.composingNewChat && activeAgent?.id === boro.id;
-          return (
-            <div className="sand-agents-section">
-              <div
-                className="sand-agent-item"
-                data-active={selected}
-                role="button"
-                tabIndex={0}
-                onClick={() => void runtime.openPrimaryChat()}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void runtime.openPrimaryChat();
-                }}
-              >
-                <div className="sand-agent-item__avatar">
-                  <AgentAvatar
-                    size="md"
-                    name={boro.name}
-                    theme={state.theme}
-                    isWorking={info.active || (selected && isRunning)}
-                  />
-                </div>
-                <div className="sand-agent-item__body">
-                  <div className="sand-agent-item__title">
-                    <span className="sand-agent-item__name">{boro.name}</span>
-                    {info.time && <span className="sand-agent-item__time">{info.time}</span>}
+        {boro &&
+          (!q || boro.name.toLowerCase().includes(q) || 'boro'.includes(q)) &&
+          (() => {
+            const info = getAgentPreview(boro);
+            const selected = !state.composingNewChat && activeAgent?.id === boro.id;
+            return (
+              <div className="sand-agents-section">
+                <div
+                  className="sand-agent-item"
+                  data-active={selected}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => void runtime.openPrimaryChat()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void runtime.openPrimaryChat();
+                  }}
+                >
+                  <div className="sand-agent-item__avatar">
+                    <AgentAvatar
+                      size="md"
+                      name={boro.name}
+                      theme={state.theme}
+                      isWorking={info.active || (selected && isRunning)}
+                    />
                   </div>
-                  <div className="sand-agent-item__preview-row">
-                    <span className="sand-agent-item__preview">
-                      {info.active ? '正在回复…' : info.preview || '随时待命'}
-                    </span>
-                    <Icon name="pin-filled" size="xs" className="sand-agent-item__pin-mark" />
+                  <div className="sand-agent-item__body">
+                    <div className="sand-agent-item__title">
+                      <span className="sand-agent-item__name">{boro.name}</span>
+                      {info.time && <span className="sand-agent-item__time">{info.time}</span>}
+                    </div>
+                    <div className="sand-agent-item__preview-row">
+                      <span className="sand-agent-item__preview">
+                        {info.active
+                          ? t('sidebar.replying')
+                          : info.preview || t('sidebar.standingBy')}
+                      </span>
+                      <Icon name="pin-filled" size="xs" className="sand-agent-item__pin-mark" />
+                    </div>
                   </div>
                 </div>
               </div>
-            </div>
-          );
-        })()}
+            );
+          })()}
 
         {/* Group Chats Section */}
         <div className="sand-agents-section">
           <div className="sand-section-head">
             <span className="sand-section-label">
-              <span>群聊</span>
+              <span>{t('sidebar.groups')}</span>
               {groupRooms.length > 0 && (
                 <span className="sand-section-count">{groupRooms.length}</span>
               )}
             </span>
             <IconButton
               icon="plus"
-              label="新建群聊"
+              label={t('sidebar.newGroupAria')}
               size="sm"
               onClick={() => runtime.startNewConversation()}
             />
@@ -352,8 +365,8 @@ export const SidebarPane: React.FC = () => {
                 <Icon name="users" size="sm" />
               </span>
               <span className="sand-agent-item__body">
-                <span className="sand-agent-item__name">新建跨 Bot 协作群聊</span>
-                <span className="sand-agent-item__preview">点击挑选多位数字员工联合处理任务</span>
+                <span className="sand-agent-item__name">{t('sidebar.newGroupTitle')}</span>
+                <span className="sand-agent-item__preview">{t('sidebar.newGroupDesc')}</span>
               </span>
             </button>
           ) : (
@@ -395,7 +408,7 @@ export const SidebarPane: React.FC = () => {
           <div className="sand-agents-section">
             <div className="sand-section-head">
               <span className="sand-section-label">
-                <span>团队数字员工</span>
+                <span>{t('sidebar.teamBots')}</span>
                 <span className="sand-section-count">{teamBots.length}</span>
               </span>
             </div>
@@ -433,7 +446,7 @@ export const SidebarPane: React.FC = () => {
                       </div>
                       <div className="sand-agent-item__preview-row">
                         <span className="sand-agent-item__preview">
-                          {info.active ? '正在处理…' : info.preview}
+                          {info.active ? t('sidebar.processing') : info.preview}
                         </span>
                       </div>
                     </div>
@@ -442,7 +455,7 @@ export const SidebarPane: React.FC = () => {
                     <div className="sand-agent-hover-actions">
                       <IconButton
                         icon="sliders"
-                        label={`配置 ${bot.name} 参数与 Skill`}
+                        label={t('sidebar.configureBot', { name: bot.name })}
                         size="sm"
                         onClick={() =>
                           runtime.openModal({
@@ -465,7 +478,7 @@ export const SidebarPane: React.FC = () => {
           <div className="sand-agents-section">
             <div className="sand-section-head">
               <span className="sand-section-label">
-                <span>后台定时记录</span>
+                <span>{t('sidebar.routineLogs')}</span>
                 <span className="sand-section-count">{routineSessions.length}</span>
               </span>
             </div>
@@ -494,7 +507,7 @@ export const SidebarPane: React.FC = () => {
         <button
           type="button"
           className="sand-account-trigger"
-          title="查看员工通行证与权限"
+          title={t('sidebar.accountTitle')}
           onClick={() =>
             runtime.openModal({
               kind: 'settings',
@@ -504,13 +517,15 @@ export const SidebarPane: React.FC = () => {
         >
           <span
             className="sand-speaker-dot"
-            style={{ background: isSysAdmin ? '#0d2ea0' : isBotAdminOrAbove ? '#7c3aed' : '#475569' }}
+            style={{
+              background: isSysAdmin ? '#0d2ea0' : isBotAdminOrAbove ? '#7c3aed' : '#475569',
+            }}
           >
             {(currentPrincipal?.display_name ?? 'U').slice(0, 1).toUpperCase()}
           </span>
           <span style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column' }}>
             <span className="sand-agents-sidebar__account-name">
-              {currentPrincipal?.display_name ?? '未登录'}{' '}
+              {currentPrincipal?.display_name ?? t('sidebar.signedOut')}{' '}
               {currentPrincipal?.employee_id ? `(${currentPrincipal.employee_id})` : ''}
             </span>
             <span className="sand-account-meta-line">
@@ -532,7 +547,7 @@ export const SidebarPane: React.FC = () => {
 
         <IconButton
           icon="settings-gear"
-          label={isSysAdmin ? '设置与模型配置' : '通行证与外观设置'}
+          label={isSysAdmin ? t('sidebar.settingsAdmin') : t('sidebar.settingsUser')}
           onClick={() =>
             runtime.openModal({
               kind: 'settings',
@@ -542,7 +557,7 @@ export const SidebarPane: React.FC = () => {
         />
         <IconButton
           icon="external-link"
-          label="退出当前员工登录"
+          label={t('sidebar.logout')}
           onClick={() => void runtime.logout()}
         />
       </div>

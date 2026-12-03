@@ -27,45 +27,56 @@ test('attachment classification, byte formatting, admission limits & group namin
   assert.equal(formatAttachmentBytes(4096), '4.0 KB');
   assert.equal(formatAttachmentBytes(2 * 1024 * 1024), '2.0 MB');
 
-  assert.equal(buildDefaultGroupName(['Boro', 'SecOps', 'Release']), 'Boro、SecOps、Release');
   assert.equal(
-    buildDefaultGroupName(['Boro', 'SecOps', 'Release', 'Perf']),
-    'Boro、SecOps 等 4 位',
+    buildDefaultGroupName(['Boro', 'SecOps', 'Release'], 'zh-CN'),
+    'Boro、SecOps、Release',
+  );
+  assert.equal(
+    buildDefaultGroupName(['Boro', 'SecOps', 'Release', 'Perf'], 'zh-CN'),
+    'Boro、SecOps 等 2 位（共 4 位）',
+  );
+  assert.equal(
+    buildDefaultGroupName(['Boro', 'SecOps', 'Release', 'Perf'], 'en-US'),
+    'Boro, SecOps and 2 more (4 total)',
   );
 
   // Oversized image & oversized file rejected gracefully while valid files admitted & deduped
-  const { next, notice } = admitPickedAttachments([], [
-    {
-      filename: 'huge.png',
-      mimeType: 'image/png',
-      byteSize: MAX_IMAGE_ATTACHMENT_BYTES + 1,
-      kind: 'image',
-      bytesBase64: 'AA==',
-    },
-    {
-      filename: 'huge.bin',
-      mimeType: 'application/octet-stream',
-      byteSize: MAX_FILE_ATTACHMENT_BYTES + 1,
-      kind: 'file',
-      bytesBase64: 'AA==',
-    },
-    {
-      filename: 'report.md',
-      mimeType: 'text/markdown',
-      byteSize: 120,
-      kind: 'text',
-      sourcePath: '/tmp/report.md',
-      bytesBase64: 'SGVsbG8=',
-    },
-    {
-      filename: 'report.md',
-      mimeType: 'text/markdown',
-      byteSize: 120,
-      kind: 'text',
-      sourcePath: '/tmp/report.md',
-      bytesBase64: 'SGVsbG8=',
-    },
-  ]);
+  const { next, notice } = admitPickedAttachments(
+    [],
+    [
+      {
+        filename: 'huge.png',
+        mimeType: 'image/png',
+        byteSize: MAX_IMAGE_ATTACHMENT_BYTES + 1,
+        kind: 'image',
+        bytesBase64: 'AA==',
+      },
+      {
+        filename: 'huge.bin',
+        mimeType: 'application/octet-stream',
+        byteSize: MAX_FILE_ATTACHMENT_BYTES + 1,
+        kind: 'file',
+        bytesBase64: 'AA==',
+      },
+      {
+        filename: 'report.md',
+        mimeType: 'text/markdown',
+        byteSize: 120,
+        kind: 'text',
+        sourcePath: '/tmp/report.md',
+        bytesBase64: 'SGVsbG8=',
+      },
+      {
+        filename: 'report.md',
+        mimeType: 'text/markdown',
+        byteSize: 120,
+        kind: 'text',
+        sourcePath: '/tmp/report.md',
+        bytesBase64: 'SGVsbG8=',
+      },
+    ],
+    'zh-CN',
+  );
 
   assert.equal(next.length, 1);
   assert.equal(next[0].filename, 'report.md');
@@ -79,7 +90,7 @@ test('attachment classification, byte formatting, admission limits & group namin
     kind: 'text' as const,
     bytesBase64: 'YQ==',
   }));
-  const batch = admitPickedAttachments([], tenIncoming);
+  const batch = admitPickedAttachments([], tenIncoming, 'zh-CN');
   assert.equal(batch.next.length, MAX_STAGED_ATTACHMENTS_PER_TURN);
   assert.ok(batch.notice?.includes(`${MAX_STAGED_ATTACHMENTS_PER_TURN}`));
 });
@@ -121,10 +132,13 @@ test('transcript store preserves turn attachments, timestamps and conversation p
   }
 
   // When assistant has no text yet, falls back cleanly or reports replying; preview shows attachment when only user turn exists
-  const p0 = getConversationPreview({
-    ...state,
-    items: [state.items[0]],
-  });
+  const p0 = getConversationPreview(
+    {
+      ...state,
+      items: [state.items[0]],
+    },
+    'zh-CN',
+  );
   assert.equal(p0.preview, '[文件] architecture.png');
   assert.equal(p0.timestampMs, 1700000000100);
 
@@ -135,6 +149,6 @@ test('transcript store preserves turn attachments, timestamps and conversation p
     turn_id: 't1',
     msg: { type: 'text_delta', delta: 'Looks great! Clean architecture.' },
   });
-  const p1 = getConversationPreview(state);
+  const p1 = getConversationPreview(state, 'zh-CN');
   assert.equal(p1.preview, 'Looks great! Clean architecture.');
 });

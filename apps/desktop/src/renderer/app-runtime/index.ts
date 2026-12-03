@@ -37,7 +37,10 @@ import type {
 } from '../../shared/ea-types.js';
 import { buildDefaultGroupName } from '../chat-composer-draft-flow/attachments.js';
 import type { AppRoute, BotConfigurationTab } from '../../shared/link-registry/index.js';
+import { translate } from '../../shared/i18n/index.js';
+import type { Locale } from '../../shared/i18n/index.js';
 import type { GrokDesktopGlobal } from '../../preload/index.js';
+import { getActiveLocale, setActiveLocale } from '../i18n/index.js';
 import { createNamedStore, useStore } from '../reactive-store/index.js';
 import type { MutableStore } from '../reactive-store/index.js';
 import { createSidebarUiStore } from '../sidebar-runtime/index.js';
@@ -51,13 +54,7 @@ import type {
 import { TranscriptStoreRegistry } from '../transcript-store/index.js';
 
 export type SettingsSectionId =
-  | 'account'
-  | 'models'
-  | 'daemon'
-  | 'appearance'
-  | 'security'
-  | 'mcp'
-  | 'principals';
+  'account' | 'models' | 'daemon' | 'appearance' | 'language' | 'security' | 'mcp' | 'principals';
 
 export type ActiveModalState =
   | null
@@ -86,6 +83,7 @@ export interface AppStateSnapshot {
   errorBanner: string | null;
   transportState: TransportState;
   theme: 'dark' | 'light';
+  locale: Locale;
   defaultWorkspace: string;
   activePrincipalId: string;
   principals: PrincipalRecord[];
@@ -139,6 +137,7 @@ export class AppRuntime {
       errorBanner: null,
       transportState: 'down',
       theme: 'dark',
+      locale: getActiveLocale(),
       defaultWorkspace: '',
       activePrincipalId: 'usr_alice',
       principals: [],
@@ -183,6 +182,7 @@ export class AppRuntime {
     try {
       const [
         theme,
+        locale,
         defaultWorkspace,
         activePrincipalId,
         pinnedAgentIds,
@@ -191,6 +191,7 @@ export class AppRuntime {
         daemonStatus,
       ] = await Promise.all([
         this.mainRpc.getThemePreference(),
+        this.mainRpc.getLocalePreference(),
         this.mainRpc.getDefaultWorkspace(),
         this.mainRpc.getActivePrincipal(),
         this.mainRpc.getHostPinnedAgents(),
@@ -200,6 +201,7 @@ export class AppRuntime {
       ]);
 
       document.documentElement.dataset.theme = theme;
+      setActiveLocale(locale);
       this.sidebarStore.update((prev) => ({
         ...prev,
         isCollapsed: collapsed,
@@ -208,6 +210,7 @@ export class AppRuntime {
       this.appStore.update((prev) => ({
         ...prev,
         theme,
+        locale,
         defaultWorkspace,
         activePrincipalId,
         endpointSettings,
@@ -261,7 +264,9 @@ export class AppRuntime {
 
   /** Activates an authenticated employee session in the workspace and hydrates roster/RBAC state. */
   async completeLogin(session: AuthSessionInfo): Promise<void> {
-    const principals = await this.mainRpc.listEnterprisePrincipals().catch(() => [session.principal]);
+    const principals = await this.mainRpc
+      .listEnterprisePrincipals()
+      .catch(() => [session.principal]);
     this.appStore.update((prev) => ({
       ...prev,
       authSession: session,
@@ -320,7 +325,7 @@ export class AppRuntime {
   private async connectCoordinator(): Promise<void> {
     const claimed = await new Promise<CoordinatorPortClient>((resolve, reject) => {
       const timer = setTimeout(() => {
-        reject(new Error('Timed out waiting for Coordinator MessagePort lease.'));
+        reject(new Error(translate(getActiveLocale(), 'app.errors.coordinatorTimeout')));
       }, 8000);
       const lease = this.desktop.coordinatorBridge.claim({
         onPort(port) {
@@ -330,7 +335,7 @@ export class AppRuntime {
       });
       if (!lease) {
         clearTimeout(timer);
-        reject(new Error('Coordinator bridge rejected consumer lease.'));
+        reject(new Error(translate(getActiveLocale(), 'app.errors.coordinatorRejected')));
         return;
       }
       this.cleanupFns.push(() => lease.release());
@@ -366,7 +371,7 @@ export class AppRuntime {
   private async runSmokeSelfCheck(defaultWorkspace: string): Promise<void> {
     const ping = await this.mainRpc.pingMainEdge();
     if (!ping.ok) {
-      throw new Error('Main RPC ping returned ok=false');
+      throw new Error(translate(getActiveLocale(), 'app.errors.rpcPingFailed'));
     }
     const coord = this.requireCoordinator();
     const roster = await coord.getServerAgentRoster();
@@ -429,7 +434,10 @@ export class AppRuntime {
       password: '123456',
       remember_me: false,
     });
-    if (bobSession.capabilities.can_configure_system || bobSession.capabilities.can_manage_team_bots) {
+    if (
+      bobSession.capabilities.can_configure_system ||
+      bobSession.capabilities.can_manage_team_bots
+    ) {
       throw new Error('Smoke RBAC check failed: E1003 Member must not hold admin capabilities');
     }
     let bobConfigDenied = false;
@@ -447,7 +455,10 @@ export class AppRuntime {
       password: '123456',
       remember_me: false,
     });
-    if (carolSession.capabilities.can_configure_system || !carolSession.capabilities.can_manage_team_bots) {
+    if (
+      carolSession.capabilities.can_configure_system ||
+      !carolSession.capabilities.can_manage_team_bots
+    ) {
       throw new Error('Smoke RBAC check failed: E1002 capabilities mismatch');
     }
     const aliceSession = await this.mainRpc.loginWithEmployeeId({
@@ -457,12 +468,35 @@ export class AppRuntime {
     });
     await this.completeLogin(aliceSession);
 
+    // Verify live language switching: catalog, DOM lang/title, React re-render, and persistence.
+    const localeChecks = [
+      { locale: 'ja-JP' as const, probe: 'グループ' },
+      { locale: 'zh-CN' as const, probe: '群聊' },
+      { locale: 'en-US' as const, probe: 'Groups' },
+    ];
+    for (const check of localeChecks) {
+      await this.setLocale(check.locale);
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+      });
+      if (document.documentElement.lang !== check.locale) {
+        throw new Error(`Smoke locale check failed: html lang is ${document.documentElement.lang}`);
+      }
+      if (!document.body.textContent?.includes(check.probe)) {
+        throw new Error(`Smoke locale check failed: UI copy for ${check.locale} was not applied`);
+      }
+      const persisted = await this.mainRpc.getLocalePreference();
+      if (persisted !== check.locale) {
+        throw new Error(`Smoke locale check failed: ${check.locale} was not persisted`);
+      }
+    }
+
     this.desktop.notifySmokeReady({ ok: true });
   }
 
   private requireCoordinator(): CoordinatorSource {
     if (!this.coordinator) {
-      throw new Error('Coordinator transport is not ready yet.');
+      throw new Error(translate(getActiveLocale(), 'app.errors.coordinatorUnavailable'));
     }
     return this.coordinator;
   }
@@ -506,6 +540,16 @@ export class AppRuntime {
     const next = !this.sidebarStore.get().isCollapsed;
     this.sidebarStore.update((prev) => ({ ...prev, isCollapsed: next }));
     await this.mainRpc.setSidebarCollapsedPref({ collapsed: next });
+  }
+
+  async setLocale(next: Locale): Promise<void> {
+    setActiveLocale(next);
+    this.appStore.update((prev) => ({ ...prev, locale: next }));
+    try {
+      await this.mainRpc.setLocalePreference({ locale: next });
+    } catch (err) {
+      this.setError(err instanceof Error ? err.message : String(err));
+    }
   }
 
   async setTheme(next: 'dark' | 'light'): Promise<void> {
@@ -670,9 +714,7 @@ export class AppRuntime {
       coord.getSessionCheckpoints(sessionId).catch(() => []),
       coord.getSessionWorktreeDiff(sessionId).catch(() => null),
       coord.listSessionAttachments(sessionId).catch(() => []),
-      repoCwd
-        ? coord.getRepoActiveClaims(repoCwd, sessionId).catch(() => [])
-        : Promise.resolve([]),
+      repoCwd ? coord.getRepoActiveClaims(repoCwd, sessionId).catch(() => []) : Promise.resolve([]),
     ]);
     const store = this.transcripts.getOrCreate(sessionId);
     store.update((prev) => ({ ...prev, checkpoints }));
@@ -868,7 +910,7 @@ export class AppRuntime {
       const agent =
         state.agents.find((a) => a.id === targetId) ?? resolvePrimaryBoroAgent(state.agents);
       if (!agent) {
-        throw new Error('Boro assistant profile is unavailable.');
+        throw new Error(translate(getActiveLocale(), 'app.errors.boroUnavailable'));
       }
       const existing = state.sessions.find(
         (s) => s.agent_id === agent.id && !s.title.startsWith('[Routine]'),
@@ -963,9 +1005,7 @@ export class AppRuntime {
       name: groupName,
       member_agent_ids: ids,
       primary_agent_id:
-        input.primaryAgentId && ids.includes(input.primaryAgentId)
-          ? input.primaryAgentId
-          : ids[0],
+        input.primaryAgentId && ids.includes(input.primaryAgentId) ? input.primaryAgentId : ids[0],
       human_member_ids: [state.activePrincipalId],
     });
     this.cancelNewConversation();

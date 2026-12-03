@@ -4,9 +4,11 @@
  */
 import React, { useState } from 'react';
 import { useAppRuntime } from '../app-runtime/index.js';
+import { useI18n } from '../i18n/index.js';
 import { Icon } from './icons.js';
 
 const CodeBlock: React.FC<{ lang?: string; code: string }> = ({ lang, code }) => {
+  const { t } = useI18n();
   const [copied, setCopied] = useState(false);
 
   const handleCopy = () => {
@@ -24,12 +26,12 @@ const CodeBlock: React.FC<{ lang?: string; code: string }> = ({ lang, code }) =>
           type="button"
           className="sand-icon-btn"
           data-size="sm"
-          title="Copy code"
+          title={t('markdown.copyTitle')}
           onClick={handleCopy}
           style={{ width: 'auto', padding: '0 6px', gap: '4px', fontSize: '11px' }}
         >
           <Icon name={copied ? 'check' : 'copy'} size="xs" />
-          <span>{copied ? 'Copied' : 'Copy'}</span>
+          <span>{copied ? t('markdown.copied') : t('markdown.copy')}</span>
         </button>
       </div>
       <pre>

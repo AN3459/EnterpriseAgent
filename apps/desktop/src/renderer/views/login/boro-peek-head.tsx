@@ -9,6 +9,7 @@ import { BoroFallbackSvg } from '../../boro-3d/boroAvatarSprites.js';
 import { buildBoroModel, type BoroModelController } from '../../boro-3d/buildBoroModel.js';
 import { createProceduralTextures } from '../../boro-3d/proceduralTextures.js';
 import type { MascotMoodId } from '../../boro-3d/sceneConfig.js';
+import { useI18n } from '../../i18n/index.js';
 
 export interface BoroPeekHeadProps {
   mood: MascotMoodId;
@@ -32,12 +33,8 @@ function detectSoftwareWebGL(): boolean {
   }
 }
 
-export const BoroPeekHead: React.FC<BoroPeekHeadProps> = ({
-  mood,
-  gazeX,
-  gazeY,
-  onPat,
-}) => {
+export const BoroPeekHead: React.FC<BoroPeekHeadProps> = ({ mood, gazeX, gazeY, onPat }) => {
+  const { t } = useI18n();
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [webglUnavailable, setWebglUnavailable] = useState(false);
 
@@ -218,7 +215,7 @@ export const BoroPeekHead: React.FC<BoroPeekHeadProps> = ({
       <button
         type="button"
         onClick={handleClick}
-        aria-label="波拉桑悬浮头部（点击互动）"
+        aria-label={t('login.peekAria')}
         className="boro-peek-fallback-btn"
       >
         <BoroFallbackSvg size={172} mood={mood} />
@@ -230,7 +227,7 @@ export const BoroPeekHead: React.FC<BoroPeekHeadProps> = ({
     <button
       type="button"
       onClick={handleClick}
-      aria-label="与探头的波拉桑 Boro 互动"
+      aria-label={t('login.peekFallbackAria')}
       data-testid="boro-peek-head"
       data-mood={mood}
       className="boro-peek-btn"

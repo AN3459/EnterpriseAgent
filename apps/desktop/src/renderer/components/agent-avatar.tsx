@@ -12,6 +12,7 @@ import {
   subscribeBoroSprites,
   type MascotMoodId,
 } from '../boro-3d/index.js';
+import { useI18n } from '../i18n/index.js';
 
 const SIZE_MAP = {
   xs: 20,
@@ -47,6 +48,7 @@ export const AgentAvatar: React.FC<AgentAvatarProps> = ({
   interactiveOrbit = false,
   onPat,
 }) => {
+  const { t } = useI18n();
   const px = typeof size === 'number' ? size : SIZE_MAP[size];
   const resolvedMood: MascotMoodId = mood ?? (isWorking ? 'think' : 'smile');
 
@@ -75,7 +77,7 @@ export const AgentAvatar: React.FC<AgentAvatarProps> = ({
 
   return (
     <span
-      aria-label={`${name} 3D avatar`}
+      aria-label={t('chat.assistantAvatarAria', { name })}
       style={{
         display: 'inline-grid',
         placeItems: 'center',

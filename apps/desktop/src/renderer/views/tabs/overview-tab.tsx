@@ -14,10 +14,12 @@ import type {
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import { canManageTeamBot } from '../../bot-config-navigation/index.js';
 import { AgentAvatar, CardField } from '../../components/index.js';
+import { useI18n } from '../../i18n/index.js';
 
 export const OverviewTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
   const runtime = useAppRuntime();
   const state = useAppState();
+  const { t } = useI18n();
   const currentPrincipal = state.authSession?.principal ?? null;
   const isTeamBot = agent.kind === 'team_bot';
   const editable = canManageTeamBot(agent, currentPrincipal);
@@ -112,11 +114,7 @@ export const OverviewTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-      {!editable && (
-        <div className="sand-standing-lock-badge">
-          权限受限：仅 Team Bot 管理员或系统管理员可微调参数，当前为只读视图。
-        </div>
-      )}
+      {!editable && <div className="sand-standing-lock-badge">{t('tabs.overview.readOnly')}</div>}
 
       {!isTeamBot && (
         <div
@@ -129,9 +127,9 @@ export const OverviewTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
         >
           <AgentAvatar size="xl" name={name} theme={state.theme} />
           <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-            <strong style={{ fontSize: '15px' }}>Boro · 波拉桑 3D 形象已启用</strong>
+            <strong style={{ fontSize: '15px' }}>{t('tabs.overview.boro3dTitle')}</strong>
             <span style={{ fontSize: '12px', color: 'var(--sand-text-secondary)' }}>
-              内置 Brother 钴蓝帽冠与 2800K 琥珀光学面罩，会根据对话思考、回复、完成态自动切换表情。
+              {t('tabs.overview.boro3dDesc')}
             </span>
           </div>
         </div>
@@ -139,20 +137,24 @@ export const OverviewTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
 
       {isTeamBot ? (
         <div className="sand-row-2">
-          <CardField label="Team Bot 名称">
+          <CardField label={t('tabs.overview.teamBotName')}>
             <input value={name} disabled={!editable} onChange={(e) => setName(e.target.value)} />
           </CardField>
-          <CardField label="Handle (@标识)">
-            <input value={handle} disabled={!editable} onChange={(e) => setHandle(e.target.value)} />
+          <CardField label={t('tabs.overview.handle')}>
+            <input
+              value={handle}
+              disabled={!editable}
+              onChange={(e) => setHandle(e.target.value)}
+            />
           </CardField>
         </div>
       ) : (
-        <CardField label="助手名称">
+        <CardField label={t('tabs.overview.assistantName')}>
           <input value={name} disabled={!editable} onChange={(e) => setName(e.target.value)} />
         </CardField>
       )}
 
-      <CardField label="简介">
+      <CardField label={t('tabs.overview.description')}>
         <input
           value={description}
           disabled={!editable}
@@ -163,50 +165,48 @@ export const OverviewTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
       {isTeamBot && (
         <>
           <div className="sand-row-2">
-            <CardField label="默认执行模式">
+            <CardField label={t('tabs.overview.defaultMode')}>
               <select
                 value={defaultMode}
                 disabled={!editable}
                 onChange={(e) => setDefaultMode(e.target.value as AgentMode)}
               >
-                <option value="execute">Execute（读写与修复）</option>
-                <option value="plan">Plan（只读分析与审计）</option>
+                <option value="execute">{t('tabs.overview.execute')}</option>
+                <option value="plan">{t('tabs.overview.plan')}</option>
               </select>
             </CardField>
-            <CardField label="默认 Sentinel 安全级别">
+            <CardField label={t('tabs.overview.defaultSecurity')}>
               <select
                 value={defaultSecurity}
                 disabled={!editable}
                 onChange={(e) => setDefaultSecurity(e.target.value as SecurityPreset)}
               >
-                <option value="auto_safe">Auto Safe（默认 · 沙箱 Shell / PTY 免审批）</option>
-                <option value="strict_ask">Strict Ask（每步人工确认）</option>
-                <option value="full_auto">Full Auto（全自动沙箱执行）</option>
+                <option value="auto_safe">{t('tabs.overview.autoSafe')}</option>
+                <option value="strict_ask">{t('tabs.overview.strictAsk')}</option>
+                <option value="full_auto">{t('tabs.overview.fullAuto')}</option>
               </select>
             </CardField>
           </div>
 
           <div className="sand-row-2">
-            <CardField label="MCP 工具继承策略">
+            <CardField label={t('tabs.overview.mcpInheritance')}>
               <select
                 value={mcpMode}
                 disabled={!editable}
-                onChange={(e) =>
-                  setMcpMode(e.target.value as 'all' | 'none' | 'named' | 'except')
-                }
+                onChange={(e) => setMcpMode(e.target.value as 'all' | 'none' | 'named' | 'except')}
               >
-                <option value="all">全部继承 (All)</option>
-                <option value="none">完全隔离 (None)</option>
-                <option value="named">仅指定白名单 (Named)</option>
-                <option value="except">排除黑名单 (Except)</option>
+                <option value="all">{t('tabs.overview.mcpAll')}</option>
+                <option value="none">{t('tabs.overview.mcpNone')}</option>
+                <option value="named">{t('tabs.overview.mcpNamed')}</option>
+                <option value="except">{t('tabs.overview.mcpExcept')}</option>
               </select>
             </CardField>
             {(mcpMode === 'named' || mcpMode === 'except') && (
-              <CardField label="MCP Server 名称列表（逗号分隔）">
+              <CardField label={t('tabs.overview.mcpList')}>
                 <input
                   value={mcpList}
                   disabled={!editable}
-                  placeholder="github, osv-scanner"
+                  placeholder={t('tabs.overview.mcpListPlaceholder')}
                   onChange={(e) => setMcpList(e.target.value)}
                 />
               </CardField>
@@ -220,7 +220,7 @@ export const OverviewTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
               checked={isolateWorktree}
               onChange={(e) => setIsolateWorktree(e.target.checked)}
             />
-            <span>启用独立 Git Worktree 沙箱隔离（避免多人并发冲突）</span>
+            <span>{t('tabs.overview.isolateWorktree')}</span>
           </label>
 
           <label className="sand-checkbox-row">
@@ -230,12 +230,17 @@ export const OverviewTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
               checked={allowCollab}
               onChange={(e) => setAllowCollab(e.target.checked)}
             />
-            <span>允许通过 BotRouter 参与跨 Bot 协作与群聊委派</span>
+            <span>{t('tabs.overview.allowCollab')}</span>
           </label>
         </>
       )}
 
-      <CardField label={isTeamBot ? 'System Instructions（数字员工 SOP 与提示词）' : '交流风格与长期人设要求'} asTextarea>
+      <CardField
+        label={
+          isTeamBot ? t('tabs.overview.instructionsTeam') : t('tabs.overview.instructionsPersonal')
+        }
+        asTextarea
+      >
         <textarea
           className="sand-field-textarea"
           rows={5}
@@ -246,7 +251,7 @@ export const OverviewTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
       </CardField>
 
       {isTeamBot && (
-        <CardField label="推荐快捷指令（每行一条）" asTextarea>
+        <CardField label={t('tabs.overview.prompts')} asTextarea>
           <textarea
             className="sand-field-textarea"
             rows={3}
@@ -266,7 +271,11 @@ export const OverviewTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
             disabled={saving}
             onClick={() => void handleSave()}
           >
-            {saving ? '保存中…' : isTeamBot ? '保存并应用 Team Bot 参数' : '保存设定'}
+            {saving
+              ? t('tabs.overview.saving')
+              : isTeamBot
+                ? t('tabs.overview.saveTeam')
+                : t('tabs.overview.savePersonal')}
           </button>
         </div>
       )}

@@ -15,6 +15,7 @@ import { createCoordinatorRuntime } from '../coordinator/orchestration/index.js'
 import { mainEdgeDeclaration } from '../shared/desktop-contracts/edges.js';
 import { rpcEventChannel } from '../shared/ipc/client.js';
 import { parseAppRoute } from '../shared/link-registry/index.js';
+import { applyApplicationMenu } from './app-menu.js';
 import { CoordinatorDataOwner } from './coordinator-data/owner.js';
 import { serveMainEdge } from './ipc/main-edge.js';
 import { restrictWindowNavigation } from './ipc/sender-trust.js';
@@ -22,6 +23,7 @@ import { buildMainEdgeHandlers } from './ipc-handlers/index.js';
 import { LocalDaemonSupervisor } from './local-exec-health/index.js';
 import { FIXED_DAEMON_PORT, HostSettingsStore } from './settings/index.js';
 import type { SystemRole } from '../shared/ea-types.js';
+import { translate } from '../shared/i18n/index.js';
 
 const isSmokeTest = process.argv.includes('--smoke-test');
 const appBuildRoot = path.resolve(__dirname, '..');
@@ -46,8 +48,13 @@ async function bootstrap(): Promise<void> {
   const settings = await HostSettingsStore.load(
     app.getPath('userData'),
     isSmokeTest ? smokePort : FIXED_DAEMON_PORT,
-    { lockFixedPort: !isSmokeTest },
+    {
+      lockFixedPort: !isSmokeTest,
+      systemLanguages: app.getPreferredSystemLanguages(),
+    },
   );
+  applyApplicationMenu(settings.get().locale);
+
   if (isSmokeTest) {
     await settings.update({
       daemonUrl: `http://127.0.0.1:${smokePort}`,
@@ -65,6 +72,7 @@ async function bootstrap(): Promise<void> {
     dataDirOverride: process.env.EA_DATA_DIR || undefined,
     daemonUrl: settings.get().daemonUrl,
     authToken: settings.get().authToken,
+    getLocale: () => settings.get().locale,
   });
 
   const diag = await supervisor.ensureStarted();
@@ -121,6 +129,7 @@ async function bootstrap(): Promise<void> {
       setCachedRole: (role) => {
         cachedRole = role;
       },
+      onLocaleChanged: (locale) => applyApplicationMenu(locale),
     }),
   );
 
@@ -133,6 +142,7 @@ async function bootstrap(): Promise<void> {
       minWidth: 1080,
       minHeight: 700,
       show: !isSmokeTest,
+      title: translate(settings.get().locale, 'app.windowTitle'),
       titleBarStyle: 'hiddenInset',
       ...(process.platform === 'darwin' ? { trafficLightPosition: { x: 18, y: 18 } } : {}),
       backgroundColor: settings.get().theme === 'light' ? '#fcfcfc' : '#121212',

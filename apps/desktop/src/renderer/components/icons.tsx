@@ -48,6 +48,7 @@ export type IconName =
   | 'image'
   | 'download'
   | 'arrow-down'
+  | 'globe'
   | 'info';
 
 const SIZE_PX: Record<'xs' | 'sm' | 'md' | 'lg' | 'xl', number> = {
@@ -293,6 +294,13 @@ function renderGlyph(name: IconName): React.ReactNode {
       );
     case 'arrow-down':
       return <path d="M12 5v14M6 13l6 6 6-6" />;
+    case 'globe':
+      return (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18" />
+        </>
+      );
     case 'info':
       return (
         <>

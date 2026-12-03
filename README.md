@@ -41,6 +41,12 @@ Two first-class Agent archetypes are built in:
 1. **Personal Assistant (`personal`)**: Private 1:1 copilot (`@muse`) with multi-scope Active Memory (`global` / `workspace` / `agent`), personal routines, and `SKILL.md` playbooks, plus 1-click promotion/cloning into a Team Bot.
 2. **Team Bot / Digital Employee (`team_bot`)**: Shared collaborator bots (`@sec-fixer`, `@release-steward`) with Owner/Manager/Approver RBAC governance, isolated per-thread Git worktrees, host-brokered Service Account HTTP secrets, and Shadow Git rollback / cumulative branch diff inspection.
 
+### Internationalization
+
+The desktop UI ships in **Simplified Chinese (`zh-CN`)**, **Japanese (`ja-JP`)**, and **US English (`en-US`)**. Every role can switch the display language under **Settings → Language**; the preference is validated and persisted per device in host settings, then applied immediately to the React renderer, `document.lang`, window/document title, native dialogs, and the application menu. Dates, times, numbers, list separators, and plural forms use `Intl` with the active locale.
+
+Message catalogs live in [`apps/desktop/src/shared/i18n/locales`](apps/desktop/src/shared/i18n/locales). English is the typed source of truth, and the other catalogs are compile-time checked against its shape. `npm run test:unit` enforces key parity, non-empty copy, placeholder parity, plural interpolation, locale detection, and persistence.
+
 ## Developer Commands (`Makefile`)
 
 ```bash

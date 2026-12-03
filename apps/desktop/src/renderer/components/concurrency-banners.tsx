@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import type { PeerTaskSummary, WorktreeApplyOutcome } from '../../shared/ea-types.js';
+import { useI18n } from '../i18n/index.js';
 import { Icon, IconButton } from './icons.js';
 
 export interface RepoPeerActivityBannerProps {
@@ -19,6 +20,7 @@ export const RepoPeerActivityBanner: React.FC<RepoPeerActivityBannerProps> = ({
   onSwitchSession,
   onDismiss,
 }) => {
+  const { t } = useI18n();
   if (peers.length === 0) return null;
 
   return (
@@ -26,23 +28,23 @@ export const RepoPeerActivityBanner: React.FC<RepoPeerActivityBannerProps> = ({
       <div className="sand-peer-activity-banner__header">
         <span className="sand-peer-activity-banner__title">
           <Icon name="sparkles" size="xs" />
-          <span>同仓库协作动态 ({peers.length})</span>
+          <span>{t('peers.title', { count: peers.length })}</span>
         </span>
         {overlapHint && <span className="sand-peer-overlap-pill">{overlapHint}</span>}
         {onDismiss && (
-          <IconButton icon="close" label="暂不显示同仓库动态" size="sm" onClick={onDismiss} />
+          <IconButton icon="close" label={t('peers.dismiss')} size="sm" onClick={onDismiss} />
         )}
       </div>
       <div className="sand-peer-activity-banner__list">
         {peers.map((peer) => {
-          const actorName = peer.caller_display_name || peer.caller_id || '同事';
-          const botTag = peer.agent_handle ? `@${peer.agent_handle}` : '助手';
+          const actorName = peer.caller_display_name || peer.caller_id || t('peers.colleague');
+          const botTag = peer.agent_handle ? `@${peer.agent_handle}` : t('peers.assistant');
           const statusLabel =
             peer.status === 'waiting_approval'
-              ? '等待审批'
+              ? t('peers.waitingApproval')
               : peer.status === 'completed_unmerged'
-                ? '待合入'
-                : '运行中';
+                ? t('peers.completedUnmerged')
+                : t('peers.running');
           return (
             <div key={peer.session_id} className="sand-peer-chip">
               <div className="sand-peer-chip__meta">
@@ -51,7 +53,9 @@ export const RepoPeerActivityBanner: React.FC<RepoPeerActivityBannerProps> = ({
                 </strong>
                 <span className="sand-peer-chip__status" data-status={peer.status}>
                   {statusLabel}
-                  {peer.touched_files.length > 0 ? ` · ${peer.touched_files.length} 文件` : ''}
+                  {peer.touched_files.length > 0
+                    ? ` · ${t('peers.files', { count: peer.touched_files.length })}`
+                    : ''}
                 </span>
                 {peer.prompt_summary && (
                   <small className="sand-peer-chip__prompt" title={peer.prompt_summary}>
@@ -65,7 +69,7 @@ export const RepoPeerActivityBanner: React.FC<RepoPeerActivityBannerProps> = ({
                 data-size="sm"
                 onClick={() => onSwitchSession(peer.session_id)}
               >
-                切换围观会话
+                {t('peers.switch')}
               </button>
             </div>
           );
@@ -95,6 +99,7 @@ export const WorktreeApplyCard: React.FC<WorktreeApplyCardProps> = ({
   onApply,
   onAskBotRegenerate,
 }) => {
+  const { t } = useI18n();
   const [submitting, setSubmitting] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
@@ -122,7 +127,7 @@ export const WorktreeApplyCard: React.FC<WorktreeApplyCardProps> = ({
           disabled={submitting || turnActive}
           onClick={() => void runApply(true)}
         >
-          预检合入 (Dry Run)
+          {t('worktree.dryRun')}
         </button>
         <button
           type="button"
@@ -132,14 +137,12 @@ export const WorktreeApplyCard: React.FC<WorktreeApplyCardProps> = ({
           disabled={submitting || turnActive}
           onClick={() => void runApply(false)}
         >
-          预检并合入原仓库 (Apply to Source Repo)
+          {t('worktree.apply')}
         </button>
       </div>
 
       {turnActive && (
-        <div className="sand-worktree-apply-card__hint">
-          当前回合仍在执行中，完成后可执行预检与安全合入。
-        </div>
+        <div className="sand-worktree-apply-card__hint">{t('worktree.runningHint')}</div>
       )}
 
       {errMsg && <div className="sand-form-error">{errMsg}</div>}
@@ -153,12 +156,12 @@ export const WorktreeApplyCard: React.FC<WorktreeApplyCardProps> = ({
         >
           <div className="sand-worktree-apply-card__headline">
             {applyResult.conflict
-              ? '检测到合入冲突，原仓库未被修改'
+              ? t('worktree.conflict')
               : applyResult.applied
-                ? `已成功合入 ${applyResult.changed_files.length} 个文件到原仓库`
+                ? t('worktree.applied', { count: applyResult.changed_files.length })
                 : applyResult.changed_files.length === 0
-                  ? '隔离工作区暂无待合入的未提交变更'
-                  : `预检通过：${applyResult.changed_files.length} 个文件可无冲突合入`}
+                  ? t('worktree.noChanges')
+                  : t('worktree.dryRunOk', { count: applyResult.changed_files.length })}
           </div>
 
           {applyResult.applied && applyResult.changed_files.length > 0 && (
@@ -187,7 +190,7 @@ export const WorktreeApplyCard: React.FC<WorktreeApplyCardProps> = ({
                 disabled={submitting || turnActive}
                 onClick={() => void onAskBotRegenerate(applyResult.conflicting_files)}
               >
-                让 Bot 基于原仓库最新状态重新生成补丁
+                {t('worktree.regenerate')}
               </button>
             </>
           )}

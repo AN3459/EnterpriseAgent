@@ -2,6 +2,10 @@
  * Grok Bot style composer measurement, global type-to-focus routing, and reply quote packaging.
  * Modeled on `grok-bot-client-source/src/renderer/chat-composer-input` & `chat-composer-delivery`.
  */
+import { translate } from '../../shared/i18n/index.js';
+import type { Locale } from '../../shared/i18n/index.js';
+import { getActiveLocale } from '../i18n/index.js';
+
 export interface ComposerFieldMetrics {
   textScrollHeightPx: number;
   charCount: number;
@@ -68,12 +72,19 @@ export function shouldCapturePrintableKeyForComposer(input: {
 /**
  * Attaches an optional quoted reply excerpt in a natural conversational format when sending.
  */
-export function buildPromptWithReplyQuote(prompt: string, reply: ReplyTarget | null): string {
+export function buildPromptWithReplyQuote(
+  prompt: string,
+  reply: ReplyTarget | null,
+  locale: Locale = getActiveLocale(),
+): string {
   const trimmed = prompt.trim();
   if (!trimmed || !reply || !reply.quote.trim()) {
     return trimmed;
   }
   const normalizedQuote = reply.quote.replace(/\s+/g, ' ').trim().slice(0, 180);
-  const who = reply.author === 'boro' ? 'Boro' : '我';
-  return `> 引用 ${who}：${normalizedQuote}\n\n${trimmed}`;
+  const who = translate(
+    locale,
+    reply.author === 'boro' ? 'chat.quoteWhoBoro' : 'chat.quoteWhoSelf',
+  );
+  return `${translate(locale, 'chat.quotePrefix', { who })}${normalizedQuote}\n\n${trimmed}`;
 }

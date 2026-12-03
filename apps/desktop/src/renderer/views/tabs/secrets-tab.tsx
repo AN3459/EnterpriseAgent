@@ -10,10 +10,12 @@ import {
   IconButton,
   PasswordField,
 } from '../../components/index.js';
+import { useI18n } from '../../i18n/index.js';
 
 export const SecretsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
   const runtime = useAppRuntime();
   const state = useAppState();
+  const { t } = useI18n();
   const canManage = canManageAgentProfile(agent, state.activePrincipalId);
 
   const [name, setName] = useState('');
@@ -47,15 +49,14 @@ export const SecretsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
       <p style={{ margin: 0, fontSize: '12px', color: 'var(--sand-text-secondary)' }}>
-        Credentials remain inside the host vault and are injected into approved HTTP requests
-        matching Target Host. Raw secret values are never exposed to the agent.
+        {t('tabs.secrets.intro')}
       </p>
 
-      <CardItems title="Bound Service Secrets">
+      <CardItems title={t('tabs.secrets.title')}>
         {state.secrets.length === 0 ? (
           <CardItem
-            title="No secrets configured"
-            description={`Bind a service credential to @${agent.handle}.`}
+            title={t('tabs.secrets.emptyTitle')}
+            description={t('tabs.secrets.emptyDesc', { handle: agent.handle })}
           />
         ) : (
           state.secrets.map((sec) => (
@@ -68,7 +69,7 @@ export const SecretsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
                 canManage ? (
                   <IconButton
                     icon="trash"
-                    label={`Revoke ${sec.name}`}
+                    label={t('tabs.secrets.revoke', { name: sec.name })}
                     size="sm"
                     onClick={() => void runtime.deleteSecret(agent.id, sec.name)}
                   />
@@ -85,14 +86,14 @@ export const SecretsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
           style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
         >
           <div className="sand-row-2">
-            <CardField label="Secret Name">
+            <CardField label={t('tabs.secrets.name')}>
               <input
-                placeholder="GITHUB_BOT_TOKEN"
+                placeholder={t('tabs.secrets.namePlaceholder')}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
               />
             </CardField>
-            <CardField label="Target Host">
+            <CardField label={t('tabs.secrets.targetHost')}>
               <input
                 placeholder="api.github.com"
                 value={targetHost}
@@ -101,7 +102,7 @@ export const SecretsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
             </CardField>
           </div>
           <div className="sand-row-2">
-            <CardField label="HTTP Header">
+            <CardField label={t('tabs.secrets.header')}>
               <input
                 placeholder="Authorization"
                 value={headerName}
@@ -109,29 +110,27 @@ export const SecretsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
               />
             </CardField>
             <PasswordField
-              label="Secret Value"
-              placeholder="Bearer ghp_..."
+              label={t('tabs.secrets.value')}
+              placeholder={t('tabs.secrets.valuePlaceholder')}
               value={value}
               onChange={setValue}
             />
           </div>
-          <CardField label="Purpose">
+          <CardField label={t('tabs.secrets.purpose')}>
             <input
-              placeholder="Open security remediation PRs without user tokens"
+              placeholder={t('tabs.secrets.purposePlaceholder')}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
             />
           </CardField>
           <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
             <button type="submit" className="sand-btn" data-variant="primary" data-size="sm">
-              Store in Host Vault
+              {t('tabs.secrets.store')}
             </button>
           </div>
         </form>
       ) : (
-        <div className="sand-readonly-note">
-          Only the owner or managers can bind or revoke secrets.
-        </div>
+        <div className="sand-readonly-note">{t('tabs.secrets.readonly')}</div>
       )}
     </div>
   );

@@ -6,6 +6,7 @@ import React, { useMemo, useState } from 'react';
 import { resolvePrimaryBoroAgent, useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import { Icon, IconButton } from '../../components/index.js';
 import type { IconName } from '../../components/index.js';
+import { useI18n } from '../../i18n/index.js';
 import { editPaletteQuery, showPaletteNoMatches } from '../../transcript-row-actions/index.js';
 
 interface CommandAction {
@@ -19,6 +20,7 @@ interface CommandAction {
 export const CommandPaletteModal: React.FC = () => {
   const runtime = useAppRuntime();
   const state = useAppState();
+  const { t } = useI18n();
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
 
@@ -30,8 +32,8 @@ export const CommandPaletteModal: React.FC = () => {
     const list: CommandAction[] = [
       {
         id: 'primary-chat',
-        label: '回到 Boro 连续对话',
-        hint: '主聊天窗口',
+        label: t('palette.primaryChat'),
+        hint: t('palette.primaryChatHint'),
         icon: 'chat-bubble',
         run: () => {
           runtime.openModal(null);
@@ -40,23 +42,22 @@ export const CommandPaletteModal: React.FC = () => {
       },
       {
         id: 'models',
-        label: '自定义大模型 / Provider 配置',
-        hint: state.daemonConfig?.provider.model ?? 'DeepSeek / Mac Studio / OpenAI',
+        label: t('palette.models'),
+        hint: state.daemonConfig?.provider.model ?? t('palette.modelsHint'),
         icon: 'sparkles',
         run: () => runtime.openModal({ kind: 'settings', section: 'models' }),
       },
       {
         id: 'mcp',
-        label: 'MCP 连接器与生命周期 Hooks',
-        hint: `${state.mcpServers.length} 个连接器`,
+        label: t('palette.mcp'),
+        hint: t('palette.connectors', { count: state.mcpServers.length }),
         icon: 'sliders',
         run: () => runtime.openModal({ kind: 'settings', section: 'mcp' }),
       },
       {
         id: 'theme',
-        label:
-          state.theme === 'dark' ? '切换到浅色主题 (Sand Light)' : '切换到深色主题 (Sand Dark)',
-        hint: '外观切换',
+        label: state.theme === 'dark' ? t('palette.themeToLight') : t('palette.themeToDark'),
+        hint: t('palette.appearance'),
         icon: state.theme === 'dark' ? 'sun' : 'moon',
         run: () => {
           runtime.openModal(null);
@@ -69,8 +70,8 @@ export const CommandPaletteModal: React.FC = () => {
       list.push(
         {
           id: 'routines',
-          label: '管理定时任务 (Routines)',
-          hint: `${state.routines.length} 个任务`,
+          label: t('palette.routines'),
+          hint: t('palette.tasks', { count: state.routines.length }),
           icon: 'clock',
           run: () =>
             runtime.openModal({
@@ -81,8 +82,8 @@ export const CommandPaletteModal: React.FC = () => {
         },
         {
           id: 'memories',
-          label: '查看长期记忆 (Memories)',
-          hint: `${state.memories.length} 条记忆`,
+          label: t('palette.memories'),
+          hint: t('palette.memoryEntries', { count: state.memories.length }),
           icon: 'brain',
           run: () =>
             runtime.openModal({
@@ -93,8 +94,8 @@ export const CommandPaletteModal: React.FC = () => {
         },
         {
           id: 'skills',
-          label: '管理技能手册 (Skills)',
-          hint: `${boro.skill_names.length} 项启用`,
+          label: t('palette.skills'),
+          hint: t('palette.skillsEnabled', { count: boro.skill_names.length }),
           icon: 'lightbulb',
           run: () =>
             runtime.openModal({
@@ -109,8 +110,8 @@ export const CommandPaletteModal: React.FC = () => {
     for (const r of state.routines) {
       list.push({
         id: `run-routine-${r.id}`,
-        label: `立即运行定时任务：${r.name}`,
-        hint: r.enabled ? '定时任务' : '已暂停',
+        label: t('palette.runRoutine', { name: r.name }),
+        hint: r.enabled ? t('palette.routine') : t('palette.paused'),
         icon: 'play',
         run: () => {
           runtime.openModal(null);
@@ -128,6 +129,7 @@ export const CommandPaletteModal: React.FC = () => {
     state.memories.length,
     state.routines,
     state.theme,
+    t,
   ]);
 
   const filtered = useMemo(() => {
@@ -146,14 +148,14 @@ export const CommandPaletteModal: React.FC = () => {
         className="sand-palette-dialog"
         role="dialog"
         aria-modal="true"
-        aria-label="快捷命令面板"
+        aria-label={t('palette.aria')}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="sand-palette-search">
           <Icon name="magnifying-glass" size="md" />
           <input
             autoFocus
-            placeholder="搜索功能、定时任务、长期记忆或切换大模型…"
+            placeholder={t('palette.searchPlaceholder')}
             value={query}
             onChange={(e) => editPaletteQuery(e.target.value, setQuery, () => setActiveIdx(0))}
             onKeyDown={(e) => {
@@ -171,7 +173,7 @@ export const CommandPaletteModal: React.FC = () => {
           />
           <IconButton
             icon="close"
-            label="关闭命令面板"
+            label={t('palette.close')}
             size="sm"
             onClick={() => runtime.openModal(null)}
           />
@@ -179,7 +181,7 @@ export const CommandPaletteModal: React.FC = () => {
 
         <div className="sand-palette-list" role="listbox">
           {showPaletteNoMatches({ hasResults: filtered.length > 0, query }) ? (
-            <div className="sand-palette-empty">未找到匹配项</div>
+            <div className="sand-palette-empty">{t('palette.noMatches')}</div>
           ) : (
             filtered.map((item, idx) => (
               <button
