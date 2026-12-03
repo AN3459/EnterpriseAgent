@@ -51,6 +51,7 @@ import {
   findMatchingTranscriptIds,
   resolveAssistantActivityLabel,
 } from '../transcript-row-actions/index.js';
+import { getVisibleTranscriptItems } from '../transcript-store/index.js';
 
 function formatTimeSeparator(tsMs: number): string {
   const d = new Date(tsMs);
@@ -81,6 +82,7 @@ export const TranscriptStage: React.FC = () => {
   const [justCompleted, setJustCompleted] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [resolvingApprovalIds, setResolvingApprovalIds] = useState<Set<string>>(() => new Set());
 
   // Attachment preview modals (Media Lightbox & FileStage)
   const [lightboxTarget, setLightboxTarget] = useState<{
@@ -229,10 +231,10 @@ export const TranscriptStage: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [findOpen, state.modal, lightboxTarget, fileStageTarget]);
 
-  const visibleItems = useMemo(() => {
-    const raw = transcript?.items ?? [];
-    return raw.filter((item) => item.kind !== 'compacted' && item.kind !== 'steer');
-  }, [transcript?.items]);
+  const visibleItems = useMemo(
+    () => getVisibleTranscriptItems(transcript?.items ?? []),
+    [transcript?.items],
+  );
 
   const matchingIds = useMemo(
     () => (findOpen ? findMatchingTranscriptIds(visibleItems, findQuery) : []),
@@ -910,6 +912,33 @@ export const TranscriptStage: React.FC = () => {
                   const ap = item.approval;
                   const standingDisabled =
                     ap.standingGrantDisabledReason === 'group-chat' || isGroupRoom;
+                  const isResolving = resolvingApprovalIds.has(ap.approvalId);
+                  const decideApproval = (
+                    decision:
+                      | { kind: 'approve_once' }
+                      | { kind: 'allow_for_session' }
+                      | { kind: 'deny'; reason: string },
+                  ) => {
+                    if (!activeSession || isResolving) return;
+                    setResolvingApprovalIds((prev) => {
+                      const next = new Set(prev);
+                      next.add(ap.approvalId);
+                      return next;
+                    });
+                    void runtime
+                      .resolveApproval(activeSession.session_id, ap.approvalId, decision)
+                      .catch((err) => {
+                        runtime.setError(err instanceof Error ? err.message : String(err));
+                      })
+                      .finally(() => {
+                        setResolvingApprovalIds((prev) => {
+                          if (!prev.has(ap.approvalId)) return prev;
+                          const next = new Set(prev);
+                          next.delete(ap.approvalId);
+                          return next;
+                        });
+                      });
+                  };
                   rowContent = (
                     <div className="sand-approval-card">
                       <div
@@ -943,63 +972,41 @@ export const TranscriptStage: React.FC = () => {
                           {ap.detail}
                         </div>
                       )}
-                      {ap.resolvedDecision ? (
-                        <span style={{ fontSize: '12px', color: 'var(--sand-text-secondary)' }}>
-                          已处理：{ap.resolvedDecision.kind === 'deny' ? '已拒绝' : '已允许'}
-                        </span>
-                      ) : (
-                        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="sand-btn"
+                          data-variant="primary"
+                          data-size="sm"
+                          disabled={isResolving}
+                          onClick={() => decideApproval({ kind: 'approve_once' })}
+                        >
+                          允许本次
+                        </button>
+                        {!standingDisabled && (
                           <button
                             type="button"
                             className="sand-btn"
-                            data-variant="primary"
                             data-size="sm"
-                            onClick={() =>
-                              activeSession &&
-                              void runtime.resolveApproval(
-                                activeSession.session_id,
-                                ap.approvalId,
-                                { kind: 'approve_once' },
-                              )
-                            }
+                            disabled={isResolving}
+                            onClick={() => decideApproval({ kind: 'allow_for_session' })}
                           >
-                            允许本次
+                            本对话始终允许
                           </button>
-                          {!standingDisabled && (
-                            <button
-                              type="button"
-                              className="sand-btn"
-                              data-size="sm"
-                              onClick={() =>
-                                activeSession &&
-                                void runtime.resolveApproval(
-                                  activeSession.session_id,
-                                  ap.approvalId,
-                                  { kind: 'allow_for_session' },
-                                )
-                              }
-                            >
-                              本对话始终允许
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="sand-btn"
-                            data-variant="danger"
-                            data-size="sm"
-                            onClick={() =>
-                              activeSession &&
-                              void runtime.resolveApproval(
-                                activeSession.session_id,
-                                ap.approvalId,
-                                { kind: 'deny', reason: 'User declined' },
-                              )
-                            }
-                          >
-                            暂不允许
-                          </button>
-                        </div>
-                      )}
+                        )}
+                        <button
+                          type="button"
+                          className="sand-btn"
+                          data-variant="danger"
+                          data-size="sm"
+                          disabled={isResolving}
+                          onClick={() =>
+                            decideApproval({ kind: 'deny', reason: 'User declined' })
+                          }
+                        >
+                          暂不允许
+                        </button>
+                      </div>
                     </div>
                   );
                   break;

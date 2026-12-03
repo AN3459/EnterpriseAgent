@@ -644,7 +644,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                       value={security}
                       onChange={(e) => setSecurity(e.target.value as SecurityPreset)}
                     >
-                      <option value="auto_safe">Auto Safe</option>
+                      <option value="auto_safe">Auto Safe（默认 · 沙箱 Shell / PTY 免审批）</option>
                       <option value="strict_ask">Strict Ask</option>
                       <option value="full_auto">Full Auto</option>
                     </select>

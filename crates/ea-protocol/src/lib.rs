@@ -17,8 +17,9 @@ pub enum AgentMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SecurityPreset {
-    /// Read tools and workspace edits are allowed; mutating/network shell commands
-    /// and unknown network origins pause for approval.
+    /// Workspace file edits, sandboxed shell commands, and interactive PTY commands run
+    /// automatically (catastrophic host-destructive patterns stay denied); unknown network
+    /// egress origins pause for approval.
     #[default]
     AutoSafe,
     /// Every file edit, patch, shell command, and network origin pauses for approval.

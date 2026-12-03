@@ -4,6 +4,7 @@ import type { Event } from '../src/shared/ea-types.js';
 import {
   TranscriptStoreRegistry,
   createEmptyTranscriptState,
+  getVisibleTranscriptItems,
   reduceSessionEvent,
 } from '../src/renderer/transcript-store/index.js';
 
@@ -133,4 +134,67 @@ test('reduceSessionEvent deduplicates monotonic seq and builds full turn transcr
   assert.equal(reg.getOrCreate('ses_test').get().turnActive, true);
   reg.delete('ses_test');
   assert.equal(reg.getOrCreate('ses_test').get().turnActive, false);
+});
+
+test('getVisibleTranscriptItems hides resolved approval cards and empty settled placeholders', () => {
+  let state = createEmptyTranscriptState('ses_ux');
+
+  state = reduceSessionEvent(
+    state,
+    ev(1, { type: 'turn_started', turn_id: 't1', user_prompt: 'Check remote API', mode: 'execute' }),
+  );
+  state = reduceSessionEvent(
+    state,
+    ev(2, {
+      type: 'approval_required',
+      approval_id: 'apr_net_1',
+      category: 'network_egress',
+      title: 'Allow web_fetch to example.com',
+      detail: 'Outbound fetch',
+      command_or_origin: 'example.com',
+    }),
+  );
+
+  // Pending approval card is visible while awaiting user decision
+  const whilePending = getVisibleTranscriptItems(state.items);
+  assert.equal(
+    whilePending.some((it) => it.kind === 'approval' && it.approval.approvalId === 'apr_net_1'),
+    true,
+  );
+
+  // Once approved, the permission card vanishes from visible chat history immediately
+  state = reduceSessionEvent(
+    state,
+    ev(3, {
+      type: 'approval_resolved',
+      approval_id: 'apr_net_1',
+      decision: { kind: 'approve_once' },
+    }),
+  );
+  const afterApproved = getVisibleTranscriptItems(state.items);
+  assert.equal(
+    afterApproved.some((it) => it.kind === 'approval'),
+    false,
+  );
+
+  // Empty settled assistant placeholder is also pruned from visible stream
+  state = reduceSessionEvent(
+    state,
+    ev(4, {
+      type: 'turn_completed',
+      turn_id: 't1',
+      status: 'completed',
+      usage: {
+        prompt_tokens: 10,
+        completion_tokens: 0,
+        cached_tokens: 0,
+        estimated_context_pct: 1,
+      },
+    }),
+  );
+  const afterEmptyComplete = getVisibleTranscriptItems(state.items);
+  assert.equal(
+    afterEmptyComplete.some((it) => it.kind === 'assistant-turn'),
+    false,
+  );
 });

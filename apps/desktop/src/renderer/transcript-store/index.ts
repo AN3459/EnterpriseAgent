@@ -477,6 +477,28 @@ export class TranscriptStoreRegistry {
 }
 
 /**
+ * Filters raw transcript items for human-like Grok Bot chat display:
+ * - Removes internal compaction and steer markers
+ * - Removes resolved approval cards so permission grants never leave clutter in conversation history
+ * - Hides empty settled assistant placeholders
+ */
+export function getVisibleTranscriptItems(items: readonly TranscriptItem[]): TranscriptItem[] {
+  return items.filter((item) => {
+    if (item.kind === 'compacted' || item.kind === 'steer') return false;
+    if (item.kind === 'approval' && item.approval.resolvedDecision !== null) return false;
+    if (
+      item.kind === 'assistant-turn' &&
+      item.status !== 'running' &&
+      item.text.trim().length === 0 &&
+      !item.error
+    ) {
+      return false;
+    }
+    return true;
+  });
+}
+
+/**
  * Extracts a concise sidebar preview snippet and timestamp from a transcript snapshot,
  * matching Grok Bot's conversation row preview behavior.
  */

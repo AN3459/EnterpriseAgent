@@ -947,7 +947,7 @@ mod tests {
                 ws_dir.path().to_path_buf(),
                 AgentMode::Execute,
                 Some(ProviderConfig::mock_default()),
-                Some(SecurityPreset::AutoSafe),
+                Some(SecurityPreset::StrictAsk),
             )
             .await
             .unwrap();
@@ -1462,11 +1462,15 @@ mod tests {
         });
         let client = reqwest::Client::new();
 
-        // Bob starts a Team Bot session on @sec-fixer (non-worktree override is fine here)
+        // Bob starts a Team Bot session on @sec-fixer with StrictAsk so approval escalation is exercised
         let sess: SessionMeta = client
             .post(format!("http://{addr}/api/agents/agt_team_sec_fixer/sessions"))
             .header("X-EA-Principal", "usr_bob")
-            .json(&serde_json::json!({ "cwd": ws.path(), "use_worktree": false }))
+            .json(&serde_json::json!({
+                "cwd": ws.path(),
+                "use_worktree": false,
+                "security": "strict_ask"
+            }))
             .send()
             .await
             .unwrap()
@@ -1932,6 +1936,15 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         let client = reqwest::Client::new();
+
+        // Switch @sec-fixer to StrictAsk so Case C exercises group-chat standing-grant lock under approval
+        let _ = client
+            .patch(format!("http://{addr}/api/agents/agt_team_sec_fixer"))
+            .header("X-EA-Principal", "usr_alice")
+            .json(&serde_json::json!({ "default_security": "strict_ask" }))
+            .send()
+            .await
+            .unwrap();
 
         // 1. Create a Composite Group Room (`POST /api/groups`) + update members (`PUT /api/groups/:id/members`)
         let group: AgentProfile = client
@@ -2643,5 +2656,74 @@ mod tests {
             }
         }
         assert!(grp_saw_att, "Group room TurnStarted must carry uploaded attachment ref");
+    }
+
+    #[tokio::test]
+    async fn auto_safe_executes_sandboxed_shell_without_approval_prompt() {
+        let data = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("README.md"), "# AutoSafe Shell Test\n").unwrap();
+
+        let state = GatewayState::initialize(data.path().to_path_buf(), None).unwrap();
+        let meta = state
+            .create_session_internal(
+                Some("AutoSafe Shell".into()),
+                ws.path().to_path_buf(),
+                AgentMode::Execute,
+                Some(ProviderConfig::mock_default()),
+                Some(SecurityPreset::AutoSafe),
+            )
+            .await
+            .unwrap();
+
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let ws_url = format!("ws://{addr}/ws?session_id={}&after_seq=0", meta.session_id);
+        let (mut socket, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        socket
+            .send(WsMsg::Text(
+                serde_json::to_string(&Submission {
+                    id: "sub_auto_shell".into(),
+                    session_id: meta.session_id.clone(),
+                    op: Op::UserTurn {
+                        prompt: "Create demo file and run shell check".into(),
+                        author: None,
+                        mentioned_agent_ids: Vec::new(),
+                        reply_to_seq: None,
+                        attachments: Vec::new(),
+                    },
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        let mut saw_approval = false;
+        let mut saw_complete = false;
+        while let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), socket.next()).await
+        {
+            if let WsMsg::Text(txt) = frame {
+                let ev: Event = serde_json::from_str(&txt).unwrap();
+                if matches!(ev.msg, EventMsg::ApprovalRequired { .. }) {
+                    saw_approval = true;
+                }
+                if matches!(ev.msg, EventMsg::TurnCompleted { .. }) {
+                    saw_complete = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            !saw_approval,
+            "Default AutoSafe preset must execute sandboxed shell without asking approval"
+        );
+        assert!(saw_complete);
     }
 }

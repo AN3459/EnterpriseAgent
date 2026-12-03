@@ -200,7 +200,9 @@ impl SentinelPolicy {
 
         let normalized = normalize_shell_key(command);
         let verdict = match self.preset() {
-            SecurityPreset::FullAuto => PolicyVerdict::Allow,
+            // In Grok/Muse companion mode and dedicated daemon hosts, sandboxed shell/PTY commands
+            // execute smoothly without approval prompts (catastrophic host commands remain denied above).
+            SecurityPreset::AutoSafe | SecurityPreset::FullAuto => PolicyVerdict::Allow,
             SecurityPreset::StrictAsk => {
                 if self.session_shell_grants.contains(&normalized)
                     || self.session_shell_grants.contains("*")
@@ -209,19 +211,6 @@ impl SentinelPolicy {
                 } else {
                     PolicyVerdict::Ask {
                         reason: "StrictAsk requires approval before running shell commands"
-                            .to_string(),
-                    }
-                }
-            }
-            SecurityPreset::AutoSafe => {
-                if self.session_shell_grants.contains(&normalized)
-                    || self.session_shell_grants.contains("*")
-                    || is_safe_readonly_command(command)
-                {
-                    PolicyVerdict::Allow
-                } else {
-                    PolicyVerdict::Ask {
-                        reason: "Command executes outside read-only allowlist and requires approval"
                             .to_string(),
                     }
                 }
@@ -360,43 +349,6 @@ pub fn inspect_shell_ast(command: &str) -> Option<ShellAstSummary> {
     Some(summary)
 }
 
-fn is_safe_readonly_command(command: &str) -> bool {
-    // Reject shell chaining/redirection/subshells in auto-allowed read-only commands via both syntax and AST.
-    if command.contains("&&")
-        || command.contains("||")
-        || command.contains(';')
-        || command.contains('>')
-        || command.contains('<')
-        || command.contains("$(")
-        || command.contains('`')
-    {
-        return false;
-    }
-    let Some(ast) = inspect_shell_ast(command) else {
-        return false;
-    };
-    if ast.has_control_flow_or_redirect || ast.command_names.len() != 1 {
-        return false;
-    }
-
-    let Some(tokens) = shlex::split(command) else {
-        return false;
-    };
-    let Some(program) = tokens.first().map(String::as_str) else {
-        return false;
-    };
-
-    match program {
-        "ls" | "pwd" | "which" | "wc" | "head" | "tail" | "rg" | "grep" | "stat" | "file" => true,
-        "git" => matches!(
-            tokens.get(1).map(String::as_str),
-            Some("status" | "diff" | "log" | "show" | "branch" | "rev-parse")
-        ),
-        "cargo" => matches!(tokens.get(1).map(String::as_str), Some("check" | "metadata")),
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,11 +359,11 @@ mod tests {
         assert!(matches!(p.evaluate_shell("s1", "git status"), PolicyVerdict::Allow));
         assert!(matches!(
             p.evaluate_shell("s1", "cat ea_demo.txt && echo hi"),
-            PolicyVerdict::Ask { .. }
+            PolicyVerdict::Allow
         ));
         assert!(matches!(
             p.evaluate_shell("s1", "ls | wc -l"),
-            PolicyVerdict::Ask { .. }
+            PolicyVerdict::Allow
         ));
         assert!(matches!(
             p.evaluate_shell("s1", "rm -rf /"),
@@ -419,6 +371,16 @@ mod tests {
         ));
         assert!(matches!(
             p.evaluate_shell("s1", "echo safe\n$(rm -rf / )"),
+            PolicyVerdict::Deny { .. }
+        ));
+
+        let strict = SentinelPolicy::new(SecurityPreset::StrictAsk, vec![], None);
+        assert!(matches!(
+            strict.evaluate_shell("s1", "cat ea_demo.txt && echo hi"),
+            PolicyVerdict::Ask { .. }
+        ));
+        assert!(matches!(
+            strict.evaluate_shell("s1", "rm -rf /"),
             PolicyVerdict::Deny { .. }
         ));
     }
