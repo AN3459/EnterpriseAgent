@@ -52,6 +52,7 @@ Message catalogs live in [`apps/desktop/src/shared/i18n/locales`](apps/desktop/s
 ```bash
 make build       # Release Rust daemon + desktop typecheck & esbuild bundle
 make dev         # Build ea-daemon and start Electron with watch mode
+make dev-win     # Windows PowerShell launcher (see Windows Development below)
 make test        # cargo test --workspace + desktop typecheck, unit tests & bundle
 make smoke       # Headless E2E Electron smoke test against live ea-daemon (--smoke-test)
 make format      # Prettier write + rustfmt
@@ -63,6 +64,34 @@ Or invoke directly:
 cargo test --workspace
 cargo build --release -p ea-daemon
 cd apps/desktop && npm install && npm test && npm run smoke
+```
+
+### Windows Development
+
+Requirements: Windows 10/11, Node.js >=22, PowerShell 5.1+, and the Rust toolchain (unless you use a remote daemon).
+
+```powershell
+# Recommended: works from Explorer or cmd.exe even when PowerShell script execution is restricted
+.\scripts\dev.cmd
+
+# Or run the PowerShell script explicitly
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\dev.ps1
+
+# Use an already-running remote daemon (skips the local cargo build)
+.\scripts\dev.ps1 -DaemonUrl http://192.168.1.50:9800
+
+# Desktop-only workflow with a separately managed daemon
+.\scripts\dev.ps1 -SkipDaemon
+```
+
+Both `scripts/dev.ps1` and `scripts/dev.sh` default `ELECTRON_MIRROR` to `https://npmmirror.com/mirrors/electron/`, detect a partially installed Electron binary (`node_modules/electron/dist/electron[.exe]`), run `node node_modules/electron/install.js` and `npm rebuild electron` to repair it, and retry a failed `npm install` through the `https://registry.npmmirror.com` mirror. Override the defaults with `-ElectronMirror` / `-NpmRegistry` (Windows) or `EA_ELECTRON_MIRROR` / `EA_NPM_REGISTRY` (both platforms).
+
+If a previous install left Electron broken, repair it directly:
+
+```powershell
+cd apps\desktop
+$env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"
+node node_modules\electron\install.js
 ```
 
 ## Connecting Mac Studio (`Qwen 3.8 Next`) + Migrating Daemon to Mac mini
