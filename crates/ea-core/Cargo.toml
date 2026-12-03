@@ -8,6 +8,7 @@ description = "Headless Agent Runtime: Session Actor, SQ/EQ event sourcing, RwLo
 [dependencies]
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+blake3 = { workspace = true }
 dashmap = { workspace = true }
 dunce = { workspace = true }
 ea-extensions = { path = "../ea-extensions" }

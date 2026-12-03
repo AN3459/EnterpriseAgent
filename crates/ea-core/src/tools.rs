@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use dashmap::DashMap;
 use ea_extensions::{HookEvent, HookManager, HookOutcome, MemoryStore, SkillRegistry};
 use ea_llm::{LlmClient, LlmMessage, ToolCallSpec};
 use ea_mcp::McpHub;
@@ -27,6 +28,7 @@ use crate::bot_router::{
 };
 use crate::context::{STATIC_SYSTEM_PROMPT, static_tool_definitions};
 use crate::pty_manager::PtySessionManager;
+use crate::repo_ledger::RepoTaskLedger;
 
 /// Spill threshold for `use_tool` MCP outputs exceeding 20 KiB.
 pub const MCP_OUTPUT_SPILL_BYTES: usize = 20 * 1024;
@@ -45,7 +47,10 @@ pub struct ToolExecEnv {
     pub caller_id: Option<String>,
     pub default_speaker: Option<MessageAuthor>,
     pub is_group_session: bool,
+    pub is_isolated_worktree: bool,
     pub workspace_cwd: PathBuf,
+    /// Anchor directory for shared Workspace Memory and scheduled routines (`source_repo_cwd` for worktrees).
+    pub memory_workspace_cwd: PathBuf,
     pub data_dir: PathBuf,
     pub mode: AgentMode,
     pub policy: Arc<SentinelPolicy>,
@@ -55,6 +60,8 @@ pub struct ToolExecEnv {
     pub mcp_inheritance: McpInheritance,
     pub pty_manager: Arc<PtySessionManager>,
     pub bot_router: Option<Arc<dyn BotRouter>>,
+    pub repo_ledger: Option<Arc<RepoTaskLedger>>,
+    pub read_file_hashes: Arc<DashMap<PathBuf, u64>>,
     pub memory_store: Option<Arc<MemoryStore>>,
     pub hooks: Option<Arc<HookManager>>,
     pub scheduler: Option<Arc<RoutineScheduler>>,
@@ -226,7 +233,16 @@ async fn execute_tool_dispatch(
             let start = args.get("start_line").and_then(|v| v.as_u64()).map(|n| n as usize);
             let end = args.get("end_line").and_then(|v| v.as_u64()).map(|n| n as usize);
             match ea_workspace::fs_tools::read_file_lines(&env.workspace_cwd, path, start, end) {
-                Ok(text) => (text, false),
+                Ok(text) => {
+                    if let Ok(full) =
+                        ea_workspace::resolve_workspace_path(&env.workspace_cwd, path, false)
+                        && let Ok(bytes) = std::fs::read(&full)
+                    {
+                        env.read_file_hashes
+                            .insert(full, content_blake3_u64(&bytes));
+                    }
+                    (text, false)
+                }
                 Err(e) => (format!("read_file error: {e}"), false),
             }
         }
@@ -258,18 +274,29 @@ async fn execute_tool_dispatch(
             let old_str = args.get("old_str").and_then(|v| v.as_str()).unwrap_or("");
             let new_str = args.get("new_str").and_then(|v| v.as_str()).unwrap_or("");
 
+            // Approval NEVER holds RawDirWriteLock (Core Iron Law #3).
             if let Some(deny_msg) = ensure_write_permitted(env, &call.id, path).await {
                 return (deny_msg, false);
             }
 
+            let _raw_guard = acquire_raw_dir_guard(env).await;
+            if let Ok(full) = ea_workspace::resolve_workspace_path(&env.workspace_cwd, path, true)
+                && let Some(conflict_msg) = check_optimistic_hash(env, &full)
+            {
+                return (conflict_msg, false);
+            }
+
             match ea_workspace::fs_tools::edit_file_exact(&env.workspace_cwd, path, old_str, new_str) {
                 Ok((rel, diff)) => {
+                    refresh_hash_for_rel(env, &rel);
+                    drop(_raw_guard);
                     (env.emit)(EventMsg::FileDiffApplied {
                         call_id: call.id.clone(),
                         path: rel.clone(),
                         unified_diff: diff,
                         speaker: env.default_speaker.clone(),
                     });
+                    record_touched_and_emit_overlap(env, std::slice::from_ref(&rel));
                     (format!("Updated {rel} successfully."), true)
                 }
                 Err(e) => (format!("edit_file error: {e}"), false),
@@ -277,15 +304,29 @@ async fn execute_tool_dispatch(
         }
         "apply_patch" => {
             let patch = args.get("patch").and_then(|v| v.as_str()).unwrap_or("");
+            // Approval NEVER holds RawDirWriteLock (Core Iron Law #3).
             if let Some(deny_msg) = ensure_write_permitted(env, &call.id, "apply_patch").await {
                 return (deny_msg, false);
+            }
+
+            let _raw_guard = acquire_raw_dir_guard(env).await;
+            if let Ok(targets) = ea_workspace::patch::patch_modified_paths(&env.workspace_cwd, patch) {
+                for target in &targets {
+                    if let Some(conflict_msg) = check_optimistic_hash(env, target) {
+                        return (conflict_msg, false);
+                    }
+                }
             }
 
             match ea_workspace::patch::apply_patch(&env.workspace_cwd, patch) {
                 Ok(diffs) => {
                     let mut summary = Vec::new();
-                    for d in diffs {
+                    for d in &diffs {
+                        refresh_hash_for_rel(env, &d.path);
                         summary.push(d.path.clone());
+                    }
+                    drop(_raw_guard);
+                    for d in diffs {
                         (env.emit)(EventMsg::FileDiffApplied {
                             call_id: call.id.clone(),
                             path: d.path,
@@ -293,6 +334,7 @@ async fn execute_tool_dispatch(
                             speaker: env.default_speaker.clone(),
                         });
                     }
+                    record_touched_and_emit_overlap(env, &summary);
                     (format!("Applied patch to: {}", summary.join(", ")), true)
                 }
                 Err(e) => (format!("apply_patch failed: {e}"), false),
@@ -372,6 +414,7 @@ async fn execute_tool_dispatch(
                 }
             });
 
+            let _raw_guard = acquire_raw_dir_guard(env).await;
             let req = ShellExecRequest {
                 call_id: call.id.clone(),
                 command: command.to_string(),
@@ -380,6 +423,7 @@ async fn execute_tool_dispatch(
                 timeout: Duration::from_secs(120),
             };
             let res = run_sandboxed_shell(req, env.egress.as_deref(), Some(ui_tx), env.cancel.clone()).await;
+            drop(_raw_guard);
             let _ = pump.await;
 
             match res {
@@ -427,7 +471,7 @@ async fn execute_tool_dispatch(
                 .unwrap_or_default();
             match mem.upsert_with_agent(
                 scope,
-                Some(&env.workspace_cwd),
+                Some(&env.memory_workspace_cwd),
                 env.agent_id.as_deref(),
                 env.caller_id.as_deref(),
                 key,
@@ -443,7 +487,12 @@ async fn execute_tool_dispatch(
                 return ("Memory store unavailable.".to_string(), false);
             };
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            match mem.search(query, Some(&env.workspace_cwd), 15) {
+            match mem.search_for_context(
+                query,
+                Some(&env.memory_workspace_cwd),
+                env.agent_id.as_deref(),
+                15,
+            ) {
                 Ok(list) if list.is_empty() => ("No matching memories found.".to_string(), false),
                 Ok(list) => {
                     let out = list
@@ -527,7 +576,7 @@ async fn execute_tool_dispatch(
             };
             match sched.create_with_agent(
                 name,
-                env.workspace_cwd.clone(),
+                env.memory_workspace_cwd.clone(),
                 prompt,
                 mode,
                 trigger,
@@ -738,6 +787,73 @@ fn strip_html_to_text(html: &str) -> String {
     let plain = re_tags.replace_all(&without_scripts, " ");
     let re_ws = Regex::new(r"[ \t\r\n]+").unwrap();
     re_ws.replace_all(&plain, " ").trim().to_string()
+}
+
+fn content_blake3_u64(bytes: &[u8]) -> u64 {
+    let hash = blake3::hash(bytes);
+    let b = hash.as_bytes();
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+async fn acquire_raw_dir_guard(env: &ToolExecEnv) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    if env.is_isolated_worktree {
+        return None;
+    }
+    match &env.repo_ledger {
+        Some(ledger) => Some(
+            ledger
+                .raw_dir_mutex(&env.memory_workspace_cwd)
+                .lock_owned()
+                .await,
+        ),
+        None => None,
+    }
+}
+
+/// Checks if a file previously seen by `read_file` changed on disk outside this session.
+fn check_optimistic_hash(env: &ToolExecEnv, full_path: &Path) -> Option<String> {
+    let prev_hash = env.read_file_hashes.get(full_path).map(|v| *v)?;
+    let changed = match std::fs::read(full_path) {
+        Ok(bytes) => content_blake3_u64(&bytes) != prev_hash,
+        Err(_) => true,
+    };
+    if !changed {
+        return None;
+    }
+    let rel = ea_workspace::relative_display(&env.workspace_cwd, full_path);
+    Some(format!(
+        "CONCURRENT_MODIFICATION: '{rel}' was modified on disk after you last read it (likely by a concurrent session or external editor). Call read_file('{rel}') to inspect the latest contents before editing again."
+    ))
+}
+
+fn refresh_hash_for_rel(env: &ToolExecEnv, rel_path: &str) {
+    if let Ok(full) = ea_workspace::resolve_workspace_path(&env.workspace_cwd, rel_path, false) {
+        if let Ok(bytes) = std::fs::read(&full) {
+            env.read_file_hashes
+                .insert(full, content_blake3_u64(&bytes));
+        } else {
+            env.read_file_hashes.remove(&full);
+        }
+    }
+}
+
+fn record_touched_and_emit_overlap(env: &ToolExecEnv, rel_paths: &[String]) {
+    let Some(ledger) = &env.repo_ledger else {
+        return;
+    };
+    let overlap_hint =
+        ledger.record_touched_files(&env.memory_workspace_cwd, &env.session_id, rel_paths);
+    if overlap_hint.is_some() {
+        let repo_cwd = RepoTaskLedger::canonical_repo_key(&env.memory_workspace_cwd);
+        let peers = ledger.list_for_repo(&repo_cwd, Some(&env.session_id));
+        if !peers.is_empty() {
+            (env.emit)(EventMsg::RepoPeerActivity {
+                repo_cwd,
+                peers,
+                overlap_hint,
+            });
+        }
+    }
 }
 
 async fn ensure_write_permitted(env: &ToolExecEnv, call_id: &str, target: &str) -> Option<String> {
@@ -1336,7 +1452,9 @@ mod tests {
             caller_id: Some("usr_alice".to_string()),
             default_speaker: None,
             is_group_session: false,
+            is_isolated_worktree: false,
             workspace_cwd: ws_dir.to_path_buf(),
+            memory_workspace_cwd: ws_dir.to_path_buf(),
             data_dir: data_dir.to_path_buf(),
             mode: AgentMode::Execute,
             policy: Arc::new(SentinelPolicy::new(SecurityPreset::FullAuto, vec![], None)),
@@ -1346,6 +1464,8 @@ mod tests {
             mcp_inheritance: inheritance,
             pty_manager: Arc::new(PtySessionManager::new()),
             bot_router: None,
+            repo_ledger: None,
+            read_file_hashes: Arc::new(DashMap::new()),
             memory_store: None,
             hooks: None,
             scheduler: None,
@@ -1485,5 +1605,172 @@ rl.on('line', (line) => {
         )
         .await;
         assert!(kill_out.contains("killed=true"));
+    }
+
+    #[tokio::test]
+    async fn worktree_sessions_share_workspace_memories_via_source_repo_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let source_repo = dir.path().join("source_repo");
+        let wt_a = dir.path().join("wt_alice");
+        let wt_b = dir.path().join("wt_bob");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&source_repo).unwrap();
+        std::fs::create_dir_all(&wt_a).unwrap();
+        std::fs::create_dir_all(&wt_b).unwrap();
+
+        let mem = Arc::new(MemoryStore::open(&data_dir.join("mem.db")).unwrap());
+
+        let mut env_a = make_test_env(&data_dir, &wt_a, None, McpInheritance::None);
+        env_a.session_id = "sess_wt_a".into();
+        env_a.is_isolated_worktree = true;
+        env_a.memory_workspace_cwd = source_repo.clone();
+        env_a.memory_store = Some(mem.clone());
+
+        let (save_out, _) = execute_tool_dispatch(
+            &env_a,
+            &ToolCallSpec {
+                id: "ms1".into(),
+                name: "memory_save".into(),
+                arguments: "{}".into(),
+            },
+            &json!({
+                "key": "shared_release_rule",
+                "content": "Always run cargo test before merging patch.",
+                "scope": "workspace"
+            }),
+        )
+        .await;
+        assert!(save_out.contains("Saved memory"));
+
+        // Second isolated worktree session sharing source_repo sees it via BOTH bootstrap & memory_search
+        let boot_b = crate::context::capture_workspace_bootstrap_with_repo_root(
+            &wt_b,
+            Some(&source_repo),
+            &data_dir,
+            Some(mem.as_ref()),
+            None,
+            None,
+            None,
+        );
+        assert!(
+            boot_b.contains("shared_release_rule"),
+            "Bootstrap Block 1 for Session B must include Workspace memory anchored on source_repo"
+        );
+
+        let mut env_b = make_test_env(&data_dir, &wt_b, None, McpInheritance::None);
+        env_b.session_id = "sess_wt_b".into();
+        env_b.is_isolated_worktree = true;
+        env_b.memory_workspace_cwd = source_repo.clone();
+        env_b.memory_store = Some(mem);
+
+        let (search_out, _) = execute_tool_dispatch(
+            &env_b,
+            &ToolCallSpec {
+                id: "ms2".into(),
+                name: "memory_search".into(),
+                arguments: "{}".into(),
+            },
+            &json!({ "query": "shared_release_rule" }),
+        )
+        .await;
+        assert!(search_out.contains("Always run cargo test"));
+    }
+
+    #[tokio::test]
+    async fn shared_raw_cwd_detects_concurrent_modification_after_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let ws_dir = dir.path().join("raw_ws");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let file_path = ws_dir.join("shared.txt");
+        std::fs::write(&file_path, "line_1\noriginal_line\nline_3\n").unwrap();
+
+        let ledger = Arc::new(RepoTaskLedger::new());
+
+        let mut env_a = make_test_env(&data_dir, &ws_dir, None, McpInheritance::None);
+        env_a.session_id = "sess_raw_a".into();
+        env_a.repo_ledger = Some(ledger.clone());
+
+        let mut env_b = make_test_env(&data_dir, &ws_dir, None, McpInheritance::None);
+        env_b.session_id = "sess_raw_b".into();
+        env_b.repo_ledger = Some(ledger.clone());
+
+        // Both read shared.txt
+        let (ra, _) = execute_tool_dispatch(
+            &env_a,
+            &ToolCallSpec { id: "r1".into(), name: "read_file".into(), arguments: "{}".into() },
+            &json!({ "path": "shared.txt" }),
+        )
+        .await;
+        assert!(ra.contains("original_line"));
+
+        let (rb, _) = execute_tool_dispatch(
+            &env_b,
+            &ToolCallSpec { id: "r2".into(), name: "read_file".into(), arguments: "{}".into() },
+            &json!({ "path": "shared.txt" }),
+        )
+        .await;
+        assert!(rb.contains("original_line"));
+
+        // Session A edits first -> succeeds
+        let (ea_out, modified_a) = execute_tool_dispatch(
+            &env_a,
+            &ToolCallSpec { id: "e1".into(), name: "edit_file".into(), arguments: "{}".into() },
+            &json!({
+                "path": "shared.txt",
+                "old_str": "original_line",
+                "new_str": "alice_edit"
+            }),
+        )
+        .await;
+        assert!(modified_a);
+        assert!(ea_out.contains("Updated shared.txt"));
+
+        // Session B edits without re-reading -> blocked with CONCURRENT_MODIFICATION & disk intact!
+        let (eb_out, modified_b) = execute_tool_dispatch(
+            &env_b,
+            &ToolCallSpec { id: "e2".into(), name: "edit_file".into(), arguments: "{}".into() },
+            &json!({
+                "path": "shared.txt",
+                "old_str": "line_3",
+                "new_str": "bob_edit"
+            }),
+        )
+        .await;
+        assert!(!modified_b);
+        assert!(
+            eb_out.contains("CONCURRENT_MODIFICATION"),
+            "Expected CONCURRENT_MODIFICATION, got: {eb_out}"
+        );
+        let disk_now = std::fs::read_to_string(&file_path).unwrap();
+        assert!(disk_now.contains("alice_edit"));
+        assert!(!disk_now.contains("bob_edit"));
+
+        // Session B re-reads shared.txt then retries edit -> succeeds cleanly
+        let (rb2, _) = execute_tool_dispatch(
+            &env_b,
+            &ToolCallSpec { id: "r3".into(), name: "read_file".into(), arguments: "{}".into() },
+            &json!({ "path": "shared.txt" }),
+        )
+        .await;
+        assert!(rb2.contains("alice_edit"));
+
+        let (eb_out2, modified_b2) = execute_tool_dispatch(
+            &env_b,
+            &ToolCallSpec { id: "e3".into(), name: "edit_file".into(), arguments: "{}".into() },
+            &json!({
+                "path": "shared.txt",
+                "old_str": "line_3",
+                "new_str": "bob_edit"
+            }),
+        )
+        .await;
+        assert!(modified_b2);
+        assert!(eb_out2.contains("Updated shared.txt"));
+        let disk_final = std::fs::read_to_string(&file_path).unwrap();
+        assert!(disk_final.contains("alice_edit"));
+        assert!(disk_final.contains("bob_edit"));
     }
 }

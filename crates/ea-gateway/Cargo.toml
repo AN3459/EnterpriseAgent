@@ -39,3 +39,4 @@ xai-sqlite-journal = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio-tungstenite = "0.26"
+tokio-util = { workspace = true }

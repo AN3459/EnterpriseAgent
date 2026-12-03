@@ -4,7 +4,7 @@
  * Lets the user pick 1 Bot (opens/continues 1:1 chat) or 2+ Bots (auto-creates Group Chat + sends first turn)
  * using the `To:` recipient token bar + unified bottom composer with attachment upload!
  */
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { AgentProfile, PickedAttachmentPayload, StagedAttachment } from '../../shared/ea-types.js';
 import {
   useAppRuntime,
@@ -16,7 +16,14 @@ import {
   buildDefaultGroupName,
   readBrowserFilesAsPayloads,
 } from '../chat-composer-draft-flow/attachments.js';
-import { AgentAvatar, ChatComposer, GroupAvatar, Icon, IconButton } from '../components/index.js';
+import {
+  AgentAvatar,
+  ChatComposer,
+  GroupAvatar,
+  Icon,
+  IconButton,
+  RepoPeerActivityBanner,
+} from '../components/index.js';
 
 export const NewConversationStage: React.FC = () => {
   const runtime = useAppRuntime();
@@ -39,6 +46,12 @@ export const NewConversationStage: React.FC = () => {
 
   const dragDepthRef = useRef(0);
   const isSysAdmin = canConfigureSystem(state.authSession?.principal ?? null);
+
+  useEffect(() => {
+    if (state.defaultWorkspace) {
+      void runtime.refreshRepoActiveClaims(state.defaultWorkspace);
+    }
+  }, [runtime, state.defaultWorkspace]);
 
   const selectedBots = useMemo(
     () =>
@@ -246,6 +259,13 @@ export const NewConversationStage: React.FC = () => {
           />
         </div>
       </div>
+
+      {state.activeRepoPeers.length > 0 && (
+        <RepoPeerActivityBanner
+          peers={state.activeRepoPeers}
+          onSwitchSession={(sid) => void runtime.selectSession(sid)}
+        />
+      )}
 
       {/* Group configuration strip appears organically as soon as >=2 Bots are chosen */}
       {isCreatingGroup && (

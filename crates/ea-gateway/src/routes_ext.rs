@@ -7,9 +7,9 @@ use axum::http::{HeaderMap, StatusCode};
 use ea_extensions::SkillRegistry;
 use ea_protocol::{
     AgentKind, AgentMode, AgentProfile, AuthSessionInfo, BotSecretView, HookRuleRecord,
-    McpServerStatus, McpTransportSpec, MemoryRecord, MemoryScope, PrincipalRecord, ProviderConfig,
-    RoutineRecord, RoutineTrigger, SecurityPreset, SessionMeta, SkillRecord, Submission,
-    SystemRole, now_ms,
+    McpServerStatus, McpTransportSpec, MemoryRecord, MemoryScope, PeerTaskSummary,
+    PrincipalRecord, ProviderConfig, RoutineRecord, RoutineTrigger, SecurityPreset, SessionMeta,
+    SkillRecord, Submission, SystemRole, now_ms,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1646,6 +1646,113 @@ pub async fn get_session_worktree_diff(
     }))
 }
 
+#[derive(Deserialize)]
+pub struct ActiveClaimsQuery {
+    pub repo_cwd: String,
+    pub exclude_session_id: Option<String>,
+}
+
+/// Lists active or unmerged teammate session claims against `repo_cwd`.
+pub async fn list_repo_active_claims(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(q): Query<ActiveClaimsQuery>,
+) -> Result<Json<Vec<PeerTaskSummary>>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let trimmed = q.repo_cwd.trim();
+    if trimmed.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "repo_cwd is required".to_string()));
+    }
+    let list = state.repo_ledger.list_for_repo(
+        std::path::Path::new(trimmed),
+        q.exclude_session_id.as_deref(),
+    );
+    Ok(Json(list))
+}
+
+#[derive(Deserialize, Default)]
+pub struct WorktreeApplyRequest {
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Previews (`dry_run: true`) or applies an isolated worktree's changes (`git apply --3way`)
+/// back onto its `source_repo_cwd` while holding the repository `RawDirWriteLock`.
+pub async fn apply_session_worktree(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<WorktreeApplyRequest>>,
+) -> Result<Json<ea_workspace::checkpoint::WorktreeApplyOutcome>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let dry_run = body.map(|b| b.0.dry_run).unwrap_or(false);
+
+    let meta = if let Some(handle) = state.sessions.get(&id) {
+        if handle.is_turn_active() {
+            return Err((
+                StatusCode::CONFLICT,
+                "Cannot apply worktree while a turn is currently running in this session."
+                    .to_string(),
+            ));
+        }
+        handle.meta.lock().clone()
+    } else {
+        state
+            .session_store
+            .get(&id)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .ok_or((StatusCode::NOT_FOUND, "session not found".to_string()))?
+    };
+
+    let Some(source_repo_cwd) = meta.source_repo_cwd.clone() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Session is not backed by an isolated Git worktree.".to_string(),
+        ));
+    };
+
+    let is_owner = meta.caller_id.as_deref() == Some(caller.id.as_str());
+    let is_sys_admin = caller.system_role.can_configure_system();
+    let is_team_approver = meta
+        .agent_id
+        .as_deref()
+        .and_then(|aid| state.agent_store.get(aid).ok().flatten())
+        .is_some_and(|a| a.kind == AgentKind::TeamBot && a.can_approve(&caller.id));
+
+    if !is_sys_admin && !is_owner && !is_team_approver {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Only the session owner, Team Bot approver, or System Admin may apply this worktree."
+                .to_string(),
+        ));
+    }
+
+    let _raw_guard = state
+        .repo_ledger
+        .raw_dir_mutex(&source_repo_cwd)
+        .lock_owned()
+        .await;
+    let wt_cwd = meta.cwd.clone();
+    let src_cwd = source_repo_cwd.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        ea_workspace::checkpoint::apply_worktree_to_source_repo(&wt_cwd, &src_cwd, dry_run)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if outcome.applied && !outcome.conflict {
+        state.repo_ledger.remove_session(&id);
+    }
+
+    Ok(Json(outcome))
+}
+
 pub async fn submit_session_op(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -1729,6 +1836,7 @@ pub async fn delete_session(
     if let Some((_, handle)) = state.sessions.remove(&id) {
         handle.shutdown();
     }
+    state.repo_ledger.remove_session(&id);
     let meta_opt = state
         .session_store
         .get(&id)

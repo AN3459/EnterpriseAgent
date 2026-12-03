@@ -3355,3 +3355,158 @@ code,
   font-size: var(--sand-font-size-sm);
   color: var(--sand-text-secondary);
 }
+
+/* ============================================================================
+   11. Multi-User Concurrency Banners & Safe Worktree Apply Cards
+   ============================================================================ */
+
+.sand-peer-activity-banner {
+  margin: 8px 16px 0;
+  padding: 10px 12px;
+  border-radius: var(--sand-radius-lg);
+  background: var(--sand-bg-elevated);
+  border: 1px solid var(--sand-border-secondary-translucent);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sand-peer-activity-banner__header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sand-peer-activity-banner__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--sand-font-size-xs);
+  font-weight: 600;
+  color: var(--sand-text-secondary);
+}
+
+.sand-peer-overlap-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #f59e0b;
+}
+
+.sand-peer-activity-banner__list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sand-peer-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: var(--sand-radius-md);
+  background: var(--sand-bg-pane);
+  border: 1px solid var(--sand-border-quaternary-translucent);
+}
+
+.sand-peer-chip__meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.sand-peer-chip__meta strong {
+  font-size: 12px;
+  color: var(--sand-text-primary);
+}
+
+.sand-peer-chip__status {
+  font-size: 11px;
+  color: var(--sand-text-tertiary);
+}
+
+.sand-peer-chip__status[data-status='waiting_approval'] {
+  color: #f59e0b;
+}
+
+.sand-peer-chip__prompt {
+  font-size: 11px;
+  color: var(--sand-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sand-worktree-apply-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--sand-radius-lg);
+  background: var(--sand-bg-elevated);
+  border: 1px solid var(--sand-border-quaternary-translucent);
+}
+
+.sand-worktree-apply-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.sand-worktree-apply-card__hint {
+  font-size: 11px;
+  color: var(--sand-text-tertiary);
+}
+
+.sand-worktree-apply-card__status {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--sand-radius-md);
+  font-size: 12px;
+}
+
+.sand-worktree-apply-card__status[data-state='applied'],
+.sand-worktree-apply-card__status[data-state='dry-run-ok'] {
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.28);
+  color: var(--sand-text-primary);
+}
+
+.sand-worktree-apply-card__status[data-state='conflict'] {
+  background: rgba(239, 68, 68, 0.1);
+  border: 1px solid rgba(239, 68, 68, 0.32);
+  color: #f87171;
+}
+
+.sand-worktree-apply-card__headline {
+  font-weight: 600;
+}
+
+.sand-conflict-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sand-conflict-pill {
+  padding: 2px 7px;
+  border-radius: var(--sand-radius-sm);
+  font-family: var(--sand-font-mono);
+  font-size: 11px;
+  background: rgba(239, 68, 68, 0.14);
+  color: #fca5a5;
+}
+
+.sand-conflict-pill[data-ok='true'] {
+  background: rgba(16, 185, 129, 0.16);
+  color: #6ee7b7;
+}

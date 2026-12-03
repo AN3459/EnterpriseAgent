@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use dashmap::DashMap;
-use ea_core::{SessionHandle, SessionRuntimeConfig, read_rollout_events_after};
+use ea_core::{RepoTaskLedger, SessionHandle, SessionRuntimeConfig, read_rollout_events_after};
 use ea_extensions::{HookManager, MemoryStore};
 use ea_llm::{LlmClient, RouterLlmClient};
 use ea_mcp::McpHub;
@@ -51,12 +51,22 @@ pub struct GatewayState {
     pub scheduler: Arc<RoutineScheduler>,
     pub llm: Arc<dyn LlmClient>,
     pub bot_router: Arc<GatewayBotRouter>,
+    /// Tracks active and unmerged sessions per Git repo + per-repo `RawDirWriteLock` mutexes.
+    pub repo_ledger: Arc<RepoTaskLedger>,
     /// Tracks `approval_id -> worker_session_id` for delegated group chat turns.
     pub group_pending_approvals: DashMap<String, String>,
 }
 
 impl GatewayState {
     pub fn initialize(data_dir: PathBuf, auth_token: Option<String>) -> anyhow::Result<Arc<Self>> {
+        Self::initialize_with_llm(data_dir, auth_token, RouterLlmClient::arc())
+    }
+
+    pub fn initialize_with_llm(
+        data_dir: PathBuf,
+        auth_token: Option<String>,
+        llm: Arc<dyn LlmClient>,
+    ) -> anyhow::Result<Arc<Self>> {
         std::fs::create_dir_all(&data_dir)?;
         let config = load_or_init_config(&data_dir)?;
         let db_path = data_dir.join("enterprise_agent.db");
@@ -69,7 +79,6 @@ impl GatewayState {
         let memory_store = Arc::new(MemoryStore::open(&db_path)?);
         let hooks = Arc::new(HookManager::open(&db_path)?);
         let scheduler = Arc::new(RoutineScheduler::open(&db_path)?);
-        let llm = RouterLlmClient::arc();
 
         let state = Arc::new_cyclic(|weak| Self {
             data_dir,
@@ -85,6 +94,7 @@ impl GatewayState {
             scheduler,
             llm,
             bot_router: Arc::new(GatewayBotRouter::new(weak.clone())),
+            repo_ledger: Arc::new(RepoTaskLedger::new()),
             group_pending_approvals: DashMap::new(),
         });
 
@@ -253,6 +263,7 @@ impl GatewayState {
                 agent_profile,
                 extra_egress_headers,
                 bot_router: Some(self.bot_router.clone()),
+                repo_ledger: Some(self.repo_ledger.clone()),
                 is_group_session: false,
                 default_speaker: None,
                 group_roster_block: None,
@@ -311,6 +322,7 @@ impl GatewayState {
                 agent_profile,
                 extra_egress_headers,
                 bot_router: Some(self.bot_router.clone()),
+                repo_ledger: Some(self.repo_ledger.clone()),
                 is_group_session: false,
                 default_speaker: None,
                 group_roster_block: None,
@@ -463,6 +475,7 @@ impl RoutineExecutor for GatewayState {
                     mentioned_agent_ids: Vec::new(),
                     reply_to_seq: None,
                     attachments: Vec::new(),
+                    client_turn_id: None,
                 },
             })?;
         }
@@ -529,6 +542,14 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route(
             "/api/sessions/{id}/worktree-diff",
             get(routes_ext::get_session_worktree_diff),
+        )
+        .route(
+            "/api/sessions/{id}/worktree-apply",
+            post(routes_ext::apply_session_worktree),
+        )
+        .route(
+            "/api/repos/active-claims",
+            get(routes_ext::list_repo_active_claims),
         )
         .route(
             "/api/sessions/{id}/attachments",
@@ -972,6 +993,7 @@ mod tests {
                 mentioned_agent_ids: Vec::new(),
                 reply_to_seq: None,
                 attachments: Vec::new(),
+                client_turn_id: None,
             },
         };
         socket
@@ -1398,6 +1420,7 @@ mod tests {
                         mentioned_agent_ids: Vec::new(),
                         reply_to_seq: None,
                         attachments: Vec::new(),
+                        client_turn_id: None,
                     },
                 })
                 .unwrap()
@@ -1494,6 +1517,7 @@ mod tests {
                         mentioned_agent_ids: Vec::new(),
                         reply_to_seq: None,
                         attachments: Vec::new(),
+                        client_turn_id: None,
                     },
                 })
                 .unwrap()
@@ -1659,6 +1683,7 @@ mod tests {
                         mentioned_agent_ids: Vec::new(),
                         reply_to_seq: None,
                         attachments: Vec::new(),
+                        client_turn_id: None,
                     },
                 })
                 .unwrap()
@@ -1772,6 +1797,7 @@ mod tests {
                         mentioned_agent_ids: Vec::new(),
                         reply_to_seq: None,
                         attachments: Vec::new(),
+                        client_turn_id: None,
                     },
                 })
                 .unwrap()
@@ -2020,6 +2046,7 @@ mod tests {
                         mentioned_agent_ids: Vec::new(),
                         reply_to_seq: None,
                         attachments: Vec::new(),
+                        client_turn_id: None,
                     },
                 })
                 .unwrap()
@@ -2071,6 +2098,7 @@ mod tests {
                         mentioned_agent_ids: vec!["agt_team_release_steward".into()],
                         reply_to_seq: None,
                         attachments: Vec::new(),
+                        client_turn_id: None,
                     },
                 })
                 .unwrap()
@@ -2109,6 +2137,7 @@ mod tests {
                         mentioned_agent_ids: vec!["agt_team_sec_fixer".into()],
                         reply_to_seq: None,
                         attachments: Vec::new(),
+                        client_turn_id: None,
                     },
                 })
                 .unwrap()
@@ -2551,6 +2580,7 @@ mod tests {
                         mentioned_agent_ids: Vec::new(),
                         reply_to_seq: None,
                         attachments: vec![txt_att.clone(), png_att.clone()],
+                        client_turn_id: None,
                     },
                 })
                 .unwrap()
@@ -2629,6 +2659,7 @@ mod tests {
                         mentioned_agent_ids: vec!["agt_team_release_steward".into()],
                         reply_to_seq: None,
                         attachments: vec![txt_att],
+                        client_turn_id: None,
                     },
                 })
                 .unwrap()
@@ -2696,6 +2727,7 @@ mod tests {
                         mentioned_agent_ids: Vec::new(),
                         reply_to_seq: None,
                         attachments: Vec::new(),
+                        client_turn_id: None,
                     },
                 })
                 .unwrap()
@@ -2725,5 +2757,613 @@ mod tests {
             "Default AutoSafe preset must execute sandboxed shell without asking approval"
         );
         assert!(saw_complete);
+    }
+
+    #[tokio::test]
+    async fn group_room_queued_second_turn_does_not_duplicate_first_turn_deltas() {
+        use ea_llm::{LlmError, LlmMessage, LlmResponse, LlmUsage, StreamChunk};
+        use tokio::sync::{Notify, mpsc};
+        use tokio_util::sync::CancellationToken;
+
+        struct QueuedTurnGroupLlm {
+            turn1_started: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl LlmClient for QueuedTurnGroupLlm {
+            async fn complete_streaming(
+                &self,
+                _config: &ProviderConfig,
+                messages: &[LlmMessage],
+                _tools: &[ea_llm::ToolDefinition],
+                chunk_tx: mpsc::UnboundedSender<StreamChunk>,
+                _cancel: CancellationToken,
+            ) -> Result<LlmResponse, LlmError> {
+                let last_user = messages
+                    .iter()
+                    .rev()
+                    .find_map(|m| match m {
+                        LlmMessage::User { content } => Some(content.as_str()),
+                        _ => None,
+                    })
+                    .unwrap_or("");
+                if last_user.contains("TURN_ONE_MARKER") {
+                    let _ = chunk_tx.send(StreamChunk::Text("DELTA_TURN_ONE_UNIQUE".to_string()));
+                    self.turn1_started.notify_waiters();
+                    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+                    Ok(LlmResponse {
+                        content: "DELTA_TURN_ONE_UNIQUE".to_string(),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        usage: LlmUsage::default(),
+                    })
+                } else {
+                    let _ = chunk_tx.send(StreamChunk::Text("DELTA_TURN_TWO_UNIQUE".to_string()));
+                    Ok(LlmResponse {
+                        content: "DELTA_TURN_TWO_UNIQUE".to_string(),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        usage: LlmUsage::default(),
+                    })
+                }
+            }
+        }
+
+        let data = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let turn1_started = Arc::new(Notify::new());
+        let state = GatewayState::initialize_with_llm(
+            data.path().to_path_buf(),
+            None,
+            Arc::new(QueuedTurnGroupLlm {
+                turn1_started: turn1_started.clone(),
+            }),
+        )
+        .unwrap();
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        let group: AgentProfile = client
+            .post(format!("http://{addr}/api/groups"))
+            .header("X-EA-Principal", "usr_alice")
+            .json(&serde_json::json!({
+                "name": "Queue Isolation Room",
+                "member_agent_ids": ["agt_personal_muse", "agt_team_release_steward"],
+                "primary_agent_id": "agt_personal_muse"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let sess: SessionMeta = client
+            .post(format!("http://{addr}/api/agents/{}/sessions", group.id))
+            .header("X-EA-Principal", "usr_alice")
+            .json(&serde_json::json!({ "cwd": ws.path() }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let ws_url = format!(
+            "ws://{addr}/ws?session_id={}&after_seq=0&principal_id=usr_alice",
+            sess.session_id
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+        // Send Turn 1 and wait until the worker is actively streaming Turn 1 inside the LLM call.
+        socket
+            .send(WsMsg::Text(
+                serde_json::to_string(&Submission {
+                    id: "sub_g_1".into(),
+                    session_id: sess.session_id.clone(),
+                    op: Op::UserTurn {
+                        prompt: "@release-steward TURN_ONE_MARKER".into(),
+                        author: None,
+                        mentioned_agent_ids: vec!["agt_team_release_steward".into()],
+                        reply_to_seq: None,
+                        attachments: Vec::new(),
+                        client_turn_id: None,
+                    },
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), turn1_started.notified())
+            .await
+            .expect("turn 1 should enter streaming LLM call");
+
+        // Immediately submit Turn 2 while Turn 1 is still active on the same worker!
+        socket
+            .send(WsMsg::Text(
+                serde_json::to_string(&Submission {
+                    id: "sub_g_2".into(),
+                    session_id: sess.session_id.clone(),
+                    op: Op::UserTurn {
+                        prompt: "@release-steward TURN_TWO_MARKER".into(),
+                        author: None,
+                        mentioned_agent_ids: vec!["agt_team_release_steward".into()],
+                        reply_to_seq: None,
+                        attachments: Vec::new(),
+                        client_turn_id: None,
+                    },
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        let mut gturns_completed = 0usize;
+        let mut turn1_deltas = 0usize;
+        let mut turn2_deltas = 0usize;
+        while let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(std::time::Duration::from_secs(6), socket.next()).await
+        {
+            if let WsMsg::Text(txt) = frame {
+                let ev: Event = serde_json::from_str(&txt).unwrap();
+                match &ev.msg {
+                    EventMsg::TextDelta { delta, .. } => {
+                        if delta.contains("DELTA_TURN_ONE_UNIQUE") {
+                            turn1_deltas += 1;
+                        }
+                        if delta.contains("DELTA_TURN_TWO_UNIQUE") {
+                            turn2_deltas += 1;
+                        }
+                    }
+                    EventMsg::TurnCompleted { turn_id, .. } if turn_id.starts_with("gturn_") => {
+                        gturns_completed += 1;
+                        if gturns_completed >= 2 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(gturns_completed, 2);
+        assert_eq!(
+            turn1_deltas, 1,
+            "Turn 1 TextDelta must never be duplicated by Turn 2 listener"
+        );
+        assert_eq!(
+            turn2_deltas, 1,
+            "Turn 2 TextDelta must be bridged once after Turn 1 finishes"
+        );
+
+        let rollout_raw = std::fs::read_to_string(
+            data.path()
+                .join("sessions")
+                .join(&sess.session_id)
+                .join("rollout.jsonl"),
+        )
+        .unwrap();
+        assert_eq!(rollout_raw.matches("DELTA_TURN_ONE_UNIQUE").count(), 1);
+        assert_eq!(rollout_raw.matches("DELTA_TURN_TWO_UNIQUE").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_teammates_same_repo_emit_peer_activity_and_safe_worktree_apply_e2e() {
+        use ea_llm::{LlmError, LlmMessage, LlmResponse, LlmUsage, StreamChunk, ToolCallSpec};
+        use parking_lot::Mutex as SyncMutex;
+        use tokio::sync::{Notify, mpsc};
+        use tokio_util::sync::CancellationToken;
+
+        struct PeerRecordingLlm {
+            alice_entered: Arc<Notify>,
+            alice_release: Arc<Notify>,
+            recorded_requests: SyncMutex<Vec<(String, Vec<LlmMessage>)>>,
+        }
+
+        #[async_trait]
+        impl LlmClient for PeerRecordingLlm {
+            async fn complete_streaming(
+                &self,
+                _config: &ProviderConfig,
+                messages: &[LlmMessage],
+                _tools: &[ea_llm::ToolDefinition],
+                chunk_tx: mpsc::UnboundedSender<StreamChunk>,
+                _cancel: CancellationToken,
+            ) -> Result<LlmResponse, LlmError> {
+                let has_tool_result = matches!(messages.last(), Some(LlmMessage::Tool { .. }));
+                let first_user = messages
+                    .iter()
+                    .skip(2)
+                    .find_map(|m| match m {
+                        LlmMessage::User { content } => Some(content.as_str()),
+                        _ => None,
+                    })
+                    .unwrap_or("");
+
+                let tag = if first_user.starts_with("TASK_ALICE_EDIT") {
+                    "alice"
+                } else {
+                    "bob"
+                };
+                self.recorded_requests
+                    .lock()
+                    .push((tag.to_string(), messages.to_vec()));
+
+                if has_tool_result {
+                    let msg = format!("Done updating file_a.txt for {tag}.");
+                    let _ = chunk_tx.send(StreamChunk::Text(msg.clone()));
+                    return Ok(LlmResponse {
+                        content: msg,
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        usage: LlmUsage::default(),
+                    });
+                }
+
+                if tag == "alice" {
+                    self.alice_entered.notify_waiters();
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        self.alice_release.notified(),
+                    )
+                    .await;
+                    return Ok(LlmResponse {
+                        content: String::new(),
+                        reasoning_content: None,
+                        tool_calls: vec![ToolCallSpec {
+                            id: "call_alice_edit".into(),
+                            name: "edit_file".into(),
+                            arguments: serde_json::json!({
+                                "path": "file_a.txt",
+                                "old_str": "line2_shared",
+                                "new_str": "alice_patched_line2"
+                            })
+                            .to_string(),
+                        }],
+                        usage: LlmUsage::default(),
+                    });
+                }
+
+                Ok(LlmResponse {
+                    content: String::new(),
+                    reasoning_content: None,
+                    tool_calls: vec![ToolCallSpec {
+                        id: "call_bob_edit".into(),
+                        name: "edit_file".into(),
+                        arguments: serde_json::json!({
+                            "path": "file_a.txt",
+                            "old_str": "line2_shared",
+                            "new_str": "bob_conflicting_line2"
+                        })
+                        .to_string(),
+                    }],
+                    usage: LlmUsage::default(),
+                })
+            }
+        }
+
+        let data = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let canon_repo = dunce::canonicalize(repo.path()).unwrap();
+
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&canon_repo)
+                .arg("init")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::process::Command::new("git")
+            .current_dir(&canon_repo)
+            .args(["config", "user.email", "team@ea.local"])
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .current_dir(&canon_repo)
+            .args(["config", "user.name", "EA Team"])
+            .output()
+            .unwrap();
+        std::fs::write(
+            canon_repo.join("file_a.txt"),
+            "line1\nline2_shared\nline3\n",
+        )
+        .unwrap();
+        std::fs::write(
+            canon_repo.join("package.json"),
+            r#"{"name":"shared","dependencies":{"fast-xml-parser":"4.1.0"}}"#,
+        )
+        .unwrap();
+        std::process::Command::new("git")
+            .current_dir(&canon_repo)
+            .args(["add", "."])
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .current_dir(&canon_repo)
+            .args(["commit", "-m", "initial commit"])
+            .output()
+            .unwrap();
+
+        let alice_entered = Arc::new(Notify::new());
+        let alice_release = Arc::new(Notify::new());
+        let llm = Arc::new(PeerRecordingLlm {
+            alice_entered: alice_entered.clone(),
+            alice_release: alice_release.clone(),
+            recorded_requests: SyncMutex::new(Vec::new()),
+        });
+
+        let state = GatewayState::initialize_with_llm(
+            data.path().to_path_buf(),
+            None,
+            llm.clone(),
+        )
+        .unwrap();
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // Alice & Bob each start isolated worktree sessions against the same repo
+        let sess_alice: SessionMeta = client
+            .post(format!("http://{addr}/api/agents/agt_team_sec_fixer/sessions"))
+            .header("X-EA-Principal", "usr_alice")
+            .json(&serde_json::json!({
+                "cwd": canon_repo,
+                "use_worktree": true,
+                "security": "full_auto"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let sess_bob: SessionMeta = client
+            .post(format!("http://{addr}/api/agents/agt_team_sec_fixer/sessions"))
+            .header("X-EA-Principal", "usr_bob")
+            .json(&serde_json::json!({
+                "cwd": canon_repo,
+                "use_worktree": true,
+                "security": "full_auto"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let (mut ws_alice, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/ws?session_id={}&after_seq=0&principal_id=usr_alice",
+            sess_alice.session_id
+        ))
+        .await
+        .unwrap();
+
+        let (mut ws_bob, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/ws?session_id={}&after_seq=0&principal_id=usr_bob",
+            sess_bob.session_id
+        ))
+        .await
+        .unwrap();
+
+        // 1. Alice starts her task and pauses inside LLM call
+        ws_alice
+            .send(WsMsg::Text(
+                serde_json::to_string(&Submission {
+                    id: "sub_alice".into(),
+                    session_id: sess_alice.session_id.clone(),
+                    op: Op::UserTurn {
+                        prompt: "TASK_ALICE_EDIT Upgrade fast-xml-parser vulnerability in file_a.txt".into(),
+                        author: None,
+                        mentioned_agent_ids: Vec::new(),
+                        reply_to_seq: None,
+                        attachments: Vec::new(),
+                        client_turn_id: None,
+                    },
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), alice_entered.notified())
+            .await
+            .expect("Alice turn must enter LLM call");
+
+        // Verify GET /api/repos/active-claims sees Alice's active claim
+        let claims_for_bob: Vec<ea_protocol::PeerTaskSummary> = client
+            .get(format!(
+                "http://{addr}/api/repos/active-claims?repo_cwd={}&exclude_session_id={}",
+                canon_repo.to_string_lossy(),
+                sess_bob.session_id
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(claims_for_bob.len(), 1);
+        assert_eq!(claims_for_bob[0].session_id, sess_alice.session_id);
+
+        // 2. Bob submits his overlapping task while Alice is active -> gets RepoPeerActivity + tail <active_repo_peers>
+        ws_bob
+            .send(WsMsg::Text(
+                serde_json::to_string(&Submission {
+                    id: "sub_bob".into(),
+                    session_id: sess_bob.session_id.clone(),
+                    op: Op::UserTurn {
+                        prompt: "TASK_BOB_CONFLICT Fix fast-xml-parser CVE in file_a.txt".into(),
+                        author: None,
+                        mentioned_agent_ids: Vec::new(),
+                        reply_to_seq: None,
+                        attachments: Vec::new(),
+                        client_turn_id: None,
+                    },
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        let mut bob_saw_peer_activity = false;
+        let mut bob_completed = false;
+        while let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), ws_bob.next()).await
+        {
+            if let WsMsg::Text(txt) = frame {
+                let ev: Event = serde_json::from_str(&txt).unwrap();
+                if let EventMsg::RepoPeerActivity {
+                    peers,
+                    overlap_hint,
+                    ..
+                } = &ev.msg
+                    && peers.iter().any(|p| p.session_id == sess_alice.session_id)
+                {
+                    assert!(overlap_hint.is_some(), "overlapping prompts must set overlap_hint");
+                    bob_saw_peer_activity = true;
+                }
+                if matches!(ev.msg, EventMsg::TurnCompleted { .. }) {
+                    bob_completed = true;
+                    break;
+                }
+            }
+        }
+        assert!(bob_saw_peer_activity, "Bob must receive RepoPeerActivity with Alice's claim");
+        assert!(bob_completed);
+
+        // Verify KV Cache Block 0 / Block 1 immutability + tail <active_repo_peers> injection for Bob!
+        {
+            let recorded = llm.recorded_requests.lock();
+            let bob_first = recorded
+                .iter()
+                .find(|(tag, _)| tag == "bob")
+                .map(|(_, msgs)| msgs)
+                .expect("Bob LLM request recorded");
+            assert!(bob_first.len() >= 3);
+            let LlmMessage::System { content: block0 } = &bob_first[0] else {
+                panic!("Block 0 must be System");
+            };
+            let LlmMessage::User { content: block1 } = &bob_first[1] else {
+                panic!("Block 1 must be User bootstrap");
+            };
+            assert!(
+                !block0.contains("<active_repo_peers>"),
+                "Block 0 must stay immutable"
+            );
+            assert!(
+                !block1.contains("<active_repo_peers>"),
+                "Block 1 must stay immutable"
+            );
+            let tail_content = match bob_first.last().unwrap() {
+                LlmMessage::User { content } | LlmMessage::Tool { content, .. } => content.as_str(),
+                _ => "",
+            };
+            assert!(
+                tail_content.contains("<active_repo_peers"),
+                "Tail system-reminder must inject <active_repo_peers>, got: {tail_content}"
+            );
+            assert!(tail_content.contains("TASK_ALICE_EDIT"));
+        }
+
+        // Release Alice and wait for Alice to complete her edit inside her worktree
+        alice_release.notify_waiters();
+        let mut alice_completed = false;
+        while let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), ws_alice.next()).await
+        {
+            if let WsMsg::Text(txt) = frame {
+                let ev: Event = serde_json::from_str(&txt).unwrap();
+                if matches!(ev.msg, EventMsg::TurnCompleted { .. }) {
+                    alice_completed = true;
+                    break;
+                }
+            }
+        }
+        assert!(alice_completed);
+
+        // 3. Dry-run & apply Alice's worktree cleanly to source repo
+        let alice_dry: serde_json::Value = client
+            .post(format!(
+                "http://{addr}/api/sessions/{}/worktree-apply",
+                sess_alice.session_id
+            ))
+            .header("X-EA-Principal", "usr_alice")
+            .json(&serde_json::json!({ "dry_run": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alice_dry["applied"], false);
+        assert_eq!(alice_dry["conflict"], false);
+        assert_eq!(alice_dry["changed_files"], serde_json::json!(["file_a.txt"]));
+
+        let alice_apply: serde_json::Value = client
+            .post(format!(
+                "http://{addr}/api/sessions/{}/worktree-apply",
+                sess_alice.session_id
+            ))
+            .header("X-EA-Principal", "usr_alice")
+            .json(&serde_json::json!({ "dry_run": false }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alice_apply["applied"], true);
+        assert_eq!(alice_apply["conflict"], false);
+        assert_eq!(
+            std::fs::read_to_string(canon_repo.join("file_a.txt")).unwrap(),
+            "line1\nalice_patched_line2\nline3\n"
+        );
+
+        // 4. Applying Bob's conflicting change on line2_shared must fail safely without mutating source repo!
+        let bob_apply: serde_json::Value = client
+            .post(format!(
+                "http://{addr}/api/sessions/{}/worktree-apply",
+                sess_bob.session_id
+            ))
+            .header("X-EA-Principal", "usr_bob")
+            .json(&serde_json::json!({ "dry_run": false }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bob_apply["applied"], false);
+        assert_eq!(bob_apply["conflict"], true);
+        assert!(
+            bob_apply["conflicting_files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("file_a.txt")),
+            "conflicting_files must include file_a.txt, got: {bob_apply}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(canon_repo.join("file_a.txt")).unwrap(),
+            "line1\nalice_patched_line2\nline3\n",
+            "Source repository must remain untouched on conflicting worktree-apply"
+        );
     }
 }

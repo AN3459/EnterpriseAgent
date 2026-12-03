@@ -167,6 +167,7 @@ impl GatewayBotRouter {
                     agent_profile: Some(target.clone()),
                     extra_egress_headers,
                     bot_router: Some(state.bot_router.clone()),
+                    repo_ledger: Some(state.repo_ledger.clone()),
                     is_group_session: true,
                     default_speaker: Some(group_room::agent_to_speaker(target)),
                     group_roster_block: None,
@@ -349,6 +350,8 @@ impl BotRouter for GatewayBotRouter {
         let baseline_seq = target_handle.meta.lock().last_seq;
         let mut rx = target_handle.subscribe();
 
+        let my_client_turn_id = format!("bot_ct_{delivery_id}");
+
         target_handle
             .submit(Submission {
                 id: format!("bot_sub_{delivery_id}"),
@@ -359,6 +362,7 @@ impl BotRouter for GatewayBotRouter {
                     mentioned_agent_ids: Vec::new(),
                     reply_to_seq: None,
                     attachments: Vec::new(),
+                    client_turn_id: Some(my_client_turn_id.clone()),
                 },
             })
             .map_err(|e| BotRouterError::Internal(e.to_string()))?;
@@ -406,8 +410,15 @@ impl BotRouter for GatewayBotRouter {
                                 continue;
                             }
                             match ev.msg {
-                                EventMsg::TurnStarted { turn_id, .. } => {
-                                    if active_turn_id.is_none() {
+                                EventMsg::TurnStarted {
+                                    turn_id,
+                                    client_turn_id,
+                                    ..
+                                } => {
+                                    if active_turn_id.is_none()
+                                        && client_turn_id.as_deref()
+                                            == Some(my_client_turn_id.as_str())
+                                    {
                                         active_turn_id = Some(turn_id);
                                     }
                                 }
@@ -516,6 +527,7 @@ impl BotRouter for GatewayBotRouter {
                             mentioned_agent_ids: Vec::new(),
                             reply_to_seq: None,
                             attachments: Vec::new(),
+                            client_turn_id: None,
                         },
                     });
                 }

@@ -28,6 +28,7 @@ import {
   Icon,
   IconButton,
   MediaLightboxModal,
+  WorktreeApplyCard,
 } from '../components/index.js';
 
 export const BotDetailsPane: React.FC = () => {
@@ -369,6 +370,23 @@ export const BotDetailsPane: React.FC = () => {
           </div>
 
           {renderSharedFilesSection()}
+
+          {activeSession && state.worktreeDiff?.isolated && (
+            <CardItems title="隔离工作区合入 (Worktree Apply)">
+              <WorktreeApplyCard
+                sessionId={activeSession.session_id}
+                isolated
+                turnActive={isRunning}
+                applyResult={state.worktreeApplyResult}
+                onApply={(dryRun) => runtime.applySessionWorktree(activeSession.session_id, dryRun)}
+                onAskBotRegenerate={async (files) => {
+                  await runtime.sendOrCreateAndSend(
+                    `原仓库中以下文件已发生变更导致合入冲突：${files.join(', ')}。请对比原仓库最新状态重新读取并重新生成无冲突的补丁。`,
+                  );
+                }}
+              />
+            </CardItems>
+          )}
 
           <CardItems title="Team Bot 管理与能力">
             <CardItem

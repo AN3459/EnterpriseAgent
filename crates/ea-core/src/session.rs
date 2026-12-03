@@ -12,8 +12,8 @@ use ea_mcp::McpHub;
 use ea_policy::{AuditStore, SentinelPolicy};
 use ea_protocol::{
     AgentKind, AgentMode, AgentProfile, AttachmentRef, CheckpointRecord, DecisionKind, Event,
-    EventMsg, MessageAuthor, Op, PrincipalRecord, SecurityPreset, SessionMeta, Submission,
-    TurnEndStatus, TurnUsage, now_ms,
+    EventMsg, MessageAuthor, Op, PeerTaskSummary, PrincipalRecord, SecurityPreset, SessionMeta,
+    Submission, TurnEndStatus, TurnUsage, now_ms,
 };
 use ea_sandbox::egress::EgressProxyBridge;
 use ea_scheduler::RoutineScheduler;
@@ -28,10 +28,11 @@ use xai_token_estimation::usage_percentage_truncated_u8;
 
 use crate::bot_router::BotRouter;
 use crate::context::{
-    assemble_messages_for_call, capture_workspace_bootstrap_full, estimate_history_tokens,
-    maybe_compact_history, tool_definitions_for_session_with_filter,
+    assemble_messages_for_call_with_peers, capture_workspace_bootstrap_with_repo_root,
+    estimate_history_tokens, maybe_compact_history, tool_definitions_for_session_with_filter,
 };
 use crate::pty_manager::PtySessionManager;
+use crate::repo_ledger::RepoTaskLedger;
 use crate::tools::{ApprovalWaiterFn, EmitFn, ToolExecEnv, execute_tool_batch};
 
 pub struct SessionRuntimeConfig {
@@ -50,6 +51,8 @@ pub struct SessionRuntimeConfig {
     pub extra_egress_headers: HashMap<String, Vec<(String, String)>>,
     /// Optional cross-bot communication router (`BotRouter`).
     pub bot_router: Option<Arc<dyn BotRouter>>,
+    /// Shared per-repo task ledger and raw-directory write mutex registry.
+    pub repo_ledger: Option<Arc<RepoTaskLedger>>,
     /// True when executing inside or on behalf of a composite group chat room (forbids `AllowForSession`).
     pub is_group_session: bool,
     /// Fixed attribution stamped on assistant/tool events produced by this actor (set for group worker sessions).
@@ -266,6 +269,7 @@ impl SessionHandle {
             runtime_cfg.notification_webhook_url,
             runtime_cfg.agent_profile,
             runtime_cfg.bot_router,
+            runtime_cfg.repo_ledger,
             pty_manager,
             checkpoint_mgr,
             checkpoints,
@@ -389,6 +393,7 @@ async fn run_session_actor(
     notification_webhook_url: Option<String>,
     agent_profile: Option<AgentProfile>,
     bot_router: Option<Arc<dyn BotRouter>>,
+    repo_ledger: Option<Arc<RepoTaskLedger>>,
     pty_manager: Arc<PtySessionManager>,
     checkpoint_mgr: ShadowGitCheckpointManager,
     checkpoints: Arc<Mutex<Vec<CheckpointRecord>>>,
@@ -399,13 +404,21 @@ async fn run_session_actor(
     emit: EmitFn,
     on_meta_update: Arc<dyn Fn(&SessionMeta) + Send + Sync>,
 ) {
-    let (cwd, session_id) = {
+    let (cwd, session_id, memory_workspace_cwd, is_isolated_worktree) = {
         let m = meta.lock();
-        (m.cwd.clone(), m.session_id.clone())
+        let mem_cwd = m.source_repo_cwd.clone().unwrap_or_else(|| m.cwd.clone());
+        (
+            m.cwd.clone(),
+            m.session_id.clone(),
+            mem_cwd,
+            m.source_repo_cwd.is_some(),
+        )
     };
+    let canonical_repo_cwd = RepoTaskLedger::canonical_repo_key(&memory_workspace_cwd);
     let history_path = data_dir.join("sessions").join(&session_id).join("history.json");
-    let bootstrap = capture_workspace_bootstrap_full(
+    let bootstrap = capture_workspace_bootstrap_with_repo_root(
         &cwd,
+        Some(&memory_workspace_cwd),
         &data_dir,
         memory_store.as_deref(),
         agent_profile.as_ref(),
@@ -414,17 +427,28 @@ async fn run_session_actor(
     );
     let mut history: Vec<LlmMessage> = load_session_history(&history_path);
     let mut last_tree_sha: Option<String> = None;
+    let read_file_hashes: Arc<DashMap<PathBuf, u64>> = Arc::new(DashMap::new());
 
     // Create initial baseline Shadow Git checkpoint silently so Undo always has a starting point.
-    if let Ok(cp) = checkpoint_mgr.create_checkpoint(&cwd, "Initial workspace baseline", None) {
-        last_tree_sha = Some(cp.checkpoint_id.clone());
-        checkpoints.lock().push(cp.clone());
-        (emit)(EventMsg::CheckpointCreated {
-            checkpoint_id: cp.checkpoint_id,
-            label: cp.label,
-            files_changed: cp.files_changed,
-            created_at_ms: cp.created_at_ms,
-        });
+    {
+        let _raw_guard = if !is_isolated_worktree {
+            match &repo_ledger {
+                Some(l) => Some(l.raw_dir_mutex(&canonical_repo_cwd).lock_owned().await),
+                None => None,
+            }
+        } else {
+            None
+        };
+        if let Ok(cp) = checkpoint_mgr.create_checkpoint(&cwd, "Initial workspace baseline", None) {
+            last_tree_sha = Some(cp.checkpoint_id.clone());
+            checkpoints.lock().push(cp.clone());
+            (emit)(EventMsg::CheckpointCreated {
+                checkpoint_id: cp.checkpoint_id,
+                label: cp.label,
+                files_changed: cp.files_changed,
+                created_at_ms: cp.created_at_ms,
+            });
+        }
     }
 
     while let Some(sub) = sq_rx.recv().await {
@@ -462,8 +486,17 @@ async fn run_session_actor(
                 (emit)(EventMsg::SessionConfigured { session: updated });
             }
             Op::UndoToCheckpoint { checkpoint_id } => {
+                let _raw_guard = if !is_isolated_worktree {
+                    match &repo_ledger {
+                        Some(l) => Some(l.raw_dir_mutex(&canonical_repo_cwd).lock_owned().await),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
                 match checkpoint_mgr.restore_checkpoint(&cwd, &checkpoint_id) {
                     Ok(restored) => {
+                        read_file_hashes.clear();
                         last_tree_sha = Some(checkpoint_id.clone());
                         (emit)(EventMsg::CheckpointRestored {
                             checkpoint_id,
@@ -497,15 +530,51 @@ async fn run_session_actor(
                 mentioned_agent_ids,
                 reply_to_seq: _,
                 attachments,
+                client_turn_id,
             } => {
                 let turn_id = format!("turn_{}", &Uuid::new_v4().to_string()[..8]);
                 let cancel = CancellationToken::new();
                 *active_turn_cancel.lock() = Some(cancel.clone());
 
-                let (mode, provider, session_id) = {
+                let (mode, provider, session_id, agent_id_snap, caller_id_snap, caller_name_snap) = {
                     let m = meta.lock();
-                    (m.mode, m.provider.clone(), m.session_id.clone())
+                    (
+                        m.mode,
+                        m.provider.clone(),
+                        m.session_id.clone(),
+                        m.agent_id.clone(),
+                        m.caller_id.clone(),
+                        m.caller_display_name.clone(),
+                    )
                 };
+
+                let mut latest_overlap_hint: Option<String> = None;
+                if let Some(ledger) = &repo_ledger {
+                    let now = now_ms();
+                    let claim = PeerTaskSummary {
+                        session_id: session_id.clone(),
+                        agent_id: agent_id_snap.or_else(|| agent_profile.as_ref().map(|a| a.id.clone())),
+                        agent_handle: agent_profile.as_ref().map(|a| a.handle.clone()),
+                        caller_id: caller_id_snap.or_else(|| caller_profile.as_ref().map(|c| c.id.clone())),
+                        caller_display_name: caller_name_snap
+                            .or_else(|| caller_profile.as_ref().map(|c| c.display_name.clone())),
+                        isolated_worktree: is_isolated_worktree,
+                        status: "running".to_string(),
+                        prompt_summary: prompt.clone(),
+                        touched_files: Vec::new(),
+                        started_at_ms: now,
+                        updated_at_ms: now,
+                    };
+                    let (peers, overlap_hint) = ledger.begin_turn(&canonical_repo_cwd, claim);
+                    latest_overlap_hint = overlap_hint.clone();
+                    if !peers.is_empty() {
+                        (emit)(EventMsg::RepoPeerActivity {
+                            repo_cwd: canonical_repo_cwd.clone(),
+                            peers,
+                            overlap_hint,
+                        });
+                    }
+                }
 
                 (emit)(EventMsg::TurnStarted {
                     turn_id: turn_id.clone(),
@@ -515,6 +584,7 @@ async fn run_session_actor(
                     speaker: default_speaker.clone(),
                     mentioned_agent_ids,
                     attachments: attachments.clone(),
+                    client_turn_id,
                 });
 
                 let llm_user_content = format_user_turn_with_attachments(&prompt, &attachments);
@@ -541,9 +611,28 @@ async fn run_session_actor(
                     let pending = pending_approvals.clone();
                     let emit = emit.clone();
                     let spk = default_speaker.clone();
+                    let ledger_apr = repo_ledger.clone();
+                    let repo_apr = canonical_repo_cwd.clone();
+                    let sid_apr = session_id.clone();
                     Arc::new(move |approval_id, category, title, detail, cmd_or_origin| {
-                        let (tx, rx) = oneshot::channel();
-                        pending.insert(approval_id.clone(), tx);
+                        let (inner_tx, inner_rx) = oneshot::channel();
+                        let (outer_tx, outer_rx) = oneshot::channel();
+                        pending.insert(approval_id.clone(), inner_tx);
+                        if let Some(ledger) = &ledger_apr {
+                            ledger.set_approval_waiting(&repo_apr, &sid_apr, true);
+                        }
+                        let ledger_done = ledger_apr.clone();
+                        let repo_done = repo_apr.clone();
+                        let sid_done = sid_apr.clone();
+                        tokio::spawn(async move {
+                            let res = inner_rx.await;
+                            if let Some(ledger) = &ledger_done {
+                                ledger.set_approval_waiting(&repo_done, &sid_done, false);
+                            }
+                            if let Ok(dec) = res {
+                                let _ = outer_tx.send(dec);
+                            }
+                        });
                         (emit)(EventMsg::ApprovalRequired {
                             approval_id,
                             category,
@@ -554,7 +643,7 @@ async fn run_session_actor(
                             standing_grant_disabled_reason: is_group_session
                                 .then(|| "group-chat".to_string()),
                         });
-                        rx
+                        outer_rx
                     })
                 };
 
@@ -593,7 +682,20 @@ async fn run_session_actor(
                     }
 
                     let current_mode = meta.lock().mode;
-                    let assembled = assemble_messages_for_call(&bootstrap, &history, current_mode);
+                    let peer_reminder = repo_ledger.as_ref().and_then(|ledger| {
+                        let live_peers =
+                            ledger.list_for_repo(&canonical_repo_cwd, Some(&session_id));
+                        RepoTaskLedger::format_peer_reminder(
+                            &live_peers,
+                            latest_overlap_hint.as_deref(),
+                        )
+                    });
+                    let assembled = assemble_messages_for_call_with_peers(
+                        &bootstrap,
+                        &history,
+                        current_mode,
+                        peer_reminder.as_deref(),
+                    );
 
                     let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<StreamChunk>();
                     let emit_stream = emit.clone();
@@ -678,7 +780,9 @@ async fn run_session_actor(
                         caller_id,
                         default_speaker: default_speaker.clone(),
                         is_group_session,
+                        is_isolated_worktree,
                         workspace_cwd: cwd.clone(),
+                        memory_workspace_cwd: memory_workspace_cwd.clone(),
                         data_dir: data_dir.clone(),
                         mode: current_mode,
                         policy: policy.clone(),
@@ -688,6 +792,8 @@ async fn run_session_actor(
                         mcp_inheritance,
                         pty_manager: pty_manager.clone(),
                         bot_router: bot_router.clone(),
+                        repo_ledger: repo_ledger.clone(),
+                        read_file_hashes: read_file_hashes.clone(),
                         memory_store: memory_store.clone(),
                         hooks: hooks.clone(),
                         scheduler: scheduler.clone(),
@@ -713,6 +819,14 @@ async fn run_session_actor(
 
                 if workspace_touched {
                     let short_prompt: String = prompt.chars().take(48).collect();
+                    let _raw_guard = if !is_isolated_worktree {
+                        match &repo_ledger {
+                            Some(l) => Some(l.raw_dir_mutex(&canonical_repo_cwd).lock_owned().await),
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
                     if let Ok(cp) = checkpoint_mgr.create_checkpoint(
                         &cwd,
                         &format!("After: {short_prompt}"),
@@ -732,6 +846,9 @@ async fn run_session_actor(
                 }
 
                 *active_turn_cancel.lock() = None;
+                if let Some(ledger) = &repo_ledger {
+                    ledger.finish_turn(&canonical_repo_cwd, &session_id, is_isolated_worktree);
+                }
                 save_session_history(&history_path, &history);
                 let title_snap = meta.lock().title.clone();
                 if let Some(h) = &hooks {

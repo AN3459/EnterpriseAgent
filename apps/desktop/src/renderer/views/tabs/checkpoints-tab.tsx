@@ -1,6 +1,6 @@
 import React from 'react';
 import { useAppRuntime, useAppState, useSessionTranscript } from '../../app-runtime/index.js';
-import { CardItem, CardItems, IconButton } from '../../components/index.js';
+import { CardItem, CardItems, IconButton, WorktreeApplyCard } from '../../components/index.js';
 
 export const CheckpointsTab: React.FC = () => {
   const runtime = useAppRuntime();
@@ -67,6 +67,18 @@ export const CheckpointsTab: React.FC = () => {
         <span className="sand-card-group-title">
           {diff?.isolated ? 'Cumulative Worktree Diff' : 'Working Tree Status'}
         </span>
+        <WorktreeApplyCard
+          sessionId={activeSession.session_id}
+          isolated={Boolean(diff?.isolated)}
+          turnActive={Boolean(transcript?.turnActive)}
+          applyResult={state.worktreeApplyResult}
+          onApply={(dryRun) => runtime.applySessionWorktree(activeSession.session_id, dryRun)}
+          onAskBotRegenerate={async (files) => {
+            await runtime.sendOrCreateAndSend(
+              `原仓库中以下文件已发生变更导致合入冲突：${files.join(', ')}。请对比原仓库最新状态重新读取并重新生成无冲突的补丁。`,
+            );
+          }}
+        />
         <pre className="sand-mono-box" style={{ maxHeight: '320px' }}>
           {!diff
             ? 'Diff unavailable for this directory.'

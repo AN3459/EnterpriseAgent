@@ -401,6 +401,28 @@ pub fn capture_workspace_bootstrap_full(
     group_roster_block: Option<&str>,
     caller_profile: Option<&PrincipalRecord>,
 ) -> String {
+    capture_workspace_bootstrap_with_repo_root(
+        workspace_cwd,
+        None,
+        data_dir,
+        memory_store,
+        agent,
+        group_roster_block,
+        caller_profile,
+    )
+}
+
+/// Captures Block 1 while optionally anchoring workspace memory recall on `memory_workspace_cwd`
+/// (e.g., `source_repo_cwd` for isolated Git worktrees) without moving local tree / AGENTS.md reads.
+pub fn capture_workspace_bootstrap_with_repo_root(
+    workspace_cwd: &Path,
+    memory_workspace_cwd: Option<&Path>,
+    data_dir: &Path,
+    memory_store: Option<&MemoryStore>,
+    agent: Option<&AgentProfile>,
+    group_roster_block: Option<&str>,
+    caller_profile: Option<&PrincipalRecord>,
+) -> String {
     let mut sections = Vec::new();
     if let Some(a) = agent {
         let kind_str = match a.kind {
@@ -469,8 +491,9 @@ pub fn capture_workspace_bootstrap_full(
         sections.push(format!("<workspace_tree>\n{tree}\n</workspace_tree>"));
     }
     let agent_id_opt = agent.map(|a| a.id.as_str());
+    let effective_mem_cwd = memory_workspace_cwd.unwrap_or(workspace_cwd);
     if let Some(mem) = memory_store
-        && let Some(mem_block) = mem.format_bootstrap_block_for_agent(workspace_cwd, agent_id_opt)
+        && let Some(mem_block) = mem.format_bootstrap_block_for_agent(effective_mem_cwd, agent_id_opt)
     {
         sections.push(mem_block);
     }
@@ -499,6 +522,17 @@ pub fn assemble_messages_for_call(
     history: &[LlmMessage],
     mode: AgentMode,
 ) -> Vec<LlmMessage> {
+    assemble_messages_for_call_with_peers(bootstrap_context, history, mode, None)
+}
+
+/// Assembles the full prompt array while keeping Block 0 & Block 1 byte-identical and
+/// appending dynamic mode and optional `<active_repo_peers>` context only in the tail reminder.
+pub fn assemble_messages_for_call_with_peers(
+    bootstrap_context: &str,
+    history: &[LlmMessage],
+    mode: AgentMode,
+    peer_reminder: Option<&str>,
+) -> Vec<LlmMessage> {
     let mut out = Vec::with_capacity(history.len() + 2);
     out.push(LlmMessage::System {
         content: STATIC_SYSTEM_PROMPT.to_string(),
@@ -512,7 +546,10 @@ pub fn assemble_messages_for_call(
         AgentMode::Plan => "current_mode=plan (READ-ONLY: mutating tools are locked)",
         AgentMode::Execute => "current_mode=execute (read and mutating tools enabled)",
     };
-    let reminder = format!("\n\n<system-reminder>{mode_tag}</system-reminder>");
+    let reminder = match peer_reminder.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(peers) => format!("\n\n<system-reminder>\n{mode_tag}\n{peers}\n</system-reminder>"),
+        None => format!("\n\n<system-reminder>{mode_tag}</system-reminder>"),
+    };
 
     // Attach reminder to the tail message only, never mutating the cached prefix.
     if let Some(last) = out.last_mut() {

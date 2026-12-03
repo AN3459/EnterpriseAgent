@@ -11,6 +11,7 @@ import type {
   Event,
   GroupMemberActivity,
   MessageAuthor,
+  RepoPeerActivityState,
   TurnUsage,
 } from '../../shared/ea-types.js';
 import { createNamedStore } from '../reactive-store/index.js';
@@ -84,6 +85,7 @@ export interface SessionTranscriptState {
   latestUsage: TurnUsage | null;
   checkpoints: CheckpointRecord[];
   groupActiveMembers: GroupMemberActivity[];
+  peerActivity: RepoPeerActivityState | null;
 }
 
 export function createEmptyTranscriptState(sessionId: string): SessionTranscriptState {
@@ -97,6 +99,7 @@ export function createEmptyTranscriptState(sessionId: string): SessionTranscript
     latestUsage: null,
     checkpoints: [],
     groupActiveMembers: [],
+    peerActivity: null,
   };
 }
 
@@ -451,6 +454,20 @@ export function reduceSessionEvent(
 
     case 'subagent_update':
       return { ...prev, maxSeq };
+
+    case 'repo_peer_activity':
+      return {
+        ...prev,
+        maxSeq,
+        peerActivity:
+          msg.peers.length === 0
+            ? null
+            : {
+                repoCwd: msg.repo_cwd,
+                peers: msg.peers,
+                overlapHint: msg.overlap_hint ?? null,
+              },
+      };
   }
 }
 

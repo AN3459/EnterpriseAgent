@@ -151,6 +151,7 @@ pub async fn ensure_group_worker_session(
             agent_profile: Some(member.clone()),
             extra_egress_headers,
             bot_router: Some(state.bot_router.clone()),
+            repo_ledger: Some(state.repo_ledger.clone()),
             is_group_session: true,
             default_speaker: Some(agent_to_speaker(member)),
             group_roster_block: Some(roster_block),
@@ -303,6 +304,7 @@ pub fn spawn_group_user_turn(
             speaker: None,
             mentioned_agent_ids: explicit_ids,
             attachments: attachments.clone(),
+            client_turn_id: None,
         });
 
         let targets: Vec<AgentProfile> = if has_explicit {
@@ -428,6 +430,7 @@ async fn run_single_group_member_turn(
     let speaker = agent_to_speaker(&member);
     let baseline_seq = worker_h.meta.lock().last_seq;
     let mut rx = worker_h.subscribe();
+    let my_client_turn_id = format!("gct_{}", Uuid::new_v4());
 
     worker_h.submit(Submission {
         id: format!("grp_sub_{}", Uuid::new_v4()),
@@ -438,6 +441,7 @@ async fn run_single_group_member_turn(
             mentioned_agent_ids: Vec::new(),
             reply_to_seq: None,
             attachments,
+            client_turn_id: Some(my_client_turn_id.clone()),
         },
     })?;
 
@@ -457,8 +461,14 @@ async fn run_single_group_member_turn(
                         continue;
                     }
                     match ev.msg {
-                        EventMsg::TurnStarted { turn_id, .. } => {
-                            if active_turn_id.is_none() {
+                        EventMsg::TurnStarted {
+                            turn_id,
+                            client_turn_id,
+                            ..
+                        } => {
+                            if active_turn_id.is_none()
+                                && client_turn_id.as_deref() == Some(my_client_turn_id.as_str())
+                            {
                                 active_turn_id = Some(turn_id);
                             }
                         }
@@ -469,13 +479,15 @@ async fn run_single_group_member_turn(
                             }
                         }
                         other => {
-                            bridge_worker_event_into_room(
-                                &state,
-                                &room_handle,
-                                &worker_sid,
-                                other,
-                                &speaker,
-                            );
+                            if active_turn_id.is_some() {
+                                bridge_worker_event_into_room(
+                                    &state,
+                                    &room_handle,
+                                    &worker_sid,
+                                    other,
+                                    &speaker,
+                                );
+                            }
                         }
                     }
                 }

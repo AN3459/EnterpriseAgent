@@ -23,6 +23,7 @@ import type {
   MemoryRecord,
   MemoryScope,
   MessageAuthor,
+  PeerTaskSummary,
   PrincipalRecord,
   ProviderConfig,
   RoutineRecord,
@@ -31,6 +32,7 @@ import type {
   SessionMeta,
   SkillRecord,
   StagedAttachment,
+  WorktreeApplyOutcome,
   WorktreeDiffPayload,
 } from '../../shared/ea-types.js';
 import { buildDefaultGroupName } from '../chat-composer-draft-flow/attachments.js';
@@ -102,6 +104,8 @@ export interface AppStateSnapshot {
   hooks: HookRuleRecord[];
   audits: AuditRecord[];
   worktreeDiff: WorktreeDiffPayload | null;
+  worktreeApplyResult: WorktreeApplyOutcome | null;
+  activeRepoPeers: PeerTaskSummary[];
   sessionAttachments: Record<string, AttachmentRef[]>;
   composingNewChat: boolean;
   modal: ActiveModalState;
@@ -153,6 +157,8 @@ export class AppRuntime {
       hooks: [],
       audits: [],
       worktreeDiff: null,
+      worktreeApplyResult: null,
+      activeRepoPeers: [],
       sessionAttachments: {},
       composingNewChat: false,
       modal: null,
@@ -657,21 +663,51 @@ export class AppRuntime {
 
   async refreshSelectedSessionArtifacts(sessionId: string): Promise<void> {
     const coord = this.requireCoordinator();
-    const [checkpoints, diff, attachments] = await Promise.all([
+    const session = this.appStore.get().sessions.find((s) => s.session_id === sessionId);
+    const repoCwd =
+      session?.source_repo_cwd || session?.cwd || this.appStore.get().defaultWorkspace;
+    const [checkpoints, diff, attachments, peers] = await Promise.all([
       coord.getSessionCheckpoints(sessionId).catch(() => []),
       coord.getSessionWorktreeDiff(sessionId).catch(() => null),
       coord.listSessionAttachments(sessionId).catch(() => []),
+      repoCwd
+        ? coord.getRepoActiveClaims(repoCwd, sessionId).catch(() => [])
+        : Promise.resolve([]),
     ]);
     const store = this.transcripts.getOrCreate(sessionId);
     store.update((prev) => ({ ...prev, checkpoints }));
     this.appStore.update((prev) => ({
       ...prev,
-      ...(prev.selectedSessionId === sessionId ? { worktreeDiff: diff } : {}),
+      ...(prev.selectedSessionId === sessionId
+        ? { worktreeDiff: diff, activeRepoPeers: peers }
+        : {}),
       sessionAttachments: {
         ...prev.sessionAttachments,
         [sessionId]: attachments,
       },
     }));
+  }
+
+  async refreshRepoActiveClaims(
+    repoCwd?: string,
+    excludeSessionId?: string,
+  ): Promise<PeerTaskSummary[]> {
+    const targetCwd = repoCwd || this.appStore.get().defaultWorkspace;
+    if (!targetCwd || !this.coordinator) return [];
+    const peers = await this.coordinator
+      .getRepoActiveClaims(targetCwd, excludeSessionId)
+      .catch(() => []);
+    this.appStore.update((prev) => ({ ...prev, activeRepoPeers: peers }));
+    return peers;
+  }
+
+  async applySessionWorktree(sessionId: string, dryRun = false): Promise<WorktreeApplyOutcome> {
+    const outcome = await this.requireCoordinator().applySessionWorktree(sessionId, dryRun);
+    this.appStore.update((prev) => ({ ...prev, worktreeApplyResult: outcome }));
+    if (outcome.applied) {
+      await this.refreshSelectedSessionArtifacts(sessionId);
+    }
+    return outcome;
   }
 
   async refreshSessionAttachments(sessionId: string): Promise<AttachmentRef[]> {
@@ -714,6 +750,7 @@ export class AppRuntime {
       selectedAgentId: agentId,
       selectedSessionId: nextSessionId,
       worktreeDiff: null,
+      worktreeApplyResult: null,
       composingNewChat: false,
     }));
 
@@ -734,6 +771,7 @@ export class AppRuntime {
       selectedAgentId: agentId,
       selectedSessionId: sessionId,
       worktreeDiff: null,
+      worktreeApplyResult: null,
       composingNewChat: false,
     }));
     await this.attachSessionTail(sessionId);

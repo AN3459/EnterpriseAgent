@@ -32,6 +32,28 @@ struct Hunk {
     new_lines: Vec<String>,
 }
 
+/// Returns canonical workspace paths for files that `patch_text` intends to update or delete
+/// without mutating anything on disk, enabling pre-write optimistic lock verification.
+pub fn patch_modified_paths(
+    workspace_root: &Path,
+    patch_text: &str,
+) -> Result<Vec<PathBuf>, WorkspaceError> {
+    let ops = parse_patch(patch_text)?;
+    let mut paths = Vec::new();
+    for op in ops {
+        match op {
+            PatchOp::Update { path, .. } | PatchOp::Delete { path } => {
+                let full = resolve_workspace_path(workspace_root, &path, true)?;
+                if !paths.contains(&full) {
+                    paths.push(full);
+                }
+            }
+            PatchOp::Add { .. } => {}
+        }
+    }
+    Ok(paths)
+}
+
 /// Applies a Codex-format `*** Begin Patch` ... `*** End Patch` transactionally.
 /// All hunks across all files are validated and computed in memory before any write occurs.
 pub fn apply_patch(

@@ -18,12 +18,14 @@ import type {
   DecisionKind,
   Event,
   MessageAuthor,
+  PeerTaskSummary,
   ProviderConfig,
   RoutineRecord,
   RoutineTrigger,
   SecurityPreset,
   SessionMeta,
   SkillRecord,
+  WorktreeApplyOutcome,
   WorktreeDiffPayload,
 } from '../../shared/ea-types.js';
 
@@ -136,6 +138,16 @@ export interface CoordinatorSource {
   ): Promise<unknown>;
   getSessionCheckpoints(sessionId: string, options?: CallOptions): Promise<CheckpointRecord[]>;
   getSessionWorktreeDiff(sessionId: string, options?: CallOptions): Promise<WorktreeDiffPayload>;
+  getRepoActiveClaims(
+    repoCwd: string,
+    excludeSessionId?: string,
+    options?: CallOptions,
+  ): Promise<PeerTaskSummary[]>;
+  applySessionWorktree(
+    sessionId: string,
+    dryRun?: boolean,
+    options?: CallOptions,
+  ): Promise<WorktreeApplyOutcome>;
   getAgentAutomations(agentId?: string, options?: CallOptions): Promise<RoutineRecord[]>;
   createAgentAutomation(
     args: {
@@ -386,6 +398,14 @@ export function createCoordinatorSource(port: CoordinatorPortClient): Coordinato
       port.call('getSessionCheckpoints', { sessionId }, opt),
     getSessionWorktreeDiff: (sessionId, opt) =>
       port.call('getSessionWorktreeDiff', { sessionId }, opt),
+    getRepoActiveClaims: (repoCwd, excludeSessionId, opt) =>
+      port.call(
+        'getRepoActiveClaims',
+        excludeSessionId ? { repoCwd, excludeSessionId } : { repoCwd },
+        opt,
+      ),
+    applySessionWorktree: (sessionId, dryRun = false, opt) =>
+      port.call('applySessionWorktree', { sessionId, dryRun }, opt),
     getAgentAutomations: (agentId, opt) =>
       port.call('getAgentAutomations', agentId ? { agentId } : {}, opt),
     createAgentAutomation: (args, opt) => port.call('createAgentAutomation', args, opt),

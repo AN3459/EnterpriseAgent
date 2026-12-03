@@ -198,3 +198,48 @@ test('getVisibleTranscriptItems hides resolved approval cards and empty settled 
     false,
   );
 });
+
+test('reduceSessionEvent updates and clears repo_peer_activity', () => {
+  let state = createEmptyTranscriptState('ses_self');
+  assert.equal(state.peerActivity, null);
+
+  state = reduceSessionEvent(
+    state,
+    ev(1, {
+      type: 'repo_peer_activity',
+      repo_cwd: '/tmp/repo',
+      overlap_hint: 'Alice Chen (@sec-fixer) may have an overlapping task',
+      peers: [
+        {
+          session_id: 'ses_peer_alice',
+          agent_id: 'agt_team_sec_fixer',
+          agent_handle: 'sec-fixer',
+          caller_id: 'usr_alice',
+          caller_display_name: 'Alice Chen',
+          isolated_worktree: true,
+          status: 'running',
+          prompt_summary: 'Patch lodash vulnerability',
+          touched_files: ['package.json'],
+          started_at_ms: 1700000000000,
+          updated_at_ms: 1700000000001,
+        },
+      ],
+    }),
+  );
+
+  assert.equal(state.peerActivity?.repoCwd, '/tmp/repo');
+  assert.equal(state.peerActivity?.peers.length, 1);
+  assert.equal(state.peerActivity?.peers[0].caller_display_name, 'Alice Chen');
+  assert.match(state.peerActivity?.overlapHint ?? '', /Alice Chen/);
+
+  state = reduceSessionEvent(
+    state,
+    ev(2, {
+      type: 'repo_peer_activity',
+      repo_cwd: '/tmp/repo',
+      overlap_hint: null,
+      peers: [],
+    }),
+  );
+  assert.equal(state.peerActivity, null);
+});

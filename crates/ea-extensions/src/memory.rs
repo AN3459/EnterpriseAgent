@@ -210,13 +210,15 @@ impl MemoryStore {
         )
     }
 
-    pub fn search(
+    /// Searches global, matching workspace, and optional agent-scoped memories.
+    pub fn search_for_context(
         &self,
         query: &str,
         workspace_cwd: Option<&Path>,
+        agent_id: Option<&str>,
         limit: usize,
     ) -> anyhow::Result<Vec<MemoryRecord>> {
-        let all = self.list(workspace_cwd, 300)?;
+        let all = self.list_for_context(workspace_cwd, agent_id, 300)?;
         let q = query.trim().to_ascii_lowercase();
         if q.is_empty() {
             return Ok(all.into_iter().take(limit).collect());
@@ -249,6 +251,15 @@ impl MemoryStore {
 
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.updated_at_ms.cmp(&a.1.updated_at_ms)));
         Ok(scored.into_iter().take(limit).map(|(_, m)| m).collect())
+    }
+
+    pub fn search(
+        &self,
+        query: &str,
+        workspace_cwd: Option<&Path>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<MemoryRecord>> {
+        self.search_for_context(query, workspace_cwd, None, limit)
     }
 
     pub fn delete(&self, id: &str) -> anyhow::Result<bool> {
@@ -367,5 +378,38 @@ mod tests {
         let block = store.format_bootstrap_block(ws.path()).unwrap();
         assert!(block.contains("user_pref"));
         assert!(block.contains("deploy_target"));
+    }
+
+    #[test]
+    fn memory_search_finds_concurrently_saved_agent_scoped_memories() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open(&dir.path().join("mem.db")).unwrap();
+
+        store
+            .upsert_with_agent(
+                MemoryScope::Agent,
+                Some(ws.path()),
+                Some("agt_team_sec"),
+                Some("usr_alice"),
+                "cve_policy",
+                "Always bump lodash >= 4.17.21 before release.",
+                vec!["security".into(), "lodash".into()],
+            )
+            .unwrap();
+
+        let sec_hits = store
+            .search_for_context("lodash", Some(ws.path()), Some("agt_team_sec"), 10)
+            .unwrap();
+        assert_eq!(sec_hits.len(), 1);
+        assert_eq!(sec_hits[0].key, "cve_policy");
+
+        let other_hits = store
+            .search_for_context("lodash", Some(ws.path()), Some("agt_other"), 10)
+            .unwrap();
+        assert!(
+            other_hits.is_empty(),
+            "Different agent_id must not receive private agent-scoped memory"
+        );
     }
 }

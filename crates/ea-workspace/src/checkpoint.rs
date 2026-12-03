@@ -330,6 +330,232 @@ pub fn diff_worktree_status(worktree_cwd: &Path) -> Result<String, WorkspaceErro
     }
 }
 
+use serde::{Deserialize, Serialize};
+
+/// Outcome of dry-run conflict checking or 3-way applying an isolated worktree patch
+/// back into the original source repository checkout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeApplyOutcome {
+    pub applied: bool,
+    pub dry_run: bool,
+    pub conflict: bool,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    #[serde(default)]
+    pub conflicting_files: Vec<String>,
+    pub message: String,
+}
+
+/// Safely previews (`dry_run = true`) or applies cumulative uncommitted worktree changes
+/// (`HEAD..working-tree`) back to `source_repo_cwd` using `git apply --check --3way` / `--3way`.
+pub fn apply_worktree_to_source_repo(
+    worktree_cwd: &Path,
+    source_repo_cwd: &Path,
+    dry_run: bool,
+) -> Result<WorktreeApplyOutcome, WorkspaceError> {
+    if !worktree_cwd.join(".git").exists() || !source_repo_cwd.join(".git").exists() {
+        return Err(WorkspaceError::Checkpoint(
+            "Both worktree and source repository must be valid Git checkouts.".to_string(),
+        ));
+    }
+
+    // Track untracked files with intent-to-add so they are included in `git diff HEAD`.
+    let _ = Command::new("git")
+        .current_dir(worktree_cwd)
+        .args(["add", "-N", "."])
+        .output();
+
+    let names_out = Command::new("git")
+        .current_dir(worktree_cwd)
+        .args([
+            "diff",
+            "HEAD",
+            "--name-only",
+            "--",
+            ".",
+            ":!.ea_attachments",
+        ])
+        .output()?;
+    if !names_out.status.success() {
+        let stderr = String::from_utf8_lossy(&names_out.stderr).trim().to_string();
+        return Err(WorkspaceError::Checkpoint(format!(
+            "Failed to inspect worktree changes: {stderr}"
+        )));
+    }
+    let changed_files: Vec<String> = String::from_utf8_lossy(&names_out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToString::to_string)
+        .collect();
+
+    if changed_files.is_empty() {
+        return Ok(WorktreeApplyOutcome {
+            applied: false,
+            dry_run,
+            conflict: false,
+            changed_files,
+            conflicting_files: Vec::new(),
+            message: "Worktree has no uncommitted changes to apply.".to_string(),
+        });
+    }
+
+    let diff_out = Command::new("git")
+        .current_dir(worktree_cwd)
+        .args([
+            "diff",
+            "HEAD",
+            "--binary",
+            "--full-index",
+            "--",
+            ".",
+            ":!.ea_attachments",
+        ])
+        .output()?;
+    if !diff_out.status.success() {
+        let stderr = String::from_utf8_lossy(&diff_out.stderr).trim().to_string();
+        return Err(WorkspaceError::Checkpoint(format!(
+            "Failed to export worktree patch: {stderr}"
+        )));
+    }
+    if diff_out.stdout.is_empty() {
+        return Ok(WorktreeApplyOutcome {
+            applied: false,
+            dry_run,
+            conflict: false,
+            changed_files: Vec::new(),
+            conflicting_files: Vec::new(),
+            message: "Worktree diff is empty.".to_string(),
+        });
+    }
+
+    let patch_path = std::env::temp_dir().join(format!("ea_wt_apply_{}.patch", Uuid::new_v4()));
+    std::fs::write(&patch_path, &diff_out.stdout)?;
+
+    // Strict `--check` without `--3way` fails before touching `source_repo_cwd` on any conflict
+    // instead of writing `<<<<<<< ours` conflict markers into the user's checkout.
+    let check_out = Command::new("git")
+        .current_dir(source_repo_cwd)
+        .args(["apply", "--check"])
+        .arg(&patch_path)
+        .output();
+
+    let check_out = match check_out {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = std::fs::remove_file(&patch_path);
+            return Err(e.into());
+        }
+    };
+
+    if !check_out.status.success() {
+        let _ = std::fs::remove_file(&patch_path);
+        let msg = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&check_out.stderr),
+            String::from_utf8_lossy(&check_out.stdout)
+        )
+        .trim()
+        .to_string();
+        let conflicting_files = parse_conflicting_files_from_git_apply(&msg, &changed_files);
+        return Ok(WorktreeApplyOutcome {
+            applied: false,
+            dry_run,
+            conflict: true,
+            changed_files,
+            conflicting_files,
+            message: if msg.is_empty() {
+                "3-way patch dry-run check detected conflicts.".to_string()
+            } else {
+                msg
+            },
+        });
+    }
+
+    if dry_run {
+        let _ = std::fs::remove_file(&patch_path);
+        return Ok(WorktreeApplyOutcome {
+            applied: false,
+            dry_run: true,
+            conflict: false,
+            changed_files,
+            conflicting_files: Vec::new(),
+            message: "Dry-run conflict check passed cleanly.".to_string(),
+        });
+    }
+
+    let apply_out = Command::new("git")
+        .current_dir(source_repo_cwd)
+        .args(["apply"])
+        .arg(&patch_path)
+        .output();
+    let _ = std::fs::remove_file(&patch_path);
+    let apply_out = apply_out?;
+
+    if !apply_out.status.success() {
+        let msg = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&apply_out.stderr),
+            String::from_utf8_lossy(&apply_out.stdout)
+        )
+        .trim()
+        .to_string();
+        let conflicting_files = parse_conflicting_files_from_git_apply(&msg, &changed_files);
+        return Ok(WorktreeApplyOutcome {
+            applied: false,
+            dry_run: false,
+            conflict: true,
+            changed_files,
+            conflicting_files,
+            message: if msg.is_empty() {
+                "Failed to apply worktree patch cleanly.".to_string()
+            } else {
+                msg
+            },
+        });
+    }
+
+    Ok(WorktreeApplyOutcome {
+        applied: true,
+        dry_run: false,
+        conflict: false,
+        changed_files,
+        conflicting_files: Vec::new(),
+        message: "Applied worktree patch cleanly to source repository.".to_string(),
+    })
+}
+
+fn parse_conflicting_files_from_git_apply(stderr: &str, changed_files: &[String]) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        let rest = trimmed
+            .strip_prefix("error: patch failed:")
+            .or_else(|| trimmed.strip_prefix("error:"))
+            .map(str::trim);
+        if let Some(after) = rest {
+            let candidate = after.split(':').next().unwrap_or("").trim();
+            if !candidate.is_empty()
+                && !candidate.contains(' ')
+                && !found.contains(&candidate.to_string())
+            {
+                found.push(candidate.to_string());
+                continue;
+            }
+        }
+        for f in changed_files {
+            if trimmed.contains(f.as_str()) && !found.contains(f) {
+                found.push(f.clone());
+            }
+        }
+    }
+    if found.is_empty() {
+        changed_files.to_vec()
+    } else {
+        found
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

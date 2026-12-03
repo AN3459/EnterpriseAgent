@@ -151,6 +151,35 @@ export interface WorktreeDiffPayload {
   diff: string;
 }
 
+export interface PeerTaskSummary {
+  session_id: string;
+  agent_id?: string | null;
+  agent_handle?: string | null;
+  caller_id?: string | null;
+  caller_display_name?: string | null;
+  isolated_worktree: boolean;
+  status: string;
+  prompt_summary: string;
+  touched_files: string[];
+  started_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface RepoPeerActivityState {
+  repoCwd: string;
+  peers: PeerTaskSummary[];
+  overlapHint?: string | null;
+}
+
+export interface WorktreeApplyOutcome {
+  applied: boolean;
+  dry_run: boolean;
+  conflict: boolean;
+  changed_files: string[];
+  conflicting_files: string[];
+  message: string;
+}
+
 export interface AuditRecord {
   id: number;
   timestamp_ms: number;
@@ -221,6 +250,7 @@ export type Op =
       mentioned_agent_ids?: string[];
       reply_to_seq?: number;
       attachments?: AttachmentRef[];
+      client_turn_id?: string | null;
     }
   | { type: 'steer'; message: string }
   | { type: 'approval_decision'; approval_id: string; decision: DecisionKind }
@@ -252,6 +282,7 @@ export type EventMsg =
       speaker?: MessageAuthor | null;
       mentioned_agent_ids?: string[];
       attachments?: AttachmentRef[];
+      client_turn_id?: string | null;
     }
   | { type: 'steer_applied'; message: string }
   | { type: 'reasoning_delta'; delta: string; speaker?: MessageAuthor | null }
@@ -305,6 +336,12 @@ export type EventMsg =
       role: string;
       status: string;
       summary?: string | null;
+    }
+  | {
+      type: 'repo_peer_activity';
+      repo_cwd: string;
+      peers: PeerTaskSummary[];
+      overlap_hint?: string | null;
     }
   | {
       type: 'turn_completed';

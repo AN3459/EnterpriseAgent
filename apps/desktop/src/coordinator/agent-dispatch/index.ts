@@ -9,12 +9,14 @@ import type {
   CheckpointRecord,
   DecisionKind,
   MessageAuthor,
+  PeerTaskSummary,
   ProviderConfig,
   RoutineRecord,
   RoutineTrigger,
   SecurityPreset,
   SessionMeta,
   SkillRecord,
+  WorktreeApplyOutcome,
   WorktreeDiffPayload,
 } from '../../shared/ea-types.js';
 import type { CoordinatorCommandHandler } from '../data-endpoint/index.js';
@@ -307,6 +309,28 @@ export function createCoordinatorHandlers(deps: {
       const sessionId = reqStr(args, 'sessionId');
       return http.get<WorktreeDiffPayload>(
         `/api/sessions/${encodeURIComponent(sessionId)}/worktree-diff`,
+        signal,
+      );
+    },
+
+    getRepoActiveClaims: async (args, signal) => {
+      const repoCwd = reqStr(args, 'repoCwd');
+      const exclude =
+        typeof args.excludeSessionId === 'string' && args.excludeSessionId.trim().length > 0
+          ? `&exclude_session_id=${encodeURIComponent(args.excludeSessionId)}`
+          : '';
+      return http.get<PeerTaskSummary[]>(
+        `/api/repos/active-claims?repo_cwd=${encodeURIComponent(repoCwd)}${exclude}`,
+        signal,
+      );
+    },
+
+    applySessionWorktree: async (args, signal) => {
+      const sessionId = reqStr(args, 'sessionId');
+      const dryRun = Boolean(args.dryRun);
+      return http.post<WorktreeApplyOutcome>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/worktree-apply`,
+        { dry_run: dryRun },
         signal,
       );
     },

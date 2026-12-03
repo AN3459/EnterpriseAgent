@@ -280,6 +280,8 @@ pub enum Op {
         reply_to_seq: Option<u64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<AttachmentRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_turn_id: Option<String>,
     },
     Steer {
         message: String,
@@ -312,6 +314,28 @@ pub enum ApprovalCategory {
     ShellCommand,
     FileWrite,
     NetworkEgress,
+}
+
+/// Summary of an active or unmerged teammate session operating against the same Git repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerTaskSummary {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_display_name: Option<String>,
+    pub isolated_worktree: bool,
+    /// `"running"` | `"waiting_approval"` | `"completed_unmerged"`
+    pub status: String,
+    pub prompt_summary: String,
+    #[serde(default)]
+    pub touched_files: Vec<String>,
+    pub started_at_ms: i64,
+    pub updated_at_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,6 +383,8 @@ pub enum EventMsg {
         mentioned_agent_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<AttachmentRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_turn_id: Option<String>,
     },
     SteerApplied {
         message: String,
@@ -436,6 +462,13 @@ pub enum EventMsg {
         status: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
+    },
+    RepoPeerActivity {
+        repo_cwd: PathBuf,
+        #[serde(default)]
+        peers: Vec<PeerTaskSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overlap_hint: Option<String>,
     },
     TurnCompleted {
         turn_id: String,

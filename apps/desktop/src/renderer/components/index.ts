@@ -1,6 +1,7 @@
 export { AgentAvatar } from './agent-avatar.js';
 export type { AgentAvatarProps } from './agent-avatar.js';
 export { ChatComposer } from './chat-composer.js';
+export { RepoPeerActivityBanner, WorktreeApplyCard } from './concurrency-banners.js';
 export { GroupAvatar } from './group-avatar.js';
 export type { GroupAvatarProps } from './group-avatar.js';
 export {

@@ -45,6 +45,7 @@ import {
   MarkdownContent,
   MediaLightboxModal,
   MessageAttachmentGrid,
+  RepoPeerActivityBanner,
   TeamBotTeammateIntro,
 } from '../components/index.js';
 import {
@@ -81,6 +82,7 @@ export const TranscriptStage: React.FC = () => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [justCompleted, setJustCompleted] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [dismissedPeerSig, setDismissedPeerSig] = useState<string | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [resolvingApprovalIds, setResolvingApprovalIds] = useState<Set<string>>(() => new Set());
 
@@ -150,6 +152,26 @@ export const TranscriptStage: React.FC = () => {
       (m) => m.handle.toLowerCase().includes(q) || m.name.toLowerCase().includes(q),
     );
   }, [isGroupRoom, mentionMatch, groupMembers]);
+
+  const visiblePeers = useMemo(() => {
+    const raw =
+      transcript?.peerActivity?.peers && transcript.peerActivity.peers.length > 0
+        ? transcript.peerActivity.peers
+        : state.activeRepoPeers;
+    return raw.filter((p) => p.session_id !== activeSession?.session_id);
+  }, [transcript?.peerActivity?.peers, state.activeRepoPeers, activeSession?.session_id]);
+
+  const peerSignature = useMemo(
+    () =>
+      visiblePeers
+        .map((p) => `${p.session_id}:${p.status}:${p.touched_files.length}`)
+        .join('|'),
+    [visiblePeers],
+  );
+
+  useEffect(() => {
+    setDismissedPeerSig(null);
+  }, [state.selectedSessionId]);
 
   const isRunning = Boolean(transcript?.turnActive);
   const lastItem = transcript?.items.at(-1);
@@ -606,6 +628,15 @@ export const TranscriptStage: React.FC = () => {
             onClick={() => runtime.setError(null)}
           />
         </div>
+      )}
+
+      {visiblePeers.length > 0 && dismissedPeerSig !== peerSignature && (
+        <RepoPeerActivityBanner
+          peers={visiblePeers}
+          overlapHint={transcript?.peerActivity?.overlapHint}
+          onSwitchSession={(sid) => void runtime.selectSession(sid)}
+          onDismiss={() => setDismissedPeerSig(peerSignature)}
+        />
       )}
 
       <div
