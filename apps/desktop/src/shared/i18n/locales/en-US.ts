@@ -118,6 +118,8 @@ export const enUS = {
     assistantConnecting: 'Connecting to the assistant service…',
     teammateDesc:
       'Send a request just like chatting with a colleague, or drag or paste a file for me to work on.',
+    you: 'me',
+    unknownEmployee: 'Colleague',
     quoteReply: 'Quote in reply',
     startThread: 'Start task thread',
     copyReply: 'Copy reply',

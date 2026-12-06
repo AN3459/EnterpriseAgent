@@ -476,6 +476,12 @@ pub fn capture_workspace_bootstrap_with_repo_root(
         ));
     }
     if let Some(roster) = group_roster_block.filter(|s| !s.trim().is_empty()) {
+        if caller_profile.is_none() {
+            sections.push(
+                "<group_human_context>\nThis is a shared multi-employee group room. Different turns may be sent by different employees. Always check the `<current_speaker>` tag at the top of each message and the speaker names in `<room_shared_context>` to address the actual sender accurately.\n</group_human_context>"
+                    .to_string(),
+            );
+        }
         sections.push(roster.trim().to_string());
     }
     for candidate in ["AGENTS.md", "CLAUDE.md"] {

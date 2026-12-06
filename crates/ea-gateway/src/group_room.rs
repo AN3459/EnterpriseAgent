@@ -186,7 +186,16 @@ fn reply_message_from_event(ev: &ea_protocol::Event) -> Option<RoomSharedMessage
                 MessageAuthor::Human {
                     principal_id,
                     display_name,
-                } => ("human", principal_id.clone(), String::new(), display_name.clone()),
+                    employee_id,
+                    ..
+                } => {
+                    let name = employee_id
+                        .as_deref()
+                        .filter(|e| !e.trim().is_empty())
+                        .map(|e| format!("{display_name} ({e})"))
+                        .unwrap_or_else(|| display_name.clone());
+                    ("human", principal_id.clone(), String::new(), name)
+                }
                 MessageAuthor::Agent {
                     agent_id,
                     handle,
@@ -328,7 +337,7 @@ pub async fn ensure_group_worker_session(
     group_profile: &AgentProfile,
     member: &AgentProfile,
     all_members: &[AgentProfile],
-    caller_id: &str,
+    _caller_id: &str,
 ) -> anyhow::Result<SessionHandle> {
     let room_meta = room_handle.meta.lock().clone();
     let cache_key = (
@@ -354,7 +363,9 @@ pub async fn ensure_group_worker_session(
     worker_meta.security = member.default_security;
     worker_meta.agent_id = Some(member.id.clone());
     worker_meta.agent_kind = Some(member.kind);
-    worker_meta.caller_id = Some(caller_id.to_string());
+    // Shared group workers serve every human in the room and never belong to one employee.
+    worker_meta.caller_id = None;
+    worker_meta.caller_display_name = None;
     worker_meta.last_seq = 0;
 
     let cfg = state.config.read().clone();
@@ -389,7 +400,7 @@ pub async fn ensure_group_worker_session(
             is_group_session: true,
             default_speaker: Some(agent_to_speaker(member)),
             group_roster_block: Some(roster_block),
-            caller_profile: Some(state.agent_store.resolve_principal(caller_id)),
+            caller_profile: None,
         },
         state.llm.clone(),
         Arc::new(|_| {}),
@@ -507,17 +518,15 @@ pub fn spawn_group_user_turn(
     group_profile: AgentProfile,
     caller_id: String,
     prompt: String,
-    author: Option<MessageAuthor>,
     mentioned_agent_ids: Vec<String>,
     reply_to_seq: Option<u64>,
     attachments: Vec<AttachmentRef>,
 ) {
     tokio::spawn(async move {
         let principal = state.agent_store.resolve_principal(&caller_id);
-        let resolved_author = author.unwrap_or(MessageAuthor::Human {
-            principal_id: principal.id.clone(),
-            display_name: principal.display_name.clone(),
-        });
+        // Never trust a client-supplied author; the gateway already re-stamped the submission and
+        // the group room uses the same authenticated principal for its room events.
+        let resolved_author = MessageAuthor::from_principal(&principal);
 
         let mut members = Vec::new();
         for mid in &group_profile.member_agent_ids {
@@ -566,7 +575,16 @@ pub fn spawn_group_user_turn(
             MessageAuthor::Human {
                 principal_id,
                 display_name,
-            } => (principal_id.clone(), display_name.clone()),
+                employee_id,
+                ..
+            } => {
+                let name = employee_id
+                    .as_deref()
+                    .filter(|e| !e.trim().is_empty())
+                    .map(|e| format!("{display_name} ({e})"))
+                    .unwrap_or_else(|| display_name.clone());
+                (principal_id.clone(), name)
+            }
             MessageAuthor::Agent { agent_id, name, .. } => (agent_id.clone(), name.clone()),
         };
         append_room_message(
@@ -621,10 +639,37 @@ pub fn spawn_group_user_turn(
             MessageAuthor::Human {
                 principal_id,
                 display_name,
+                ..
             } => format!("[Group Message from {display_name} ({principal_id})]"),
             MessageAuthor::Agent { handle, name, .. } => {
                 format!("[Group Message from @{handle} ({name})]")
             }
+        };
+        let speaker_block = match &resolved_author {
+            MessageAuthor::Human {
+                principal_id,
+                display_name,
+                employee_id,
+                role_title,
+                department,
+            } => format!(
+                "<current_speaker principal_id=\"{}\" employee_id=\"{}\" name=\"{}\" role=\"{}\" department=\"{}\" />",
+                xml_escape(principal_id),
+                xml_escape(employee_id.as_deref().unwrap_or("")),
+                xml_escape(display_name),
+                xml_escape(role_title.as_deref().unwrap_or("")),
+                xml_escape(department.as_deref().unwrap_or(""))
+            ),
+            MessageAuthor::Agent {
+                agent_id,
+                handle,
+                name,
+            } => format!(
+                "<current_speaker agent_id=\"{}\" handle=\"@{}\" name=\"{}\" />",
+                xml_escape(agent_id),
+                xml_escape(handle),
+                xml_escape(name)
+            ),
         };
         let context_cursor = latest_room_message_seq(&state, &room_sid);
 
@@ -652,9 +697,9 @@ pub fn spawn_group_user_turn(
                 format!("\n[GroupRoom session_id={room_sid}]")
             };
             let p_str = if shared_context.is_empty() {
-                format!("{author_tag}{room_note}\n{prompt}")
+                format!("{speaker_block}\n{author_tag}{room_note}\n{prompt}")
             } else {
-                format!("{shared_context}\n{author_tag}{room_note}\n{prompt}")
+                format!("{speaker_block}\n{shared_context}\n{author_tag}{room_note}\n{prompt}")
             };
             futs.push((
                 target.id.clone(),

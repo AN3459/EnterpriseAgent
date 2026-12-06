@@ -30,7 +30,8 @@ use ea_mcp::McpHub;
 use ea_policy::AuditStore;
 use ea_protocol::{
     AgentKind, AgentMode, AgentProfile, AuditRecord, CheckpointRecord, DaemonConfig, DecisionKind,
-    Event, EventMsg, Op, ProviderConfig, RoutineRecord, SecurityPreset, SessionMeta, Submission,
+    Event, EventMsg, MessageAuthor, Op, ProviderConfig, RoutineRecord, SecurityPreset, SessionMeta,
+    Submission,
     TurnEndStatus, now_ms,
 };
 use ea_scheduler::{RoutineExecutor, RoutineScheduler};
@@ -91,6 +92,7 @@ impl GatewayState {
         let session_store = Arc::new(SessionStore::open(&db_path)?);
         let agent_store = Arc::new(AgentStore::open(&db_path)?);
         seed_default_agents_and_skills(&agent_store, &data_dir)?;
+        backfill_legacy_session_owners(&session_store, &agent_store);
         let audit_store = Arc::new(AuditStore::open(&db_path)?);
         let mcp_hub = Arc::new(McpHub::open(&db_path)?);
         let _ = mcp_hub.load_discovered_configs(None);
@@ -393,9 +395,12 @@ impl GatewayState {
         if meta.title.starts_with("[Routine]") {
             return meta.caller_id.as_deref() == Some(caller.id.as_str());
         }
-        meta.caller_id
-            .as_deref()
-            .is_none_or(|cid| cid == caller.id)
+        // Legacy bare workspace sessions created directly by low-level tests have no agent and no
+        // owner. Every Agent-bound (Personal/TeamBot/task-thread) session must have an owner match.
+        if meta.agent_id.is_none() && meta.caller_id.is_none() {
+            return true;
+        }
+        meta.caller_id.as_deref() == Some(caller.id.as_str())
     }
 
     /// Rehydrates a stored session lazily if the daemon restarted.
@@ -471,15 +476,50 @@ impl GatewayState {
         self: &Arc<Self>,
         handle: &SessionHandle,
         caller_id: &str,
-        sub: Submission,
+        mut sub: Submission,
     ) -> Result<(), String> {
         let meta = handle.meta.lock().clone();
         let is_group = meta.agent_kind == Some(AgentKind::Group) || handle.is_group_session();
+        let caller = self.agent_store.resolve_principal(caller_id);
+        let authoritative_author = MessageAuthor::from_principal(&caller);
+
+        // Zero-trust client author: every human turn is stamped from the authenticated token.
+        if let Op::UserTurn { author, .. } = &mut sub.op {
+            *author = Some(authoritative_author.clone());
+        }
+
+        // 1:1 private chats and task threads are owned by exactly one employee. Approval decisions
+        // remain cross-session because approvers must be able to sign off on escalations.
+        let ownership_sensitive = matches!(
+            &sub.op,
+            Op::UserTurn { .. }
+                | Op::Steer { .. }
+                | Op::UndoToCheckpoint { .. }
+                | Op::CompactNow
+                | Op::Interrupt
+                | Op::ConfigureSession { .. }
+        );
+        if !is_group
+            && ownership_sensitive
+            && !(meta.caller_id.as_deref() == Some(caller.id.as_str())
+                || (meta.agent_id.is_none() && meta.caller_id.is_none()))
+        {
+            let msg = "Session belongs to another employee; start your own conversation with this bot."
+                .to_string();
+            handle.emit_error(msg.clone());
+            return Err(msg);
+        }
+
+        if is_group && matches!(sub.op, Op::Steer { .. }) {
+            let msg = "Group chat messages must be sent as complete UserTurn operations, not Steer."
+                .to_string();
+            handle.emit_error(msg.clone());
+            return Err(msg);
+        }
 
         if let Some(aid) = meta.agent_id.as_deref()
             && let Ok(Some(agent)) = self.agent_store.get(aid)
         {
-            let caller = self.agent_store.resolve_principal(caller_id);
             let viewer_read_only = agent.effective_role_for(&caller)
                 == Some(ea_protocol::BotAccessRole::Viewer);
             let mutating_control = matches!(
@@ -500,7 +540,6 @@ impl GatewayState {
             ..
         } = &sub.op
         {
-            let caller = self.agent_store.resolve_principal(caller_id);
             if !caller.system_role.can_configure_system() {
                 let msg = format!(
                     "System Administrator privileges required to modify session model provider (principal `{caller_id}` is `{}`).",
@@ -540,6 +579,14 @@ impl GatewayState {
                     handle.emit_error(msg.clone());
                     return Err(msg);
                 }
+            } else if let Some(aid) = &meta.agent_id
+                && let Ok(Some(agent)) = self.agent_store.get(aid)
+                && agent.kind == AgentKind::Personal
+                && !agent.can_approve(caller_id)
+            {
+                let msg = "Personal assistant approvals are restricted to the owner.".to_string();
+                handle.emit_error(msg.clone());
+                return Err(msg);
             }
 
             if is_group
@@ -569,11 +616,11 @@ impl GatewayState {
         if is_group
             && let Op::UserTurn {
                 ref prompt,
-                ref author,
                 ref mentioned_agent_ids,
                 reply_to_seq,
                 ref attachments,
                 ref client_turn_id,
+                ..
             } = sub.op
             && let Some(aid) = &meta.agent_id
             && let Ok(Some(group_profile)) = self.agent_store.get(aid)
@@ -592,7 +639,6 @@ impl GatewayState {
                 group_profile,
                 caller_id.to_string(),
                 prompt.clone(),
-                author.clone(),
                 mentioned_agent_ids.clone(),
                 reply_to_seq,
                 attachments.clone(),
@@ -674,6 +720,34 @@ impl RoutineExecutor for GatewayState {
             });
         }
         Ok(meta.session_id)
+    }
+}
+
+/// Repairs historical Agent-bound sessions that predate caller ownership stamping.
+/// These rows would otherwise be visible to every employee as "common" private chats.
+fn backfill_legacy_session_owners(session_store: &SessionStore, agent_store: &AgentStore) {
+    let Ok(sessions) = session_store.list() else {
+        return;
+    };
+    for mut meta in sessions {
+        if meta.session_id.starts_with("gw_")
+            || meta.title.starts_with("[Routine]")
+            || meta.agent_kind == Some(AgentKind::Group)
+            || meta.agent_id.is_none()
+            || meta.caller_id.is_some()
+        {
+            continue;
+        }
+        let owner_id = meta
+            .agent_id
+            .as_deref()
+            .and_then(|aid| agent_store.get(aid).ok().flatten())
+            .map(|agent| agent.owner_id)
+            .unwrap_or_else(|| "usr_alice".to_string());
+        let display = agent_store.resolve_principal(&owner_id).display_name;
+        meta.caller_id = Some(owner_id);
+        meta.caller_display_name = Some(display);
+        let _ = session_store.upsert(&meta);
     }
 }
 
@@ -877,6 +951,9 @@ struct HealthResponse {
     active_sessions: usize,
     default_provider: ProviderConfig,
     auth_required: bool,
+    pid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    binary_mtime_ms: Option<i64>,
 }
 
 async fn health_handler(State(state): State<Arc<GatewayState>>) -> Json<HealthResponse> {
@@ -887,6 +964,13 @@ async fn health_handler(State(state): State<Arc<GatewayState>>) -> Json<HealthRe
         active_sessions: state.sessions.len(),
         default_provider: cfg.provider.redacted(),
         auth_required: state.auth_token.is_some(),
+        pid: std::process::id(),
+        binary_mtime_ms: std::env::current_exe()
+            .ok()
+            .and_then(|exe| std::fs::metadata(exe).ok())
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|duration| i64::try_from(duration.as_millis()).ok()),
     })
 }
 
@@ -1079,26 +1163,30 @@ async fn ws_handler(
     let Some(handle) = state.ensure_session_loaded(&q.session_id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let has_explicit_query_identity = q.session_token.is_some() || q.principal_id.is_some();
     let caller_id = if let Some(st) = q
         .session_token
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        && let Ok(Some(info)) = state.agent_store.resolve_auth_session(st)
     {
+        let Some(info) = state.agent_store.resolve_auth_session(st).ok().flatten() else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
         info.principal.id
-    } else if let Ok(p) = routes_ext::resolve_caller_principal(&state, &headers)
-        && headers.contains_key("x-ea-session-token")
-    {
-        p.id
+    } else if headers.contains_key("x-ea-session-token") {
+        let Ok(principal) = routes_ext::resolve_caller_principal(&state, &headers) else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        principal.id
     } else {
         q.principal_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| routes_ext::extract_caller_id(&headers))
     };
     let principal = state.agent_store.resolve_principal(&caller_id);
-    if !state.is_open_legacy_request(&headers)
-        && !state.can_read_session(&principal, &handle.meta.lock().clone())
-    {
+    let legacy_open =
+        state.is_open_legacy_request(&headers) && !has_explicit_query_identity;
+    if !legacy_open && !state.can_read_session(&principal, &handle.meta.lock().clone()) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let after_seq = q.after_seq;
@@ -2339,6 +2427,9 @@ mod tests {
                         author: Some(MessageAuthor::Human {
                             principal_id: "usr_alice".into(),
                             display_name: "Alice Chen".into(),
+                            employee_id: None,
+                            role_title: None,
+                            department: None,
                         }),
                         mentioned_agent_ids: Vec::new(),
                         reply_to_seq: None,

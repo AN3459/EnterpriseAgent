@@ -139,10 +139,7 @@ fn submit_initial_prompt(
                 session_id: session_id.to_string(),
                 op: Op::UserTurn {
                     prompt,
-                    author: Some(MessageAuthor::Human {
-                        principal_id: caller.id.clone(),
-                        display_name: caller.display_name.clone(),
-                    }),
+                    author: Some(MessageAuthor::from_principal(caller)),
                     mentioned_agent_ids: Vec::new(),
                     reply_to_seq: None,
                     attachments: Vec::new(),

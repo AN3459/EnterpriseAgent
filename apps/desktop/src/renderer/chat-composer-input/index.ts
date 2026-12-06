@@ -14,7 +14,8 @@ export interface ComposerFieldMetrics {
 
 export interface ReplyTarget {
   id: string;
-  author: 'user' | 'boro';
+  /** `user` for self, `boro` for the assistant, or a colleague display name. */
+  author: string;
   quote: string;
   /** Rollout event sequence used for group-room reply routing. */
   seq?: number;
@@ -84,9 +85,11 @@ export function buildPromptWithReplyQuote(
     return trimmed;
   }
   const normalizedQuote = reply.quote.replace(/\s+/g, ' ').trim().slice(0, 180);
-  const who = translate(
-    locale,
-    reply.author === 'boro' ? 'chat.quoteWhoBoro' : 'chat.quoteWhoSelf',
-  );
+  const who =
+    reply.author === 'boro'
+      ? translate(locale, 'chat.quoteWhoBoro')
+      : reply.author === 'user'
+        ? translate(locale, 'chat.quoteWhoSelf')
+        : reply.author;
   return `${translate(locale, 'chat.quotePrefix', { who })}${normalizedQuote}\n\n${trimmed}`;
 }

@@ -1208,7 +1208,7 @@ pub fn project_agent_for_viewer(
                 } else {
                     meta.parent_session_id.is_none()
                         && meta.task_id.is_none()
-                        && meta.caller_id.as_deref().is_none_or(|cid| cid == caller.id)
+                        && meta.caller_id.as_deref() == Some(caller.id.as_str())
                 }
         })
         .max_by_key(|meta| meta.updated_at_ms)

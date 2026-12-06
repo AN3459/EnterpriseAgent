@@ -53,6 +53,13 @@ import {
   resolveAssistantActivityLabel,
 } from '../transcript-row-actions/index.js';
 import { getVisibleTranscriptItems } from '../transcript-store/index.js';
+import {
+  humanAvatarColor,
+  humanAuthorOf,
+  humanIdentityBadge,
+  humanInitials,
+  isSelfHumanMessage,
+} from '../chat-stage-identity/index.js';
 import { useI18n } from '../i18n/index.js';
 import type { Locale } from '../i18n/index.js';
 import { translate } from '../../shared/i18n/index.js';
@@ -772,6 +779,114 @@ export const TranscriptStage: React.FC = () => {
                 case 'user': {
                   const hasText = item.prompt.trim().length > 0;
                   const atts = item.attachments ?? [];
+                  const viewerId = currentPrincipal?.id ?? state.activePrincipalId;
+                  const humanAuthor = humanAuthorOf(item.author);
+                  const isSelfMessage = isSelfHumanMessage({
+                    author: item.author,
+                    viewerId,
+                    isGroupRoom,
+                    sessionCallerId: activeSession?.caller_id,
+                  });
+                  const displayName =
+                    humanAuthor?.display_name ??
+                    (isSelfMessage ? t('chat.you') : t('chat.unknownEmployee'));
+                  const identityBadge = humanIdentityBadge(humanAuthor);
+                  const messageSeq = Number.parseInt(item.id.split('-')[1] ?? '', 10);
+                  const threadAgent = isGroupRoom ? primaryLead : activeAgent;
+                  const replyAuthor = humanAuthor ? humanAuthor.display_name : 'user';
+                  const messageActions = (
+                    <>
+                      <IconButton
+                        icon="reply"
+                        label={t('chat.quoteReply')}
+                        size="sm"
+                        onClick={() => {
+                          setReplyTarget({
+                            id: item.id,
+                            author: replyAuthor,
+                            quote: item.prompt,
+                            seq: Number.isFinite(messageSeq) ? messageSeq : undefined,
+                          });
+                          textareaRef.current?.focus();
+                        }}
+                      />
+                      <IconButton
+                        icon={copiedId === item.id ? 'check' : 'copy'}
+                        label={t('common.copy')}
+                        size="sm"
+                        onClick={() => handleCopy(item.id, item.prompt)}
+                      />
+                      {threadAgent && activeSession && Number.isFinite(messageSeq) && (
+                        <IconButton
+                          icon="git-branch"
+                          label={t('chat.startThread')}
+                          size="sm"
+                          onClick={() => {
+                            void runtime
+                              .createTaskThread({
+                                agentId: threadAgent.id,
+                                parentSessionId: activeSession.session_id,
+                                sourceEntrySeq: messageSeq,
+                              })
+                              .catch((err) =>
+                                runtime.setError(err instanceof Error ? err.message : String(err)),
+                              );
+                          }}
+                        />
+                      )}
+                    </>
+                  );
+
+                  if (!isSelfMessage) {
+                    rowContent = (
+                      <div
+                        ref={(el) => {
+                          if (el) rowRefs.current.set(item.id, el);
+                          else rowRefs.current.delete(item.id);
+                        }}
+                        className="sand-author-run sand-peer-human-row sand-message-row sand-transcript-row"
+                        data-highlighted={isHighlighted}
+                      >
+                        <div className="sand-author-run__gutter">
+                          <span
+                            className="sand-human-avatar"
+                            style={{
+                              background: humanAvatarColor(
+                                humanAuthor?.principal_id ?? item.id,
+                              ),
+                            }}
+                            aria-hidden="true"
+                          >
+                            {humanInitials(displayName)}
+                          </span>
+                        </div>
+                        <div className="sand-author-run__column">
+                          <div className="sand-sender-header">
+                            <span className="sand-transcript-sender-name">{displayName}</span>
+                            {identityBadge && (
+                              <span className="sand-peer-human-badge">{identityBadge}</span>
+                            )}
+                            <div className="sand-message-hover-actions" data-align="left">
+                              {messageActions}
+                            </div>
+                          </div>
+                          {atts.length > 0 && activeSession && (
+                            <MessageAttachmentGrid
+                              sessionId={activeSession.session_id}
+                              attachments={atts}
+                              align="left"
+                              loadPreview={(sid, aid) => runtime.getAttachmentPreview(sid, aid)}
+                              onOpenAttachment={openAttachmentViewer}
+                              onDownloadAttachment={handleDownloadAttachment}
+                            />
+                          )}
+                          {hasText && <div className="sand-peer-human-bubble">{item.prompt}</div>}
+                        </div>
+                      </div>
+                    );
+                    break;
+                  }
+
                   rowContent = (
                     <div
                       ref={(el) => {
@@ -781,6 +896,14 @@ export const TranscriptStage: React.FC = () => {
                       className="sand-user-row sand-message-row sand-transcript-row"
                       data-highlighted={isHighlighted}
                     >
+                      {isGroupRoom && humanAuthor && (
+                        <div className="sand-self-identity">
+                          <span>{`${humanAuthor.display_name} (${t('chat.you')})`}</span>
+                          {identityBadge && (
+                            <span className="sand-self-identity__badge">{identityBadge}</span>
+                          )}
+                        </div>
+                      )}
                       {atts.length > 0 && activeSession && (
                         <MessageAttachmentGrid
                           sessionId={activeSession.session_id}
@@ -795,49 +918,7 @@ export const TranscriptStage: React.FC = () => {
                       {hasText && (
                         <div className="sand-user-bubble-wrap">
                           <div className="sand-message-hover-actions" data-align="right">
-                            <IconButton
-                              icon="reply"
-                              label={t('chat.quoteReply')}
-                              size="sm"
-                              onClick={() => {
-                                setReplyTarget({
-                                  id: item.id,
-                                  author: 'user',
-                                  quote: item.prompt,
-                                  seq: Number.parseInt(item.id.split('-')[1] ?? '', 10),
-                                });
-                                textareaRef.current?.focus();
-                              }}
-                            />
-                            <IconButton
-                              icon={copiedId === item.id ? 'check' : 'copy'}
-                              label={t('common.copy')}
-                              size="sm"
-                              onClick={() => handleCopy(item.id, item.prompt)}
-                            />
-                            {(isGroupRoom ? primaryLead : activeAgent) && activeSession && (
-                              <IconButton
-                                icon="git-branch"
-                                label={t('chat.startThread')}
-                                size="sm"
-                                onClick={() => {
-                                  const seq = Number.parseInt(item.id.split('-')[1] ?? '', 10);
-                                  const taskAgent = isGroupRoom ? primaryLead : activeAgent;
-                                  if (!Number.isFinite(seq) || !taskAgent) return;
-                                  void runtime
-                                    .createTaskThread({
-                                      agentId: taskAgent.id,
-                                      parentSessionId: activeSession.session_id,
-                                      sourceEntrySeq: seq,
-                                    })
-                                    .catch((err) =>
-                                      runtime.setError(
-                                        err instanceof Error ? err.message : String(err),
-                                      ),
-                                    );
-                                }}
-                              />
-                            )}
+                            {messageActions}
                           </div>
                           <div className="sand-user-bubble">{item.prompt}</div>
                         </div>
@@ -936,7 +1017,7 @@ export const TranscriptStage: React.FC = () => {
                                 onClick={() => {
                                   setReplyTarget({
                                     id: item.id,
-                                    author: isBoroSpeaker ? 'boro' : 'user',
+                                    author: isBoroSpeaker ? 'boro' : speakerName,
                                     quote: item.text,
                                     seq: Number.parseInt(item.id.split('-')[1] ?? '', 10),
                                   });

@@ -84,10 +84,15 @@ export class GatewayWsManager {
     return true;
   }
 
-  dispose(): void {
+  /** Closes every live subscription and cancels all pending reconnect timers. */
+  closeAllStreams(): void {
     for (const sid of [...this.#subs.keys()]) {
       this.closeSessionStream(sid);
     }
+  }
+
+  dispose(): void {
+    this.closeAllStreams();
   }
 
   #connect(sub: ActiveSubscription): Promise<void> {

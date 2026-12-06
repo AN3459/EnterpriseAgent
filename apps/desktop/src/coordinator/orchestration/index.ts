@@ -20,6 +20,8 @@ export interface CoordinatorRuntime {
   attachPort(port: DataPort): DataEndpoint;
   refreshTransportHealth(): Promise<'connected' | 'down'>;
   notifyEndpointChanged(): void;
+  /** Drops every live session stream without touching the endpoint or HTTP client. */
+  resetSessionStreams(): void;
   dispose(): void;
 }
 
@@ -72,6 +74,9 @@ export function createCoordinatorRuntime(options: CoordinatorRuntimeOptions): Co
     notifyEndpointChanged() {
       ws.reconnectAll();
       void refreshTransportHealth();
+    },
+    resetSessionStreams() {
+      ws.closeAllStreams();
     },
     dispose() {
       clearInterval(healthTimer);

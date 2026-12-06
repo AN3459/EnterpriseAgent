@@ -506,6 +506,11 @@ export class TranscriptStoreRegistry {
   delete(sessionId: string): void {
     this.#stores.delete(sessionId);
   }
+
+  /** Drops every in-memory transcript snapshot (used on logout / account switch). */
+  clear(): void {
+    this.#stores.clear();
+  }
 }
 
 /**

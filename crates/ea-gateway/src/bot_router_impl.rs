@@ -168,7 +168,8 @@ impl GatewayBotRouter {
             worker_meta.security = target.default_security;
             worker_meta.agent_id = Some(target.id.clone());
             worker_meta.agent_kind = Some(target.kind);
-            worker_meta.caller_id = Some(caller_principal_id.to_string());
+            worker_meta.caller_id = None;
+            worker_meta.caller_display_name = None;
             worker_meta.last_seq = 0;
 
             let cfg = state.config.read().clone();
@@ -190,9 +191,7 @@ impl GatewayBotRouter {
                     mcp_hub: Some(state.mcp_hub.clone()),
                     memory_store: Some(state.memory_store.clone()),
                     review_store: Some(state.reviews.clone()),
-                    caller_can_manage_agent: target
-                        .effective_role_for(&state.agent_store.resolve_principal(caller_principal_id))
-                        .is_some_and(|r| matches!(r, ea_protocol::BotAccessRole::Owner | ea_protocol::BotAccessRole::Manager)),
+                    caller_can_manage_agent: false,
                     hooks: Some(state.hooks.clone()),
                     scheduler: Some(state.scheduler.clone()),
                     notification_webhook_url: cfg.notification_webhook_url,
@@ -203,7 +202,7 @@ impl GatewayBotRouter {
                     is_group_session: true,
                     default_speaker: Some(group_room::agent_to_speaker(target)),
                     group_roster_block: None,
-                    caller_profile: Some(state.agent_store.resolve_principal(caller_principal_id)),
+                    caller_profile: None,
                 },
                 state.llm.clone(),
                 Arc::new(|_| {}),

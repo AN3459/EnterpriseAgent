@@ -114,6 +114,8 @@ export const zhCN = {
     groupStarter2: '@{lead} 请牵头梳理待办并分配任务',
     assistantConnecting: '正在连接助手服务…',
     teammateDesc: '像和同事聊天一样直接发送需求，也可以拖入或粘贴文件交给我处理。',
+    you: '我',
+    unknownEmployee: '同事',
     quoteReply: '引用回复',
     startThread: '开启任务线程',
     copyReply: '复制回复',

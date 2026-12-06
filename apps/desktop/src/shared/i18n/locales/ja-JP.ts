@@ -116,6 +116,8 @@ export const jaJP = {
     assistantConnecting: 'アシスタントサービスに接続しています…',
     teammateDesc:
       '同僚と話すようにそのまま依頼できます。ファイルをドラッグまたは貼り付けて渡すこともできます。',
+    you: '自分',
+    unknownEmployee: '同僚',
     quoteReply: '引用して返信',
     startThread: 'タスクスレッドを開始',
     copyReply: '返信をコピー',

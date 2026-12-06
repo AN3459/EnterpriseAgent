@@ -25,6 +25,8 @@ export function createAccountHandlers(host: MainHandlerHost) {
         password,
         remember_me: remember,
       });
+      // Never leave old employee WebSocket subscriptions connected under the new token.
+      host.coordinator.resetSessionStreams();
       await host.setSessionToken(session.session_token, remember, session.principal.id);
       host.setCachedRole(session.principal.system_role ?? 'member');
       host.coordinator.notifyEndpointChanged();
@@ -42,6 +44,7 @@ export function createAccountHandlers(host: MainHandlerHost) {
         await host.settings.update({ activePrincipalId: info.principal.id });
         return info;
       } catch {
+        host.coordinator.resetSessionStreams();
         await host.setSessionToken('', true);
         host.setCachedRole(null);
         return null;
@@ -56,9 +59,10 @@ export function createAccountHandlers(host: MainHandlerHost) {
       } catch {
         // Ignore network errors while logging out
       }
-      await host.setSessionToken('', true);
+      // Close before clearing the token so no reconnect can fall back to the default principal.
+      host.coordinator.resetSessionStreams();
+      await host.setSessionToken('', true, 'usr_alice');
       host.setCachedRole(null);
-      host.coordinator.notifyEndpointChanged();
       return { ok: true };
     },
 
@@ -66,7 +70,13 @@ export function createAccountHandlers(host: MainHandlerHost) {
 
     setActivePrincipal: async ({ principalId }: MainArguments<'setActivePrincipal'>) => {
       requireSystemAdmin();
-      await host.settings.update({ activePrincipalId: principalId });
+      const previous = host.settings.get().activePrincipalId;
+      if (previous !== principalId) {
+        // The old session token belongs to the old employee. Clearing it keeps the single source
+        // of truth aligned with the new active principal instead of sending a mismatched pair.
+        host.coordinator.resetSessionStreams();
+        await host.setSessionToken('', true, principalId);
+      }
       host.coordinator.notifyEndpointChanged();
       host.emitMainEvent('principal-changed', { principalId });
       return principalId;

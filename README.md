@@ -106,6 +106,10 @@ Team Bot completion follows [`TEAM_BOT_COMPLETION_DEV_GUIDE.md`](TEAM_BOT_COMPLE
 
 The five Phase 7 acceptance tests live in [`crates/ea-gateway/tests/team_bot_completion.rs`](crates/ea-gateway/tests/team_bot_completion.rs).
 
+### Multi-Employee Identity Isolation
+
+Authenticated `Op::UserTurn` submissions are stamped server-side from the session token; client-supplied `author` values are ignored. Team Bot 1:1 sessions and task threads are strictly owner-scoped (legacy ownerless Agent sessions are repaired at startup), while group workers keep an anonymous Block 1 and receive a per-turn `<current_speaker>` identity header. The desktop flushes transcripts and closes old WebSocket streams on logout/account switch, and renders self messages on the right and colleague messages on the left with employee ID/role badges.
+
 
 ## Connecting Mac Studio (`Qwen 3.8 Next`) + Migrating Daemon to Mac mini
 

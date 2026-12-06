@@ -230,12 +230,35 @@ pub enum MessageAuthor {
     Human {
         principal_id: String,
         display_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        employee_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role_title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        department: Option<String>,
     },
     Agent {
         agent_id: String,
         handle: String,
         name: String,
     },
+}
+
+impl MessageAuthor {
+    /// Builds the canonical server-side identity stamp from an authenticated directory principal.
+    pub fn from_principal(principal: &PrincipalRecord) -> Self {
+        let opt = |value: &str| {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        Self::Human {
+            principal_id: principal.id.clone(),
+            display_name: principal.display_name.clone(),
+            employee_id: opt(&principal.employee_id),
+            role_title: opt(&principal.role_title),
+            department: opt(&principal.department),
+        }
+    }
 }
 
 /// Real-time per-member activity status broadcasted in group chat rooms.

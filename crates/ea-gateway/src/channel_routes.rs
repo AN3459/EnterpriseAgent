@@ -348,10 +348,7 @@ pub async fn inbound_channel_event(
         session_id: sid.clone(),
         op: Op::UserTurn {
             prompt: event.text.clone(),
-            author: Some(MessageAuthor::Human {
-                principal_id: principal.id.clone(),
-                display_name: principal.display_name.clone(),
-            }),
+            author: Some(MessageAuthor::from_principal(&principal)),
             mentioned_agent_ids: Vec::new(),
             reply_to_seq: None,
             attachments: Vec::new(),

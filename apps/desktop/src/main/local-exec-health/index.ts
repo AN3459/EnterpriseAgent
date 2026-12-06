@@ -89,12 +89,62 @@ export class LocalDaemonSupervisor {
     }
   }
 
+  /**
+   * Development-loop guard: when a locally rebuilt `target/release/ea-daemon` is newer than the
+   * running loopback process, terminate the stale process before spawning the new binary. This
+   * prevents the renderer from running new code against an old daemon schema for hours.
+   */
+  async #restartIfNewerBinary(health: HealthStatus): Promise<boolean> {
+    let parsed: URL;
+    try {
+      parsed = new URL(this.#daemonUrl);
+    } catch {
+      return false;
+    }
+    const isLoopback =
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '::1';
+    if (!isLoopback || !health.binary_mtime_ms) return false;
+    const bin = this.findBinary();
+    if (!bin) return false;
+    let binMtimeMs = 0;
+    try {
+      binMtimeMs = fs.statSync(bin).mtimeMs;
+    } catch {
+      return false;
+    }
+    if (binMtimeMs <= health.binary_mtime_ms + 750) return false;
+
+    this.#appendLog(
+      `newer ea-daemon binary detected (${Math.round(binMtimeMs)} > ${health.binary_mtime_ms}); restarting`,
+    );
+    if (this.#proc) {
+      this.stop();
+    } else if (health.pid) {
+      try {
+        process.kill(health.pid, 'SIGTERM');
+      } catch {
+        return false;
+      }
+    }
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      await new Promise((r) => setTimeout(r, 100));
+      if (!(await this.checkHealth())) return true;
+    }
+    this.#appendLog('stale ea-daemon did not stop within 3 seconds; keeping existing process');
+    return false;
+  }
+
   async ensureStarted(): Promise<HostDaemonDiagnostics> {
     const existing = await this.checkHealth();
     if (existing) {
-      this.#lastErrorKey = null;
-      this.#lastErrorParams = undefined;
-      return this.getDiagnostics(existing);
+      if (!(await this.#restartIfNewerBinary(existing))) {
+        this.#lastErrorKey = null;
+        this.#lastErrorParams = undefined;
+        return this.getDiagnostics(existing);
+      }
+      // The old loopback process has exited; fall through to spawn the fresh binary.
     }
 
     let parsed: URL;

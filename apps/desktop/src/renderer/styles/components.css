@@ -3585,3 +3585,61 @@ code,
   font-weight: 600;
   line-height: 1;
 }
+
+/* Multi-employee chat: peer messages sit on the left with human identity badges. */
+.sand-peer-human-row {
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+
+.sand-human-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.sand-peer-human-badge,
+.sand-self-identity__badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--sand-border-primary);
+  background: var(--sand-bg-secondary);
+  color: var(--sand-text-secondary);
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.sand-peer-human-bubble {
+  align-self: flex-start;
+  max-width: 78%;
+  padding: 9px 14px;
+  border-radius: var(--sand-transcript-bubble-radius);
+  border: 1px solid var(--sand-border-primary);
+  background: var(--sand-bg-secondary);
+  color: var(--sand-text-primary);
+  font-size: var(--sand-font-size-lg);
+  line-height: var(--sand-line-height-lg);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.sand-self-identity {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-right: 2px;
+  color: var(--sand-text-tertiary);
+  font-size: var(--sand-font-size-xs);
+}

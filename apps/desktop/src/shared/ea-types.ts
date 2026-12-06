@@ -85,7 +85,14 @@ export type McpInheritance =
   | { mode: 'except'; servers: string[] };
 
 export type MessageAuthor =
-  | { kind: 'human'; principal_id: string; display_name: string }
+  | {
+      kind: 'human';
+      principal_id: string;
+      display_name: string;
+      employee_id?: string | null;
+      role_title?: string | null;
+      department?: string | null;
+    }
   | { kind: 'agent'; agent_id: string; handle: string; name: string };
 
 export interface GroupMemberActivity {
@@ -629,6 +636,8 @@ export interface HealthStatus {
   active_sessions: number;
   default_provider: ProviderConfig;
   auth_required: boolean;
+  pid?: number;
+  binary_mtime_ms?: number | null;
 }
 
 export interface HostDaemonDiagnostics {

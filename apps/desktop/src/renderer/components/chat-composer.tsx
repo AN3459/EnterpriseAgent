@@ -171,7 +171,9 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                     who:
                       replyTarget.author === 'boro'
                         ? t('chat.quoteWhoBoro')
-                        : t('chat.quoteWhoSelf'),
+                        : replyTarget.author === 'user'
+                          ? t('chat.quoteWhoSelf')
+                          : replyTarget.author,
                   })}
                   {replyTarget.quote.replace(/\s+/g, ' ').slice(0, 72)}
                 </span>

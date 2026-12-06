@@ -50,6 +50,7 @@ import type { MutableStore } from '../reactive-store/index.js';
 import { createSidebarUiStore } from '../sidebar-runtime/index.js';
 import type { SidebarUiState } from '../sidebar-runtime/index.js';
 import { createCoordinatorSource, createPortSession } from '../source-transport/index.js';
+import { sessionIsGroup, shouldSendAsSteer } from '../chat-stage-identity/index.js';
 import type {
   CoordinatorPortClient,
   CoordinatorSource,
@@ -268,6 +269,7 @@ export class AppRuntime {
 
   /** Activates an authenticated employee session in the workspace and hydrates roster/RBAC state. */
   async completeLogin(session: AuthSessionInfo): Promise<void> {
+    await this.resetWorkspaceForIdentitySwitch();
     const principals = await this.mainRpc
       .listEnterprisePrincipals()
       .catch(() => [session.principal]);
@@ -287,19 +289,40 @@ export class AppRuntime {
 
   /** Signs out the current employee session and returns cleanly to `<LoginPage />`. */
   async logout(): Promise<void> {
-    if (this.activeTailSessionId && this.coordinator) {
-      await this.coordinator.closeAgentTail(this.activeTailSessionId).catch(() => {});
-      this.activeTailSessionId = null;
-    }
+    await this.resetWorkspaceForIdentitySwitch();
     await this.mainRpc.logoutAuthSession();
     this.appStore.update((prev) => ({
       ...prev,
       authSession: null,
       authChecked: true,
+      activePrincipalId: 'usr_alice',
+      modal: null,
+      errorBanner: null,
+    }));
+  }
+
+  /** Clears every account-scoped memory/UI surface before loading another employee. */
+  private async resetWorkspaceForIdentitySwitch(): Promise<void> {
+    if (this.activeTailSessionId && this.coordinator) {
+      await this.coordinator.closeAgentTail(this.activeTailSessionId).catch(() => {});
+    }
+    this.activeTailSessionId = null;
+    this.transcripts.clear();
+    this.appStore.update((prev) => ({
+      ...prev,
       agents: [],
       sessions: [],
+      sessionAttachments: {},
+      memories: [],
+      routines: [],
+      secrets: [],
+      audits: [],
+      activeRepoPeers: [],
+      worktreeDiff: null,
+      worktreeApplyResult: null,
       selectedAgentId: null,
       selectedSessionId: null,
+      composingNewChat: false,
       modal: null,
       errorBanner: null,
     }));
@@ -309,11 +332,24 @@ export class AppRuntime {
     const unsub = this.mainRpc.subscribe?.({
       'principal-changed': (raw) => {
         const payload = raw as { principalId?: string } | null;
-        if (payload?.principalId && this.appStore.get().authSession) {
-          const nextPrincipal = payload.principalId;
-          this.appStore.update((prev) => ({ ...prev, activePrincipalId: nextPrincipal }));
+        const current = this.appStore.get().authSession;
+        if (!payload?.principalId || !current) return;
+        if (payload.principalId === current.principal.id) {
+          this.appStore.update((prev) => ({ ...prev, activePrincipalId: payload.principalId! }));
           void this.refreshRosterAndSessions();
+          return;
         }
+        // An administrator switched the active principal without a new login. The main process
+        // has cleared the old session token, so return to the login page instead of refreshing
+        // with a stale transcript/token pair.
+        void this.resetWorkspaceForIdentitySwitch().then(() => {
+          this.appStore.update((prev) => ({
+            ...prev,
+            authSession: null,
+            authChecked: true,
+            activePrincipalId: payload.principalId!,
+          }));
+        });
       },
       'deep-link': (raw) => {
         if (raw && typeof raw === 'object' && 'kind' in raw) {
@@ -982,9 +1018,9 @@ export class AppRuntime {
     }
 
     const freshState = this.appStore.get();
-    const activePrincipal = freshState.principals.find(
-      (p) => p.id === freshState.activePrincipalId,
-    );
+    const activePrincipal =
+      freshState.authSession?.principal ??
+      freshState.principals.find((p) => p.id === freshState.activePrincipalId);
     const author: MessageAuthor | undefined = activePrincipal
       ? {
           kind: 'human',
@@ -993,8 +1029,16 @@ export class AppRuntime {
         }
       : undefined;
 
-    // Natural human-like follow-up: if responding and no new attachments, steer mid-turn seamlessly.
-    if (uploadedRefs.length === 0 && this.transcripts.getOrCreate(sessionId!).get().turnActive) {
+    // Natural human-like follow-up in 1:1 chats: steer mid-turn. Group rooms must always send a
+    // full authoritative UserTurn so every human message carries its own sender identity.
+    const targetSession = freshState.sessions.find((s) => s.session_id === sessionId);
+    if (
+      shouldSendAsSteer({
+        isGroupChat: sessionIsGroup(targetSession),
+        hasNewAttachments: uploadedRefs.length > 0,
+        turnActive: this.transcripts.getOrCreate(sessionId!).get().turnActive,
+      })
+    ) {
       await coord.steerAgentRun(sessionId!, text);
       return;
     }
