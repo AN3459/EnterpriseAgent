@@ -12,6 +12,7 @@ import { AgentAvatar, CardDialog } from '../../components/index.js';
 import { useI18n } from '../../i18n/index.js';
 import type { MessageKey } from '../../i18n/index.js';
 import { AccessTab } from '../tabs/access-tab.js';
+import { ConnectorsTab } from '../tabs/connectors-tab.js';
 import { ChannelsTab } from '../tabs/channels-tab.js';
 import { AutomationsTab } from '../tabs/automations-tab.js';
 import { MemoriesTab } from '../tabs/memories-tab.js';
@@ -24,6 +25,7 @@ const PERSONAL_TABS: readonly { id: BotConfigurationTab; labelKey: MessageKey }[
   { id: 'automations', labelKey: 'botConfig.tabs.automations' },
   { id: 'memories', labelKey: 'botConfig.tabs.memories' },
   { id: 'skills', labelKey: 'botConfig.tabs.skills' },
+  { id: 'connectors', labelKey: 'botConfig.tabs.connectors' },
 ];
 
 const TEAM_BOT_TABS: readonly { id: BotConfigurationTab; labelKey: MessageKey }[] = [
@@ -31,6 +33,7 @@ const TEAM_BOT_TABS: readonly { id: BotConfigurationTab; labelKey: MessageKey }[
   { id: 'skills', labelKey: 'botConfig.tabs.skillsConfig' },
   { id: 'automations', labelKey: 'botConfig.tabs.automations' },
   { id: 'memories', labelKey: 'botConfig.tabs.sharedMemories' },
+  { id: 'connectors', labelKey: 'botConfig.tabs.connectors' },
   { id: 'secrets', labelKey: 'botConfig.tabs.secrets' },
   { id: 'access', labelKey: 'botConfig.tabs.access' },
   { id: 'channels', labelKey: 'botConfig.tabs.channels' },
@@ -85,7 +88,7 @@ export const BotConfigureDialog: React.FC<{
         </span>
       }
       tabs={
-        <div style={{ overflowX: 'auto' }}>
+        <div className="sand-bot-config-tabs">
           <div className="sand-segmented" role="tablist">
             {tabsList.map((item) => (
               <button
@@ -109,6 +112,7 @@ export const BotConfigureDialog: React.FC<{
       {tab === 'automations' && <AutomationsTab agent={agent} />}
       {tab === 'memories' && <MemoriesTab agent={agent} />}
       {tab === 'skills' && <SkillsTab agent={agent} />}
+      {tab === 'connectors' && <ConnectorsTab key={agent.id} agent={agent} />}
       {tab === 'secrets' && isTeamBot && isAdmin && <SecretsTab agent={agent} />}
       {tab === 'access' && isTeamBot && isAdmin && <AccessTab agent={agent} />}
       {tab === 'channels' && isTeamBot && isAdmin && <ChannelsTab agent={agent} />}

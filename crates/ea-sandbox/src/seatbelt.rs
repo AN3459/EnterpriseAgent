@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::egress::EgressProxyBridge;
+use crate::git_relay::{GitRelay, GitRelayConfig};
 use crate::{SandboxError, ShellExecRequest, ShellExecResult};
 
 const HEAD_CAP: usize = 64 * 1024;
@@ -23,6 +24,20 @@ pub async fn run_sandboxed_shell(
     output_tx: Option<mpsc::UnboundedSender<(String, String)>>,
     cancel: CancellationToken,
 ) -> Result<ShellExecResult, SandboxError> {
+    run_sandboxed_shell_with_git(req, egress, output_tx, cancel, None).await
+}
+
+pub async fn run_sandboxed_shell_with_git(
+    req: ShellExecRequest,
+    egress: Option<&EgressProxyBridge>,
+    output_tx: Option<mpsc::UnboundedSender<(String, String)>>,
+    cancel: CancellationToken,
+    git: Option<GitRelayConfig>,
+) -> Result<ShellExecResult, SandboxError> {
+    let git_relay = match git {
+        Some(config) => Some(GitRelay::open(config).await.map_err(|_| SandboxError::Proxy("Could not start Team Bot Git relay".into()))?),
+        None => None,
+    };
     let ws_canon = canon_or_self(&req.workspace_cwd);
     let data_canon = canon_or_self(&req.data_dir);
     let sanitized_call_id: String = req
@@ -49,7 +64,7 @@ pub async fn run_sandboxed_shell(
     };
 
     let proxy_port = proxy_cred.as_ref().map(|(addr, _)| addr.port());
-    let sbpl = build_seatbelt_sbpl_with_reads(
+    let mut sbpl = build_seatbelt_sbpl_with_reads(
         &ws_canon,
         &data_canon,
         &tmp_canon,
@@ -57,6 +72,10 @@ pub async fn run_sandboxed_shell(
         proxy_port,
         &req.extra_read_dirs,
     );
+
+    if let Some(relay) = &git_relay {
+        sbpl.push_str(&format!("(allow network-outbound (remote tcp \"localhost:{}\"))\n", relay.port));
+    }
 
     let use_seatbelt = cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").exists();
     let mut cmd = if use_seatbelt {
@@ -76,6 +95,16 @@ pub async fn run_sandboxed_shell(
         &home_canon,
         proxy_cred.as_ref().map(|(a, c)| (*a, c.proxy_url(*a))),
     );
+
+    if let Some(relay) = &git_relay {
+        cmd.env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", format!("url.{}.insteadOf", relay.local))
+            .env("GIT_CONFIG_VALUE_0", &relay.remote)
+            .env("GIT_CONFIG_KEY_1", format!("http.{}.proxy", relay.local))
+            .env("GIT_CONFIG_VALUE_1", "")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1");
+    }
 
     // Put child into its own process group so timeouts/interrupts reap the whole tree.
     #[cfg(unix)]
@@ -182,6 +211,9 @@ pub fn build_seatbelt_sbpl_with_reads(
     let ssh = sbpl_escape(&home_canon.join(".ssh").to_string_lossy());
     let aws = sbpl_escape(&home_canon.join(".aws").to_string_lossy());
     let gnupg = sbpl_escape(&home_canon.join(".gnupg").to_string_lossy());
+    let db = sbpl_escape(&data_dir_canon.join("enterprise_agent.db").to_string_lossy());
+    let runtime = sbpl_escape(&data_dir_canon.join("mcp-runtime").to_string_lossy());
+    let mcp_credentials = sbpl_escape(&data_dir_canon.join("mcp_credentials.json").to_string_lossy());
     let git_hooks = sbpl_escape(&workspace_canon.join(".git/hooks").to_string_lossy());
     let git_config = sbpl_escape(&workspace_canon.join(".git/config").to_string_lossy());
     let vscode = sbpl_escape(&workspace_canon.join(".vscode").to_string_lossy());
@@ -236,6 +268,7 @@ pub fn build_seatbelt_sbpl_with_reads(
 {read_exemptions}\
          (allow file-write* (subpath \"{ws}\") (subpath \"{tmp}\") (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n\
          (deny file-write* (subpath \"{git_hooks}\") (literal \"{git_config}\") (subpath \"{vscode}\"))\n\
+         (deny file-read* file-write* (literal \"{db}\") (literal \"{db}-wal\") (literal \"{db}-shm\") (literal \"{mcp_credentials}\") (subpath \"{runtime}\"))\n\
          {net_rule}\n"
     )
 }

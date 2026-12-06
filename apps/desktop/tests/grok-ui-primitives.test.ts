@@ -58,6 +58,6 @@ test('Boro 3D scene config defines all 8 expressions, 5 camera angles, and dark/
 test('BOT_CONFIG_TABS preserves shared configuration keys', () => {
   assert.deepEqual(
     BOT_CONFIG_TABS.map((t) => t.id),
-    ['overview', 'skills', 'memories', 'automations', 'secrets', 'access', 'checkpoints'],
+    ['overview', 'skills', 'memories', 'automations', 'connectors', 'secrets', 'access', 'checkpoints'],
   );
 });

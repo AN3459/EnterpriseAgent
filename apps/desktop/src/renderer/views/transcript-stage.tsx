@@ -10,6 +10,7 @@
  * - Unified Grok Bot `<ChatComposer />` with `+` picker, paste capture, staged tray, `@mention` popover
  */
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { localizeApproval } from '../transcript-store/index.js';
 import type {
   AgentProfile,
   AttachmentPreviewPayload,
@@ -1094,6 +1095,7 @@ export const TranscriptStage: React.FC = () => {
 
                 case 'approval': {
                   const ap = item.approval;
+                  const approvalCopy = localizeApproval(ap, t);
                   const standingDisabled =
                     ap.standingGrantDisabledReason === 'group-chat' || isGroupRoom;
                   const isResolving = resolvingApprovalIds.has(ap.approvalId);
@@ -1137,7 +1139,7 @@ export const TranscriptStage: React.FC = () => {
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                           <Icon name="shield" size="sm" />
                           <strong style={{ fontSize: '13px' }}>
-                            {t('chat.approvalNeeded', { title: ap.title })}
+                            {t('chat.approvalNeeded', { title: approvalCopy.title })}
                           </strong>
                         </div>
                         {ap.speaker?.kind === 'agent' && (
@@ -1151,9 +1153,9 @@ export const TranscriptStage: React.FC = () => {
                           {t('chat.groupApprovalPolicy')}
                         </div>
                       )}
-                      {ap.detail && (
+                      {approvalCopy.detail && (
                         <div style={{ fontSize: '13px', color: 'var(--sand-text-secondary)' }}>
-                          {ap.detail}
+                          {approvalCopy.detail}
                         </div>
                       )}
                       <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
@@ -1167,7 +1169,7 @@ export const TranscriptStage: React.FC = () => {
                         >
                           {t('chat.allowOnce')}
                         </button>
-                        {!standingDisabled && (
+                        {!standingDisabled && ap.category !== 'connector_write' && (
                           <button
                             type="button"
                             className="sand-btn"

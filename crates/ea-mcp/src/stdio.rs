@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,20 +28,37 @@ impl StdioMcpClient {
         default_timeout: Duration,
     ) -> anyhow::Result<Self> {
         let mut cmd = Command::new(command);
-        cmd.args(args)
+        cmd.args(args);
+        Self::connect_command(cmd, env, startup_timeout, default_timeout, false).await
+    }
+
+    pub(crate) async fn connect_command(
+        mut cmd: Command,
+        env: &BTreeMap<String, String>,
+        startup_timeout: Duration,
+        default_timeout: Duration,
+        isolate_home: bool,
+    ) -> anyhow::Result<Self> {
+        cmd.env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .kill_on_drop(true);
-        for (k, v) in env {
-            cmd.env(k, v);
+        for key in ["PATH", "HOME", "TMPDIR", "LANG", "SYSTEMROOT", "USERPROFILE"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.envs(env);
+        if isolate_home && let Some(path) = cmd.as_std().get_current_dir().map(Path::to_path_buf) {
+            cmd.env("HOME", &path).env("TMPDIR", &path).env("USERPROFILE", path);
         }
         #[cfg(unix)]
         cmd.process_group(0);
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| anyhow::anyhow!("failed to spawn MCP stdio `{command}`: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("failed to spawn MCP stdio: {e}"))?;
         let stdin = child
             .stdin
             .take()
@@ -49,7 +67,6 @@ impl StdioMcpClient {
             .stdout
             .take()
             .ok_or_else(|| anyhow::anyhow!("MCP child stdout missing"))?;
-        let stderr = child.stderr.take();
 
         let pending: Arc<DashMap<u64, oneshot::Sender<Result<Value, String>>>> =
             Arc::new(DashMap::new());
@@ -76,15 +93,6 @@ impl StdioMcpClient {
                 }
             }
         });
-
-        if let Some(err_stream) = stderr {
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(err_stream).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    tracing::debug!(target: "ea_mcp::stderr", "{line}");
-                }
-            });
-        }
 
         let client = Self {
             stdin: Mutex::new(stdin),

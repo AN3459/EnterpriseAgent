@@ -15,7 +15,8 @@ import type {
   TurnUsage,
 } from '../../shared/ea-types.js';
 import { translate } from '../../shared/i18n/index.js';
-import type { Locale } from '../../shared/i18n/index.js';
+import { formatConnectorApproval } from '../../shared/i18n/connector-approval.js';
+import type { Locale, TranslateFn } from '../../shared/i18n/index.js';
 import { getActiveLocale } from '../i18n/index.js';
 import { createNamedStore } from '../reactive-store/index.js';
 import type { MutableStore } from '../reactive-store/index.js';
@@ -44,6 +45,12 @@ export interface ApprovalEntry {
   resolvedDecision: DecisionKind | null;
   speaker?: MessageAuthor;
   standingGrantDisabledReason?: string | null;
+}
+
+export function localizeApproval(approval: ApprovalEntry, t: TranslateFn): { title: string; detail: string } {
+  return approval.category === 'connector_write'
+    ? formatConnectorApproval(approval.detail, approval.commandOrOrigin, t)
+    : { title: approval.title, detail: approval.detail };
 }
 
 export type AssistantTurnEntry = Extract<TranscriptItem, { kind: 'assistant-turn' }>;

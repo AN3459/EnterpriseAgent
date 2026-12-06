@@ -1,8 +1,16 @@
 /** Bot governance, secrets vault, memories & sidebar pin RPC contracts modeled on `bots.ts`. */
 import { rpcMethod } from '../ipc/declaration.js';
-import { rpcArray, rpcBoolean, rpcNullable, rpcObject, rpcOptional, rpcString } from '../ipc/schema.js';
+import { externalMcpSpecField } from './integrations.js';
+import { rpcLiteral, rpcUnion, rpcArray, rpcBoolean, rpcNullable, rpcObject, rpcOptional, rpcString } from '../ipc/schema.js';
 import type {
   AgentProfile,
+  AgentConnectorsResponse,
+  DeviceCodeChallenge,
+  DeviceCodePoll,
+  McpPresetTemplate,
+  McpRuntimeCheck,
+  McpServerStatus,
+  McpSnippetServer,
   AgentTaskView,
   AgentWorkSnapshot,
   BotAccessGrant,
@@ -38,8 +46,81 @@ import {
   sidebarSectionField,
 } from './fields.js';
 
+const outlookAuthField = rpcUnion(
+  rpcObject({
+    mode: rpcLiteral('delegated_oauth'),
+    tenant_id: nonBlankString,
+    client_id: nonBlankString,
+    access_token: rpcOptional(rpcString()),
+    refresh_token: rpcOptional(rpcString()),
+    expires_at_ms: rpcOptional(rpcNumber()),
+  }),
+  rpcObject({
+    mode: rpcLiteral('client_credentials'),
+    tenant_id: nonBlankString,
+    client_id: nonBlankString,
+    client_secret: nonBlankString,
+    mailbox_email: nonBlankString,
+  }),
+);
+
+const agentMcpSpecField = rpcUnion(
+  externalMcpSpecField,
+  rpcObject({
+    transport: rpcLiteral('builtin_outlook'),
+    graph_base_url: rpcOptional(rpcString()),
+    authority_base_url: rpcOptional(rpcString()),
+    account_email: rpcOptional(rpcString()),
+    account_display_name: rpcOptional(rpcString()),
+    pub_auth: outlookAuthField,
+    require_write_approval: rpcBoolean(),
+  }),
+  rpcObject({
+    transport: rpcLiteral('builtin_gitea'),
+    base_url: nonBlankString,
+    access_token: nonBlankString,
+    default_owner: rpcOptional(rpcString()),
+    account_login: rpcOptional(rpcString()),
+    account_email: rpcOptional(rpcString()),
+    require_write_approval: rpcBoolean(),
+  }),
+);
+
 export function createBotMethods() {
   return {
+    listMcpPresets: rpcMethod<McpPresetTemplate[]>().noArgs,
+    checkMcpRuntimes: rpcMethod<McpRuntimeCheck[]>().noArgs,
+    parseMcpSnippet: rpcMethod<{ servers: McpSnippetServer[] }>().args({ snippet: nonBlankString }),
+    listAgentConnectors: rpcMethod<AgentConnectorsResponse>().args({ agentId: agentIdField }),
+    upsertAgentConnector: rpcMethod<McpServerStatus>().args({
+      agentId: agentIdField,
+      id: rpcOptional(nonBlankString),
+      name: nonBlankString,
+      enabled: rpcBoolean(),
+      preset_id: rpcOptional(nonBlankString),
+      draft_id: rpcOptional(nonBlankString),
+      spec: agentMcpSpecField,
+    }),
+    deleteAgentConnector: rpcMethod<{ deleted: boolean }>().args({
+      agentId: agentIdField,
+      connectorId: nonBlankString,
+    }),
+    testAgentConnector: rpcMethod<{ status: McpServerStatus; latency_ms: number }>().args({
+      agentId: agentIdField,
+      connectorId: nonBlankString,
+    }),
+    startOutlookDeviceCode: rpcMethod<DeviceCodeChallenge>().args({
+      agentId: agentIdField,
+      tenant_id: nonBlankString,
+      client_id: nonBlankString,
+      graph_base_url: rpcOptional(rpcString()),
+      authority_base_url: rpcOptional(rpcString()),
+      require_write_approval: rpcBoolean(),
+    }),
+    pollOutlookDeviceCode: rpcMethod<DeviceCodePoll>().args({
+      agentId: agentIdField,
+      challenge_id: nonBlankString,
+    }),
     listGrokBotAgents: rpcMethod<AgentProfile[]>().noArgs,
     createGrokBotAgent: rpcMethod<AgentProfile>().args({
       kind: agentKindField,

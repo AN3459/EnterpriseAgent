@@ -1,3 +1,4 @@
+pub mod git_relay;
 pub mod egress;
 pub mod seatbelt;
 

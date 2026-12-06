@@ -166,6 +166,11 @@ pub async fn user_ws_handler(
     if !state.is_authorized(&headers, q.token.as_deref()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let has_login = q.session_token.as_deref().is_some_and(|value| !value.trim().is_empty())
+        || headers.get("x-ea-session-token").and_then(|h| h.to_str().ok()).is_some_and(|value| !value.trim().is_empty());
+    if !has_login && state.mcp_hub.has_private_history() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     let caller_id = if let Some(st) = q
         .session_token
         .as_deref()
@@ -185,10 +190,10 @@ pub async fn user_ws_handler(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| crate::routes_ext::extract_caller_id(&headers))
     };
-    ws.on_upgrade(move |socket| user_ws_connection(socket, state, caller_id))
+    ws.on_upgrade(move |socket| user_ws_connection(socket, state, caller_id, has_login))
 }
 
-async fn user_ws_connection(socket: WebSocket, state: Arc<GatewayState>, caller_id: String) {
+async fn user_ws_connection(socket: WebSocket, state: Arc<GatewayState>, caller_id: String, has_login: bool) {
     let (mut tx, mut rx) = socket.split();
     let unread_count = state.notifications.count_unread(&caller_id);
     if let Ok(text) = serde_json::to_string(&UserPushEvent::Connected {
@@ -201,8 +206,15 @@ async fn user_ws_connection(socket: WebSocket, state: Arc<GatewayState>, caller_
     loop {
         tokio::select! {
             push = push_rx.recv() => {
+                if !has_login && state.mcp_hub.has_private_history() { break; }
                 match push {
                     Ok((target, event)) if target == caller_id || target == "*" => {
+                        if let UserPushEvent::AgentStateChanged { agent_id, families, .. } = &event
+                            && families.iter().any(|family| family == "connectors")
+                            && !state.can_receive_connector_change(&caller_id, agent_id)
+                        {
+                            continue;
+                        }
                         if let Ok(text) = serde_json::to_string(&event)
                             && tx.send(Message::Text(text.into())).await.is_err()
                         {

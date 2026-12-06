@@ -1,6 +1,13 @@
 import type { MainArguments } from '../../shared/desktop-contracts/edges.js';
 import type {
   AgentProfile,
+  AgentConnectorsResponse,
+  DeviceCodeChallenge,
+  DeviceCodePoll,
+  McpPresetTemplate,
+  McpRuntimeCheck,
+  McpServerStatus,
+  McpSnippetServer,
   AgentTaskView,
   AgentWorkSnapshot,
   BotSecretView,
@@ -24,8 +31,25 @@ import type { MainHandlerHost } from './types.js';
 
 export function createBotHandlers(host: MainHandlerHost) {
   const { http } = host.coordinator;
+  const connectorPath = (agentId: string) => `/api/agents/${encodeURIComponent(agentId)}/connectors`;
 
   return {
+    listMcpPresets: async () => http.get<McpPresetTemplate[]>('/api/mcp/presets'),
+    checkMcpRuntimes: async () => http.get<McpRuntimeCheck[]>('/api/mcp/runtimes'),
+    parseMcpSnippet: async (args: MainArguments<'parseMcpSnippet'>) =>
+      http.post<{ servers: McpSnippetServer[] }>('/api/mcp/parse-snippet', args),
+    listAgentConnectors: async ({ agentId }: MainArguments<'listAgentConnectors'>) =>
+      http.get<AgentConnectorsResponse>(connectorPath(agentId)),
+    upsertAgentConnector: async ({ agentId, ...args }: MainArguments<'upsertAgentConnector'>) =>
+      http.post<McpServerStatus>(connectorPath(agentId), args),
+    deleteAgentConnector: async ({ agentId, connectorId }: MainArguments<'deleteAgentConnector'>) =>
+      http.delete<{ deleted: boolean }>(`${connectorPath(agentId)}/${encodeURIComponent(connectorId)}`),
+    testAgentConnector: async ({ agentId, connectorId }: MainArguments<'testAgentConnector'>) =>
+      http.post<{ status: McpServerStatus; latency_ms: number }>(`${connectorPath(agentId)}/${encodeURIComponent(connectorId)}/test`),
+    startOutlookDeviceCode: async ({ agentId, ...args }: MainArguments<'startOutlookDeviceCode'>) =>
+      http.post<DeviceCodeChallenge>(`${connectorPath(agentId)}/outlook/device-code`, args),
+    pollOutlookDeviceCode: async ({ agentId, ...args }: MainArguments<'pollOutlookDeviceCode'>) =>
+      http.post<DeviceCodePoll>(`${connectorPath(agentId)}/outlook/device-poll`, args),
     listGrokBotAgents: async () => http.get<AgentProfile[]>('/api/agents'),
 
     createGrokBotAgent: async (args: MainArguments<'createGrokBotAgent'>) =>

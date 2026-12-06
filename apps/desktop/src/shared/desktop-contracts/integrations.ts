@@ -21,7 +21,7 @@ import type {
 } from '../ea-types.js';
 import { nonBlankString } from './fields.js';
 
-const mcpSpecField = rpcUnion(
+export const externalMcpSpecField = rpcUnion(
   rpcObject({
     transport: rpcLiteral('stdio'),
     command: nonBlankString,
@@ -42,7 +42,7 @@ export function createIntegrationMethods() {
       id: rpcOptional(rpcNullable(rpcString())),
       name: nonBlankString,
       enabled: rpcBoolean(),
-      spec: mcpSpecField,
+      spec: externalMcpSpecField,
     }),
     deleteMcpServer: rpcMethod<{ deleted: boolean }>().args({
       serverId: nonBlankString,

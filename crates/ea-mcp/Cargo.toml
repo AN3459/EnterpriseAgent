@@ -9,6 +9,8 @@ description = "Model Context Protocol (MCP) hub with quarantined rmcp 3.4 + reqw
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 backon = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
 dashmap = { workspace = true }
 ea-llm = { path = "../ea-llm" }
 ea-protocol = { path = "../ea-protocol" }
@@ -17,7 +19,7 @@ http = { workspace = true }
 oauth2 = { workspace = true }
 parking_lot = { workspace = true }
 # Quarantine rmcp 3.4 + reqwest 0.13 strictly inside ea-mcp; never leak into public API or root workspace.
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls", "stream", "form", "query"] }
 rmcp = { version = "3.4", features = ["auth", "client", "transport-async-rw", "transport-streamable-http-client-reqwest", "reqwest"] }
 rusqlite = { workspace = true }
 serde = { workspace = true }

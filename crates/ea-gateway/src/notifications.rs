@@ -301,10 +301,15 @@ pub fn approval_notifier(
         } else {
             notice.detail.clone()
         };
+        let kind = if notice.category == ea_protocol::ApprovalCategory::ConnectorWrite {
+            "connector_approval_required"
+        } else {
+            "approval_required"
+        };
         for recipient in recipients {
             let _ = state.create_user_notification(
                 &recipient,
-                "approval_required",
+                kind,
                 NotificationPriority::Urgent,
                 &format!("Approval required: {}", notice.title),
                 &body,

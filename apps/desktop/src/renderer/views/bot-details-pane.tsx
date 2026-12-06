@@ -42,6 +42,7 @@ import {
   MediaLightboxModal,
   WorktreeApplyCard,
 } from '../components/index.js';
+import { useAgentConnectors } from './tabs/connectors-tab.js';
 import { useI18n } from '../i18n/index.js';
 
 export const BotDetailsPane: React.FC = () => {
@@ -105,6 +106,27 @@ export const BotDetailsPane: React.FC = () => {
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.selectedAgentId, state.selectedSessionId, state.authSession?.principal.id, state.stateRevisions.tasks, state.stateRevisions.reviews, state.stateRevisions.artifacts, state.stateRevisions.routines, state.stateRevisions.byAgent[state.selectedAgentId ?? '']]);
+
+  const selectedAgent = state.agents.find((agent) => agent.id === state.selectedAgentId)
+    ?? resolvePrimaryBoroAgent(state.agents);
+  const connectorData = useAgentConnectors(
+    sidebar.infoPaneOpen && selectedAgent?.kind !== 'group' ? selectedAgent?.id : undefined,
+  );
+  const renderConnectors = (agentId: string) => {
+    const active = connectorData?.connectors.filter((connector) => connector.connected) ?? [];
+    const accounts = active.flatMap((connector) =>
+      connector.server.account_identity ? [connector.server.account_identity] : [],
+    );
+    const count = active.filter((connector) => !connector.kind.startsWith('builtin_')).length;
+    return <CardItem
+      title={t('botConfig.tabs.connectors')}
+      description={[...accounts, ...(count ? [t('connectors.summary', { count })] : [])].join(' · ')
+        || t(connectorData === undefined ? 'common.loading'
+          : connectorData === null ? 'connectors.loadError' : 'connectors.summaryEmpty')}
+      leading={<Icon name="globe" size="md" />}
+      onClick={() => runtime.openModal({ kind: 'bot-config', agentId, initialTab: 'connectors' })}
+    />;
+  };
 
   if (!sidebar.infoPaneOpen || state.composingNewChat) {
     return null;
@@ -859,6 +881,7 @@ export const BotDetailsPane: React.FC = () => {
           )}
 
           <CardItems title={t('details.teamBotManagement')}>
+            {renderConnectors(activeAgent.id)}
             <CardItem
               title={t('botConfig.tabs.automations')}
               description={t('details.routines', { count: activeAgentRoutines.length })}
@@ -952,6 +975,7 @@ export const BotDetailsPane: React.FC = () => {
           {renderArtifactsSection()}
 
           <CardItems title={t('details.assistantSettings')}>
+            {renderConnectors(boro.id)}
             <CardItem
               title={t('details.persona')}
               description={t('details.personaDesc')}

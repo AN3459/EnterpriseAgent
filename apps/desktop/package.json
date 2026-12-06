@@ -13,7 +13,7 @@
     "build": "node tools/build.mjs",
     "dev": "node tools/start.mjs --watch",
     "start": "npm run build && node tools/start.mjs",
-    "test:unit": "node --import tsx --test tests/*.test.ts src/renderer/__tests__/*.test.tsx",
+    "test:unit": "node tools/test-unit.mjs",
     "test": "npm run typecheck && npm run test:unit && npm run build",
     "smoke": "npm run build && node tools/smoke.mjs",
     "format": "prettier --write src tools tests package.json tsconfig.json",
@@ -31,8 +31,11 @@
     "@types/three": "^0.187.0",
     "electron": "^35.1.5",
     "esbuild": "^0.25.0",
+    "happy-dom": "^21.0.4",
     "prettier": "^3.5.3",
     "tsx": "^4.19.3",
-    "typescript": "^5.8.2"
+    "typescript": "^5.8.2",
+    "vite": "^6.4.6",
+    "vitest": "^3.2.7"
   }
 }

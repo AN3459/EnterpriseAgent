@@ -9,6 +9,7 @@ pub mod channel_routes;
 pub mod bot_router_impl;
 pub mod group_room;
 pub mod routes_ext;
+pub mod connector_routes;
 mod memory_routes;
 mod notifications;
 mod notification_routes;
@@ -63,6 +64,7 @@ pub struct GatewayState {
     pub agent_store: Arc<AgentStore>,
     pub audit_store: Arc<AuditStore>,
     pub mcp_hub: Arc<McpHub>,
+    connector_requests: connector_routes::ConnectorRequests,
     pub memory_store: Arc<MemoryStore>,
     pub hooks: Arc<HookManager>,
     pub scheduler: Arc<RoutineScheduler>,
@@ -130,6 +132,7 @@ impl GatewayState {
             agent_store,
             audit_store,
             mcp_hub,
+            connector_requests: Default::default(),
             memory_store,
             hooks,
             scheduler,
@@ -264,6 +267,15 @@ impl GatewayState {
                 anyhow::bail!(
                     "workspace cwd is not a directory: {}",
                     canonical_cwd.display()
+                );
+            }
+            if self.mcp_hub.has_private_history() {
+                let data = dunce::canonicalize(&self.data_dir)?;
+                let managed_root = data.join("workspaces").join(sanitize_workspace_component(&caller.id));
+                anyhow::ensure!(
+                    !(data.starts_with(&canonical_cwd) || canonical_cwd.starts_with(&data))
+                        || canonical_cwd.starts_with(managed_root),
+                    "Workspace overlaps daemon-private storage",
                 );
             }
             (canonical_cwd, false)
@@ -580,6 +592,12 @@ impl GatewayState {
                 updated_at_ms: ea_protocol::now_ms(),
             },
         ));
+    }
+
+    pub(crate) fn can_receive_connector_change(&self, caller_id: &str, agent_id: &str) -> bool {
+        agent_id == "*" || self.agent_store.get(agent_id).ok().flatten().is_some_and(|agent| {
+            agent.is_visible_to_principal(&self.agent_store.resolve_principal(caller_id))
+        })
     }
 
     pub fn notify_agent_state_changed(&self, agent_id: &str, families: &[&str]) {
@@ -1268,6 +1286,15 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         )
         .route("/api/routines/{id}/run", post(routes_ext::run_routine_now))
         .route("/api/webhooks/{id}", post(routes_ext::inbound_webhook))
+        .route("/api/mcp/presets", get(connector_routes::list_mcp_presets))
+        .route("/api/mcp/runtimes", get(connector_routes::check_mcp_runtimes))
+        .route("/api/mcp/parse-snippet", post(connector_routes::parse_mcp_snippet))
+        .route("/api/agents/{id}/connectors",
+            get(connector_routes::list_agent_connectors).post(connector_routes::upsert_agent_connector))
+        .route("/api/agents/{id}/connectors/{cid}", delete(connector_routes::delete_agent_connector))
+        .route("/api/agents/{id}/connectors/{cid}/test", post(connector_routes::test_agent_connector))
+        .route("/api/agents/{id}/connectors/outlook/device-code", post(connector_routes::start_outlook_device_code))
+        .route("/api/agents/{id}/connectors/outlook/device-poll", post(connector_routes::poll_outlook_device_code))
         .route(
             "/api/mcp/servers",
             get(routes_ext::list_mcp_servers).post(routes_ext::upsert_mcp_server),
@@ -1567,6 +1594,11 @@ async fn ws_handler(
     let Some(handle) = state.ensure_session_loaded(&q.session_id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let has_login = q.session_token.as_deref().is_some_and(|value| !value.trim().is_empty())
+        || headers.get("x-ea-session-token").and_then(|h| h.to_str().ok()).is_some_and(|value| !value.trim().is_empty());
+    if !has_login && state.mcp_hub.has_private_history() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     let has_explicit_query_identity = q.session_token.is_some() || q.principal_id.is_some();
     let caller_id = if let Some(st) = q
         .session_token
@@ -1594,7 +1626,7 @@ async fn ws_handler(
         return StatusCode::FORBIDDEN.into_response();
     }
     let after_seq = q.after_seq;
-    ws.on_upgrade(move |socket| handle_ws_connection(socket, state, handle, after_seq, caller_id))
+    ws.on_upgrade(move |socket| handle_ws_connection(socket, state, handle, after_seq, caller_id, has_login))
 }
 
 async fn handle_ws_connection(
@@ -1603,6 +1635,7 @@ async fn handle_ws_connection(
     handle: SessionHandle,
     after_seq: u64,
     caller_id: String,
+    has_login: bool,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
@@ -1612,6 +1645,7 @@ async fn handle_ws_connection(
 
     let mut last_sent_seq = after_seq;
     for ev in replay {
+        if !has_login && state.mcp_hub.has_private_history() { return; }
         if ev.seq > last_sent_seq {
             last_sent_seq = ev.seq;
             if let Ok(txt) = serde_json::to_string(&ev)
@@ -1639,12 +1673,16 @@ async fn handle_ws_connection(
     }
 
     let mut global_rx = state.global_events_tx.subscribe();
+    let hub = state.mcp_hub.clone();
+    let event_state = state.clone();
+    let event_caller = caller_id.clone();
     let send_task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 live = live_rx.recv() => {
                     match live {
                         Ok(ev) => {
+                            if !has_login && hub.has_private_history() { break; }
                             if ev.seq <= last_sent_seq {
                                 continue;
                             }
@@ -1660,8 +1698,15 @@ async fn handle_ws_connection(
                     }
                 }
                 global = global_rx.recv() => {
+                    if !has_login && hub.has_private_history() { break; }
                     match global {
                         Ok(ev) => {
+                            if let EventMsg::AgentStateChanged { agent_id, families, .. } = &ev.msg
+                                && families.iter().any(|family| family == "connectors")
+                                && !event_state.can_receive_connector_change(&event_caller, agent_id)
+                            {
+                                continue;
+                            }
                             if let Ok(txt) = serde_json::to_string(&ev)
                                 && ws_tx.send(Message::Text(txt.into())).await.is_err()
                             {
@@ -1677,6 +1722,7 @@ async fn handle_ws_connection(
     });
 
     while let Some(Ok(msg)) = ws_rx.next().await {
+        if !has_login && state.mcp_hub.has_private_history() { break; }
         match msg {
             Message::Text(text) => {
                 if let Ok(mut sub) = serde_json::from_str::<Submission>(&text) {

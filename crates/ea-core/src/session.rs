@@ -279,6 +279,7 @@ impl SessionHandle {
                             agent_id: approval_agent_id.clone(),
                             requester_id: requested_by.clone(),
                             approval_id: approval_id.clone(),
+                            category: category.clone(),
                             title: title.clone(),
                             detail: detail.clone(),
                         });
@@ -570,6 +571,13 @@ fn current_memory_block(
     }
 }
 
+fn integration_summary(hub: Option<&McpHub>, scope: Option<&str>, profile: Option<&AgentProfile>) -> Option<String> {
+    hub?.format_agent_connectors_summary(
+        scope,
+        &profile.map(AgentProfile::effective_mcp_inheritance).unwrap_or_default(),
+    )
+}
+
 fn append_live_state_reminder(messages: &mut Vec<LlmMessage>, parts: &[String]) {
     if parts.is_empty() {
         return;
@@ -646,7 +654,7 @@ async fn run_session_actor(
     let approval_agent_id = agent_profile.as_ref().map(|a| a.id.clone());
     let approval_notify = approval_notify.clone();
     let history_path = data_dir.join("sessions").join(&session_id).join("history.json");
-    let bootstrap = crate::context::capture_workspace_bootstrap_for_policy(
+    let mut bootstrap = crate::context::capture_workspace_bootstrap_for_policy(
         &cwd,
         Some(&memory_workspace_cwd),
         &data_dir,
@@ -657,6 +665,12 @@ async fn run_session_actor(
         memory_agent_id.as_deref(),
         &memory_write_policy,
     );
+    let connector_agent_id = meta.lock().agent_id.clone();
+    let initial_connectors = integration_summary(mcp_hub.as_deref(), connector_agent_id.as_deref(), agent_profile.as_ref());
+    if let Some(summary) = &initial_connectors {
+        bootstrap.push_str("\n\n");
+        bootstrap.push_str(summary);
+    }
     let initial_profile_hash = profile_fingerprint(agent_profile.as_ref());
     let initial_memory_block = current_memory_block(
         memory_store.as_deref(),
@@ -966,6 +980,7 @@ async fn run_session_actor(
                                 agent_id: agent_apr.clone(),
                                 requester_id: approved_by.clone(),
                                 approval_id: approval_id.clone(),
+                                category: category.clone(),
                                 title: title.clone(),
                                 detail: detail.clone(),
                             });
@@ -1091,6 +1106,13 @@ async fn run_session_actor(
                             current_skills_block
                         ));
                     }
+                    let connectors = integration_summary(mcp_hub.as_deref(), connector_agent_id.as_deref(), current_agent_profile.as_ref());
+                    if connectors != initial_connectors {
+                        live_parts.push(format!(
+                            "<live_integrations_synced>\n{}\n</live_integrations_synced>",
+                            connectors.as_deref().unwrap_or("No connected integrations remain.")
+                        ));
+                    }
                     append_live_state_reminder(&mut assembled, &live_parts);
                     let assembled = assembled;
 
@@ -1175,6 +1197,7 @@ async fn run_session_actor(
                         caller_id,
                         default_speaker: default_speaker.clone(),
                         is_group_session,
+                        is_team_bot: current_agent_profile.as_ref().is_some_and(|agent| agent.kind == AgentKind::TeamBot),
                         is_isolated_worktree,
                         workspace_cwd: cwd.clone(),
                         memory_workspace_cwd: memory_workspace_cwd.clone(),

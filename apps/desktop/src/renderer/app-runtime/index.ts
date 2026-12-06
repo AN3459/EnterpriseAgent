@@ -3,6 +3,7 @@
  * Coordinates `mainRpc` (`dune-rpc:main:*`), Coordinator `MessagePort` v3 (`WireFrame`),
  * `TranscriptStoreRegistry`, `SidebarUiState`, theme/shortcut handling, and smoke verification.
  */
+import { formatConnectorApproval } from '../../shared/i18n/connector-approval.js';
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import type {
   AgentKind,
@@ -54,7 +55,7 @@ import type { AppRoute, BotConfigurationTab } from '../../shared/link-registry/i
 import { translate } from '../../shared/i18n/index.js';
 import type { Locale } from '../../shared/i18n/index.js';
 import type { GrokDesktopGlobal } from '../../preload/index.js';
-import { getActiveLocale, setActiveLocale } from '../i18n/index.js';
+import { getActiveLocale, setActiveLocale, t } from '../i18n/index.js';
 import { createNamedStore, useStore } from '../reactive-store/index.js';
 import type { MutableStore } from '../reactive-store/index.js';
 import { createSidebarUiStore } from '../sidebar-runtime/index.js';
@@ -103,6 +104,7 @@ export interface StateRevisions {
   tasks: number;
   artifacts: number;
   integrations: number;
+  connectors: number;
   byAgent: Record<string, number>;
 }
 
@@ -226,6 +228,7 @@ export class AppRuntime {
         tasks: 0,
         artifacts: 0,
         integrations: 0,
+        connectors: 0,
         byAgent: {},
       },
       modal: null,
@@ -412,6 +415,7 @@ export class AppRuntime {
         tasks: 0,
         artifacts: 0,
         integrations: 0,
+        connectors: 0,
         byAgent: {},
       },
       errorBanner: null,
@@ -1619,11 +1623,14 @@ export class AppRuntime {
       return;
     }
     if (mode === 'native') {
+      const connectorApproval = notification.kind === 'connector_approval_required'
+        ? formatConnectorApproval(notification.body, '', t)
+        : null;
       await this.mainRpc
         .showNativeNotification({
           id: notification.id,
-          title: notification.title,
-          body: notification.body,
+          title: connectorApproval?.title ?? notification.title,
+          body: connectorApproval?.detail ?? notification.body,
           priority: notification.priority,
           targetSessionId: notification.target_session_id ?? undefined,
           unreadCount,
@@ -1737,7 +1744,7 @@ export class AppRuntime {
   handleAgentStateChanged(agentId: string, families: string[]): void {
     const known = new Set([
       'routines', 'memoryFacts', 'teamSummary', 'memoryDoc', 'soulProfile', 'soulDoc',
-      'skills', 'secrets', 'reviews', 'tasks', 'artifacts', 'sessions', 'integrations',
+      'skills', 'secrets', 'reviews', 'tasks', 'artifacts', 'sessions', 'integrations', 'connectors',
     ]);
     const supported = [...new Set(families.filter((family) => known.has(family)))];
     if (supported.length === 0) return;
@@ -1781,6 +1788,8 @@ export class AppRuntime {
         };
       });
     };
+
+    if (supported.includes('connectors')) bump({ connectors: 1 });
 
     if (supported.some((f) => ['routines'].includes(f)) && targetAgentId) {
       bump({ routines: 1 });

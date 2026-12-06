@@ -50,7 +50,9 @@ export type IconName =
   | 'download'
   | 'arrow-down'
   | 'globe'
-  | 'info';
+  | 'info'
+  | 'mail'
+  | 'database';
 
 const SIZE_PX: Record<'xs' | 'sm' | 'md' | 'lg' | 'xl', number> = {
   xs: 12,
@@ -62,6 +64,11 @@ const SIZE_PX: Record<'xs' | 'sm' | 'md' | 'lg' | 'xl', number> = {
 
 function renderGlyph(name: IconName): React.ReactNode {
   switch (name) {
+    case 'mail':
+      return <><rect x="3" y="5" width="18" height="14" rx="2" /><path d="m4 7 8 6 8-6" /></>;
+    case 'database':
+      return <><ellipse cx="12" cy="5.5" rx="8" ry="3.5" /><path d="M4 5.5v13c0 2 3.6 3.5 8 3.5s8-1.5 8-3.5v-13M4 12c0 2 3.6 3.5 8 3.5s8-1.5 8-3.5" /></>;
+
     case 'sidebar-left':
       return (
         <>

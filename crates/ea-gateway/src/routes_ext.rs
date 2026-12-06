@@ -60,6 +60,9 @@ pub fn resolve_caller_principal(
             .map(|s| s.principal)
             .ok_or_else(|| (StatusCode::UNAUTHORIZED, "Invalid or expired session token".to_string()));
     }
+    if state.mcp_hub.has_private_history() {
+        return Err((StatusCode::UNAUTHORIZED, "Employee sign-in is required".into()));
+    }
     Ok(state.agent_store.resolve_principal(&extract_caller_id(headers)))
 }
 
@@ -683,7 +686,10 @@ pub async fn list_mcp_servers(
         .mcp_hub
         .list_statuses()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(list))
+    Ok(Json(list.into_iter().map(|mut status| {
+        status.server = status.server.redacted();
+        status
+    }).collect()))
 }
 
 pub async fn upsert_mcp_server(
@@ -701,12 +707,13 @@ pub async fn upsert_mcp_server(
             "System Administrator privileges required to modify MCP servers".to_string(),
         ));
     }
-    let status = state
+    let mut status = state
         .mcp_hub
         .upsert_and_connect(req.id, req.name, req.enabled, req.spec)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     state.notify_agent_state_changed("*", &["integrations"]);
+    status.server = status.server.redacted();
     Ok(Json(status))
 }
 
@@ -725,12 +732,13 @@ pub async fn refresh_mcp_server(
             "System Administrator privileges required".to_string(),
         ));
     }
-    let status = state
+    let mut status = state
         .mcp_hub
         .refresh_server(&id)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     state.notify_agent_state_changed("*", &["integrations"]);
+    status.server = status.server.redacted();
     Ok(Json(status))
 }
 
@@ -792,6 +800,7 @@ pub async fn delete_mcp_server(
     let deleted = state
         .mcp_hub
         .remove_server(&id)
+        .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     state.notify_agent_state_changed("*", &["integrations"]);
     Ok(Json(json!({ "deleted": deleted })))

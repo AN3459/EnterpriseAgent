@@ -403,7 +403,7 @@ export type DecisionKind =
   | { kind: 'allow_for_session' }
   | { kind: 'deny'; reason?: string | null };
 
-export type ApprovalCategory = 'shell_command' | 'file_write' | 'network_egress';
+export type ApprovalCategory = 'shell_command' | 'file_write' | 'network_egress' | 'connector_write';
 
 export type AttachmentKind = 'image' | 'text' | 'pdf' | 'file';
 
@@ -587,17 +587,43 @@ export interface Event {
   msg: EventMsg;
 }
 
-export type McpTransportSpec =
+export type OutlookAuthConfig =
   | {
-      transport: 'stdio';
-      command: string;
-      args: string[];
-      env: Record<string, string>;
+      mode: 'delegated_oauth';
+      tenant_id: string;
+      client_id: string;
+      access_token?: string;
+      refresh_token?: string;
+      expires_at_ms?: number;
     }
   | {
-      transport: 'http';
-      url: string;
-      headers: Record<string, string>;
+      mode: 'client_credentials';
+      tenant_id: string;
+      client_id: string;
+      client_secret: string;
+      mailbox_email: string;
+    };
+
+export type McpTransportSpec =
+  | { transport: 'stdio'; command: string; args: string[]; env: Record<string, string> }
+  | { transport: 'http'; url: string; headers: Record<string, string> }
+  | {
+      transport: 'builtin_outlook';
+      graph_base_url?: string;
+      authority_base_url?: string;
+      account_email?: string;
+      account_display_name?: string;
+      pub_auth: OutlookAuthConfig;
+      require_write_approval: boolean;
+    }
+  | {
+      transport: 'builtin_gitea';
+      base_url: string;
+      access_token: string;
+      default_owner?: string;
+      account_login?: string;
+      account_email?: string;
+      require_write_approval: boolean;
     };
 
 export interface McpServerRecord {
@@ -606,6 +632,9 @@ export interface McpServerRecord {
   enabled: boolean;
   spec: McpTransportSpec;
   created_at_ms: number;
+  owner_agent_id?: string;
+  preset_id?: string;
+  account_identity?: string;
 }
 
 export interface McpToolBrief {
@@ -624,6 +653,61 @@ export interface McpServerStatus {
   tool_timeout_sec?: number | null;
   oauth_status?: string | null;
 }
+
+export interface AgentConnector {
+  server: Pick<McpServerRecord, 'id' | 'name' | 'enabled'> &
+    Partial<Pick<McpServerRecord, 'spec' | 'preset_id' | 'account_identity'>>;
+  connected: boolean;
+  kind: McpTransportSpec['transport'];
+  tool_count: number;
+  error?: string | null;
+  tools?: McpToolBrief[];
+}
+
+export interface AgentConnectorsResponse {
+  can_configure: boolean;
+  connectors: AgentConnector[];
+}
+
+export interface McpPresetTemplate {
+  id: string;
+  icon: string;
+  audience: 'personal' | 'team_bot' | 'both';
+  transport: McpTransportSpec['transport'];
+  title_key: string;
+  personal_title_key?: string | null;
+  description_key: string;
+  fields: { name: string; label_key: string; secret: boolean; required: boolean; default?: string | null }[];
+  command?: string | null;
+  args: string[];
+  url?: string | null;
+}
+
+export interface McpRuntimeCheck {
+  name: string;
+  available: boolean;
+  version?: string | null;
+}
+
+export interface McpSnippetServer {
+  name: string;
+  spec: McpTransportSpec;
+  sensitive_fields: string[];
+  draft_id?: string | null;
+}
+
+export interface DeviceCodeChallenge {
+  challenge_id: string;
+  user_code: string;
+  verification_uri: string;
+  expires_in: number;
+  interval: number;
+}
+
+export type DeviceCodePoll =
+  | { state: 'pending'; interval: number }
+  | { state: 'expired' | 'denied' }
+  | { state: 'authorized'; status: McpServerStatus };
 
 export interface McpDoctorReport {
   server_id: string;

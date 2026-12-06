@@ -14,8 +14,9 @@ use ea_protocol::{
     MessageAuthor, ProviderConfig, RoutineTrigger, SecurityPreset,
 };
 use ea_sandbox::ShellExecRequest;
+use ea_sandbox::git_relay::{GitPushApproval, GitRelayConfig};
+use ea_sandbox::seatbelt::run_sandboxed_shell_with_git;
 use ea_sandbox::egress::EgressProxyBridge;
-use ea_sandbox::seatbelt::run_sandboxed_shell;
 use ea_scheduler::RoutineScheduler;
 use ea_workspace::checkpoint::WorktreeGuard;
 use regex::Regex;
@@ -85,6 +86,7 @@ pub struct ApprovalNotice {
     pub agent_id: Option<String>,
     pub requester_id: Option<String>,
     pub approval_id: String,
+    pub category: ApprovalCategory,
     pub title: String,
     pub detail: String,
 }
@@ -98,6 +100,7 @@ pub struct ToolExecEnv {
     pub caller_id: Option<String>,
     pub default_speaker: Option<MessageAuthor>,
     pub is_group_session: bool,
+    pub is_team_bot: bool,
     pub is_isolated_worktree: bool,
     pub workspace_cwd: PathBuf,
     /// Anchor directory for shared Workspace Memory and scheduled routines (`source_repo_cwd` for worktrees).
@@ -149,7 +152,7 @@ pub fn is_mutating_tool(name: &str) -> bool {
             | "schedule_routine"
             | "manage_routine"
             | "memory_delete"
-    ) || name.starts_with("mcp__")
+    )
 }
 
 pub fn summarize_args(args: &Value) -> String {
@@ -496,7 +499,8 @@ async fn execute_tool_dispatch(
                 extra_read_dirs: env.extra_read_roots.clone(),
                 timeout: Duration::from_secs(120),
             };
-            let res = run_sandboxed_shell(req, env.egress.as_deref(), Some(ui_tx), env.cancel.clone()).await;
+            let git = git_relay_config(env);
+            let res = run_sandboxed_shell_with_git(req, env.egress.as_deref(), Some(ui_tx), env.cancel.clone(), git).await;
             drop(_raw_guard);
             let _ = pump.await;
 
@@ -1122,7 +1126,7 @@ async fn execute_tool_dispatch(
             };
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-            let hits = hub.search_tools(query, &env.mcp_inheritance, limit);
+            let hits = hub.search_tools_for_agent(query, env.agent_id.as_deref(), &env.mcp_inheritance, limit);
             (
                 serde_json::to_string_pretty(&hits).unwrap_or_else(|_| "[]".to_string()),
                 false,
@@ -1148,27 +1152,8 @@ async fn execute_tool_dispatch(
         | "bot_get_agent_transcript_tail" | "bot_transcript_offbox" => {
             execute_bot_tool(env, call, args).await
         }
-        mcp_name if mcp_name.starts_with("mcp__") => {
-            let Some(hub) = &env.mcp_hub else {
-                return ("MCP Hub unavailable.".to_string(), false);
-            };
-            match hub
-                .call_tool_with_inheritance(mcp_name, args.clone(), &env.mcp_inheritance)
-                .await
-            {
-                Ok(text) => {
-                    let final_text = spill_large_mcp_output(env, &call.id, mcp_name, text);
-                    (env.emit)(EventMsg::ToolOutputDelta {
-                        call_id: call.id.clone(),
-                        stream: "stdout".to_string(),
-                        chunk: final_text.chars().take(1500).collect(),
-                        speaker: env.default_speaker.clone(),
-                    });
-                    (final_text, false)
-                }
-                Err(e) => (format!("MCP tool `{mcp_name}` error: {e}"), false),
-            }
-        }
+        mcp_name if mcp_name.starts_with("mcp__") =>
+            execute_mcp_route(env, call, mcp_name, args.clone()).await,
         other => (format!("Unknown tool: {other}"), false),
     }
 }
@@ -1518,10 +1503,38 @@ fn run_subagent_tool(cwd: &Path, allow_write: bool, call: &ToolCallSpec) -> Stri
     }
 }
 
+fn git_relay_config(env: &ToolExecEnv) -> Option<GitRelayConfig> {
+    if !env.is_team_bot { return None; }
+    let account = env.mcp_hub.as_ref()?.gitea_git_credentials(env.agent_id.as_deref()?)?;
+    let login = account.account_login.clone();
+    let waiter = env.request_approval.clone();
+    let approve_push: Option<GitPushApproval> = if account.require_write_approval || env.policy.preset() == SecurityPreset::StrictAsk {
+        Some(Arc::new(move || {
+            let rx = connector_approval(&waiter, "git push", &format!("@{login}"), None);
+            let (tx, decision) = oneshot::channel();
+            tokio::spawn(async move {
+                let _ = tx.send(matches!(rx.await, Ok(DecisionKind::ApproveOnce)));
+            });
+            decision
+        }))
+    } else { None };
+    Some(GitRelayConfig {
+        base_url: account.base_url,
+        username: account.account_login,
+        token: account.access_token,
+        approve_push,
+    })
+}
+
+fn connector_approval(
+    waiter: &ApprovalWaiterFn, tool: &str, account: &str, target: Option<&str>,
+) -> oneshot::Receiver<DecisionKind> {
+    let detail = json!({"tool": tool, "account": account, "target": target}).to_string();
+    waiter(format!("apr_{}", Uuid::new_v4()), ApprovalCategory::ConnectorWrite,
+        format!("Approve external action: {tool}"), detail, tool.to_owned())
+}
+
 async fn execute_use_tool(env: &ToolExecEnv, call: &ToolCallSpec, args: &Value) -> (String, bool) {
-    let Some(hub) = &env.mcp_hub else {
-        return ("MCP Hub unavailable.".to_string(), false);
-    };
     let tool_name = args
         .get("tool_name")
         .and_then(|v| v.as_str())
@@ -1545,10 +1558,41 @@ async fn execute_use_tool(env: &ToolExecEnv, call: &ToolCallSpec, args: &Value) 
         args.get("arguments").cloned().unwrap_or_else(|| json!({}))
     };
 
-    match hub
-        .call_tool_with_inheritance(tool_name, effective_args, &env.mcp_inheritance)
-        .await
-    {
+    execute_mcp_route(env, call, tool_name, effective_args).await
+}
+
+async fn execute_mcp_route(env: &ToolExecEnv, call: &ToolCallSpec, tool_name: &str, args: Value) -> (String, bool) {
+    let Some(hub) = &env.mcp_hub else {
+        return ("MCP Hub unavailable.".to_string(), false);
+    };
+    let scope = env.agent_id.as_deref();
+    let Some(route) = hub.tool_policy_for_agent(tool_name, scope, &env.mcp_inheritance) else {
+        let reason = if hub.tool_policy_for_agent(tool_name, None, &McpInheritance::All).is_some() {
+            "denied by this agent's McpInheritance policy"
+        } else { "MCP tool not connected" };
+        return (format!("{reason}: {tool_name}"), false);
+    };
+    if route.is_write_tool && env.mode == AgentMode::Plan {
+        return (format!("BLOCKED: Session is in read-only Plan Mode (`{tool_name}` is disabled)."), false);
+    }
+    if route.is_write_tool && (route.require_write_approval || env.policy.preset() == SecurityPreset::StrictAsk) {
+        let identity = route.account_identity.as_deref().unwrap_or(tool_name);
+        let target = ["subject", "title", "repo", "message_id"].iter().find_map(|key| args[*key].as_str())
+            .map(|value| value.chars().filter(|c| !c.is_control()).take(150).collect::<String>());
+        let reply = connector_approval(&env.request_approval, tool_name, identity, target.as_deref());
+        let approved = tokio::select! {
+            decision = reply => matches!(decision, Ok(DecisionKind::ApproveOnce)),
+            _ = env.cancel.cancelled() => false,
+        };
+        env.policy.log_human_decision(&env.session_id, "mcp", tool_name, if approved { "approve_once" } else { "deny" });
+        if !approved {
+            return (format!("DENIED: External action `{tool_name}` requires approval for this call."), false);
+        }
+    }
+    if env.cancel.is_cancelled() {
+        return ("MCP call interrupted.".to_string(), false);
+    }
+    match hub.call_tool_checked(tool_name, args, scope, &env.mcp_inheritance, Some(&route)).await {
         Ok(text) => {
             let final_text = spill_large_mcp_output(env, &call.id, tool_name, text);
             (env.emit)(EventMsg::ToolOutputDelta {
@@ -1952,6 +1996,7 @@ mod tests {
             caller_id: Some("usr_alice".to_string()),
             default_speaker: None,
             is_group_session: false,
+            is_team_bot: false,
             is_isolated_worktree: false,
             workspace_cwd: ws_dir.to_path_buf(),
             memory_workspace_cwd: ws_dir.to_path_buf(),

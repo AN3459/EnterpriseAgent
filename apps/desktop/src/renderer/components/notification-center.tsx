@@ -1,4 +1,5 @@
 import React from 'react';
+import { formatConnectorApproval } from '../../shared/i18n/connector-approval.js';
 import type { NotificationRecord } from '../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../app-runtime/index.js';
 import { useI18n } from '../i18n/index.js';
@@ -7,7 +8,7 @@ import { Icon } from './icons.js';
 type Translate = ReturnType<typeof useI18n>['t'];
 
 function kindLabel(kind: string, t: Translate): string {
-  if (kind === 'approval_required') return t('notifications.typeApproval');
+  if (kind === 'approval_required' || kind === 'connector_approval_required') return t('notifications.typeApproval');
   if (kind === 'routine_report') return t('notifications.typeReport');
   if (kind === 'reminder') return t('notifications.typeReminder');
   return t('notifications.typeSystem');
@@ -17,6 +18,7 @@ function displayTitle(
   notification: { kind: string; title: string },
   t: Translate,
 ): string {
+  if (notification.kind === 'connector_approval_required') return t('connectors.mcpApprovalTitle');
   if (notification.kind === 'reminder' && notification.title.startsWith('Reminder: ')) {
     return `${t('notifications.typeReminder')}: ${notification.title.slice('Reminder: '.length)}`;
   }
@@ -37,6 +39,9 @@ function displayBody(
   notification: { kind: string; title: string; body: string },
   t: Translate,
 ): string {
+  if (notification.kind === 'connector_approval_required') {
+    return formatConnectorApproval(notification.body, '', t).detail;
+  }
   if (notification.kind === 'reminder' && notification.title === 'Task completed') {
     const seconds = notification.body.match(/finished in (\d+) seconds/)?.[1] ?? '';
     return t('notifications.taskCompletedBody', { seconds });

@@ -259,6 +259,7 @@ pub fn upsert_toml_mcp_server(
                 srv["headers"] = value(hdr_tbl);
             }
         }
+        _ => anyhow::bail!("Built-in connectors are stored in the MCP database"),
     }
     if let Some(s) = startup_timeout_sec {
         srv["startup_timeout_sec"] = value(s as i64);

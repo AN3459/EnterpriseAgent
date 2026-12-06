@@ -42,6 +42,7 @@ impl HttpMcpClient {
         default_tool_timeout: Duration,
     ) -> anyhow::Result<Self> {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(startup_timeout.min(Duration::from_secs(15)))
             .timeout(default_tool_timeout.max(Duration::from_secs(30)))
             .build()?;

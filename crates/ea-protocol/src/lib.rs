@@ -363,6 +363,7 @@ pub enum ApprovalCategory {
     ShellCommand,
     FileWrite,
     NetworkEgress,
+    ConnectorWrite,
 }
 
 /// Summary of an active or unmerged teammate session operating against the same Git repository.
@@ -563,6 +564,50 @@ pub fn now_ms() -> i64 {
 // Muse & Grok Bot / Grok Build Extensions (MCP, Routines, Memory, Skills, Hooks)
 // ===========================================================================
 
+pub const MCP_SECRET_MASK: &str = "••••••••";
+
+pub fn mask_mcp_secret(secret: &str) -> String {
+    if secret.is_empty() || secret.starts_with(MCP_SECRET_MASK) {
+        return secret.to_string();
+    }
+    let suffix = if secret.chars().count() >= 8 {
+        secret.chars().skip(secret.chars().count() - 4).collect::<String>()
+    } else {
+        String::new()
+    };
+    format!("{MCP_SECRET_MASK}{suffix}")
+}
+
+pub fn default_graph_base_url() -> String {
+    "https://graph.microsoft.com/v1.0".into()
+}
+
+pub fn default_ms_login_base_url() -> String {
+    "https://login.microsoftonline.com".into()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum OutlookAuthConfig {
+    #[serde(rename = "delegated_oauth", alias = "delegated_o_auth")]
+    DelegatedOAuth {
+        tenant_id: String,
+        client_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refresh_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at_ms: Option<i64>,
+    },
+    ClientCredentials {
+        tenant_id: String,
+        client_id: String,
+        client_secret: String,
+        mailbox_email: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "transport", rename_all = "snake_case")]
 pub enum McpTransportSpec {
@@ -578,15 +623,218 @@ pub enum McpTransportSpec {
         #[serde(default)]
         headers: BTreeMap<String, String>,
     },
+    BuiltinOutlook {
+        #[serde(default = "default_graph_base_url")]
+        graph_base_url: String,
+        #[serde(default = "default_ms_login_base_url")]
+        authority_base_url: String,
+        #[serde(default)]
+        account_email: String,
+        #[serde(default)]
+        account_display_name: String,
+        pub_auth: OutlookAuthConfig,
+        #[serde(default)]
+        require_write_approval: bool,
+    },
+    BuiltinGitea {
+        base_url: String,
+        access_token: String,
+        #[serde(default)]
+        default_owner: String,
+        #[serde(default)]
+        account_login: String,
+        #[serde(default)]
+        account_email: String,
+        #[serde(default)]
+        require_write_approval: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerRecord {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_identity: Option<String>,
     pub name: String,
     pub enabled: bool,
     pub spec: McpTransportSpec,
     pub created_at_ms: i64,
+}
+
+impl McpTransportSpec {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Stdio { .. } => "stdio",
+            Self::Http { .. } => "http",
+            Self::BuiltinOutlook { .. } => "builtin_outlook",
+            Self::BuiltinGitea { .. } => "builtin_gitea",
+        }
+    }
+
+    fn visit_secrets(&mut self, mut visit: impl FnMut(&str, &mut String)) {
+        match self {
+            Self::Stdio { args, env, .. } => {
+                for (key, value) in env { visit(&format!("env.{key}"), value); }
+                let mut next_is_secret = false;
+                for (index, arg) in args.iter_mut().enumerate() {
+                    if let Some((flag, value)) = arg.split_once('=')
+                        && flag.starts_with('-') && secret_key(flag)
+                    {
+                        let mut value = value.to_owned();
+                        visit(&format!("args.{index}"), &mut value);
+                        *arg = format!("{flag}={value}");
+                        next_is_secret = false;
+                    } else {
+                        let flag = arg.starts_with('-') && secret_key(arg);
+                        if next_is_secret || arg.starts_with(MCP_SECRET_MASK) || url_has_credentials(arg) {
+                            visit(&format!("args.{index}"), arg);
+                        }
+                        next_is_secret = flag;
+                    }
+                }
+            }
+            Self::Http { url, headers } => {
+                for (key, value) in headers { visit(&format!("headers.{key}"), value); }
+                visit_url_query(url, &mut visit);
+            }
+            Self::BuiltinOutlook { pub_auth, .. } => match pub_auth {
+                OutlookAuthConfig::DelegatedOAuth { access_token, refresh_token, .. } => {
+                    if let Some(token) = access_token { visit("access_token", token); }
+                    if let Some(token) = refresh_token { visit("refresh_token", token); }
+                }
+                OutlookAuthConfig::ClientCredentials { client_secret, .. } => {
+                    visit("client_secret", client_secret);
+                }
+            },
+            Self::BuiltinGitea { access_token, .. } => visit("access_token", access_token),
+        }
+    }
+
+    pub fn redact_secrets(&self) -> Self {
+        let mut spec = self.clone();
+        spec.visit_secrets(|_, value| *value = mask_mcp_secret(value));
+        spec
+    }
+
+    pub fn sensitive_field_names(&self) -> Vec<String> {
+        let mut fields = Vec::new();
+        self.clone().visit_secrets(|key, _| fields.push(key.to_owned()));
+        fields
+    }
+
+    pub fn secret_values(&self) -> Vec<String> {
+        let mut secrets = Vec::new();
+        self.clone().visit_secrets(|_, value| {
+            if !value.is_empty() {
+                secrets.push(value.clone());
+                if let Some((scheme, token)) = value.split_once(' ')
+                    && ["bearer", "basic", "token"].iter().any(|s| scheme.eq_ignore_ascii_case(s))
+                    && !token.is_empty()
+                {
+                    secrets.push(token.to_owned());
+                }
+            }
+        });
+        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        secrets.dedup();
+        secrets
+    }
+
+    /// Restore placeholders only from the same record and credential destination.
+    pub fn restore_masked_secrets(&mut self, previous: Option<&Self>) -> bool {
+        let mut old_fields = BTreeMap::new();
+        if let Some(old) = previous.filter(|old| self.same_credential_destination(old)) {
+            old.clone().visit_secrets(|key, value| {
+                old_fields.insert(key.to_owned(), value.clone());
+            });
+        }
+        let mut restored = true;
+        self.visit_secrets(|key, value| {
+            if value.starts_with(MCP_SECRET_MASK) {
+                if let Some(old) = old_fields.get(key) {
+                    value.clone_from(old);
+                } else {
+                    restored = false;
+                }
+            }
+        });
+        restored
+    }
+
+    pub fn same_credential_destination(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Stdio { command, args, .. }, Self::Stdio { command: old, args: old_args, .. }) =>
+                command == old && (args == old_args || self.redact_secrets().stdio_args() == other.redact_secrets().stdio_args()),
+            (Self::Http { url, .. }, Self::Http { url: old, .. }) => {
+                let masked = |source: &str| {
+                    let mut url = source.to_owned();
+                    visit_url_query(&mut url, &mut |_, value| *value = mask_mcp_secret(value));
+                    url
+                };
+                url == old || masked(url) == masked(old)
+            },
+            (Self::BuiltinGitea { base_url, .. }, Self::BuiltinGitea { base_url: old, .. }) =>
+                base_url == old,
+            (Self::BuiltinOutlook { graph_base_url, authority_base_url, pub_auth, .. },
+             Self::BuiltinOutlook { graph_base_url: old_graph, authority_base_url: old_authority, pub_auth: old_auth, .. }) =>
+                (graph_base_url, authority_base_url) == (old_graph, old_authority) &&
+                    match (pub_auth, old_auth) {
+                        (OutlookAuthConfig::DelegatedOAuth { tenant_id, client_id, .. },
+                         OutlookAuthConfig::DelegatedOAuth { tenant_id: t, client_id: c, .. }) =>
+                            (tenant_id, client_id) == (t, c),
+                        (OutlookAuthConfig::ClientCredentials { tenant_id, client_id, mailbox_email, .. },
+                         OutlookAuthConfig::ClientCredentials { tenant_id: t, client_id: c, mailbox_email: m, .. }) =>
+                            (tenant_id, client_id, mailbox_email) == (t, c, m),
+                        _ => false,
+                    },
+            _ => false,
+        }
+    }
+    fn stdio_args(&self) -> &[String] {
+        match self {
+            Self::Stdio { args, .. } => args,
+            _ => &[],
+        }
+    }
+
+}
+
+fn secret_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    ["token", "secret", "password", "auth", "credential", "dsn", "api_key", "api-key", "apikey", "access_key", "access-key"]
+        .iter().any(|part| key.contains(part))
+        || matches!(key.trim_start_matches('-'), "key" | "sig" | "signature")
+}
+
+fn url_has_credentials(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| url.password().is_some()
+        || url.query_pairs().any(|(key, _)| secret_key(&key)))
+}
+
+fn visit_url_query(value: &mut String, visit: &mut impl FnMut(&str, &mut String)) {
+    let Ok(mut url) = url::Url::parse(value) else { return; };
+    let mut query: Vec<_> = url.query_pairs().into_owned().collect();
+    let mut changed = false;
+    for (index, (key, value)) in query.iter_mut().enumerate() {
+        if secret_key(key) {
+            changed = true;
+            visit(&format!("url.query.{index}.{key}"), value);
+        }
+    }
+    if changed {
+        url.query_pairs_mut().clear().extend_pairs(query);
+        *value = url.into();
+    }
+}
+
+impl McpServerRecord {
+    pub fn redacted(&self) -> Self {
+        Self { spec: self.spec.redact_secrets(), ..self.clone() }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
