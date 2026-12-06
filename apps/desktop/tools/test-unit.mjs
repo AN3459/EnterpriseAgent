@@ -1,13 +1,13 @@
 import { spawnSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 
-const connectorSuite = 'connectors-and-easy-mcp.test.tsx';
+const domSuites = ['chat-composer-ime.test.tsx', 'connectors-and-easy-mcp.test.tsx'];
 const testFiles = [
   ...readdirSync('tests')
     .filter((name) => name.endsWith('.test.ts'))
     .map((name) => `tests/${name}`),
   ...readdirSync('src/renderer/__tests__')
-    .filter((name) => name.endsWith('.test.tsx') && name !== connectorSuite)
+    .filter((name) => name.endsWith('.test.tsx') && !domSuites.includes(name))
     .map((name) => `src/renderer/__tests__/${name}`),
 ];
 
@@ -18,7 +18,7 @@ if (node.status !== 0) process.exit(node.status ?? 1);
 
 const vitest = spawnSync(
   process.execPath,
-  ['node_modules/vitest/vitest.mjs', 'run', connectorSuite],
+  ['node_modules/vitest/vitest.mjs', 'run', ...domSuites],
   {
     stdio: 'inherit',
   },

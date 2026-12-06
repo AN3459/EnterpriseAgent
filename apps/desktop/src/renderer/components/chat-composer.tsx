@@ -199,6 +199,10 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
             onChange={(e) => onDraftChange(e.target.value, e.target.selectionStart)}
             onClick={(e) => onDraftChange(e.currentTarget.value, e.currentTarget.selectionStart)}
             onKeyDown={(e) => {
+              // The confirming key can arrive after compositionend with the IME key code still set.
+              const { isComposing, keyCode } = e.nativeEvent;
+              if (isComposing || keyCode === 229) return;
+
               if (
                 isGroupRoom &&
                 mentionSuggestions.length > 0 &&
