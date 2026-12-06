@@ -37,7 +37,7 @@ const NAV_ITEMS: readonly { id: SettingsSectionId; labelKey: MessageKey; icon: I
   { id: 'mcp', labelKey: 'settings.sections.mcp', icon: 'sliders' },
   { id: 'principals', labelKey: 'settings.sections.principals', icon: 'users' },
   { id: 'memory', labelKey: 'settings.sections.memory', icon: 'sparkles' },
-  { id: 'notifications', labelKey: 'settings.sections.notifications', icon: 'sparkles' },
+  { id: 'notifications', labelKey: 'settings.sections.notifications', icon: 'bell' },
 ];
 
 export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = ({

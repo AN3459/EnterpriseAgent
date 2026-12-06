@@ -2,6 +2,7 @@ import React from 'react';
 import type { NotificationRecord } from '../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../app-runtime/index.js';
 import { useI18n } from '../i18n/index.js';
+import { Icon } from './icons.js';
 
 type Translate = ReturnType<typeof useI18n>['t'];
 
@@ -55,12 +56,32 @@ function relativeTime(ms: number, t: Translate, locale: string): string {
   return new Date(ms).toLocaleDateString(locale);
 }
 
+export const NotificationBell: React.FC = () => {
+  const runtime = useAppRuntime();
+  const state = useAppState();
+  const { t } = useI18n();
+  const unread = state.unreadNotificationCount;
+  const prefs = state.notificationPreferences;
+  return (
+    <button
+      type="button"
+      className="sand-notification-bell sand-notification-bell--floating"
+      aria-label={t('notifications.bellAria')}
+      title={t('notifications.bellAria')}
+      onClick={() => runtime.toggleNotificationCenter()}
+    >
+      <Icon name="bell" size="sm" />
+      {unread > 0 && <span className="sand-notification-badge">{unread > 99 ? '99+' : unread}</span>}
+      {prefs?.doNotDisturb && <span className="sand-notification-moon">{t('notifications.dnd')}</span>}
+    </button>
+  );
+};
+
 export const NotificationCenter: React.FC = () => {
   const runtime = useAppRuntime();
   const state = useAppState();
   const { t, locale } = useI18n();
   const [filter, setFilter] = React.useState<'all' | 'unread'>('all');
-  const unread = state.unreadNotificationCount;
   const notifications = state.notifications.filter((n) =>
     filter === 'unread' ? !n.read_at_ms : true,
   );
@@ -68,32 +89,6 @@ export const NotificationCenter: React.FC = () => {
 
   return (
     <>
-      <div className="sand-notification-bell-wrap">
-        <button
-          type="button"
-          className="sand-notification-bell"
-          aria-label={t('notifications.bellAria')}
-          onClick={() => runtime.toggleNotificationCenter()}
-        >
-          <svg
-            width="17"
-            height="17"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.8"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
-          >
-            <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" />
-            <path d="M13.7 21a2 2 0 0 1-3.4 0" />
-          </svg>
-          {unread > 0 && <span className="sand-notification-badge">{unread > 99 ? '99+' : unread}</span>}
-          {prefs?.doNotDisturb && <span className="sand-notification-moon">{t('notifications.dnd')}</span>}
-        </button>
-      </div>
-
       {state.notificationCenterOpen && (
         <div className="sand-notification-drawer" role="dialog" aria-label={t('notifications.centerAria')}>
           <header>

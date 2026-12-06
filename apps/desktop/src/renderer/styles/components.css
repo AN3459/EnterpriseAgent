@@ -3645,22 +3645,35 @@ code,
 }
 
 /* Notification center, bell and foreground toasts. */
-.sand-notification-bell-wrap {
-  position: fixed;
-  top: 18px;
-  right: 22px;
-  z-index: 70;
-}
 .sand-notification-bell {
   position: relative;
-  width: 34px;
-  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
   border-radius: 999px;
-  border: 1px solid var(--sand-border-primary);
-  background: var(--sand-bg-secondary);
-  color: var(--sand-text-primary);
-  font-size: 15px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--sand-icon-secondary);
   cursor: pointer;
+  flex: 0 0 auto;
+}
+.sand-notification-bell:hover {
+  background: var(--sand-bg-hover);
+  color: var(--sand-text-primary);
+}
+.sand-notification-bell--floating {
+  position: fixed;
+  left: 18px;
+  bottom: 94px;
+  z-index: 70;
+  width: 32px;
+  height: 32px;
+  border-color: var(--sand-border-primary);
+  background: var(--sand-bg-elevated);
+  color: var(--sand-text-primary);
+  box-shadow: var(--sand-shadow-card);
 }
 .sand-notification-badge {
   position: absolute;
@@ -3702,11 +3715,11 @@ code,
 }
 .sand-notification-drawer {
   position: fixed;
-  top: 58px;
-  right: 18px;
+  left: calc(var(--sand-sidebar-width) + 18px);
+  bottom: 126px;
   z-index: 69;
-  width: min(430px, calc(100vw - 36px));
-  max-height: min(720px, calc(100vh - 90px));
+  width: min(430px, calc(100vw - var(--sand-sidebar-width) - 36px));
+  max-height: min(620px, calc(100vh - 180px));
   display: flex;
   flex-direction: column;
   border: 1px solid var(--sand-border-primary);
@@ -3815,6 +3828,10 @@ code,
 .sand-shell[data-sidebar-collapsed='true'] .sand-notification-toasts {
   left: calc(var(--sand-sidebar-rail-width) + 18px);
   width: min(380px, calc(100vw - var(--sand-sidebar-rail-width) - 36px));
+}
+.sand-shell[data-sidebar-collapsed='true'] .sand-notification-drawer {
+  left: calc(var(--sand-sidebar-rail-width) + 18px);
+  width: min(430px, calc(100vw - var(--sand-sidebar-rail-width) - 36px));
 }
 .sand-notification-toast {
   display: flex;

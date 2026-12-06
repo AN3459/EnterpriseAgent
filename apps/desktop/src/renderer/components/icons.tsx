@@ -40,6 +40,7 @@ export type IconName =
   | 'refresh'
   | 'external-link'
   | 'sun'
+  | 'bell'
   | 'moon'
   | 'chat-bubble'
   | 'reply'
@@ -119,6 +120,13 @@ function renderGlyph(name: IconName): React.ReactNode {
           <path d="M4 7h10M18 7h2M4 17h4M12 17h8" />
           <circle cx="16" cy="7" r="2" />
           <circle cx="10" cy="17" r="2" />
+        </>
+      );
+    case 'bell':
+      return (
+        <>
+          <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" />
+          <path d="M13.7 21a2 2 0 0 1-3.4 0" />
         </>
       );
     case 'settings-gear':
