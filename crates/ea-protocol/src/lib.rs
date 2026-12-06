@@ -316,6 +316,12 @@ pub enum Op {
         attachments: Vec<AttachmentRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_turn_id: Option<String>,
+        /// Clean human-facing bubble text when `prompt` contains verbose import instructions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_text: Option<String>,
+        /// `user` | `template_import` | `memory_import` | `kickstart`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initiator: Option<String>,
     },
     Steer {
         message: String,
@@ -419,6 +425,10 @@ pub enum EventMsg {
         attachments: Vec<AttachmentRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_turn_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initiator: Option<String>,
     },
     SteerApplied {
         message: String,
@@ -487,6 +497,12 @@ pub enum EventMsg {
         status: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+    },
+    /// Lightweight cache-invalidation broadcast. Never carries memory text.
+    AgentStateChanged {
+        agent_id: String,
+        families: Vec<String>,
+        changed_at_ms: i64,
     },
     CheckpointCreated {
         checkpoint_id: String,
@@ -656,6 +672,20 @@ pub enum MemoryScope {
     Workspace,
     /// Shared operational memory scoped to a specific Personal Bot or Team Bot.
     Agent,
+    /// Per-employee private collaboration memory (`principal_id` + optional `agent_id`).
+    User,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryTier {
+    /// Core identity, standing instructions, and evergreen preferences.
+    Profile,
+    /// Standard learned facts and observations.
+    #[default]
+    Log,
+    /// Chronological seeded or dated event records preserving `learned_at_ms`.
+    Journal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -674,6 +704,10 @@ pub struct MemoryRecord {
     pub content: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub tier: MemoryTier,
+    #[serde(default)]
+    pub learned_at_ms: i64,
     pub updated_at_ms: i64,
 }
 
@@ -948,7 +982,7 @@ pub struct AgentWorkSnapshot {
 pub struct TeamReviewItem {
     pub id: String,
     pub agent_id: String,
-    /// `memory` | `skill`
+    /// `memory` | `skill` | `soul`
     pub kind: String,
     /// `pending` | `approved` | `rejected`
     pub status: String,
@@ -972,6 +1006,80 @@ pub struct TeamReviewItem {
     pub created_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewed_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateRoutine {
+    pub name: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub cron: Option<String>,
+    #[serde(default)]
+    pub interval_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateMemory {
+    pub key: String,
+    pub content: String,
+    #[serde(default)]
+    pub tier: MemoryTier,
+}
+
+/// Built-in or custom bot role recipe used by CreateFromTemplate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotTemplateRecipe {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    pub instructions: String,
+    #[serde(default)]
+    pub suggested_prompts: Vec<String>,
+    #[serde(default)]
+    pub skill_names: Vec<String>,
+    #[serde(default)]
+    pub mcp_server_ids: Vec<String>,
+    #[serde(default)]
+    pub routines: Vec<TemplateRoutine>,
+    #[serde(default)]
+    pub memories: Vec<TemplateMemory>,
+    #[serde(default)]
+    pub trusted: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// Result projection for Personal → Team Bot memory migration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryMigrationReceipt {
+    pub stage: String,
+    pub shared_count: usize,
+    pub retained_private_count: usize,
+}
+
+/// Versioned deterministic/LLM prose summary over a Bot's approved memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamContextSummaryView {
+    pub agent_id: String,
+    pub memory_version: u64,
+    pub generated_at_ms: i64,
+    pub prose: String,
+    pub summary_model: String,
+    pub approved_fact_count: usize,
+    pub pending_review_count: usize,
+}
+
+/// Profile + dated Log/Journal folder projection for the memories workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryFolderView {
+    pub agent_id: String,
+    pub profile: Vec<MemoryRecord>,
+    /// `YYYY-MM-DD` -> ordered log/journal entries.
+    pub logs: BTreeMap<String, Vec<MemoryRecord>>,
 }
 
 /// Per-Bot Slack/Teams channel installation state.
@@ -1098,6 +1206,26 @@ pub struct AgentProfile {
     pub access_grants: Vec<BotAccessGrant>,
     #[serde(default = "default_true")]
     pub allow_member_add_bot: bool,
+    /// Job title displayed on profile cards and injected into `<agent_identity>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Functional role tag (e.g. secops, sre, backend, product).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Literal-preserved onboarding / template creator context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_context: Option<String>,
+    /// Source template ID when provisioned via CreateFromTemplate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<String>,
+    /// Whether server-side or template_import setup completed.
+    #[serde(default)]
+    pub setup_completed: bool,
+    /// True when the server atomically provisioned the whole template (no client replay needed).
+    #[serde(default)]
+    pub setup_handled_by_server: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_migration_receipt: Option<MemoryMigrationReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewer_is_owner: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

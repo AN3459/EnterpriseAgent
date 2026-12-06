@@ -12,8 +12,13 @@ import type {
   ChannelInstallation,
   GroupSharedArtifact,
   GroupSharedArtifactContent,
+  BatchPromoteMemoriesResponse,
+  BotTemplateRecipe,
+  ImportMemoryResponse,
+  MemoryFolderView,
   MemoryRecord,
   SessionMeta,
+  TeamContextSummaryView,
   SidebarSectionConfig,
   TeamReviewItem,
 } from '../ea-types.js';
@@ -24,6 +29,7 @@ import {
   agentModeField,
   mcpInheritanceField,
   memoryScopeField,
+  memoryTierField,
   nonBlankString,
   securityPresetField,
   sidebarSectionField,
@@ -38,6 +44,10 @@ export function createBotMethods() {
       handle: rpcOptional(rpcNullable(rpcString())),
       description: rpcOptional(rpcString()),
       instructions: rpcOptional(rpcString()),
+      title: rpcOptional(rpcNullable(rpcString())),
+      role: rpcOptional(rpcNullable(rpcString())),
+      creator_context: rpcOptional(rpcNullable(rpcString())),
+      setup_completed: rpcOptional(rpcBoolean()),
       avatar_shape: rpcOptional(rpcString()),
       avatar_color: rpcOptional(rpcString()),
       default_mode: rpcOptional(agentModeField),
@@ -61,6 +71,8 @@ export function createBotMethods() {
       handle: rpcOptional(rpcString()),
       description: rpcOptional(rpcString()),
       instructions: rpcOptional(rpcString()),
+      title: rpcOptional(rpcNullable(rpcString())),
+      role: rpcOptional(rpcNullable(rpcString())),
       avatar_shape: rpcOptional(rpcString()),
       avatar_color: rpcOptional(rpcString()),
       managers: rpcOptional(rpcArray(nonBlankString)),
@@ -85,6 +97,7 @@ export function createBotMethods() {
     }),
     publishGrokBotAgent: rpcMethod<AgentProfile>().args({
       agentId: agentIdField,
+      memoryMigrationMode: rpcOptional(rpcString()),
     }),
     unpublishGrokBotAgent: rpcMethod<AgentProfile>().args({
       agentId: agentIdField,
@@ -122,6 +135,8 @@ export function createBotMethods() {
       key: nonBlankString,
       content: nonBlankString,
       tags: rpcOptional(rpcArray(rpcString())),
+      tier: rpcOptional(memoryTierField),
+      learned_at_ms: rpcOptional(rpcNumber()),
     }),
     deleteGrokBotMemory: rpcMethod<{ deleted: boolean }>().args({
       memoryId: nonBlankString,
@@ -129,6 +144,32 @@ export function createBotMethods() {
     promoteGrokBotMemoriesToTeam: rpcMethod<MemoryRecord>().args({
       memoryId: nonBlankString,
       targetAgentId: agentIdField,
+    }),
+    promoteGrokBotMemoriesBatch: rpcMethod<BatchPromoteMemoriesResponse>().args({
+      factIds: rpcArray(nonBlankString),
+      targetAgentId: agentIdField,
+    }),
+    getGrokBotMemorySummary: rpcMethod<TeamContextSummaryView>().args({
+      agentId: agentIdField,
+    }),
+    getGrokBotMemoryFolder: rpcMethod<MemoryFolderView>().args({
+      agentId: agentIdField,
+    }),
+    dreamGrokBotMemory: rpcMethod<TeamContextSummaryView>().args({
+      agentId: agentIdField,
+    }),
+    importGrokBotMemory: rpcMethod<ImportMemoryResponse>().args({
+      exportedText: nonBlankString,
+      targetAgentId: rpcOptional(agentIdField),
+    }),
+    listBotTemplates: rpcMethod<BotTemplateRecipe[]>().noArgs,
+    createBotFromTemplate: rpcMethod<AgentProfile>().args({
+      templateId: nonBlankString,
+      name: rpcOptional(rpcString()),
+      role: rpcOptional(rpcString()),
+      tools: rpcOptional(rpcArray(rpcString())),
+      creatorContext: rpcOptional(rpcString()),
+      initiator: rpcOptional(rpcString()),
     }),
     getHostPinnedAgents: rpcMethod<string[]>().noArgs,
     setHostPinnedAgents: rpcMethod<string[]>().args({

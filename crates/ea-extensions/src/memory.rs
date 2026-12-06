@@ -1,9 +1,74 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use ea_protocol::{MemoryRecord, MemoryScope, now_ms};
+use chrono::{DateTime, Utc};
+use ea_protocol::{
+    MemoryFolderView, MemoryRecord, MemoryScope, MemoryTier, TeamContextSummaryView, now_ms,
+};
 use parking_lot::Mutex;
+use regex::Regex;
 use rusqlite::{Connection, params};
 use uuid::Uuid;
+
+const MEMORY_COLUMNS: &str = "id, scope, workspace_cwd, key, content, tags_json, updated_at_ms, agent_id, author_id, tier, learned_at_ms";
+
+/// Lightweight credential detector used by imports, tools and promotion paths.
+pub fn contains_credential_pattern(text: &str) -> bool {
+    let patterns = [
+        r"sk-[A-Za-z0-9_-]{20,}",
+        r"gh[pousr]_[A-Za-z0-9]{20,}",
+        r"AKIA[0-9A-Z]{16}",
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        r"xox[baprs]-[A-Za-z0-9-]{10,}",
+    ];
+    patterns.iter().any(|pattern| {
+        Regex::new(pattern)
+            .map(|regex| regex.is_match(text))
+            .unwrap_or(false)
+    })
+}
+
+fn scope_str(scope: MemoryScope) -> &'static str {
+    match scope {
+        MemoryScope::Global => "global",
+        MemoryScope::Workspace => "workspace",
+        MemoryScope::Agent => "agent",
+        MemoryScope::User => "user",
+    }
+}
+
+fn scope_from_str(value: &str) -> MemoryScope {
+    match value {
+        "global" => MemoryScope::Global,
+        "agent" => MemoryScope::Agent,
+        "user" => MemoryScope::User,
+        _ => MemoryScope::Workspace,
+    }
+}
+
+fn tier_str(tier: MemoryTier) -> &'static str {
+    match tier {
+        MemoryTier::Profile => "profile",
+        MemoryTier::Log => "log",
+        MemoryTier::Journal => "journal",
+    }
+}
+
+fn tier_from_str(value: &str) -> MemoryTier {
+    match value {
+        "profile" => MemoryTier::Profile,
+        "journal" => MemoryTier::Journal,
+        _ => MemoryTier::Log,
+    }
+}
+
+fn day_key(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let nanos = (ms.rem_euclid(1000) * 1_000_000) as u32;
+    DateTime::<Utc>::from_timestamp(secs, nanos)
+        .map(|date| date.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
 
 pub struct MemoryStore {
     conn: Mutex<Connection>,
@@ -29,13 +94,24 @@ impl MemoryStore {
                  content TEXT NOT NULL,
                  tags_json TEXT NOT NULL,
                  updated_at_ms INTEGER NOT NULL,
+                 tier TEXT NOT NULL DEFAULT 'log',
+                 learned_at_ms INTEGER NOT NULL DEFAULT 0,
                  UNIQUE(scope, workspace_cwd, key)
              );
-             CREATE INDEX IF NOT EXISTS idx_memories_scope_ws ON memories(scope, workspace_cwd, updated_at_ms DESC);",
+             CREATE INDEX IF NOT EXISTS idx_memories_scope_ws ON memories(scope, workspace_cwd, updated_at_ms DESC);
+             CREATE TABLE IF NOT EXISTS agent_memory_summaries (
+                 agent_id TEXT PRIMARY KEY,
+                 memory_version INTEGER NOT NULL DEFAULT 1,
+                 generated_at_ms INTEGER NOT NULL,
+                 prose TEXT NOT NULL,
+                 summary_model TEXT NOT NULL
+             );",
         )?;
         // Forward-compatible column migrations for existing databases.
         let _ = conn.execute("ALTER TABLE memories ADD COLUMN agent_id TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE memories ADD COLUMN author_id TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE memories ADD COLUMN tier TEXT NOT NULL DEFAULT 'log'", []);
+        let _ = conn.execute("ALTER TABLE memories ADD COLUMN learned_at_ms INTEGER NOT NULL DEFAULT 0", []);
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -49,7 +125,17 @@ impl MemoryStore {
         content: &str,
         tags: Vec<String>,
     ) -> anyhow::Result<MemoryRecord> {
-        self.upsert_with_agent(scope, workspace_cwd, None, None, key, content, tags)
+        self.upsert_detailed(
+            scope,
+            workspace_cwd,
+            None,
+            None,
+            key,
+            content,
+            tags,
+            MemoryTier::Log,
+            now_ms(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -63,41 +149,95 @@ impl MemoryStore {
         content: &str,
         tags: Vec<String>,
     ) -> anyhow::Result<MemoryRecord> {
-        let scope_str = match scope {
-            MemoryScope::Global => "global",
-            MemoryScope::Workspace => "workspace",
-            MemoryScope::Agent => "agent",
-        };
+        self.upsert_detailed(
+            scope,
+            workspace_cwd,
+            agent_id,
+            author_id,
+            key,
+            content,
+            tags,
+            MemoryTier::Log,
+            now_ms(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_detailed(
+        &self,
+        scope: MemoryScope,
+        workspace_cwd: Option<&Path>,
+        agent_id: Option<&str>,
+        author_id: Option<&str>,
+        key: &str,
+        content: &str,
+        tags: Vec<String>,
+        tier: MemoryTier,
+        learned_at_ms: i64,
+    ) -> anyhow::Result<MemoryRecord> {
+        if contains_credential_pattern(content) || contains_credential_pattern(key) {
+            anyhow::bail!("credential-like content cannot be stored as memory");
+        }
         let agent_id_str = agent_id.unwrap_or("").trim().to_string();
         let author_str = author_id.unwrap_or("").trim().to_string();
-        let ws_canon = match (scope, workspace_cwd) {
-            (MemoryScope::Agent, _) => format!("agent:{agent_id_str}"),
-            (MemoryScope::Workspace, Some(p)) => dunce::canonicalize(p)
-                .unwrap_or_else(|_| p.to_path_buf())
-                .to_string_lossy()
-                .to_string(),
-            _ => String::new(),
+        let ws_canon = match scope {
+            MemoryScope::Agent => format!("agent:{agent_id_str}"),
+            MemoryScope::User => {
+                if author_str.is_empty() {
+                    anyhow::bail!("MemoryScope::User requires a principal id");
+                }
+                let agent_scope = if agent_id_str.is_empty() {
+                    "*"
+                } else {
+                    agent_id_str.as_str()
+                };
+                format!("user:{author_str}:{agent_scope}")
+            }
+            MemoryScope::Workspace => workspace_cwd
+                .map(|p| {
+                    dunce::canonicalize(p)
+                        .unwrap_or_else(|_| p.to_path_buf())
+                        .to_string_lossy()
+                        .to_string()
+                })
+                .unwrap_or_default(),
+            MemoryScope::Global => String::new(),
         };
         let id = format!("mem_{}", &Uuid::new_v4().to_string()[..10]);
         let now = now_ms();
+        let learned = if learned_at_ms > 0 { learned_at_ms } else { now };
         let tags_json = serde_json::to_string(&tags)?;
 
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO memories (id, scope, workspace_cwd, agent_id, author_id, key, content, tags_json, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO memories (id, scope, workspace_cwd, agent_id, author_id, key, content, tags_json, updated_at_ms, tier, learned_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(scope, workspace_cwd, key) DO UPDATE SET
                content = excluded.content,
                tags_json = excluded.tags_json,
                agent_id = excluded.agent_id,
                author_id = excluded.author_id,
-               updated_at_ms = excluded.updated_at_ms",
-            params![id, scope_str, ws_canon, agent_id_str, author_str, key, content, tags_json, now],
+               updated_at_ms = excluded.updated_at_ms,
+               tier = excluded.tier,
+               learned_at_ms = excluded.learned_at_ms",
+            params![
+                id,
+                scope_str(scope),
+                ws_canon,
+                agent_id_str,
+                author_str,
+                key,
+                content,
+                tags_json,
+                now,
+                tier_str(tier),
+                learned,
+            ],
         )?;
 
         let saved_id: String = conn.query_row(
             "SELECT id FROM memories WHERE scope = ?1 AND workspace_cwd = ?2 AND key = ?3",
-            params![scope_str, ws_canon, key],
+            params![scope_str(scope), ws_canon, key],
             |r| r.get(0),
         )?;
 
@@ -109,86 +249,115 @@ impl MemoryStore {
             } else {
                 None
             },
-            agent_id: if agent_id_str.is_empty() { None } else { Some(agent_id_str) },
-            author_id: if author_str.is_empty() { None } else { Some(author_str) },
+            agent_id: if agent_id_str.is_empty() {
+                None
+            } else {
+                Some(agent_id_str)
+            },
+            author_id: if author_str.is_empty() {
+                None
+            } else {
+                Some(author_str)
+            },
             key: key.to_string(),
             content: content.to_string(),
             tags,
+            tier,
+            learned_at_ms: learned,
             updated_at_ms: now,
         })
     }
 
     pub fn list(&self, workspace_cwd: Option<&Path>, limit: usize) -> anyhow::Result<Vec<MemoryRecord>> {
-        self.list_for_context(workspace_cwd, None, limit)
+        self.list_for_context_unscoped(workspace_cwd, None, limit)
     }
 
-    /// Lists global, matching workspace, and optional Team Bot / Personal Bot scoped memories.
-    pub fn list_for_context(
+    /// Compatibility helper for callers that intentionally do not expose User memory.
+    pub fn list_for_context_unscoped(
         &self,
         workspace_cwd: Option<&Path>,
         agent_id: Option<&str>,
         limit: usize,
     ) -> anyhow::Result<Vec<MemoryRecord>> {
+        self.list_for_context_scoped(workspace_cwd, agent_id, None, limit)
+    }
+
+    /// Lists global/workspace/agent plus only the viewer's private `user` memories.
+    pub fn list_for_context(
+        &self,
+        workspace_cwd: Option<&Path>,
+        agent_id: Option<&str>,
+        viewer_principal_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<MemoryRecord>> {
+        self.list_for_context_scoped(workspace_cwd, agent_id, viewer_principal_id, limit)
+    }
+
+    /// Lists global/workspace/agent plus only the viewer's private `user` memories.
+    pub fn list_for_context_scoped(
+        &self,
+        workspace_cwd: Option<&Path>,
+        agent_id: Option<&str>,
+        viewer_principal_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<MemoryRecord>> {
         let ws_canon = workspace_cwd
-            .map(|p| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().to_string());
+            .map(|p| {
+                dunce::canonicalize(p)
+                    .unwrap_or_else(|_| p.to_path_buf())
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .unwrap_or_default();
+        let aid = agent_id.unwrap_or("").trim();
+        let viewer = viewer_principal_id.unwrap_or("").trim();
+        let user_agent = if aid.is_empty() { "*" } else { aid };
+        let user_exact = format!("user:{viewer}:{user_agent}");
+        let user_star = format!("user:{viewer}:*");
         let conn = self.conn.lock();
         let limit_i64 = i64::try_from(limit.min(500)).unwrap_or(100);
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLUMNS}
+             FROM memories
+             WHERE scope = 'global'
+                OR (scope = 'workspace' AND workspace_cwd = ?1)
+                OR (scope = 'agent' AND agent_id = ?2)
+                OR (scope = 'user' AND ?3 <> '' AND (workspace_cwd = ?4 OR workspace_cwd = ?5))
+             ORDER BY updated_at_ms DESC LIMIT ?6"
+        ))?;
+        let rows = stmt.query_map(
+            params![ws_canon, aid, viewer, user_exact, user_star, limit_i64],
+            map_mem_row,
+        )?;
         let mut out = Vec::new();
-        if let (Some(ws), Some(aid)) = (ws_canon.as_deref(), agent_id.filter(|a| !a.is_empty())) {
-            let mut stmt = conn.prepare(
-                "SELECT id, scope, workspace_cwd, key, content, tags_json, updated_at_ms, agent_id, author_id
-                 FROM memories
-                 WHERE scope = 'global'
-                    OR (scope = 'workspace' AND workspace_cwd = ?1)
-                    OR (scope = 'agent' AND agent_id = ?2)
-                 ORDER BY updated_at_ms DESC LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![ws, aid, limit_i64], map_mem_row)?;
-            for r in rows {
-                out.push(r?);
-            }
-        } else if let Some(aid) = agent_id.filter(|a| !a.is_empty()) {
-            let mut stmt = conn.prepare(
-                "SELECT id, scope, workspace_cwd, key, content, tags_json, updated_at_ms, agent_id, author_id
-                 FROM memories
-                 WHERE scope = 'global' OR (scope = 'agent' AND agent_id = ?1)
-                 ORDER BY updated_at_ms DESC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![aid, limit_i64], map_mem_row)?;
-            for r in rows {
-                out.push(r?);
-            }
-        } else if let Some(ws) = ws_canon {
-            let mut stmt = conn.prepare(
-                "SELECT id, scope, workspace_cwd, key, content, tags_json, updated_at_ms, agent_id, author_id
-                 FROM memories
-                 WHERE scope = 'global' OR (scope = 'workspace' AND workspace_cwd = ?1)
-                 ORDER BY updated_at_ms DESC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![ws, limit_i64], map_mem_row)?;
-            for r in rows {
-                out.push(r?);
-            }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, scope, workspace_cwd, key, content, tags_json, updated_at_ms, agent_id, author_id
-                 FROM memories
-                 ORDER BY updated_at_ms DESC LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![limit_i64], map_mem_row)?;
-            for r in rows {
-                out.push(r?);
-            }
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Internal migration helper: all rows bound to an agent, including every employee's User rows.
+    pub fn list_all_for_agent(&self, agent_id: &str) -> anyhow::Result<Vec<MemoryRecord>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories
+             WHERE (scope = 'agent' AND agent_id = ?1)
+                OR (scope = 'user' AND (agent_id = ?1 OR workspace_cwd LIKE 'user:%:{agent_id}'))
+             ORDER BY updated_at_ms DESC LIMIT 2000"
+        ))?;
+        let rows = stmt.query_map(params![agent_id], map_mem_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }
 
     pub fn get(&self, memory_id: &str) -> anyhow::Result<Option<MemoryRecord>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, scope, workspace_cwd, key, content, tags_json, updated_at_ms, agent_id, author_id
-             FROM memories WHERE id = ?1",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = ?1"
+        ))?;
         let mut rows = stmt.query_map(params![memory_id], map_mem_row)?;
         Ok(rows.next().transpose()?)
     }
@@ -200,16 +369,10 @@ impl MemoryStore {
         target_agent_id: &str,
         promoter_id: Option<&str>,
     ) -> anyhow::Result<MemoryRecord> {
-        let source = {
-            let conn = self.conn.lock();
-            conn.query_row(
-                "SELECT id, scope, workspace_cwd, key, content, tags_json, updated_at_ms, agent_id, author_id
-                 FROM memories WHERE id = ?1",
-                params![memory_id],
-                map_mem_row,
-            )?
-        };
-        self.upsert_with_agent(
+        let source = self
+            .get(memory_id)?
+            .ok_or_else(|| anyhow::anyhow!("memory not found"))?;
+        self.upsert_detailed(
             MemoryScope::Agent,
             None,
             Some(target_agent_id),
@@ -217,18 +380,42 @@ impl MemoryStore {
             &source.key,
             &source.content,
             source.tags,
+            source.tier,
+            source.learned_at_ms,
         )
     }
 
-    /// Searches global, matching workspace, and optional agent-scoped memories.
-    pub fn search_for_context(
+    pub fn search_for_context_unscoped(
         &self,
         query: &str,
         workspace_cwd: Option<&Path>,
         agent_id: Option<&str>,
         limit: usize,
     ) -> anyhow::Result<Vec<MemoryRecord>> {
-        let all = self.list_for_context(workspace_cwd, agent_id, 300)?;
+        self.search_for_context_scoped(query, workspace_cwd, agent_id, None, limit)
+    }
+
+    pub fn search_for_context(
+        &self,
+        query: &str,
+        workspace_cwd: Option<&Path>,
+        agent_id: Option<&str>,
+        viewer_principal_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<MemoryRecord>> {
+        self.search_for_context_scoped(query, workspace_cwd, agent_id, viewer_principal_id, limit)
+    }
+
+    pub fn search_for_context_scoped(
+        &self,
+        query: &str,
+        workspace_cwd: Option<&Path>,
+        agent_id: Option<&str>,
+        viewer_principal_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<MemoryRecord>> {
+        let all =
+            self.list_for_context_scoped(workspace_cwd, agent_id, viewer_principal_id, 300)?;
         let q = query.trim().to_ascii_lowercase();
         if q.is_empty() {
             return Ok(all.into_iter().take(limit).collect());
@@ -259,7 +446,11 @@ impl MemoryStore {
             })
             .collect();
 
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.updated_at_ms.cmp(&a.1.updated_at_ms)));
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then(b.1.learned_at_ms.cmp(&a.1.learned_at_ms))
+                .then(b.1.updated_at_ms.cmp(&a.1.updated_at_ms))
+        });
         Ok(scored.into_iter().take(limit).map(|(_, m)| m).collect())
     }
 
@@ -269,7 +460,7 @@ impl MemoryStore {
         workspace_cwd: Option<&Path>,
         limit: usize,
     ) -> anyhow::Result<Vec<MemoryRecord>> {
-        self.search_for_context(query, workspace_cwd, None, limit)
+        self.search_for_context_unscoped(query, workspace_cwd, None, limit)
     }
 
     pub fn delete(&self, id: &str) -> anyhow::Result<bool> {
@@ -278,50 +469,312 @@ impl MemoryStore {
         Ok(n > 0)
     }
 
-    /// Formats up to 20 active memories + `<workspace>/.agent/MEMORY.md` for session bootstrap.
-    pub fn format_bootstrap_block(&self, workspace_cwd: &Path) -> Option<String> {
-        self.format_bootstrap_block_for_agent(workspace_cwd, None)
+    pub fn get_memory_folder(
+        &self,
+        agent_id: &str,
+        viewer_id: Option<&str>,
+    ) -> anyhow::Result<MemoryFolderView> {
+        let records = self.list_for_context_scoped(None, Some(agent_id), viewer_id, 500)?;
+        let mut profile = Vec::new();
+        let mut logs: BTreeMap<String, Vec<MemoryRecord>> = BTreeMap::new();
+        for record in records
+            .into_iter()
+            .filter(|r| matches!(r.scope, MemoryScope::Agent | MemoryScope::User))
+        {
+            if record.tier == MemoryTier::Profile {
+                profile.push(record);
+            } else {
+                logs.entry(day_key(record.learned_at_ms))
+                    .or_default()
+                    .push(record);
+            }
+        }
+        Ok(MemoryFolderView {
+            agent_id: agent_id.to_string(),
+            profile,
+            logs,
+        })
     }
 
-    /// Formats active memories including any Agent-scoped Team Bot or Personal Assistant memories.
+    pub fn get_team_context_summary(
+        &self,
+        agent_id: &str,
+        pending_review_count: usize,
+    ) -> anyhow::Result<TeamContextSummaryView> {
+        let existing = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT memory_version, generated_at_ms, prose, summary_model
+                 FROM agent_memory_summaries WHERE agent_id = ?1",
+                params![agent_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .ok()
+        };
+        let approved_fact_count = self.approved_fact_count(agent_id)?;
+        let had_existing = existing.is_some();
+        let (version, generated_at_ms, prose, summary_model) = if let Some(row) = existing {
+            row
+        } else {
+            (
+                1,
+                now_ms(),
+                self.render_deterministic_summary(agent_id)?,
+                "deterministic-v1".to_string(),
+            )
+        };
+        if !had_existing {
+            let conn = self.conn.lock();
+            conn.execute(
+                "INSERT OR IGNORE INTO agent_memory_summaries
+                   (agent_id, memory_version, generated_at_ms, prose, summary_model)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![agent_id, version, generated_at_ms, prose, summary_model],
+            )?;
+        }
+        Ok(TeamContextSummaryView {
+            agent_id: agent_id.to_string(),
+            memory_version: u64::try_from(version).unwrap_or(1),
+            generated_at_ms,
+            prose,
+            summary_model,
+            approved_fact_count,
+            pending_review_count,
+        })
+    }
+
+    pub fn upsert_team_context_summary(
+        &self,
+        agent_id: &str,
+        prose: &str,
+        summary_model: &str,
+    ) -> anyhow::Result<TeamContextSummaryView> {
+        let next_version: i64 = {
+            let conn = self.conn.lock();
+            let previous: i64 = conn
+                .query_row(
+                    "SELECT memory_version FROM agent_memory_summaries WHERE agent_id = ?1",
+                    params![agent_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            conn.execute(
+                "INSERT INTO agent_memory_summaries (agent_id, memory_version, generated_at_ms, prose, summary_model)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(agent_id) DO UPDATE SET
+                   memory_version = excluded.memory_version,
+                   generated_at_ms = excluded.generated_at_ms,
+                   prose = excluded.prose,
+                   summary_model = excluded.summary_model",
+                params![agent_id, previous + 1, now_ms(), prose, summary_model],
+            )?;
+            previous + 1
+        };
+        let mut view = self.get_team_context_summary(agent_id, 0)?;
+        view.memory_version = u64::try_from(next_version).unwrap_or(view.memory_version);
+        Ok(view)
+    }
+
+    /// Resets a freshly promoted Team Bot to the initial v1 summary.
+    pub fn reset_team_context_summary(
+        &self,
+        agent_id: &str,
+        prose: &str,
+        summary_model: &str,
+    ) -> anyhow::Result<TeamContextSummaryView> {
+        {
+            let conn = self.conn.lock();
+            conn.execute(
+                "INSERT INTO agent_memory_summaries (agent_id, memory_version, generated_at_ms, prose, summary_model)
+                 VALUES (?1, 1, ?2, ?3, ?4)
+                 ON CONFLICT(agent_id) DO UPDATE SET
+                   memory_version = 1,
+                   generated_at_ms = excluded.generated_at_ms,
+                   prose = excluded.prose,
+                   summary_model = excluded.summary_model",
+                params![agent_id, now_ms(), prose, summary_model],
+            )?;
+        }
+        self.get_team_context_summary(agent_id, 0)
+    }
+
+    pub fn bump_team_context_summary(&self, agent_id: &str) -> anyhow::Result<TeamContextSummaryView> {
+        let prose = self.render_deterministic_summary(agent_id)?;
+        self.upsert_team_context_summary(agent_id, &prose, "deterministic-v1")
+    }
+
+    pub fn render_deterministic_summary(&self, agent_id: &str) -> anyhow::Result<String> {
+        let records = self.list_for_context_scoped(None, Some(agent_id), None, 200)?;
+        // Newest row wins per key, resolving stale contradictions before rendering the summary.
+        let mut seen = std::collections::HashSet::new();
+        let current: Vec<_> = records
+            .into_iter()
+            .filter(|r| r.scope == MemoryScope::Agent && seen.insert(r.key.clone()))
+            .collect();
+        let profile: Vec<_> = current
+            .iter()
+            .filter(|r| r.tier == MemoryTier::Profile)
+            .collect();
+        let recent: Vec<_> = current
+            .iter()
+            .filter(|r| r.tier != MemoryTier::Profile)
+            .take(20)
+            .collect();
+        let mut lines = vec!["## Profile Directives".to_string()];
+        if profile.is_empty() {
+            lines.push("- No standing directives recorded yet.".to_string());
+        } else {
+            for record in profile {
+                lines.push(format!(
+                    "- **{}**: {}",
+                    record.key,
+                    normalize_relative_dates(record.content.trim(), record.learned_at_ms)
+                ));
+            }
+        }
+        lines.push(String::new());
+        lines.push("## Recent Team Facts".to_string());
+        if recent.is_empty() {
+            lines.push("- No recent team facts recorded yet.".to_string());
+        } else {
+            for record in recent {
+                let date = day_key(record.learned_at_ms);
+                lines.push(format!(
+                    "- **{}** ({}): {}",
+                    record.key,
+                    date,
+                    normalize_relative_dates(record.content.trim(), record.learned_at_ms)
+                ));
+            }
+        }
+        Ok(lines.join("\n"))
+    }
+
+    pub fn approved_fact_count(&self, agent_id: &str) -> anyhow::Result<usize> {
+        let conn = self.conn.lock();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM memories WHERE scope = 'agent' AND agent_id = ?1",
+            params![agent_id],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Formats up to 20 active memories + `<workspace>/.agent/MEMORY.md` for session bootstrap.
+    pub fn format_bootstrap_block(&self, workspace_cwd: &Path) -> Option<String> {
+        self.format_bootstrap_block_for_session(workspace_cwd, None, None)
+    }
+
     pub fn format_bootstrap_block_for_agent(
         &self,
         workspace_cwd: &Path,
         agent_id: Option<&str>,
     ) -> Option<String> {
-        let mut lines = Vec::new();
+        self.format_bootstrap_block_for_session(workspace_cwd, agent_id, None)
+    }
+
+    /// Prioritized Block 1 memory rendering: profile, team summary, user preferences, recent facts.
+    pub fn format_bootstrap_block_for_session(
+        &self,
+        workspace_cwd: &Path,
+        agent_id: Option<&str>,
+        viewer_principal_id: Option<&str>,
+    ) -> Option<String> {
+        let mut sections = Vec::new();
+        let mut profile_lines = Vec::new();
         let mem_md = workspace_cwd.join(".agent").join("MEMORY.md");
         if mem_md.is_file()
             && let Ok(text) = std::fs::read_to_string(&mem_md)
         {
             let clipped: String = text.chars().take(4000).collect();
             if !clipped.trim().is_empty() {
-                lines.push(format!("[.agent/MEMORY.md]\n{}", clipped.trim()));
+                profile_lines.push(format!("[.agent/MEMORY.md]\n{}", clipped.trim()));
             }
         }
 
-        if let Ok(records) = self.list_for_context(Some(workspace_cwd), agent_id, 20) {
-            for rec in records {
-                let scope_tag = match rec.scope {
-                    MemoryScope::Global => "global",
-                    MemoryScope::Workspace => "workspace",
-                    MemoryScope::Agent => "agent",
-                };
-                lines.push(format!("- [{scope_tag}] `{}`: {}", rec.key, rec.content));
+        let records = self
+            .list_for_context_scoped(Some(workspace_cwd), agent_id, viewer_principal_id, 40)
+            .unwrap_or_default();
+        let mut user_lines = Vec::new();
+        let mut recent_lines = Vec::new();
+        for rec in records {
+            let tag = match rec.scope {
+                MemoryScope::Global => "global",
+                MemoryScope::Workspace => "workspace",
+                MemoryScope::Agent => "agent",
+                MemoryScope::User => "user",
+            };
+            let line = format!("- [{tag}/{:?}] `{}`: {}", rec.tier, rec.key, rec.content);
+            match (rec.scope, rec.tier) {
+                (MemoryScope::User, _) => user_lines.push(line),
+                (_, MemoryTier::Profile) => profile_lines.push(line),
+                _ => recent_lines.push(line),
             }
         }
-
-        if lines.is_empty() {
+        if !profile_lines.is_empty() {
+            sections.push(format!(
+                "[Profile Directives]\n{}",
+                profile_lines.join("\n")
+            ));
+        }
+        if let Some(aid) = agent_id {
+            if let Ok(summary) = self.get_team_context_summary(aid, 0)
+                && !summary.prose.trim().is_empty()
+            {
+                sections.push(format!(
+                    "[Team Context Summary v{}]\n{}",
+                    summary.memory_version, summary.prose
+                ));
+            }
+        }
+        if !user_lines.is_empty() {
+            sections.push(format!(
+                "[Personal Collaboration Preferences]\n{}",
+                user_lines.join("\n")
+            ));
+        }
+        if !recent_lines.is_empty() {
+            sections.push(format!(
+                "[Recent Workspace & Journal Facts]\n{}",
+                recent_lines.join("\n")
+            ));
+        }
+        if sections.is_empty() {
             None
         } else {
-            Some(format!("<active_memory>\n{}\n</active_memory>", lines.join("\n")))
+            Some(format!("<active_memory>\n{}\n</active_memory>", sections.join("\n\n")))
         }
     }
 }
 
+fn normalize_relative_dates(content: &str, learned_at_ms: i64) -> String {
+    let mut out = content.to_string();
+    let today = day_key(learned_at_ms);
+    let yesterday = day_key(learned_at_ms.saturating_sub(86_400_000));
+    let last_week = day_key(learned_at_ms.saturating_sub(7 * 86_400_000));
+    for (needle, replacement) in [
+        ("昨天", yesterday.as_str()),
+        ("yesterday", yesterday.as_str()),
+        ("今天", today.as_str()),
+        ("today", today.as_str()),
+        ("上周", last_week.as_str()),
+        ("last week", last_week.as_str()),
+    ] {
+        out = out.replace(needle, replacement);
+    }
+    out
+}
+
 fn map_mem_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
     let id: String = row.get(0)?;
-    let scope_str: String = row.get(1)?;
+    let scope = scope_from_str(&row.get::<_, String>(1)?);
     let ws: String = row.get(2)?;
     let key: String = row.get(3)?;
     let content: String = row.get(4)?;
@@ -329,11 +782,8 @@ fn map_mem_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
     let updated_at_ms: i64 = row.get(6)?;
     let agent_id_str: String = row.get(7).unwrap_or_default();
     let author_id_str: String = row.get(8).unwrap_or_default();
-    let scope = match scope_str.as_str() {
-        "global" => MemoryScope::Global,
-        "agent" => MemoryScope::Agent,
-        _ => MemoryScope::Workspace,
-    };
+    let tier = tier_from_str(&row.get::<_, String>(9).unwrap_or_else(|_| "log".to_string()));
+    let learned_raw: i64 = row.get(10).unwrap_or(0);
     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
     Ok(MemoryRecord {
         id,
@@ -343,11 +793,21 @@ fn map_mem_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
         } else {
             None
         },
-        agent_id: if agent_id_str.is_empty() { None } else { Some(agent_id_str) },
-        author_id: if author_id_str.is_empty() { None } else { Some(author_id_str) },
+        agent_id: if agent_id_str.is_empty() {
+            None
+        } else {
+            Some(agent_id_str)
+        },
+        author_id: if author_id_str.is_empty() {
+            None
+        } else {
+            Some(author_id_str)
+        },
         key,
         content,
         tags,
+        tier,
+        learned_at_ms: if learned_raw > 0 { learned_raw } else { updated_at_ms },
         updated_at_ms,
     })
 }
@@ -409,17 +869,86 @@ mod tests {
             .unwrap();
 
         let sec_hits = store
-            .search_for_context("lodash", Some(ws.path()), Some("agt_team_sec"), 10)
+            .search_for_context("lodash", Some(ws.path()), Some("agt_team_sec"), None, 10)
             .unwrap();
         assert_eq!(sec_hits.len(), 1);
         assert_eq!(sec_hits[0].key, "cve_policy");
 
         let other_hits = store
-            .search_for_context("lodash", Some(ws.path()), Some("agt_other"), 10)
+            .search_for_context("lodash", Some(ws.path()), Some("agt_other"), None, 10)
             .unwrap();
         assert!(
             other_hits.is_empty(),
             "Different agent_id must not receive private agent-scoped memory"
         );
+    }
+
+    #[test]
+    fn user_scope_is_isolated_and_credentials_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open(&dir.path().join("mem.db")).unwrap();
+        store
+            .upsert_detailed(
+                MemoryScope::User,
+                None,
+                Some("agt_team_sec"),
+                Some("usr_alice"),
+                "pref",
+                "Alice prefers concise reports",
+                vec![],
+                MemoryTier::Profile,
+                now_ms(),
+            )
+            .unwrap();
+        let alice = store
+            .list_for_context_scoped(None, Some("agt_team_sec"), Some("usr_alice"), 20)
+            .unwrap();
+        assert!(alice.iter().any(|m| m.key == "pref"));
+        let bob = store
+            .list_for_context_scoped(None, Some("agt_team_sec"), Some("usr_bob"), 20)
+            .unwrap();
+        assert!(!bob.iter().any(|m| m.key == "pref"));
+        assert!(
+            store
+                .upsert_detailed(
+                    MemoryScope::User,
+                    None,
+                    Some("agt_team_sec"),
+                    Some("usr_alice"),
+                    "secret",
+                    "sk-proj-012345678901234567890123456789",
+                    vec![],
+                    MemoryTier::Log,
+                    now_ms(),
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn memory_folder_and_team_summary_are_versioned() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open(&dir.path().join("mem.db")).unwrap();
+        store
+            .upsert_detailed(
+                MemoryScope::Agent,
+                None,
+                Some("agt_team_sec"),
+                Some("usr_alice"),
+                "policy",
+                "Always verify lockfiles",
+                vec![],
+                MemoryTier::Profile,
+                now_ms(),
+            )
+            .unwrap();
+        let folder = store.get_memory_folder("agt_team_sec", Some("usr_alice")).unwrap();
+        assert_eq!(folder.profile.len(), 1);
+        let initial = store.get_team_context_summary("agt_team_sec", 0).unwrap();
+        assert_eq!(initial.memory_version, 1);
+        let updated = store
+            .upsert_team_context_summary("agt_team_sec", "## Summary", "mock")
+            .unwrap();
+        assert_eq!(updated.memory_version, 2);
     }
 }

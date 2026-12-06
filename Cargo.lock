@@ -700,6 +700,7 @@ name = "ea-extensions"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "dunce",
  "ea-protocol",
  "parking_lot",
@@ -723,6 +724,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "chrono",
  "dashmap",
  "dunce",
  "ea-core",

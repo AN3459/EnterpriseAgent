@@ -9,6 +9,10 @@ pub mod channel_routes;
 pub mod bot_router_impl;
 pub mod group_room;
 pub mod routes_ext;
+mod memory_routes;
+pub use memory_routes::{MAX_MEMORY_IMPORT_UTF16_UNITS, resolve_memory_import_target};
+mod soul;
+pub mod templates;
 pub mod store;
 
 use std::collections::HashMap;
@@ -74,6 +78,12 @@ pub struct GatewayState {
     pub group_message_nonces: DashMap<(String, String, String), ()>,
     /// `(agent_or_global, routine_id) -> (last_manual_trigger_ms, active_session_id)`
     pub routine_manual_runs: DashMap<(String, String), (i64, Option<String>)>,
+    /// Process-wide lightweight AgentStateChanged fan-out (no memory text allowed).
+    pub global_events_tx: tokio::sync::broadcast::Sender<Event>,
+    pub global_event_seq: std::sync::atomic::AtomicU64,
+    /// Per-agent Dream mutexes prevent concurrent summary rewrites.
+    pub dream_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    pub self_weak: std::sync::Weak<GatewayState>,
 }
 
 impl GatewayState {
@@ -129,6 +139,10 @@ impl GatewayState {
             group_create_nonces: DashMap::new(),
             group_message_nonces: DashMap::new(),
             routine_manual_runs: DashMap::new(),
+            global_events_tx: tokio::sync::broadcast::channel(256).0,
+            global_event_seq: std::sync::atomic::AtomicU64::new(1),
+            dream_locks: DashMap::new(),
+            self_weak: weak.clone(),
         });
 
         Ok(state)
@@ -345,6 +359,7 @@ impl GatewayState {
                 memory_store: Some(self.memory_store.clone()),
                 review_store: Some(self.reviews.clone()),
                 caller_can_manage_agent,
+            soul_updater: Some(Arc::new(soul::GatewaySoulUpdater::new(self.self_weak.clone()))),
                 hooks: Some(self.hooks.clone()),
                 scheduler: Some(self.scheduler.clone()),
                 notification_webhook_url: cfg.notification_webhook_url,
@@ -447,6 +462,7 @@ impl GatewayState {
                 memory_store: Some(self.memory_store.clone()),
                 review_store: Some(self.reviews.clone()),
                 caller_can_manage_agent,
+                soul_updater: Some(Arc::new(soul::GatewaySoulUpdater::new(self.self_weak.clone()))),
                 hooks: Some(self.hooks.clone()),
                 scheduler: Some(self.scheduler.clone()),
                 notification_webhook_url: cfg.notification_webhook_url,
@@ -468,6 +484,25 @@ impl GatewayState {
         .ok()?;
         self.sessions.insert(session_id.to_string(), handle.clone());
         Some(handle)
+    }
+
+    /// Broadcasts a cache-invalidation frame. Only the agent id and family names are included.
+    pub fn notify_agent_state_changed(&self, agent_id: &str, families: &[&str]) {
+        let seq = self
+            .global_event_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let event = Event {
+            seq,
+            timestamp_ms: now_ms(),
+            session_id: "global".to_string(),
+            turn_id: None,
+            msg: ea_protocol::EventMsg::AgentStateChanged {
+                agent_id: agent_id.to_string(),
+                families: families.iter().map(|f| (*f).to_string()).collect(),
+                changed_at_ms: now_ms(),
+            },
+        };
+        let _ = self.global_events_tx.send(event);
     }
 
     /// Validates RBAC before delivering a `Submission` to a session, enforces Team Bot escalation
@@ -686,6 +721,8 @@ impl RoutineExecutor for GatewayState {
                     reply_to_seq: None,
                     attachments: Vec::new(),
                     client_turn_id: None,
+                    display_text: None,
+                    initiator: None,
                 },
             })?;
 
@@ -770,6 +807,11 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route(
             "/api/agents",
             get(routes_ext::list_agents).post(routes_ext::create_agent),
+        )
+        .route("/api/templates", get(templates::list_templates))
+        .route(
+            "/api/agents/from-template",
+            post(templates::create_from_template),
         )
         .route("/api/groups", post(routes_ext::create_group))
         .route(
@@ -924,6 +966,20 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/memories",
             get(routes_ext::list_memories).post(routes_ext::upsert_memory),
         )
+        .route("/api/memories/import", post(memory_routes::import_memory))
+        .route(
+            "/api/memories/promote-batch",
+            post(memory_routes::promote_batch),
+        )
+        .route(
+            "/api/agents/{id}/memory-summary",
+            get(memory_routes::memory_summary),
+        )
+        .route(
+            "/api/agents/{id}/memory-folder",
+            get(memory_routes::memory_folder),
+        )
+        .route("/api/agents/{id}/dream", post(memory_routes::dream))
         .route("/api/memories/{id}", delete(routes_ext::delete_memory))
         .route(
             "/api/memories/{id}/promote",
@@ -1234,22 +1290,40 @@ async fn handle_ws_connection(
         }
     }
 
+    let mut global_rx = state.global_events_tx.subscribe();
     let send_task = tokio::spawn(async move {
         loop {
-            match live_rx.recv().await {
-                Ok(ev) => {
-                    if ev.seq <= last_sent_seq {
-                        continue;
-                    }
-                    last_sent_seq = ev.seq;
-                    if let Ok(txt) = serde_json::to_string(&ev)
-                        && ws_tx.send(Message::Text(txt.into())).await.is_err()
-                    {
-                        break;
+            tokio::select! {
+                live = live_rx.recv() => {
+                    match live {
+                        Ok(ev) => {
+                            if ev.seq <= last_sent_seq {
+                                continue;
+                            }
+                            last_sent_seq = ev.seq;
+                            if let Ok(txt) = serde_json::to_string(&ev)
+                                && ws_tx.send(Message::Text(txt.into())).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                global = global_rx.recv() => {
+                    match global {
+                        Ok(ev) => {
+                            if let Ok(txt) = serde_json::to_string(&ev)
+                                && ws_tx.send(Message::Text(txt.into())).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
             }
         }
     });
@@ -1379,6 +1453,8 @@ mod tests {
                 reply_to_seq: None,
                 attachments: Vec::new(),
                 client_turn_id: None,
+                display_text: None,
+                initiator: None,
             },
         };
         socket
@@ -1806,6 +1882,8 @@ mod tests {
                         reply_to_seq: None,
                         attachments: Vec::new(),
                         client_turn_id: None,
+                        display_text: None,
+                        initiator: None,
                     },
                 })
                 .unwrap()
@@ -1903,6 +1981,8 @@ mod tests {
                         reply_to_seq: None,
                         attachments: Vec::new(),
                         client_turn_id: None,
+                        display_text: None,
+                        initiator: None,
                     },
                 })
                 .unwrap()
@@ -2069,6 +2149,8 @@ mod tests {
                         reply_to_seq: None,
                         attachments: Vec::new(),
                         client_turn_id: None,
+                        display_text: None,
+                        initiator: None,
                     },
                 })
                 .unwrap()
@@ -2183,6 +2265,8 @@ mod tests {
                         reply_to_seq: None,
                         attachments: Vec::new(),
                         client_turn_id: None,
+                        display_text: None,
+                        initiator: None,
                     },
                 })
                 .unwrap()
@@ -2435,6 +2519,8 @@ mod tests {
                         reply_to_seq: None,
                         attachments: Vec::new(),
                         client_turn_id: None,
+                        display_text: None,
+                        initiator: None,
                     },
                 })
                 .unwrap()
@@ -2487,6 +2573,8 @@ mod tests {
                         reply_to_seq: None,
                         attachments: Vec::new(),
                         client_turn_id: None,
+                        display_text: None,
+                        initiator: None,
                     },
                 })
                 .unwrap()
@@ -2526,6 +2614,8 @@ mod tests {
                         reply_to_seq: None,
                         attachments: Vec::new(),
                         client_turn_id: None,
+                        display_text: None,
+                        initiator: None,
                     },
                 })
                 .unwrap()
@@ -2976,6 +3066,8 @@ mod tests {
                         reply_to_seq: None,
                         attachments: vec![txt_att.clone(), png_att.clone()],
                         client_turn_id: None,
+                        display_text: None,
+                        initiator: None,
                     },
                 })
                 .unwrap()
@@ -3055,6 +3147,8 @@ mod tests {
                         reply_to_seq: None,
                         attachments: vec![txt_att],
                         client_turn_id: None,
+                        display_text: None,
+                        initiator: None,
                     },
                 })
                 .unwrap()
@@ -3400,6 +3494,8 @@ mod tests {
                     reply_to_seq: None,
                     attachments: Vec::new(),
                     client_turn_id: None,
+                    display_text: None,
+                    initiator: None,
                 },
             })
             .unwrap();
@@ -3456,6 +3552,8 @@ mod tests {
                         reply_to_seq: None,
                         attachments: Vec::new(),
                         client_turn_id: None,
+                        display_text: None,
+                        initiator: None,
                     },
                 })
                 .unwrap()
@@ -3601,6 +3699,8 @@ mod tests {
                         reply_to_seq: None,
                         attachments: Vec::new(),
                         client_turn_id: None,
+                        display_text: None,
+                        initiator: None,
                     },
                 })
                 .unwrap()
@@ -3626,6 +3726,8 @@ mod tests {
                         reply_to_seq: None,
                         attachments: Vec::new(),
                         client_turn_id: None,
+                        display_text: None,
+                        initiator: None,
                     },
                 })
                 .unwrap()
@@ -3901,6 +4003,8 @@ mod tests {
                         reply_to_seq: None,
                         attachments: Vec::new(),
                         client_turn_id: None,
+                        display_text: None,
+                        initiator: None,
                     },
                 })
                 .unwrap()
@@ -3942,6 +4046,8 @@ mod tests {
                         reply_to_seq: None,
                         attachments: Vec::new(),
                         client_turn_id: None,
+                        display_text: None,
+                        initiator: None,
                     },
                 })
                 .unwrap()

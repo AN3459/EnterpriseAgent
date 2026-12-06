@@ -3,7 +3,7 @@ use std::path::Path;
 use ea_extensions::{MemoryStore, SkillRegistry};
 use ea_llm::{LlmClient, LlmMessage, ToolDefinition};
 use ea_mcp::McpHub;
-use ea_protocol::{AgentKind, AgentMode, AgentProfile, PrincipalRecord, ProviderConfig};
+use ea_protocol::{AgentKind, AgentMode, AgentProfile, MemoryScope, MemoryTier, PrincipalRecord, ProviderConfig, now_ms};
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -131,10 +131,25 @@ pub fn static_tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "key": { "type": "string", "description": "Short unique memory key, e.g. 'build_command'." },
                     "content": { "type": "string", "description": "Durable fact or convention to remember." },
-                    "scope": { "type": "string", "enum": ["workspace", "global", "agent"], "description": "Defaults to workspace (use 'agent' for Team Bot operational memory)." },
+                    "scope": { "type": "string", "enum": ["workspace", "global", "agent", "user"], "description": "Defaults to workspace. Use 'user' for private employee preferences and 'agent' for Team Bot operational memory." },
+                    "tier": { "type": "string", "enum": ["profile", "log", "journal"], "description": "Profile = standing identity/preferences; Log = learned facts; Journal = dated events." },
+                    "learned_at_ms": { "type": "integer", "description": "Original event timestamp in Unix milliseconds (Journal/imported dates)." },
                     "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tags." }
                 },
                 "required": ["key", "content"]
+            }),
+        },
+        ToolDefinition {
+            name: "update_bot_soul".to_string(),
+            description: "Update the bound Bot's durable SOUL profile: title, role, description, and/or standing instructions. Team Bot collaborators are routed to Owner/Manager review.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Job title / 职位头衔." },
+                    "role": { "type": "string", "description": "Functional role tag, e.g. secops, sre, backend." },
+                    "description": { "type": "string", "description": "Short public description of the Bot." },
+                    "instructions": { "type": "string", "description": "Durable system instructions / responsibilities." }
+                }
             }),
         },
         ToolDefinition {
@@ -435,13 +450,25 @@ pub fn capture_workspace_bootstrap_with_repo_root(
         } else {
             a.skill_names.join(", ")
         };
+        let title = a.title.as_deref().unwrap_or("");
+        let role = a.role.as_deref().unwrap_or("");
+        let creator_context = a
+            .creator_context
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| format!("\nCreator Context: {value}"))
+            .unwrap_or_default();
         sections.push(format!(
-            "<agent_identity id=\"{}\" kind=\"{kind_str}\" name=\"{}\" handle=\"@{}\" isolated_worktree=\"{}\">\n{}\nPreferred Skills: {}\n</agent_identity>",
+            "<agent_identity id=\"{}\" kind=\"{kind_str}\" name=\"{}\" handle=\"@{}\" title=\"{}\" role=\"{}\" isolated_worktree=\"{}\">\n{}{}\nPreferred Skills: {}\n</agent_identity>",
             a.id,
             a.name,
             a.handle,
+            title,
+            role,
             a.isolate_worktree,
             a.instructions.trim(),
+            creator_context,
             skills_hint
         ));
     }
@@ -499,7 +526,11 @@ pub fn capture_workspace_bootstrap_with_repo_root(
     let agent_id_opt = agent.map(|a| a.id.as_str());
     let effective_mem_cwd = memory_workspace_cwd.unwrap_or(workspace_cwd);
     if let Some(mem) = memory_store
-        && let Some(mem_block) = mem.format_bootstrap_block_for_agent(effective_mem_cwd, agent_id_opt)
+        && let Some(mem_block) = mem.format_bootstrap_block_for_session(
+            effective_mem_cwd,
+            agent_id_opt,
+            caller_profile.map(|c| c.id.as_str()),
+        )
     {
         sections.push(mem_block);
     }
@@ -641,6 +672,121 @@ fn estimate_msg_tokens(msg: &LlmMessage) -> u32 {
         LlmMessage::Tool { name, content, .. } => estimate_tokens(name) + estimate_tokens(content),
     };
     u32::try_from(chars.max(4)).unwrap_or(u32::MAX)
+}
+
+/// Extracts a few durable decisions/preferences from history before it is compacted away.
+/// Runs deterministically so offline/Mock environments still preserve important context.
+#[allow(clippy::too_many_arguments)]
+pub fn flush_memories_before_compaction(
+    history: &[LlmMessage],
+    memory: &MemoryStore,
+    workspace_cwd: &Path,
+    agent_id: Option<&str>,
+    caller_id: Option<&str>,
+    review_store: Option<&ea_extensions::TeamReviewStore>,
+    caller_can_manage_agent: bool,
+    session_id: &str,
+) {
+    let keywords = [
+        "prefer", "always", "never", "decision", "decided", "must", "convention",
+        "偏好", "始终", "绝不", "决定", "约定", "记住",
+    ];
+    let mut seen = std::collections::HashSet::new();
+    let mut emitted = 0usize;
+    for msg in history.iter().rev().take(80) {
+        let LlmMessage::User { content } = msg else {
+            continue;
+        };
+        for line in content.lines() {
+            let cleaned = line.trim().trim_start_matches(['-', '*', '•', '·']).trim();
+            if cleaned.len() < 24 || cleaned.len() > 420 {
+                continue;
+            }
+            if ea_extensions::memory::contains_credential_pattern(cleaned) {
+                continue;
+            }
+            let lower = cleaned.to_ascii_lowercase();
+            if !keywords.iter().any(|k| lower.contains(k)) || !seen.insert(cleaned.to_string()) {
+                continue;
+            }
+            let is_preference = lower.contains("prefer")
+                || lower.contains("always")
+                || lower.contains("never")
+                || cleaned.contains("偏好")
+                || cleaned.contains("始终")
+                || cleaned.contains("绝不");
+            let key = format!("flush_{:016x}", {
+                let mut hash = 0u64;
+                for b in cleaned.as_bytes() {
+                    hash = hash.wrapping_mul(1099511628211).wrapping_add(u64::from(*b));
+                }
+                hash
+            });
+            if is_preference && let Some(caller) = caller_id {
+                let _ = memory.upsert_detailed(
+                    MemoryScope::User,
+                    None,
+                    agent_id,
+                    Some(caller),
+                    &key,
+                    cleaned,
+                    vec!["pre_compaction".to_string()],
+                    MemoryTier::Profile,
+                    now_ms(),
+                );
+                emitted += 1;
+            } else if let Some(aid) = agent_id {
+                if caller_can_manage_agent {
+                    let _ = memory.upsert_detailed(
+                        MemoryScope::Agent,
+                        None,
+                        Some(aid),
+                        caller_id,
+                        &key,
+                        cleaned,
+                        vec!["pre_compaction".to_string()],
+                        MemoryTier::Log,
+                        now_ms(),
+                    );
+                    emitted += 1;
+                } else if let (Some(reviews), Some(caller)) = (review_store, caller_id) {
+                    let pending = reviews.list(aid, Some("pending")).unwrap_or_default();
+                    if !pending
+                        .iter()
+                        .any(|item| item.key_or_name == key || item.proposed_content == cleaned)
+                    {
+                        let _ = reviews.create(ea_extensions::ReviewProposal {
+                            agent_id: aid.to_string(),
+                            kind: "memory".to_string(),
+                            key_or_name: key,
+                            summary: format!("Pre-compaction memory: {cleaned}"),
+                            proposed_content: cleaned.to_string(),
+                            tags: vec!["pre_compaction".to_string(), "untrusted_team_memory".to_string()],
+                            proposer_id: Some(caller.to_string()),
+                            proposer_name: None,
+                            source_session_id: Some(session_id.to_string()),
+                        });
+                    }
+                }
+            } else {
+                let _ = memory.upsert_detailed(
+                    MemoryScope::Workspace,
+                    Some(workspace_cwd),
+                    None,
+                    caller_id,
+                    &key,
+                    cleaned,
+                    vec!["pre_compaction".to_string()],
+                    MemoryTier::Log,
+                    now_ms(),
+                );
+                emitted += 1;
+            }
+            if emitted >= 8 {
+                return;
+            }
+        }
+    }
 }
 
 pub async fn maybe_compact_history(

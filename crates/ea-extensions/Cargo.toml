@@ -8,6 +8,7 @@ description = "Active Memory store, SKILL.md discovery & /skillify registry, and
 [dependencies]
 anyhow = { workspace = true }
 dunce = { workspace = true }
+chrono = { workspace = true }
 ea-protocol = { path = "../ea-protocol" }
 parking_lot = { workspace = true }
 regex = { workspace = true }

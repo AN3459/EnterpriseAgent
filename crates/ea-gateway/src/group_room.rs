@@ -390,6 +390,7 @@ pub async fn ensure_group_worker_session(
             // Group workers are reused across human speakers; never bake one caller's manager
             // privilege into the shared worker. All Agent-scope learning enters review.
             caller_can_manage_agent: false,
+            soul_updater: Some(Arc::new(crate::soul::GatewaySoulUpdater::new(Arc::downgrade(&state)))),
             hooks: Some(state.hooks.clone()),
             scheduler: Some(state.scheduler.clone()),
             notification_webhook_url: cfg.notification_webhook_url,
@@ -569,6 +570,8 @@ pub fn spawn_group_user_turn(
             mentioned_agent_ids: mention_ids,
             attachments: attachments.clone(),
             client_turn_id: None,
+            display_text: None,
+            initiator: Some("group_message".to_string()),
         });
         let human_event_seq = room_handle.meta.lock().last_seq;
         let (human_id, human_name) = match &resolved_author {
@@ -794,11 +797,15 @@ async fn run_single_group_member_turn(
         session_id: worker_sid.clone(),
         op: Op::UserTurn {
             prompt,
-            author: None,
+            author: Some(MessageAuthor::from_principal(
+                &state.agent_store.resolve_principal(&caller_id),
+            )),
             mentioned_agent_ids: Vec::new(),
             reply_to_seq: None,
             attachments,
             client_turn_id: Some(my_client_turn_id.clone()),
+            display_text: None,
+            initiator: None,
         },
     })?;
 

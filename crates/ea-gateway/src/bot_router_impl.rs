@@ -192,6 +192,7 @@ impl GatewayBotRouter {
                     memory_store: Some(state.memory_store.clone()),
                     review_store: Some(state.reviews.clone()),
                     caller_can_manage_agent: false,
+                    soul_updater: Some(Arc::new(crate::soul::GatewaySoulUpdater::new(Arc::downgrade(&state)))),
                     hooks: Some(state.hooks.clone()),
                     scheduler: Some(state.scheduler.clone()),
                     notification_webhook_url: cfg.notification_webhook_url,
@@ -418,6 +419,8 @@ impl BotRouter for GatewayBotRouter {
                     reply_to_seq: None,
                     attachments: Vec::new(),
                     client_turn_id: Some(my_client_turn_id.clone()),
+                    display_text: None,
+                    initiator: None,
                 },
             })
             .map_err(|e| BotRouterError::Internal(e.to_string()))?;
@@ -593,6 +596,8 @@ impl BotRouter for GatewayBotRouter {
                             reply_to_seq: None,
                             attachments: Vec::new(),
                             client_turn_id: None,
+                            display_text: None,
+                            initiator: Some("bot_callback".to_string()),
                         },
                     });
                 }

@@ -15,6 +15,7 @@ import { useAppRuntime, useAppState, useSidebarState } from '../../app-runtime/i
 import { LOCALE_META, SUPPORTED_LOCALES, useI18n } from '../../i18n/index.js';
 import type { MessageKey } from '../../i18n/index.js';
 import { canConfigureSystem, getSystemRoleLabel } from '../../bot-config-navigation/index.js';
+import { MemoryImportPanel } from './memory-import-panel.js';
 import {
   CardField,
   CardItem,
@@ -35,6 +36,7 @@ const NAV_ITEMS: readonly { id: SettingsSectionId; labelKey: MessageKey; icon: I
   { id: 'security', labelKey: 'settings.sections.security', icon: 'shield' },
   { id: 'mcp', labelKey: 'settings.sections.mcp', icon: 'sliders' },
   { id: 'principals', labelKey: 'settings.sections.principals', icon: 'users' },
+  { id: 'memory', labelKey: 'settings.sections.memory', icon: 'sparkles' },
 ];
 
 export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = ({
@@ -50,7 +52,12 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
   const isBotAdminOrAbove = isSysAdmin || currentPrincipal?.system_role === 'team_bot_admin';
 
   const visibleNavItems = NAV_ITEMS.filter((item) => {
-    if (item.id === 'account' || item.id === 'appearance' || item.id === 'language') {
+    if (
+      item.id === 'account' ||
+      item.id === 'appearance' ||
+      item.id === 'language' ||
+      item.id === 'memory'
+    ) {
       return true;
     }
     if (item.id === 'mcp') return isBotAdminOrAbove;
@@ -1012,6 +1019,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
               </>
             )}
 
+            {section === 'memory' && <MemoryImportPanel />}
             {section === 'principals' && isSysAdmin && (
               <>
                 <CardItems title={t('settings.principals.title')}>

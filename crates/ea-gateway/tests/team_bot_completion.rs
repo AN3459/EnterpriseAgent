@@ -331,7 +331,7 @@ async fn team_learning_review_queue_blocks_unapproved_memory_poisoning_e2e() {
         .send().await.unwrap().json().await.unwrap();
     assert!(promoted.get("pending_review").is_some());
 
-    let effective = state.memory_store.list_for_context(None, Some("agt_team_sec_fixer"), 100).unwrap();
+    let effective = state.memory_store.list_for_context(None, Some("agt_team_sec_fixer"), None, 100).unwrap();
     assert!(!effective.iter().any(|m| m.key == "security-rule"));
     let pending: Vec<TeamReviewItem> = client
         .get(format!("{base}/api/agents/agt_team_sec_fixer/reviews?status=pending"))
@@ -346,7 +346,7 @@ async fn team_learning_review_queue_blocks_unapproved_memory_poisoning_e2e() {
         .json(&json!({ "decision": "approve", "note": "reviewed" }))
         .send().await.unwrap().json().await.unwrap();
     assert_eq!(resolved.status, "approved");
-    let effective = state.memory_store.list_for_context(None, Some("agt_team_sec_fixer"), 100).unwrap();
+    let effective = state.memory_store.list_for_context(None, Some("agt_team_sec_fixer"), None, 100).unwrap();
     assert!(effective.iter().any(|m| m.key == "security-rule"));
     let approved: Vec<TeamReviewItem> = client
         .get(format!("{base}/api/agents/agt_team_sec_fixer/reviews?status=approved"))

@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, StatusCode};
 use ea_extensions::SkillRegistry;
 use ea_protocol::{
     AgentKind, BotAccessGrant, BotAccessRole, BotVisibility, AgentMode, AgentProfile, AuthSessionInfo, BotSecretView, HookRuleRecord,
-    McpServerStatus, McpTransportSpec, MemoryRecord, MemoryScope, PeerTaskSummary,
+    McpServerStatus, McpTransportSpec, MemoryRecord, MemoryScope, MemoryTier, PeerTaskSummary,
     PrincipalRecord, ProviderConfig, RoutineRecord, RoutineTrigger, SecurityPreset, SessionMeta,
     SkillRecord, Submission, SystemRole, now_ms,
 };
@@ -27,7 +27,7 @@ pub fn session_read_allowed(
     state.is_open_legacy_request(headers) || state.can_read_session(caller, meta)
 }
 
-fn actor_is_viewer(agent: &AgentProfile, caller: &PrincipalRecord) -> bool {
+pub(crate) fn actor_is_viewer(agent: &AgentProfile, caller: &PrincipalRecord) -> bool {
     agent.effective_role_for(caller) == Some(BotAccessRole::Viewer)
 }
 
@@ -232,6 +232,13 @@ fn ensure_personal_assistant_for_principal(
         visibility: BotVisibility::Private,
         access_grants: vec![],
         allow_member_add_bot: true,
+        title: None,
+        role: None,
+        creator_context: None,
+        template_id: None,
+        setup_completed: false,
+        setup_handled_by_server: false,
+        memory_migration_receipt: None,
         viewer_is_owner: None,
         viewer_can_manage: None,
         viewer_role: None,
@@ -799,6 +806,10 @@ pub struct UpsertMemoryRequest {
     pub content: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub tier: MemoryTier,
+    #[serde(default)]
+    pub learned_at_ms: i64,
 }
 
 pub async fn list_memories(
@@ -809,14 +820,33 @@ pub async fn list_memories(
     if !state.is_authorized(&headers, None) {
         return Err(StatusCode::UNAUTHORIZED);
     }
+    let caller = resolve_caller_principal(&state, &headers).map_err(|(status, _)| status)?;
+    if let Some(agent_id) = q.agent_id.as_deref() {
+        let visible = state
+            .agent_store
+            .get(agent_id)
+            .ok()
+            .flatten()
+            .is_some_and(|agent| agent.is_visible_to_principal(&caller));
+        if !visible {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
     let rows = if let Some(query_str) = q.q.as_deref().filter(|s| !s.trim().is_empty()) {
-        state
-            .memory_store
-            .search(query_str, q.workspace_cwd.as_deref(), 100)
+        state.memory_store.search_for_context_scoped(
+            query_str,
+            q.workspace_cwd.as_deref(),
+            q.agent_id.as_deref(),
+            Some(&caller.id),
+            100,
+        )
     } else {
-        state
-            .memory_store
-            .list_for_context(q.workspace_cwd.as_deref(), q.agent_id.as_deref(), 100)
+        state.memory_store.list_for_context_scoped(
+            q.workspace_cwd.as_deref(),
+            q.agent_id.as_deref(),
+            Some(&caller.id),
+            100,
+        )
     }
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(rows))
@@ -864,16 +894,30 @@ pub async fn upsert_memory(
     }
     let rec = state
         .memory_store
-        .upsert_with_agent(
+        .upsert_detailed(
             req.scope,
-            req.workspace_cwd.as_deref(),
+            if req.scope == MemoryScope::User {
+                None
+            } else {
+                req.workspace_cwd.as_deref()
+            },
             req.agent_id.as_deref(),
             Some(&caller.id),
             &req.key,
             &req.content,
             req.tags,
+            req.tier,
+            req.learned_at_ms,
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if let Some(agent_id) = req.agent_id.as_deref() {
+        if req.scope == MemoryScope::Agent {
+            let _ = state.memory_store.bump_team_context_summary(agent_id);
+            state.notify_agent_state_changed(agent_id, &["memoryFacts", "teamSummary"]);
+        } else if req.scope == MemoryScope::User {
+            state.notify_agent_state_changed(agent_id, &["memoryFacts"]);
+        }
+    }
     Ok(Json(json!(rec)))
 }
 
@@ -909,6 +953,24 @@ pub async fn promote_memory(
         .get(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "memory not found".to_string()))?;
+    if ea_extensions::memory::contains_credential_pattern(&source.content)
+        || source.tags.iter().any(|tag| {
+            matches!(
+                tag.trim().to_ascii_lowercase().as_str(),
+                "personal" | "private"
+            )
+        })
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "credential-like or private memories cannot be promoted".to_string(),
+        ));
+    }
+    if source.scope == MemoryScope::User
+        && source.author_id.as_deref() != Some(caller.id.as_str())
+    {
+        return Err((StatusCode::FORBIDDEN, "cannot promote another employee's private memory".to_string()));
+    }
     if !agent.can_manage_by(&caller) {
         if agent.kind != AgentKind::TeamBot {
             return Err((StatusCode::FORBIDDEN, "only Team Bot collaborators can propose shared memory".to_string()));
@@ -932,6 +994,10 @@ pub async fn promote_memory(
         .memory_store
         .promote_to_agent(&id, &req.agent_id, Some(&caller.id))
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = state
+        .memory_store
+        .bump_team_context_summary(&req.agent_id);
+    state.notify_agent_state_changed(&req.agent_id, &["memoryFacts", "teamSummary"]);
     Ok(Json(json!(rec)))
 }
 
@@ -943,10 +1009,31 @@ pub async fn delete_memory(
     if !state.is_authorized(&headers, None) {
         return Err(StatusCode::UNAUTHORIZED);
     }
+    let caller = resolve_caller_principal(&state, &headers).map_err(|(status, _)| status)?;
+    let existing = state.memory_store.get(&id).ok().flatten();
+    if let Some(record) = existing.as_ref() {
+        if record.scope == MemoryScope::User
+            && record.author_id.as_deref() != Some(caller.id.as_str())
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if record.scope == MemoryScope::Agent
+            && let Some(agent_id) = record.agent_id.as_deref()
+            && let Ok(Some(agent)) = state.agent_store.get(agent_id)
+            && !agent.can_manage_by(&caller)
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
     let deleted = state
         .memory_store
         .delete(&id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if deleted && let Some(record) = existing {
+        if let Some(agent_id) = record.agent_id.as_deref() {
+            state.notify_agent_state_changed(agent_id, &["memoryFacts", "teamSummary"]);
+        }
+    }
     Ok(Json(json!({ "deleted": deleted })))
 }
 
@@ -1288,6 +1375,11 @@ pub struct CreateAgentRequest {
     pub description: String,
     #[serde(default)]
     pub instructions: String,
+    pub title: Option<String>,
+    pub role: Option<String>,
+    pub creator_context: Option<String>,
+    #[serde(default)]
+    pub setup_completed: bool,
     pub avatar_shape: Option<String>,
     pub avatar_color: Option<String>,
     #[serde(default)]
@@ -1393,6 +1485,13 @@ pub async fn create_agent(
         },
         access_grants: req.access_grants,
         allow_member_add_bot: req.allow_member_add_bot,
+        title: req.title,
+        role: req.role,
+        creator_context: req.creator_context,
+        template_id: None,
+        setup_completed: req.setup_completed,
+        setup_handled_by_server: false,
+        memory_migration_receipt: None,
         default_mode: req.default_mode,
         default_security: req.default_security,
         isolate_worktree: req.isolate_worktree,
@@ -1563,6 +1662,13 @@ pub async fn create_group(
         visibility: req.visibility.unwrap_or(BotVisibility::Organization),
         access_grants: req.access_grants,
         allow_member_add_bot: req.allow_member_add_bot,
+        title: None,
+        role: None,
+        creator_context: None,
+        template_id: None,
+        setup_completed: false,
+        setup_handled_by_server: false,
+        memory_migration_receipt: None,
         default_mode: req.default_mode,
         default_security: req.default_security,
         isolate_worktree: false,
@@ -1740,6 +1846,8 @@ pub struct UpdateAgentRequest {
     pub handle: Option<String>,
     pub description: Option<String>,
     pub instructions: Option<String>,
+    pub title: Option<String>,
+    pub role: Option<String>,
     pub avatar_shape: Option<String>,
     pub avatar_color: Option<String>,
     pub managers: Option<Vec<String>>,
@@ -1793,6 +1901,12 @@ pub async fn update_agent(
     }
     if let Some(v) = req.instructions {
         agent.instructions = v;
+    }
+    if let Some(v) = req.title {
+        agent.title = Some(v.trim().to_string()).filter(|v| !v.is_empty());
+    }
+    if let Some(v) = req.role {
+        agent.role = Some(v.trim().to_string()).filter(|v| !v.is_empty());
     }
     if let Some(v) = req.avatar_shape {
         agent.avatar_shape = v;
@@ -1947,6 +2061,13 @@ pub async fn clone_agent(
         },
         access_grants: Vec::new(),
         allow_member_add_bot: true,
+        title: None,
+        role: None,
+        creator_context: None,
+        template_id: None,
+        setup_completed: false,
+        setup_handled_by_server: false,
+        memory_migration_receipt: None,
         viewer_is_owner: None,
         viewer_can_manage: None,
         viewer_role: None,
@@ -1974,6 +2095,9 @@ pub async fn clone_agent(
 pub struct PublishAgentRequest {
     pub published: bool,
     pub promote_to_team: Option<bool>,
+    /// `filter_and_share` (default) or `keep_all_private`.
+    #[serde(default)]
+    pub memory_migration_mode: Option<String>,
 }
 
 pub async fn publish_agent(
@@ -1994,6 +2118,7 @@ pub async fn publish_agent(
     if !agent.can_manage_by(&caller) {
         return Err((StatusCode::FORBIDDEN, "Only owner/Team Bot administrators may publish or unpublish".to_string()));
     }
+    let was_personal = agent.kind == AgentKind::Personal;
     if req.promote_to_team.unwrap_or(false) {
         if !caller.system_role.can_manage_team_bots() {
             return Err((
@@ -2007,6 +2132,78 @@ pub async fn publish_agent(
         }
         if !agent.managers.contains(&agent.owner_id) {
             agent.managers.push(agent.owner_id.clone());
+        }
+        if was_personal {
+            let keep_all_private = req.memory_migration_mode.as_deref()
+                == Some("keep_all_private");
+            let memories = state
+                .memory_store
+                .list_all_for_agent(&agent.id)
+                .unwrap_or_default();
+            let mut shared_count = 0usize;
+            let mut retained_private_count = 0usize;
+            for memory in memories {
+                let is_private = keep_all_private
+                    || memory.scope == MemoryScope::User
+                    || ea_extensions::memory::contains_credential_pattern(&memory.content)
+                    || memory.tags.iter().any(|tag| {
+                        matches!(
+                            tag.trim().to_ascii_lowercase().as_str(),
+                            "personal" | "private"
+                        )
+                    });
+                if is_private {
+                    if memory.scope != MemoryScope::User {
+                        let _ = state.memory_store.delete(&memory.id);
+                        let _ = state.memory_store.upsert_detailed(
+                            MemoryScope::User,
+                            None,
+                            Some(&agent.id),
+                            Some(&agent.owner_id),
+                            &memory.key,
+                            &memory.content,
+                            memory.tags.clone(),
+                            memory.tier,
+                            memory.learned_at_ms,
+                        );
+                    }
+                    retained_private_count += 1;
+                } else {
+                    if memory.scope != MemoryScope::Agent {
+                        let _ = state.memory_store.delete(&memory.id);
+                        let _ = state.memory_store.upsert_detailed(
+                            MemoryScope::Agent,
+                            None,
+                            Some(&agent.id),
+                            Some(&caller.id),
+                            &memory.key,
+                            &memory.content,
+                            memory.tags.clone(),
+                            memory.tier,
+                            memory.learned_at_ms,
+                        );
+                    }
+                    shared_count += 1;
+                }
+            }
+            let prose = state
+                .memory_store
+                .render_deterministic_summary(&agent.id)
+                .unwrap_or_default();
+            let _ = state.memory_store.reset_team_context_summary(
+                &agent.id,
+                &prose,
+                &state.config.read().provider.model,
+            );
+            agent.memory_migration_receipt = Some(ea_protocol::MemoryMigrationReceipt {
+                stage: "completed".to_string(),
+                shared_count,
+                retained_private_count,
+            });
+            state.notify_agent_state_changed(
+                &agent.id,
+                &["memoryFacts", "teamSummary", "soulProfile"],
+            );
         }
     }
     agent.published = req.published;

@@ -7,6 +7,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AgentProfile,
+  BotTemplateRecipe,
   PickedAttachmentPayload,
   ServerWorkspaceEntry,
   StagedAttachment,
@@ -61,6 +62,8 @@ export const NewConversationStage: React.FC = () => {
   const [workspacePath, setWorkspacePath] = useState('');
   const [customWorkspacePath, setCustomWorkspacePath] = useState('');
   const [workspaceLoading, setWorkspaceLoading] = useState(true);
+  const [templates, setTemplates] = useState<BotTemplateRecipe[]>([]);
+  const [templateBusy, setTemplateBusy] = useState(false);
 
   const dragDepthRef = useRef(0);
   const isSysAdmin = canConfigureSystem(state.authSession?.principal ?? null);
@@ -85,6 +88,13 @@ export const NewConversationStage: React.FC = () => {
       cancelled = true;
     };
   }, [runtime, t]);
+
+  useEffect(() => {
+    void runtime
+      .listBotTemplates()
+      .then(setTemplates)
+      .catch(() => setTemplates([]));
+  }, [runtime]);
 
   useEffect(() => {
     if (workspacePath) {
@@ -195,7 +205,7 @@ export const NewConversationStage: React.FC = () => {
         recipientAgentIds: recipientIds,
         groupName: isCreatingGroup ? groupName : undefined,
         primaryAgentId: isCreatingGroup ? resolvedPrimaryId : undefined,
-        prompt: draft,
+        prompt: draft.trim() || t('newChat.kickstartPrompt'),
         stagedAttachments,
         workspaceCwd: workspacePath,
       });
@@ -425,6 +435,58 @@ export const NewConversationStage: React.FC = () => {
                 onClick={() => setPrimaryId(bot.id)}
               >
                 @{bot.handle}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {templates.length > 0 && (
+        <div className="sand-new-chat-suggestions">
+          <div className="sand-new-chat-section-label">{t('newChat.templates')}</div>
+          <div style={{ fontSize: '12px', color: 'var(--sand-text-secondary)', marginBottom: '8px' }}>
+            {t('newChat.templatesDesc')}
+          </div>
+          <div className="sand-new-chat-roster">
+            {templates.map((template) => (
+              <button
+                key={template.id}
+                type="button"
+                className="sand-new-chat-candidate"
+                disabled={templateBusy}
+                onClick={() => {
+                  setTemplateBusy(true);
+                  void runtime
+                    .createBotFromTemplate({
+                      templateId: template.id,
+                      initiator: 'template_import',
+                    })
+                    .then((agent) => {
+                      setRecipientIds((prev) =>
+                        prev.includes(agent.id) ? prev : [...prev, agent.id],
+                      );
+                      setQuery('');
+                    })
+                    .catch((err) =>
+                      runtime.setError(err instanceof Error ? err.message : String(err)),
+                    )
+                    .finally(() => setTemplateBusy(false));
+                }}
+              >
+                <span
+                  className="sand-speaker-dot"
+                  style={{ background: template.role === 'secops' ? '#8b5cf6' : '#10b981' }}
+                >
+                  {template.name.slice(0, 1)}
+                </span>
+                <div className="sand-new-chat-candidate__meta">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <strong>{template.name}</strong>
+                    <span>{t('newChat.useTemplate')}</span>
+                  </div>
+                  <small>{template.description}</small>
+                </div>
+                <Icon name="plus" size="sm" />
               </button>
             ))}
           </div>

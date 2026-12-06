@@ -53,6 +53,8 @@ pub struct SessionRuntimeConfig {
     pub review_store: Option<Arc<ea_extensions::TeamReviewStore>>,
     /// True when the caller owns/manages the bound Team Bot (direct writes allowed).
     pub caller_can_manage_agent: bool,
+    /// Gateway-backed SOUL mutation hook for `update_bot_soul`.
+    pub soul_updater: Option<Arc<dyn crate::tools::SoulUpdater>>,
     /// Bound Personal Bot, Team Bot, or Group archetype.
     pub agent_profile: Option<AgentProfile>,
     /// Host-side service account HTTP headers injected via EgressProxyBridge.
@@ -315,6 +317,7 @@ impl SessionHandle {
             runtime_cfg.memory_store,
             runtime_cfg.review_store,
             runtime_cfg.caller_can_manage_agent,
+            runtime_cfg.soul_updater,
             runtime_cfg.hooks,
             runtime_cfg.scheduler,
             runtime_cfg.notification_webhook_url,
@@ -454,6 +457,7 @@ async fn run_session_actor(
     memory_store: Option<Arc<MemoryStore>>,
     review_store: Option<Arc<ea_extensions::TeamReviewStore>>,
     caller_can_manage_agent: bool,
+    soul_updater: Option<Arc<dyn crate::tools::SoulUpdater>>,
     hooks: Option<Arc<HookManager>>,
     scheduler: Option<Arc<RoutineScheduler>>,
     notification_webhook_url: Option<String>,
@@ -579,6 +583,19 @@ async fn run_session_actor(
             Op::CompactNow => {
                 let prov = meta.lock().provider.clone();
                 let cancel = CancellationToken::new();
+                if let Some(memory) = &memory_store {
+                    let snapshot = meta.lock().clone();
+                    crate::context::flush_memories_before_compaction(
+                        &history,
+                        memory,
+                        &memory_workspace_cwd,
+                        snapshot.agent_id.as_deref(),
+                        snapshot.caller_id.as_deref(),
+                        review_store.as_deref(),
+                        caller_can_manage_agent,
+                        &snapshot.session_id,
+                    );
+                }
                 if let Some((before, after, summary)) =
                     maybe_compact_history(true, &bootstrap, &mut history, &prov, llm.as_ref(), cancel).await
                 {
@@ -597,6 +614,8 @@ async fn run_session_actor(
                 reply_to_seq: _,
                 attachments,
                 client_turn_id,
+                display_text,
+                initiator,
             } => {
                 let turn_id = format!("turn_{}", &Uuid::new_v4().to_string()[..8]);
                 let cancel = CancellationToken::new();
@@ -613,13 +632,22 @@ async fn run_session_actor(
                         m.caller_display_name.clone(),
                     )
                 };
+                // Group workers keep an anonymous Block 1 but carry the current human speaker per
+                // turn; tools must resolve `user` memory and SOUL RBAC against that speaker.
+                let turn_caller_id = author
+                    .as_ref()
+                    .and_then(|a| match a {
+                        MessageAuthor::Human { principal_id, .. } => Some(principal_id.clone()),
+                        _ => None,
+                    })
+                    .or_else(|| caller_id_snap.clone());
 
                 let mut latest_overlap_hint: Option<String> = None;
                 if let Some(ledger) = &repo_ledger {
                     let now = now_ms();
                     let claim = PeerTaskSummary {
                         session_id: session_id.clone(),
-                        agent_id: agent_id_snap.or_else(|| agent_profile.as_ref().map(|a| a.id.clone())),
+                        agent_id: agent_id_snap.clone().or_else(|| agent_profile.as_ref().map(|a| a.id.clone())),
                         agent_handle: agent_profile.as_ref().map(|a| a.handle.clone()),
                         caller_id: caller_id_snap
                             .clone()
@@ -654,6 +682,8 @@ async fn run_session_actor(
                     mentioned_agent_ids,
                     attachments: attachments.clone(),
                     client_turn_id,
+                    display_text,
+                    initiator,
                 });
 
                 let llm_user_content = format_user_turn_with_attachments(&prompt, &attachments);
@@ -734,6 +764,18 @@ async fn run_session_actor(
                     }
 
                     // Silently auto-compact when crossing 72% context window and persist right away.
+                    if let Some(memory) = &memory_store {
+                        crate::context::flush_memories_before_compaction(
+                            &history,
+                            memory,
+                            &memory_workspace_cwd,
+                            agent_id_snap.as_deref(),
+                            turn_caller_id.as_deref(),
+                            review_store.as_deref(),
+                            caller_can_manage_agent,
+                            &session_id,
+                        );
+                    }
                     if let Some((before, after, summary)) = maybe_compact_history(
                         false,
                         &bootstrap,
@@ -836,10 +878,8 @@ async fn run_session_actor(
                         break;
                     }
 
-                    let (agent_id, caller_id) = {
-                        let m = meta.lock();
-                        (m.agent_id.clone(), m.caller_id.clone())
-                    };
+                    let agent_id = meta.lock().agent_id.clone();
+                    let caller_id = turn_caller_id.clone();
                     let mcp_inheritance = agent_profile
                         .as_ref()
                         .map(|a| a.effective_mcp_inheritance())
@@ -869,6 +909,7 @@ async fn run_session_actor(
                         memory_store: memory_store.clone(),
                         review_store: review_store.clone(),
                         caller_can_manage_agent,
+                        soul_updater: soul_updater.clone(),
                         hooks: hooks.clone(),
                         scheduler: scheduler.clone(),
                         llm: llm.clone(),

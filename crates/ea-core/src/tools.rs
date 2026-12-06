@@ -9,7 +9,7 @@ use ea_llm::{LlmClient, LlmMessage, ToolCallSpec};
 use ea_mcp::McpHub;
 use ea_policy::{PolicyVerdict, SentinelPolicy, normalize_shell_key};
 use ea_protocol::{
-    AgentMode, ApprovalCategory, DecisionKind, EventMsg, McpInheritance, MemoryScope,
+    AgentMode, ApprovalCategory, DecisionKind, EventMsg, McpInheritance, MemoryScope, MemoryTier,
     MessageAuthor, ProviderConfig, RoutineTrigger, SecurityPreset,
 };
 use ea_sandbox::ShellExecRequest;
@@ -40,6 +40,29 @@ pub type ApprovalWaiterFn = Arc<
         + Sync,
 >;
 
+#[derive(Debug, Clone, Default)]
+pub struct SoulUpdateRequest {
+    pub caller_id: String,
+    pub agent_id: String,
+    pub session_id: String,
+    pub title: Option<String>,
+    pub role: Option<String>,
+    pub description: Option<String>,
+    pub instructions: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SoulUpdateOutcome {
+    pub applied: bool,
+    pub queued_for_review: bool,
+    pub message: String,
+}
+
+/// Gateway-backed SOUL mutation hook so the core tool executor does not depend on the AgentStore.
+pub trait SoulUpdater: Send + Sync {
+    fn update(&self, request: SoulUpdateRequest) -> Result<SoulUpdateOutcome, String>;
+}
+
 pub struct ToolExecEnv {
     pub session_id: String,
     pub turn_id: String,
@@ -67,6 +90,7 @@ pub struct ToolExecEnv {
     pub memory_store: Option<Arc<MemoryStore>>,
     pub review_store: Option<Arc<ea_extensions::TeamReviewStore>>,
     pub caller_can_manage_agent: bool,
+    pub soul_updater: Option<Arc<dyn SoulUpdater>>,
     pub hooks: Option<Arc<HookManager>>,
     pub scheduler: Option<Arc<RoutineScheduler>>,
     pub llm: Arc<dyn LlmClient>,
@@ -86,6 +110,7 @@ pub fn is_mutating_tool(name: &str) -> bool {
             | "pty_send_input"
             | "pty_kill"
             | "memory_save"
+            | "update_bot_soul"
             | "save_skill"
             | "schedule_routine"
     ) || name.starts_with("mcp__")
@@ -468,11 +493,35 @@ async fn execute_tool_dispatch(
             if key.is_empty() || content.is_empty() {
                 return ("memory_save error: key and content are required".to_string(), false);
             }
+            if ea_extensions::memory::contains_credential_pattern(content)
+                || ea_extensions::memory::contains_credential_pattern(key)
+            {
+                return (
+                    "memory_save error: credential-like content cannot be stored".to_string(),
+                    false,
+                );
+            }
             let scope = match args.get("scope").and_then(|v| v.as_str()) {
                 Some("global") => MemoryScope::Global,
                 Some("agent") => MemoryScope::Agent,
+                Some("user") => MemoryScope::User,
                 _ => MemoryScope::Workspace,
             };
+            let tier = match args.get("tier").and_then(|v| v.as_str()) {
+                Some("profile") => MemoryTier::Profile,
+                Some("journal") => MemoryTier::Journal,
+                _ => MemoryTier::Log,
+            };
+            let learned_at_ms = args
+                .get("learned_at_ms")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if scope == MemoryScope::User && env.caller_id.is_none() {
+                return (
+                    "memory_save error: user scope requires an authenticated caller".to_string(),
+                    false,
+                );
+            }
             let tags: Vec<String> = args
                 .get("tags")
                 .and_then(|v| v.as_array())
@@ -493,7 +542,13 @@ async fn execute_tool_dispatch(
                     key_or_name: key.to_string(),
                     summary: format!("Shared memory proposal: {key}"),
                     proposed_content: content.to_string(),
-                    tags: tags.clone(),
+                    tags: {
+                        let mut review_tags = tags.clone();
+                        if !review_tags.iter().any(|t| t == "untrusted_team_memory") {
+                            review_tags.push("untrusted_team_memory".to_string());
+                        }
+                        review_tags
+                    },
                     proposer_id: env.caller_id.clone(),
                     proposer_name: None,
                     source_session_id: Some(env.session_id.clone()),
@@ -508,16 +563,38 @@ async fn execute_tool_dispatch(
                     Err(e) => (format!("memory_save review error: {e}"), false),
                 }
             } else {
-                match mem.upsert_with_agent(
+                match mem.upsert_detailed(
                     scope,
-                    Some(&env.memory_workspace_cwd),
+                    if scope == MemoryScope::User {
+                        None
+                    } else {
+                        Some(&env.memory_workspace_cwd)
+                    },
                     env.agent_id.as_deref(),
                     env.caller_id.as_deref(),
                     key,
                     content,
                     tags,
+                    tier,
+                    learned_at_ms,
                 ) {
-                    Ok(rec) => (format!("Saved memory `{}` (scope={:?}).", rec.key, rec.scope), false),
+                    Ok(rec) => {
+                        if let Some(agent_id) = env.agent_id.as_deref() {
+                            if scope == MemoryScope::Agent {
+                                let _ = mem.bump_team_context_summary(agent_id);
+                            }
+                            (env.emit)(EventMsg::AgentStateChanged {
+                                agent_id: agent_id.to_string(),
+                                families: if scope == MemoryScope::Agent {
+                                    vec!["memoryFacts".to_string(), "teamSummary".to_string()]
+                                } else {
+                                    vec!["memoryFacts".to_string()]
+                                },
+                                changed_at_ms: ea_protocol::now_ms(),
+                            });
+                        }
+                        (format!("Saved memory `{}` (scope={:?}).", rec.key, rec.scope), false)
+                    }
                     Err(e) => (format!("memory_save error: {e}"), false),
                 }
             }
@@ -527,10 +604,11 @@ async fn execute_tool_dispatch(
                 return ("Memory store unavailable.".to_string(), false);
             };
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            match mem.search_for_context(
+            match mem.search_for_context_scoped(
                 query,
                 Some(&env.memory_workspace_cwd),
                 env.agent_id.as_deref(),
+                env.caller_id.as_deref(),
                 15,
             ) {
                 Ok(list) if list.is_empty() => ("No matching memories found.".to_string(), false),
@@ -582,6 +660,33 @@ async fn execute_tool_dispatch(
                     false,
                 ),
                 None => (format!("Skill not found: {name}"), false),
+            }
+        }
+        "update_bot_soul" => {
+            let Some(updater) = &env.soul_updater else {
+                return ("SOUL update hook unavailable.".to_string(), false);
+            };
+            let Some(agent_id) = env.agent_id.clone() else {
+                return ("update_bot_soul requires a Bot-bound session.".to_string(), false);
+            };
+            let request = SoulUpdateRequest {
+                caller_id: env.caller_id.clone().unwrap_or_default(),
+                agent_id,
+                session_id: env.session_id.clone(),
+                title: args.get("title").and_then(|v| v.as_str()).map(str::to_string),
+                role: args.get("role").and_then(|v| v.as_str()).map(str::to_string),
+                description: args
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                instructions: args
+                    .get("instructions")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+            };
+            match updater.update(request) {
+                Ok(outcome) => (outcome.message, false),
+                Err(e) => (format!("update_bot_soul error: {e}"), false),
             }
         }
         "save_skill" => {
@@ -1536,6 +1641,7 @@ mod tests {
             memory_store: None,
             review_store: None,
             caller_can_manage_agent: false,
+            soul_updater: None,
             hooks: None,
             scheduler: None,
             llm: Arc::new(DummyLlm),

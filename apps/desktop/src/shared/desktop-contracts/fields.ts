@@ -38,7 +38,8 @@ export const mcpInheritanceField = rpcUnion(
     servers: rpcArray(rpcString()),
   }),
 );
-export const memoryScopeField = rpcEnum('MemoryScope', ['global', 'workspace', 'agent'] as const);
+export const memoryScopeField = rpcEnum('MemoryScope', ['global', 'workspace', 'agent', 'user'] as const);
+export const memoryTierField = rpcEnum('MemoryTier', ['profile', 'log', 'journal'] as const);
 export const themePreferenceField = rpcEnum('ThemePreference', ['dark', 'light'] as const);
 export const localePreferenceField = rpcEnum('Locale', SUPPORTED_LOCALES);
 export const sidebarSectionField = rpcObject({

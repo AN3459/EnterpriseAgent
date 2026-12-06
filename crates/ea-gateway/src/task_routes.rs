@@ -144,6 +144,8 @@ fn submit_initial_prompt(
                     reply_to_seq: None,
                     attachments: Vec::new(),
                     client_turn_id: None,
+                    display_text: None,
+                    initiator: None,
                 },
             },
         )

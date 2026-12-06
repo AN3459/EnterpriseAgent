@@ -128,7 +128,7 @@ export class GatewayWsManager {
         try {
           const raw = typeof msg.data === 'string' ? msg.data : String(msg.data);
           const ev = JSON.parse(raw) as Event;
-          if (ev.seq > sub.lastSeq) {
+          if (ev.session_id !== 'global' && ev.seq > sub.lastSeq) {
             sub.lastSeq = ev.seq;
           }
           this.#onEvent(sub.sessionId, ev);

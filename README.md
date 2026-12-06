@@ -107,6 +107,10 @@ Team Bot completion follows [`TEAM_BOT_COMPLETION_DEV_GUIDE.md`](TEAM_BOT_COMPLE
 The five Phase 7 acceptance tests live in [`crates/ea-gateway/tests/team_bot_completion.rs`](crates/ea-gateway/tests/team_bot_completion.rs).
 
 ### Multi-Employee Identity Isolation
+### SOUL & MEMORY Generation
+
+Bots can be provisioned from literal-safe role templates (title, role, creator context, trusted skills, routines, and seeded journal memory). Personal owners and Team Bot Owner/Managers can update SOUL identity in chat through the static `update_bot_soul` tool; collaborator proposals enter the shared review queue. Memory now supports `User` scope isolation, `Profile`/`Log`/`Journal` tiers, versioned team summaries, cross-assistant import with UTF-16/credential validation, deterministic pre-compaction flush, Dream consolidation, batch promotion counters, and Personal → Team memory migration receipts. `AgentStateChanged` broadcasts carry only agent IDs and family names for renderer cache invalidation.
+
 
 Authenticated `Op::UserTurn` submissions are stamped server-side from the session token; client-supplied `author` values are ignored. Team Bot 1:1 sessions and task threads are strictly owner-scoped (legacy ownerless Agent sessions are repaired at startup), while group workers keep an anonymous Block 1 and receive a per-turn `<current_speaker>` identity header. The desktop flushes transcripts and closes old WebSocket streams on logout/account switch, and renders self messages on the right and colleague messages on the left with employee ID/role badges.
 

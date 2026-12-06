@@ -15,16 +15,21 @@ import type {
   AuthSessionInfo,
   BotAccessGrant,
   BotSecretView,
+  BotTemplateRecipe,
   BotVisibility,
+  BatchPromoteMemoriesResponse,
   DaemonConfig,
   DecisionKind,
   HookRuleRecord,
   HostDaemonDiagnostics,
+  ImportMemoryResponse,
   McpDoctorReport,
   McpInheritance,
   McpServerStatus,
+  MemoryFolderView,
   MemoryRecord,
   MemoryScope,
+  MemoryTier,
   MessageAuthor,
   PeerTaskSummary,
   PrincipalRecord,
@@ -35,6 +40,7 @@ import type {
   ServerWorkspaceEntry,
   SessionMeta,
   SkillRecord,
+  TeamContextSummaryView,
   StagedAttachment,
   WorktreeApplyOutcome,
   WorktreeDiffPayload,
@@ -59,7 +65,7 @@ import type {
 import { TranscriptStoreRegistry } from '../transcript-store/index.js';
 
 export type SettingsSectionId =
-  'account' | 'models' | 'daemon' | 'appearance' | 'language' | 'security' | 'mcp' | 'principals';
+  'account' | 'models' | 'daemon' | 'appearance' | 'language' | 'security' | 'mcp' | 'principals' | 'memory';
 
 export type ActiveModalState =
   | null
@@ -133,6 +139,15 @@ export class AppRuntime {
   readonly desktop = getDesktopBridge();
   readonly mainRpc = this.desktop.mainRpc;
   readonly transcripts = new TranscriptStoreRegistry();
+  /** Public per-account cache slots: `${principalId}::${agentId}`. */
+  readonly userBotMemoriesCache: Record<string, MemoryRecord[]> = {};
+  readonly teamSummaryCache: Record<string, TeamContextSummaryView> = {};
+  private readonly memorySlotCache = new Map<
+    string,
+    { memories: MemoryRecord[]; summary: TeamContextSummaryView }
+  >();
+  private readonly memoryRefreshInFlight = new Set<string>();
+  private readonly memoryRefreshPending = new Set<string>();
   readonly sidebarStore: MutableStore<SidebarUiState> = createSidebarUiStore();
   readonly appStore: MutableStore<AppStateSnapshot> = createNamedStore<AppStateSnapshot>(
     {
@@ -308,6 +323,11 @@ export class AppRuntime {
     }
     this.activeTailSessionId = null;
     this.transcripts.clear();
+    this.memorySlotCache.clear();
+    for (const key of Object.keys(this.userBotMemoriesCache)) delete this.userBotMemoriesCache[key];
+    for (const key of Object.keys(this.teamSummaryCache)) delete this.teamSummaryCache[key];
+    this.memoryRefreshInFlight.clear();
+    this.memoryRefreshPending.clear();
     this.appStore.update((prev) => ({
       ...prev,
       agents: [],
@@ -390,6 +410,14 @@ export class AppRuntime {
         this.appStore.update((prev) => ({ ...prev, transportState: state }));
       },
       'transcript-event': ({ sessionId, event }) => {
+        if (event.msg.type === 'agent_state_changed') {
+          this.handleAgentStateChanged(
+            event.msg.agent_id,
+            event.msg.families,
+          );
+          return;
+        }
+        if (sessionId === 'global') return;
         this.transcripts.applyEvent(sessionId, event);
         if (event.msg.type === 'session_configured') {
           const updatedSession = event.msg.session;
@@ -1261,6 +1289,8 @@ export class AppRuntime {
       handle?: string;
       description?: string;
       instructions?: string;
+      title?: string | null;
+      role?: string | null;
       avatar_shape?: string;
       avatar_color?: string;
       managers?: string[];
@@ -1363,6 +1393,119 @@ export class AppRuntime {
     this.appStore.update((prev) => ({ ...prev, skills }));
   }
 
+  /** Public cache-invalidation entry point used by WS `AgentStateChanged` frames and tests. */
+  handleAgentStateChanged(agentId: string, families: string[]): void {
+    const supported = families.filter((family) =>
+      ['memoryFacts', 'teamSummary', 'soulProfile'].includes(family),
+    );
+    if (supported.length === 0) return;
+    if (supported.includes('soulProfile')) {
+      void this.refreshRosterAndSessions();
+    }
+    if (supported.every((f) => f === 'soulProfile')) return;
+    const principalId = this.appStore.get().activePrincipalId;
+    if (!principalId || !agentId) return;
+    const key = `${principalId}::${agentId}`;
+    if (this.memoryRefreshInFlight.has(key)) {
+      this.memoryRefreshPending.add(key);
+      return;
+    }
+    void this.runMemoryRefreshPass(key, agentId, principalId);
+  }
+
+  private async runMemoryRefreshPass(
+    key: string,
+    agentId: string,
+    principalId: string,
+  ): Promise<void> {
+    this.memoryRefreshInFlight.add(key);
+    let passes = 0;
+    try {
+      do {
+        this.memoryRefreshPending.delete(key);
+        try {
+          const [memories, summary] = await Promise.all([
+            this.mainRpc.listGrokBotMemories({ agentId }),
+            this.mainRpc.getGrokBotMemorySummary({ agentId }),
+          ]);
+          if (this.appStore.get().activePrincipalId === principalId) {
+            this.memorySlotCache.set(key, { memories, summary });
+            this.userBotMemoriesCache[key] = memories;
+            this.teamSummaryCache[key] = summary;
+          }
+        } catch {
+          // Keep the previous slot snapshot; the next invalidation retries.
+        }
+        passes += 1;
+      } while (this.memoryRefreshPending.has(key) && passes < 2);
+    } finally {
+      this.memoryRefreshInFlight.delete(key);
+    }
+  }
+
+  getCachedAgentMemory(agentId: string): {
+    memories: MemoryRecord[];
+    summary: TeamContextSummaryView;
+  } | null {
+    const principalId = this.appStore.get().activePrincipalId;
+    return this.memorySlotCache.get(`${principalId}::${agentId}`) ?? null;
+  }
+
+  async listBotTemplates(): Promise<BotTemplateRecipe[]> {
+    return this.mainRpc.listBotTemplates();
+  }
+
+  async createBotFromTemplate(input: {
+    templateId: string;
+    name?: string;
+    role?: string;
+    tools?: string[];
+    creatorContext?: string;
+    initiator?: string;
+  }): Promise<AgentProfile> {
+    const agent = await this.mainRpc.createBotFromTemplate(input);
+    await this.refreshRosterAndSessions();
+    return agent;
+  }
+
+  async getAgentMemorySummary(agentId: string): Promise<TeamContextSummaryView> {
+    return this.mainRpc.getGrokBotMemorySummary({ agentId });
+  }
+
+  async getAgentMemoryFolder(agentId: string): Promise<MemoryFolderView> {
+    return this.mainRpc.getGrokBotMemoryFolder({ agentId });
+  }
+
+  async dreamAgentMemory(agentId: string): Promise<TeamContextSummaryView> {
+    const summary = await this.mainRpc.dreamGrokBotMemory({ agentId });
+    this.handleAgentStateChanged(agentId, ['memoryFacts', 'teamSummary']);
+    return summary;
+  }
+
+  async importMemory(input: {
+    exportedText: string;
+    targetAgentId?: string;
+  }): Promise<ImportMemoryResponse> {
+    const result = await this.mainRpc.importGrokBotMemory({
+      exportedText: input.exportedText,
+      targetAgentId: input.targetAgentId,
+    });
+    this.handleAgentStateChanged(result.target_agent_id, ['memoryFacts']);
+    return result;
+  }
+
+  async promoteMemoriesBatch(
+    factIds: string[],
+    targetAgentId: string,
+  ): Promise<BatchPromoteMemoriesResponse> {
+    const result = await this.mainRpc.promoteGrokBotMemoriesBatch({
+      factIds,
+      targetAgentId,
+    });
+    this.handleAgentStateChanged(targetAgentId, ['memoryFacts', 'teamSummary']);
+    return result;
+  }
+
   async upsertMemory(input: {
     scope: MemoryScope;
     workspace_cwd?: string | null;
@@ -1370,6 +1513,8 @@ export class AppRuntime {
     key: string;
     content: string;
     tags?: string[];
+    tier?: MemoryTier;
+    learned_at_ms?: number;
   }): Promise<void> {
     await this.mainRpc.upsertGrokBotMemory(input);
     const selectedAgentId = this.appStore.get().selectedAgentId;

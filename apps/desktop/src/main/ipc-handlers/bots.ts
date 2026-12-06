@@ -4,6 +4,11 @@ import type {
   AgentTaskView,
   AgentWorkSnapshot,
   BotSecretView,
+  BotTemplateRecipe,
+  BatchPromoteMemoriesResponse,
+  ImportMemoryResponse,
+  MemoryFolderView,
+  TeamContextSummaryView,
   ChannelIdentityLink,
   ChannelInstallation,
   GroupSharedArtifact,
@@ -29,9 +34,14 @@ export function createBotHandlers(host: MainHandlerHost) {
     deleteGrokBotAgent: async ({ agentId }: MainArguments<'deleteGrokBotAgent'>) =>
       http.delete<{ deleted: boolean }>(`/api/agents/${encodeURIComponent(agentId)}`),
 
-    publishGrokBotAgent: async ({ agentId }: MainArguments<'publishGrokBotAgent'>) =>
+    publishGrokBotAgent: async ({
+      agentId,
+      memoryMigrationMode,
+    }: MainArguments<'publishGrokBotAgent'>) =>
       http.post<AgentProfile>(`/api/agents/${encodeURIComponent(agentId)}/publish`, {
         published: true,
+        promote_to_team: true,
+        memory_migration_mode: memoryMigrationMode ?? 'filter_and_share',
       }),
 
     unpublishGrokBotAgent: async ({ agentId }: MainArguments<'unpublishGrokBotAgent'>) =>
@@ -95,6 +105,8 @@ export function createBotHandlers(host: MainHandlerHost) {
         key: args.key,
         content: args.content,
         tags: args.tags ?? [],
+        tier: args.tier ?? 'log',
+        learned_at_ms: args.learned_at_ms ?? 0,
       }),
 
     deleteGrokBotMemory: async ({ memoryId }: MainArguments<'deleteGrokBotMemory'>) =>
@@ -106,6 +118,59 @@ export function createBotHandlers(host: MainHandlerHost) {
     }: MainArguments<'promoteGrokBotMemoriesToTeam'>) =>
       http.post<MemoryRecord>(`/api/memories/${encodeURIComponent(memoryId)}/promote`, {
         agent_id: targetAgentId,
+      }),
+
+    promoteGrokBotMemoriesBatch: async ({
+      factIds,
+      targetAgentId,
+    }: MainArguments<'promoteGrokBotMemoriesBatch'>) =>
+      http.post<BatchPromoteMemoriesResponse>('/api/memories/promote-batch', {
+        fact_ids: factIds,
+        target_agent_id: targetAgentId,
+      }),
+
+    getGrokBotMemorySummary: async ({ agentId }: MainArguments<'getGrokBotMemorySummary'>) =>
+      http.get<TeamContextSummaryView>(
+        `/api/agents/${encodeURIComponent(agentId)}/memory-summary`,
+      ),
+
+    getGrokBotMemoryFolder: async ({ agentId }: MainArguments<'getGrokBotMemoryFolder'>) =>
+      http.get<MemoryFolderView>(
+        `/api/agents/${encodeURIComponent(agentId)}/memory-folder`,
+      ),
+
+    dreamGrokBotMemory: async ({ agentId }: MainArguments<'dreamGrokBotMemory'>) =>
+      http.post<TeamContextSummaryView>(
+        `/api/agents/${encodeURIComponent(agentId)}/dream`,
+        { kind: 'manual' },
+      ),
+
+    importGrokBotMemory: async ({
+      exportedText,
+      targetAgentId,
+    }: MainArguments<'importGrokBotMemory'>) =>
+      http.post<ImportMemoryResponse>('/api/memories/import', {
+        exported_text: exportedText,
+        target_agent_id: targetAgentId ?? null,
+      }),
+
+    listBotTemplates: async () => http.get<BotTemplateRecipe[]>('/api/templates'),
+
+    createBotFromTemplate: async ({
+      templateId,
+      name,
+      role,
+      tools,
+      creatorContext,
+      initiator,
+    }: MainArguments<'createBotFromTemplate'>) =>
+      http.post<AgentProfile>('/api/agents/from-template', {
+        template_id: templateId,
+        name: name ?? null,
+        role: role ?? null,
+        tools: tools ?? [],
+        creator_context: creatorContext ?? null,
+        initiator: initiator ?? 'template_import',
       }),
 
     getHostPinnedAgents: async () => host.settings.get().pinnedAgentIds,

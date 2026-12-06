@@ -240,6 +240,9 @@ export function reduceSessionEvent(
     case 'session_configured':
       return { ...prev, maxSeq };
 
+    case 'agent_state_changed':
+      return { ...prev, maxSeq };
+
     case 'turn_started':
       return {
         ...prev,
@@ -251,7 +254,7 @@ export function reduceSessionEvent(
           {
             id: `u-${ev.seq}-${msg.turn_id}`,
             kind: 'user',
-            prompt: msg.user_prompt,
+            prompt: msg.display_text?.trim() || msg.user_prompt,
             mode: msg.mode,
             author: msg.author ?? undefined,
             mentionedAgentIds: msg.mentioned_agent_ids,

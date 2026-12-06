@@ -109,6 +109,11 @@ pub async fn resolve_review(
                         item.tags.clone(),
                     )
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                let _ = state.memory_store.bump_team_context_summary(&agent_id);
+                state.notify_agent_state_changed(
+                    &agent_id,
+                    &["memoryFacts", "teamSummary"],
+                );
             }
             "skill" => {
                 let saved = SkillRegistry::save_skill(
@@ -126,6 +131,29 @@ pub async fn resolve_review(
                         .upsert(&agent)
                         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
                 }
+            }
+            "soul" => {
+                let update: serde_json::Value = serde_json::from_str(&item.proposed_content)
+                    .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid soul proposal: {e}")))?;
+                if let Some(title) = update.get("title").and_then(|v| v.as_str()) {
+                    agent.title = Some(title.trim().to_string()).filter(|v| !v.is_empty());
+                }
+                if let Some(role) = update.get("role").and_then(|v| v.as_str()) {
+                    agent.role = Some(role.trim().to_string()).filter(|v| !v.is_empty());
+                }
+                if let Some(description) = update.get("description").and_then(|v| v.as_str()) {
+                    agent.description = description.trim().to_string();
+                }
+                if let Some(instructions) = update.get("instructions").and_then(|v| v.as_str()) {
+                    agent.instructions = instructions.trim().to_string();
+                }
+                agent.setup_completed = true;
+                agent.updated_at_ms = ea_protocol::now_ms();
+                state
+                    .agent_store
+                    .upsert(&agent)
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                state.notify_agent_state_changed(&agent_id, &["soulProfile"]);
             }
             other => {
                 return Err((
@@ -166,7 +194,13 @@ pub fn enqueue_memory_proposal(
         key_or_name: key.to_string(),
         summary: format!("Shared memory proposal: {key}"),
         proposed_content: content.to_string(),
-        tags,
+        tags: {
+            let mut tags = tags;
+            if !tags.iter().any(|t| t == "untrusted_team_memory") {
+                tags.push("untrusted_team_memory".to_string());
+            }
+            tags
+        },
         proposer_id: Some(caller.id.clone()),
         proposer_name: Some(caller.display_name.clone()),
         source_session_id,

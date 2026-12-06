@@ -120,6 +120,13 @@ export interface AgentProfile {
   visibility?: BotVisibility;
   access_grants?: BotAccessGrant[];
   allow_member_add_bot?: boolean;
+  title?: string | null;
+  role?: string | null;
+  creator_context?: string | null;
+  template_id?: string | null;
+  setup_completed?: boolean;
+  setup_handled_by_server?: boolean;
+  memory_migration_receipt?: MemoryMigrationReceipt | null;
   default_mode: AgentMode;
   default_security: SecurityPreset;
   isolate_worktree: boolean;
@@ -230,7 +237,7 @@ export interface AgentWorkSnapshot {
 export interface TeamReviewItem {
   id: string;
   agent_id: string;
-  kind: 'memory' | 'skill';
+  kind: 'memory' | 'skill' | 'soul';
   status: 'pending' | 'approved' | 'rejected';
   key_or_name: string;
   summary: string;
@@ -399,6 +406,8 @@ export type Op =
       reply_to_seq?: number;
       attachments?: AttachmentRef[];
       client_turn_id?: string | null;
+      display_text?: string | null;
+      initiator?: string | null;
     }
   | { type: 'steer'; message: string }
   | { type: 'approval_decision'; approval_id: string; decision: DecisionKind }
@@ -431,6 +440,8 @@ export type EventMsg =
       mentioned_agent_ids?: string[];
       attachments?: AttachmentRef[];
       client_turn_id?: string | null;
+      display_text?: string | null;
+      initiator?: string | null;
     }
   | { type: 'steer_applied'; message: string }
   | { type: 'reasoning_delta'; delta: string; speaker?: MessageAuthor | null }
@@ -499,6 +510,12 @@ export type EventMsg =
       repo_cwd: string;
       peers: PeerTaskSummary[];
       overlap_hint?: string | null;
+    }
+  | {
+      type: 'agent_state_changed';
+      agent_id: string;
+      families: string[];
+      changed_at_ms: number;
     }
   | {
       type: 'turn_completed';
@@ -597,7 +614,8 @@ export interface RoutineRecord {
   viewer_can_delete?: boolean | null;
 }
 
-export type MemoryScope = 'global' | 'workspace' | 'agent';
+export type MemoryScope = 'global' | 'workspace' | 'agent' | 'user';
+export type MemoryTier = 'profile' | 'log' | 'journal';
 
 export interface MemoryRecord {
   id: string;
@@ -608,7 +626,68 @@ export interface MemoryRecord {
   key: string;
   content: string;
   tags: string[];
+  tier: MemoryTier;
+  learned_at_ms: number;
   updated_at_ms: number;
+}
+
+export interface MemoryMigrationReceipt {
+  stage: string;
+  shared_count: number;
+  retained_private_count: number;
+}
+
+export interface TeamContextSummaryView {
+  agent_id: string;
+  memory_version: number;
+  generated_at_ms: number;
+  prose: string;
+  summary_model: string;
+  approved_fact_count: number;
+  pending_review_count: number;
+}
+
+export interface MemoryFolderView {
+  agent_id: string;
+  profile: MemoryRecord[];
+  logs: Record<string, MemoryRecord[]>;
+}
+
+export interface ImportMemoryResponse {
+  session_id: string;
+  target_agent_id: string;
+  imported_char_count: number;
+  imported_fact_count: number;
+  skipped_credential_count: number;
+}
+
+export interface BatchPromoteMemoriesResponse {
+  target_agent_id: string;
+  created_count: number;
+  already_shared_count: number;
+  kept_private_count: number;
+  queued_for_review: boolean;
+}
+
+export interface BotTemplateRecipe {
+  id: string;
+  name: string;
+  description: string;
+  title?: string | null;
+  role?: string | null;
+  instructions: string;
+  suggested_prompts: string[];
+  skill_names: string[];
+  mcp_server_ids: string[];
+  routines: Array<{
+    name: string;
+    prompt: string;
+    cron?: string | null;
+    interval_secs?: number | null;
+  }>;
+  memories: Array<{ key: string; content: string; tier: MemoryTier }>;
+  trusted: boolean;
+  tags: string[];
 }
 
 export interface SkillRecord {

@@ -64,8 +64,8 @@ impl TeamReviewStore {
     }
 
     pub fn create(&self, proposal: ReviewProposal) -> anyhow::Result<TeamReviewItem> {
-        if !matches!(proposal.kind.as_str(), "memory" | "skill") {
-            anyhow::bail!("review kind must be `memory` or `skill`");
+        if !matches!(proposal.kind.as_str(), "memory" | "skill" | "soul") {
+            anyhow::bail!("review kind must be `memory`, `skill`, or `soul`");
         }
         if proposal.key_or_name.trim().is_empty() || proposal.proposed_content.trim().is_empty() {
             anyhow::bail!("review key/name and content are required");

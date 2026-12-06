@@ -27,6 +27,8 @@ export const OverviewTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
   const [name, setName] = useState(agent.name);
   const [handle, setHandle] = useState(agent.handle);
   const [description, setDescription] = useState(agent.description);
+  const [title, setTitle] = useState(agent.title ?? '');
+  const [role, setRole] = useState(agent.role ?? '');
   const [instructions, setInstructions] = useState(agent.instructions);
   const [defaultMode, setDefaultMode] = useState<AgentMode>(agent.default_mode);
   const [defaultSecurity, setDefaultSecurity] = useState<SecurityPreset>(agent.default_security);
@@ -47,6 +49,8 @@ export const OverviewTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
     setName(agent.name);
     setHandle(agent.handle);
     setDescription(agent.description);
+    setTitle(agent.title ?? '');
+    setRole(agent.role ?? '');
     setInstructions(agent.instructions);
     setDefaultMode(agent.default_mode);
     setDefaultSecurity(agent.default_security);
@@ -82,6 +86,8 @@ export const OverviewTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
           handle: handle.trim() || agent.handle,
           description,
           instructions,
+          title: title.trim() || null,
+          role: role.trim() || null,
           default_mode: defaultMode,
           default_security: defaultSecurity,
           isolate_worktree: isolateWorktree,
@@ -97,6 +103,8 @@ export const OverviewTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
           name: name.trim() || agent.name,
           description,
           instructions,
+          title: title.trim() || null,
+          role: role.trim() || null,
           avatar_shape: 'boro',
           avatar_color: 'cobalt',
           default_mode: 'execute',
@@ -161,6 +169,34 @@ export const OverviewTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
           onChange={(e) => setDescription(e.target.value)}
         />
       </CardField>
+
+      <div className="sand-row-2">
+        <CardField label={t('tabs.overview.title')}>
+          <input
+            value={title}
+            disabled={!editable}
+            placeholder={t('tabs.overview.titlePlaceholder')}
+            onChange={(e) => setTitle(e.target.value)}
+          />
+        </CardField>
+        <CardField label={t('tabs.overview.role')}>
+          <input
+            value={role}
+            disabled={!editable}
+            placeholder={t('tabs.overview.rolePlaceholder')}
+            onChange={(e) => setRole(e.target.value)}
+          />
+        </CardField>
+      </div>
+
+      {agent.memory_migration_receipt && (
+        <div className="sand-standing-lock-badge">
+          {t('tabs.overview.migrationReceipt', {
+            shared: String(agent.memory_migration_receipt.shared_count),
+            private: String(agent.memory_migration_receipt.retained_private_count),
+          })}
+        </div>
+      )}
 
       {isTeamBot && (
         <>

@@ -357,6 +357,8 @@ pub async fn inbound_channel_event(
                 event.external_user_id,
                 uuid::Uuid::new_v4()
             )),
+            display_text: None,
+            initiator: Some("channel_message".to_string()),
         },
     };
     state
