@@ -65,7 +65,7 @@ test('proactive routine turn renders a delivery badge and assistant bubble witho
       turn_id: 'turn_proactive',
       user_prompt: '',
       mode: 'execute',
-      display_text: '⏰ Ten minute reminder',
+      display_text: 'Scheduled update: Ten minute reminder',
       initiator: 'proactive_routine',
       author: null,
       speaker: { kind: 'agent', agent_id: 'agt_personal_muse', handle: 'boro', name: 'Boro' },

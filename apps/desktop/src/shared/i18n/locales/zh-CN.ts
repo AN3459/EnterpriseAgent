@@ -756,7 +756,7 @@ export const zhCN = {
     memberPicker: '选择群成员 Bot（至少 2 位，当前已选 {count}）',
     personalAssistant: '私人助手',
     teamBot: '团队数字员工',
-    leadSelected: '主控 Lead ✓',
+    leadSelected: '主控 Lead（已选）',
     setLead: '设为主控',
     humans: '人类成员（Principal）',
     creating: '正在创建…',

@@ -773,7 +773,7 @@ export const enUS = {
     memberPicker: 'Select group members (at least 2; {count} selected)',
     personalAssistant: 'Personal assistant',
     teamBot: 'Team digital employee',
-    leadSelected: 'Lead ✓',
+    leadSelected: 'Lead (selected)',
     setLead: 'Set as lead',
     humans: 'Human members (principals)',
     creating: 'Creating…',

@@ -246,7 +246,7 @@ export const BotDetailsPane: React.FC = () => {
             key={task.task_id}
             title={
               <span>
-                {task.pinned_at_ms ? '📌 ' : ''}
+                {task.pinned_at_ms ? 'Pinned · ' : ''}
                 {task.title}
                 {task.unread_count > 0 && (
                   <span className="sand-unread-dot" style={{ marginLeft: 6 }}>

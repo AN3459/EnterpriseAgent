@@ -3,11 +3,11 @@ import type { NotificationRecord } from '../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../app-runtime/index.js';
 import { IconButton } from './index.js';
 
-function kindIcon(kind: string): string {
-  if (kind === 'approval_required') return '🛡️';
-  if (kind === 'routine_report') return '📊';
-  if (kind === 'reminder') return '⏰';
-  return '🔔';
+function kindLabel(kind: string): string {
+  if (kind === 'approval_required') return 'APR';
+  if (kind === 'routine_report') return 'RPT';
+  if (kind === 'reminder') return 'REM';
+  return 'SYS';
 }
 
 function relativeTime(ms: number): string {
@@ -37,9 +37,22 @@ export const NotificationCenter: React.FC = () => {
           aria-label="Notifications"
           onClick={() => runtime.toggleNotificationCenter()}
         >
-          🔔
+          <svg
+            width="17"
+            height="17"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" />
+            <path d="M13.7 21a2 2 0 0 1-3.4 0" />
+          </svg>
           {unread > 0 && <span className="sand-notification-badge">{unread > 99 ? '99+' : unread}</span>}
-          {prefs?.doNotDisturb && <span className="sand-notification-moon">🌙</span>}
+          {prefs?.doNotDisturb && <span className="sand-notification-moon">DND</span>}
         </button>
       </div>
 
@@ -87,7 +100,7 @@ export const NotificationCenter: React.FC = () => {
                   data-priority={item.priority}
                 >
                   <div className="sand-notification-card__head">
-                    <span>{kindIcon(item.kind)}</span>
+                    <span className="sand-notification-kind">{kindLabel(item.kind)}</span>
                     <strong>{item.title}</strong>
                     <small>{relativeTime(item.created_at_ms)}</small>
                   </div>

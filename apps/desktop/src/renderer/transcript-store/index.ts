@@ -263,7 +263,7 @@ export function reduceSessionEvent(
                 {
                   id: `p-${ev.seq}-${msg.turn_id}`,
                   kind: 'proactive' as const,
-                  title: msg.display_text?.replace(/^⏰\s*/, '') || 'Scheduled update',
+                  title: (msg.display_text || 'Scheduled update').replace(/^Scheduled update:\s*/, ''),
                   timestampMs: ev.timestamp_ms,
                 },
               ]

@@ -769,7 +769,7 @@ export const jaJP = {
     memberPicker: 'グループメンバーを選択（2 人以上、現在 {count} 人選択中）',
     personalAssistant: '個人アシスタント',
     teamBot: 'チームのデジタル従業員',
-    leadSelected: 'リード ✓',
+    leadSelected: 'リード（選択中）',
     setLead: 'リードに設定',
     humans: '人間のメンバー（プリンシパル）',
     creating: '作成中…',

@@ -960,9 +960,9 @@ async fn deliver_routine_notification(
             "routine_report"
         };
         let title = if kind == "reminder" {
-            format!("⏰ {}", routine.name)
+            format!("Reminder: {}", routine.name)
         } else {
-            format!("📊 {}", routine.name)
+            format!("Report: {}", routine.name)
         };
         let _ = state.create_user_notification(
             &recipient,

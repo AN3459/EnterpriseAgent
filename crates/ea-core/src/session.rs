@@ -683,7 +683,7 @@ async fn run_session_actor(
                     mentioned_agent_ids: vec![],
                     attachments: vec![],
                     client_turn_id: None,
-                    display_text: Some(format!("⏰ {title}")),
+                    display_text: Some(format!("Scheduled update: {title}")),
                     initiator: Some("proactive_routine".to_string()),
                 });
                 (emit)(EventMsg::TextDelta {

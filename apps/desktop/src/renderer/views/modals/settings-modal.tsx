@@ -1052,7 +1052,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                     data-size="sm"
                     onClick={() => void runtime.sendTestNotification()}
                   >
-                    🔔 {t('settings.notifications.test')}
+                    {t('settings.notifications.test')}
                   </button>
                 </div>
               </div>

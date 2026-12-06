@@ -3678,9 +3678,27 @@ code,
 }
 .sand-notification-moon {
   position: absolute;
-  bottom: -4px;
-  left: -4px;
-  font-size: 11px;
+  bottom: -6px;
+  left: -14px;
+  padding: 0 3px;
+  border-radius: 4px;
+  background: var(--sand-bg-elevated);
+  border: 1px solid var(--sand-border-primary);
+  color: var(--sand-text-secondary);
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+.sand-notification-kind {
+  min-width: 30px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--sand-bg-tertiary);
+  color: var(--sand-text-secondary);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-align: center;
 }
 .sand-notification-drawer {
   position: fixed;
@@ -3693,7 +3711,8 @@ code,
   flex-direction: column;
   border: 1px solid var(--sand-border-primary);
   border-radius: 16px;
-  background: var(--sand-bg-primary);
+  background: var(--sand-bg-elevated);
+  color: var(--sand-text-primary);
   box-shadow: 0 24px 70px rgba(0, 0, 0, 0.35);
   overflow: hidden;
 }
@@ -3800,7 +3819,8 @@ code,
   padding: 12px;
   border: 1px solid var(--sand-border-primary);
   border-radius: 12px;
-  background: var(--sand-bg-primary);
+  background: var(--sand-bg-elevated);
+  color: var(--sand-text-primary);
   box-shadow: 0 16px 45px rgba(0, 0, 0, 0.3);
 }
 .sand-notification-toast[data-priority='urgent'] {
