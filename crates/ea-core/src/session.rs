@@ -13,6 +13,7 @@ use ea_policy::{AuditStore, SentinelPolicy};
 use ea_protocol::{
     AgentKind, AgentMode, AgentProfile, AttachmentRef, CheckpointRecord, DecisionKind, Event,
     EventMsg, MessageAuthor, Op, PeerTaskSummary, PrincipalRecord, SecurityPreset, SessionMeta,
+    SubagentRecord,
     Submission, TurnEndStatus, TurnUsage, now_ms,
 };
 use ea_sandbox::egress::EgressProxyBridge;
@@ -48,6 +49,10 @@ pub struct SessionRuntimeConfig {
     pub hooks: Option<Arc<HookManager>>,
     pub scheduler: Option<Arc<RoutineScheduler>>,
     pub notification_webhook_url: Option<String>,
+    /// Team Bot shared-learning review queue (None for legacy/raw sessions).
+    pub review_store: Option<Arc<ea_extensions::TeamReviewStore>>,
+    /// True when the caller owns/manages the bound Team Bot (direct writes allowed).
+    pub caller_can_manage_agent: bool,
     /// Bound Personal Bot, Team Bot, or Group archetype.
     pub agent_profile: Option<AgentProfile>,
     /// Host-side service account HTTP headers injected via EgressProxyBridge.
@@ -78,6 +83,7 @@ pub struct SessionHandle {
     pty_manager: Arc<PtySessionManager>,
     rollout_path: PathBuf,
     checkpoints: Arc<Mutex<Vec<CheckpointRecord>>>,
+    subagents: Arc<DashMap<String, SubagentRecord>>,
     emit: EmitFn,
 }
 
@@ -127,6 +133,7 @@ impl SessionHandle {
         let interjections = Arc::new(InterjectionBuffer::<()>::new());
         let pty_manager = Arc::new(PtySessionManager::new());
         let checkpoints = Arc::new(Mutex::new(Vec::<CheckpointRecord>::new()));
+        let subagents = Arc::new(DashMap::<String, SubagentRecord>::new());
 
         let existing_seq = count_rollout_max_seq(&rollout_path);
         let mut meta = meta;
@@ -145,8 +152,33 @@ impl SessionHandle {
             let on_meta_update = on_meta_update.clone();
             let session_id = meta.session_id.clone();
             let notify_url = runtime_cfg.notification_webhook_url.clone();
+            let subagents_ref = subagents.clone();
 
             Arc::new(move |msg: EventMsg| {
+                if let EventMsg::SubagentUpdate {
+                    subagent_id,
+                    role,
+                    status,
+                    summary,
+                } = &msg
+                {
+                    let now = now_ms();
+                    let started_at_ms = subagents_ref
+                        .get(subagent_id)
+                        .map(|r| r.started_at_ms)
+                        .unwrap_or(now);
+                    subagents_ref.insert(
+                        subagent_id.clone(),
+                        SubagentRecord {
+                            subagent_id: subagent_id.clone(),
+                            role: role.clone(),
+                            status: status.clone(),
+                            summary: summary.clone(),
+                            started_at_ms,
+                            fresh_until_ms: now + 10_000,
+                        },
+                    );
+                }
                 if let EventMsg::ApprovalRequired {
                     title,
                     command_or_origin,
@@ -193,6 +225,10 @@ impl SessionHandle {
                 .is_some_and(|a| a.kind == AgentKind::Group || a.is_group)
             || meta.agent_kind == Some(AgentKind::Group);
         let egress_speaker = runtime_cfg.default_speaker.clone();
+        let approval_requested_by = runtime_cfg
+            .caller_profile
+            .as_ref()
+            .map(|c| c.id.clone());
 
         // Wire egress proxy `Ask` holds to GUI approval cards.
         if let Some(bridge) = &egress {
@@ -201,6 +237,7 @@ impl SessionHandle {
             let policy_ref = policy.clone();
             let sid = meta.session_id.clone();
             let spk = egress_speaker;
+            let requested_by = approval_requested_by.clone();
             bridge.set_approval_hook(Arc::new(
                 move |approval_id, category, title, detail, origin_host| {
                     let (tx_decision, rx_decision) = oneshot::channel::<DecisionKind>();
@@ -215,6 +252,7 @@ impl SessionHandle {
                         speaker: spk.clone(),
                         standing_grant_disabled_reason: is_group
                             .then(|| "group-chat".to_string()),
+                        requested_by: requested_by.clone(),
                     });
                     let policy_inner = policy_ref.clone();
                     let sid_inner = sid.clone();
@@ -257,6 +295,7 @@ impl SessionHandle {
             pty_manager: pty_manager.clone(),
             rollout_path,
             checkpoints: checkpoints.clone(),
+            subagents: subagents.clone(),
             emit: emit_raw.clone(),
         };
 
@@ -274,6 +313,8 @@ impl SessionHandle {
             egress,
             runtime_cfg.mcp_hub,
             runtime_cfg.memory_store,
+            runtime_cfg.review_store,
+            runtime_cfg.caller_can_manage_agent,
             runtime_cfg.hooks,
             runtime_cfg.scheduler,
             runtime_cfg.notification_webhook_url,
@@ -320,6 +361,18 @@ impl SessionHandle {
 
     pub fn has_pending_approval(&self, approval_id: &str) -> bool {
         self.pending_approvals.contains_key(approval_id)
+    }
+
+    pub fn has_any_pending_approval(&self) -> bool {
+        !self.pending_approvals.is_empty()
+    }
+
+    pub fn pending_approval_count(&self) -> usize {
+        self.pending_approvals.len()
+    }
+
+    pub fn list_subagents(&self) -> Vec<SubagentRecord> {
+        self.subagents.iter().map(|r| r.value().clone()).collect()
     }
 
     /// Directly appends an event to this session's `rollout.jsonl` and live broadcast channel.
@@ -399,6 +452,8 @@ async fn run_session_actor(
     egress: Option<Arc<EgressProxyBridge>>,
     mcp_hub: Option<Arc<McpHub>>,
     memory_store: Option<Arc<MemoryStore>>,
+    review_store: Option<Arc<ea_extensions::TeamReviewStore>>,
+    caller_can_manage_agent: bool,
     hooks: Option<Arc<HookManager>>,
     scheduler: Option<Arc<RoutineScheduler>>,
     notification_webhook_url: Option<String>,
@@ -566,8 +621,11 @@ async fn run_session_actor(
                         session_id: session_id.clone(),
                         agent_id: agent_id_snap.or_else(|| agent_profile.as_ref().map(|a| a.id.clone())),
                         agent_handle: agent_profile.as_ref().map(|a| a.handle.clone()),
-                        caller_id: caller_id_snap.or_else(|| caller_profile.as_ref().map(|c| c.id.clone())),
+                        caller_id: caller_id_snap
+                            .clone()
+                            .or_else(|| caller_profile.as_ref().map(|c| c.id.clone())),
                         caller_display_name: caller_name_snap
+                            .clone()
                             .or_else(|| caller_profile.as_ref().map(|c| c.display_name.clone())),
                         isolated_worktree: is_isolated_worktree,
                         status: "running".to_string(),
@@ -628,6 +686,7 @@ async fn run_session_actor(
                     Arc::new(move |approval_id, category, title, detail, cmd_or_origin| {
                         let (inner_tx, inner_rx) = oneshot::channel();
                         let (outer_tx, outer_rx) = oneshot::channel();
+                        let approved_by = caller_id_snap.clone();
                         pending.insert(approval_id.clone(), inner_tx);
                         if let Some(ledger) = &ledger_apr {
                             ledger.set_approval_waiting(&repo_apr, &sid_apr, true);
@@ -653,6 +712,7 @@ async fn run_session_actor(
                             speaker: spk.clone(),
                             standing_grant_disabled_reason: is_group_session
                                 .then(|| "group-chat".to_string()),
+                            requested_by: approved_by.clone(),
                         });
                         outer_rx
                     })
@@ -807,6 +867,8 @@ async fn run_session_actor(
                         repo_ledger: repo_ledger.clone(),
                         read_file_hashes: read_file_hashes.clone(),
                         memory_store: memory_store.clone(),
+                        review_store: review_store.clone(),
+                        caller_can_manage_agent,
                         hooks: hooks.clone(),
                         scheduler: scheduler.clone(),
                         llm: llm.clone(),

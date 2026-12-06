@@ -112,6 +112,11 @@ impl RoutineScheduler {
             last_status: None,
             agent_id,
             created_by,
+            run_as_display_name: None,
+            run_as_is_viewer: None,
+            viewer_can_trigger: None,
+            viewer_can_toggle: None,
+            viewer_can_delete: None,
         };
 
         let mode_json = serde_json::to_string(&rec.mode)?;
@@ -219,12 +224,28 @@ impl RoutineScheduler {
         let routine = self
             .get(id)?
             .ok_or_else(|| anyhow::anyhow!("routine not found: {id}"))?;
+        // Mark running before dispatching so the completion watcher can never be overwritten by
+        // a late post-dispatch `running` update.
+        self.update_run_result(&routine.id, routine.last_session_id.as_deref(), "running");
         match executor
             .execute_routine(routine.clone(), prompt_override, trigger_source)
             .await
         {
             Ok(session_id) => {
-                self.update_run_result(&routine.id, Some(&session_id), "running");
+                // Preserve a completion/failure that raced ahead of the dispatch return.
+                {
+                    let conn = self.conn.lock();
+                    let _ = conn.execute(
+                        "UPDATE routines SET last_run_ms = ?1, last_session_id = ?2,
+                         last_status = CASE
+                           WHEN last_status = 'completed'
+                             OR last_status = 'interrupted'
+                             OR last_status LIKE 'failed%' THEN last_status
+                           ELSE 'running' END
+                         WHERE id = ?3",
+                        params![now_ms(), session_id, routine.id],
+                    );
+                }
                 Ok(session_id)
             }
             Err(e) => {
@@ -290,14 +311,19 @@ impl RoutineScheduler {
 
             let exec = executor.clone();
             let rid = routine.id.clone();
-            let conn_updater = Arc::new(self.conn.lock().execute(
-                "UPDATE routines SET last_status = 'dispatched' WHERE id = ?1",
-                params![rid],
-            ));
-            let _ = conn_updater;
             match exec.execute_routine(routine.clone(), None, "scheduler").await {
                 Ok(sid) => {
-                    self.update_run_result(&rid, Some(&sid), "dispatched");
+                    let conn = self.conn.lock();
+                    let _ = conn.execute(
+                        "UPDATE routines SET last_run_ms = ?1, last_session_id = ?2,
+                         last_status = CASE
+                           WHEN last_status = 'completed'
+                             OR last_status = 'interrupted'
+                             OR last_status LIKE 'failed%' THEN last_status
+                           ELSE 'dispatched' END
+                         WHERE id = ?3",
+                        params![now_ms(), sid, rid],
+                    );
                 }
                 Err(e) => {
                     self.update_run_result(&rid, None, &format!("error: {e}"));
@@ -353,6 +379,11 @@ fn map_routine_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoutineRecord> {
         last_status: row.get(12)?,
         agent_id: row.get(13).ok().flatten(),
         created_by: row.get(14).ok().flatten(),
+        run_as_display_name: None,
+        run_as_is_viewer: None,
+        viewer_can_trigger: None,
+        viewer_can_toggle: None,
+        viewer_can_delete: None,
     })
 }
 

@@ -5,8 +5,16 @@
  * - Shared Files (`共享文件` modeled on `qlnp99`, listing session attachments with click-to-preview & download)
  * - Clean RBAC-gated capabilities, Checkpoints, and Conversation Reset / Group Delete
  */
-import React, { useState } from 'react';
-import type { AttachmentPreviewPayload, AttachmentRef } from '../../shared/ea-types.js';
+import React, { useEffect, useState } from 'react';
+import type {
+  AgentTaskView,
+  AgentWorkSnapshot,
+  AttachmentPreviewPayload,
+  AttachmentRef,
+  GroupSharedArtifact,
+  GroupSharedArtifactContent,
+  TeamReviewItem,
+} from '../../shared/ea-types.js';
 import { BoroCompanion3D, resolveBoroMoodFromActivity } from '../boro-3d/index.js';
 import {
   resolvePrimaryBoroAgent,
@@ -21,12 +29,14 @@ import {
   formatAttachmentExtension,
 } from '../chat-composer-draft-flow/attachments.js';
 import {
+  CardDialog,
   CardItem,
   CardItems,
   FileStageModal,
   GroupAvatar,
   Icon,
   IconButton,
+  MarkdownContent,
   MediaLightboxModal,
   WorktreeApplyCard,
 } from '../components/index.js';
@@ -49,6 +59,49 @@ export const BotDetailsPane: React.FC = () => {
     sessionId: string;
     attachment: AttachmentRef;
   } | null>(null);
+  const [taskThreads, setTaskThreads] = useState<AgentTaskView[]>([]);
+  const [agentWork, setAgentWork] = useState<AgentWorkSnapshot | null>(null);
+  const [pendingReviews, setPendingReviews] = useState<TeamReviewItem[]>([]);
+  const [sharedArtifacts, setSharedArtifacts] = useState<GroupSharedArtifact[]>([]);
+  const [artifactPreview, setArtifactPreview] = useState<GroupSharedArtifactContent | null>(null);
+
+  const loadAgentPanels = async () => {
+    const agentId = state.selectedAgentId;
+    const sessionId = state.selectedSessionId;
+    if (!agentId) {
+      setTaskThreads([]);
+      setAgentWork(null);
+      setPendingReviews([]);
+      setSharedArtifacts([]);
+      return;
+    }
+    const agent = state.agents.find((a) => a.id === agentId);
+    const principal = state.authSession?.principal ?? null;
+    const canReview = agent?.kind === 'team_bot' && canManageTeamBot(agent, principal);
+    const [tasks, work, reviews, artifacts] = await Promise.all([
+      runtime.mainRpc.listAgentTasks({ agentId }).catch(() => []),
+      runtime.mainRpc.getAgentWork({ agentId }).catch(() => null),
+      canReview
+        ? runtime.mainRpc
+            .listAgentReviews({ agentId, status: 'pending' })
+            .catch(() => [])
+        : Promise.resolve([]),
+      sessionId
+        ? runtime.mainRpc.listSessionArtifacts({ sessionId }).catch(() => [])
+        : Promise.resolve([]),
+    ]);
+    setTaskThreads(tasks);
+    setAgentWork(work);
+    setPendingReviews(reviews);
+    setSharedArtifacts(artifacts);
+  };
+
+  useEffect(() => {
+    void loadAgentPanels();
+    const timer = window.setInterval(() => void loadAgentPanels(), 10_000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.selectedAgentId, state.selectedSessionId, state.authSession?.principal.id]);
 
   if (!sidebar.infoPaneOpen || state.composingNewChat) {
     return null;
@@ -155,6 +208,196 @@ export const BotDetailsPane: React.FC = () => {
     </CardItems>
   );
 
+  const runtimeLabel = (stateValue: AgentTaskView['runtime_state']) =>
+    t(
+      stateValue === 'blocked'
+        ? 'details.runtimeBlocked'
+        : stateValue === 'in_progress'
+          ? 'details.runtimeInProgress'
+          : stateValue === 'done'
+            ? 'details.runtimeDone'
+            : 'details.runtimeIdle',
+    );
+
+  const patchTask = async (
+    task: AgentTaskView,
+    patch: { status?: 'open' | 'done'; pinned?: boolean; lastReadSeq?: number },
+  ) => {
+    if (!state.selectedAgentId) return;
+    try {
+      await runtime.mainRpc.patchAgentTask({
+        agentId: state.selectedAgentId,
+        taskId: task.task_id,
+        ...patch,
+      });
+      await loadAgentPanels();
+    } catch (err) {
+      runtime.setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const renderTaskSection = () => (
+    <CardItems title={t('details.tasks', { count: taskThreads.length })}>
+      {taskThreads.length === 0 ? (
+        <div className="sand-info-empty">{t('details.noTasks')}</div>
+      ) : (
+        taskThreads.slice(0, 8).map((task) => (
+          <CardItem
+            key={task.task_id}
+            title={
+              <span>
+                {task.pinned_at_ms ? '📌 ' : ''}
+                {task.title}
+                {task.unread_count > 0 && (
+                  <span className="sand-unread-dot" style={{ marginLeft: 6 }}>
+                    {task.unread_count}
+                  </span>
+                )}
+              </span>
+            }
+            description={`${task.status} · ${runtimeLabel(task.runtime_state)}${
+              task.source_entry_seq
+                ? ` · ${t('details.threadSource', { seq: String(task.source_entry_seq) })}`
+                : ''
+            }`}
+            onClick={() => {
+              if (task.unread_count > 0) {
+                void patchTask(task, {
+                  lastReadSeq: task.last_read_seq + task.unread_count,
+                });
+              }
+              void runtime.selectSession(task.thread_session_id);
+            }}
+            trailing={
+              <div
+                style={{ display: 'flex', alignItems: 'center', gap: '4px' }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  className="sand-btn"
+                  data-size="sm"
+                  onClick={() => void patchTask(task, { pinned: !task.pinned_at_ms })}
+                >
+                  {task.pinned_at_ms ? t('details.unpin') : t('details.pin')}
+                </button>
+                <button
+                  type="button"
+                  className="sand-btn"
+                  data-size="sm"
+                  onClick={() =>
+                    void patchTask(task, { status: task.status === 'done' ? 'open' : 'done' })
+                  }
+                >
+                  {task.status === 'done' ? t('details.markOpen') : t('details.markDone')}
+                </button>
+              </div>
+            }
+          />
+        ))
+      )}
+    </CardItems>
+  );
+
+  const renderBackgroundWorkSection = () => (
+    <CardItems title={t('details.backgroundWork')}>
+      <CardItem
+        title={`${t('details.subagents')}: ${agentWork?.subagents.length ?? 0}`}
+        description={
+          agentWork && agentWork.subagents.length > 0
+            ? agentWork.subagents.map((s) => `${s.role} · ${s.status}`).join(', ')
+            : t('details.none')
+        }
+      />
+      <CardItem
+        title={`${t('details.asyncTasks')}: ${agentWork?.async_tasks.length ?? 0}`}
+        description={
+          agentWork && agentWork.async_tasks.length > 0
+            ? agentWork.async_tasks.map((a) => `${a.mode} · ${a.status}`).join(', ')
+            : t('details.none')
+        }
+      />
+    </CardItems>
+  );
+
+  const renderReviewsSection = () =>
+    pendingReviews.length > 0 ? (
+      <CardItems title={t('details.pendingReviews')}>
+        {pendingReviews.map((item) => (
+          <CardItem
+            key={item.id}
+            title={`${item.kind === 'memory' ? t('details.reviewMemory') : t('details.reviewSkill')} · ${item.key_or_name}`}
+            description={item.summary || item.proposed_content.slice(0, 160)}
+            trailing={
+              <div style={{ display: 'flex', gap: '4px' }}>
+                <button
+                  type="button"
+                  className="sand-btn"
+                  data-size="sm"
+                  onClick={() =>
+                    void runtime.mainRpc
+                      .resolveAgentReview({
+                        agentId: item.agent_id,
+                        reviewId: item.id,
+                        decision: 'approve',
+                      })
+                      .then(loadAgentPanels)
+                  }
+                >
+                  {t('details.approve')}
+                </button>
+                <button
+                  type="button"
+                  className="sand-btn"
+                  data-size="sm"
+                  onClick={() =>
+                    void runtime.mainRpc
+                      .resolveAgentReview({
+                        agentId: item.agent_id,
+                        reviewId: item.id,
+                        decision: 'reject',
+                      })
+                      .then(loadAgentPanels)
+                  }
+                >
+                  {t('details.reject')}
+                </button>
+              </div>
+            }
+          />
+        ))}
+      </CardItems>
+    ) : null;
+
+  const renderArtifactsSection = () =>
+    sharedArtifacts.length > 0 ? (
+      <CardItems title={t('details.sharedDocs', { count: sharedArtifacts.length })}>
+        {sharedArtifacts.slice(0, 8).map((artifact) => (
+          <CardItem
+            key={artifact.path}
+            title={artifact.name}
+            description={t('details.docKind', {
+              kind: artifact.kind,
+              size: String(artifact.byte_size),
+            })}
+            leading={<Icon name="file-text" size="md" />}
+            onClick={() => {
+              if (!state.selectedSessionId) return;
+              void runtime.mainRpc
+                .readSessionArtifact({
+                  sessionId: state.selectedSessionId,
+                  path: artifact.path,
+                })
+                .then(setArtifactPreview)
+                .catch((err) =>
+                  runtime.setError(err instanceof Error ? err.message : String(err)),
+                );
+            }}
+          />
+        ))}
+      </CardItems>
+    ) : null;
+
   return (
     <aside className="sand-info-pane" data-details-pane="true">
       <div className="sand-info-header">
@@ -218,22 +461,24 @@ export const BotDetailsPane: React.FC = () => {
                       {isLead ? (
                         <span className="sand-lead-pill">{t('common.lead')}</span>
                       ) : (
-                        <button
-                          type="button"
-                          className="sand-btn"
-                          data-size="sm"
-                          onClick={() =>
-                            void runtime.setGroupMembers(activeAgent.id, {
-                              member_agent_ids: groupMemberIds,
-                              primary_agent_id: member.id,
-                              human_member_ids: activeAgent.human_member_ids,
-                            })
-                          }
-                        >
-                          {t('details.setLead')}
-                        </button>
+                        canTuneTeamBot && (
+                          <button
+                            type="button"
+                            className="sand-btn"
+                            data-size="sm"
+                            onClick={() =>
+                              void runtime.setGroupMembers(activeAgent.id, {
+                                member_agent_ids: groupMemberIds,
+                                primary_agent_id: member.id,
+                                human_member_ids: activeAgent.human_member_ids,
+                              })
+                            }
+                          >
+                            {t('details.setLead')}
+                          </button>
+                        )
                       )}
-                      {groupMembers.length > 2 && (
+                      {canTuneTeamBot && groupMembers.length > 1 && (
                         <IconButton
                           icon="close"
                           label={t('details.removeMember', { name: member.name })}
@@ -258,6 +503,21 @@ export const BotDetailsPane: React.FC = () => {
             })}
           </CardItems>
 
+          {canTuneTeamBot && (
+            <label className="sand-checkbox-row">
+              <input
+                type="checkbox"
+                checked={activeAgent.allow_member_add_bot ?? true}
+                onChange={(e) =>
+                  void runtime.updateAgent(activeAgent.id, {
+                    allow_member_add_bot: e.target.checked,
+                  })
+                }
+              />
+              <span>{t('details.allowMemberAdd')}</span>
+            </label>
+          )}
+
           {candidateToAdd.length > 0 && (
             <CardItems title={t('details.addMembers')}>
               {candidateToAdd.map((bot) => (
@@ -273,8 +533,12 @@ export const BotDetailsPane: React.FC = () => {
                       onClick={() =>
                         void runtime.setGroupMembers(activeAgent.id, {
                           member_agent_ids: [...groupMemberIds, bot.id],
-                          primary_agent_id: activeAgent.primary_agent_id,
-                          human_member_ids: activeAgent.human_member_ids,
+                          ...(canTuneTeamBot
+                            ? {
+                                primary_agent_id: activeAgent.primary_agent_id,
+                                human_member_ids: activeAgent.human_member_ids,
+                              }
+                            : {}),
                         })
                       }
                     >
@@ -286,7 +550,35 @@ export const BotDetailsPane: React.FC = () => {
             </CardItems>
           )}
 
+          {activeSession && (transcript?.groupActiveMembers.length ?? 0) > 0 && (
+            <CardItems title={t('details.activeGroupTurns')}>
+              {transcript?.groupActiveMembers.map((member) => (
+                <CardItem
+                  key={member.agent_id}
+                  title={`${member.name} (@${member.handle})`}
+                  description={`${member.status}${member.detail ? ` · ${member.detail}` : ''}`}
+                  trailing={
+                    <button
+                      type="button"
+                      className="sand-btn"
+                      data-size="sm"
+                      onClick={() =>
+                        void runtime.cancelGroupMemberTurn(
+                          activeSession.session_id,
+                          member.agent_id,
+                          'cancelled from details pane',
+                        )
+                      }
+                    >
+                      {t('common.cancel')}
+                    </button>
+                  }
+                />
+              ))}
+            </CardItems>
+          )}
           {renderSharedFilesSection()}
+          {renderArtifactsSection()}
 
           {groupCheckpoints.length > 0 && (
             <CardItems title={t('details.checkpoints', { count: groupCheckpoints.length })}>
@@ -374,6 +666,10 @@ export const BotDetailsPane: React.FC = () => {
           </div>
 
           {renderSharedFilesSection()}
+          {renderTaskSection()}
+          {renderBackgroundWorkSection()}
+          {renderReviewsSection()}
+          {renderArtifactsSection()}
 
           {activeSession && state.worktreeDiff?.isolated && (
             <CardItems title={t('details.workspaceApply')}>
@@ -467,6 +763,9 @@ export const BotDetailsPane: React.FC = () => {
           </div>
 
           {renderSharedFilesSection()}
+          {renderTaskSection()}
+          {renderBackgroundWorkSection()}
+          {renderArtifactsSection()}
 
           <CardItems title={t('details.assistantSettings')}>
             <CardItem
@@ -558,6 +857,29 @@ export const BotDetailsPane: React.FC = () => {
           }
           onClose={() => setFileStageAtt(null)}
         />
+      )}
+
+      {artifactPreview && (
+        <CardDialog
+          size="lg"
+          title={artifactPreview.name}
+          onClose={() => setArtifactPreview(null)}
+        >
+          {artifactPreview.kind === 'markdown' ? (
+            <MarkdownContent content={artifactPreview.text} />
+          ) : artifactPreview.kind === 'html' || artifactPreview.kind === 'svg' ? (
+            <iframe
+              title={artifactPreview.name}
+              sandbox=""
+              srcDoc={artifactPreview.text}
+              style={{ width: '100%', height: '60vh', border: '1px solid var(--sand-border)' }}
+            />
+          ) : (
+            <pre className="sand-mono-box" style={{ maxHeight: '60vh', overflow: 'auto' }}>
+              {artifactPreview.text}
+            </pre>
+          )}
+        </CardDialog>
       )}
     </aside>
   );

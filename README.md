@@ -100,6 +100,13 @@ Personal and group chats no longer send the employee machine's local `cwd` to th
 
 Attachments are stored only under `<data_dir>/sessions/<session_id>/attachments/`; the daemon grants the session's `read_file` and macOS Seatbelt shell command read-only access to that directory and the session `mcp/` spill directory without exposing `enterprise_agent.db` or sibling sessions.
 
+## Team Bot Completion
+
+Team Bot completion follows [`TEAM_BOT_COMPLETION_DEV_GUIDE.md`](TEAM_BOT_COMPLETION_DEV_GUIDE.md): per-viewer roster projection (`viewer_role` / `viewer_session_id`), private 1:1 transcript isolation, restricted visibility with Viewer/Department/Organization grants, credential-free Bot cloning, Task Threads from any message, the background-work capsule, shared-memory/skill review queues, group-room reply routing with incremental `<room_shared_context>`, `[PASS]` settlement, single-member cancellation, shared room workspaces/artifacts, routine completion sync/cooldown, and per-Bot Slack/Microsoft Teams channel installations with an inbound event bridge.
+
+The five Phase 7 acceptance tests live in [`crates/ea-gateway/tests/team_bot_completion.rs`](crates/ea-gateway/tests/team_bot_completion.rs).
+
+
 ## Connecting Mac Studio (`Qwen 3.8 Next`) + Migrating Daemon to Mac mini
 
 1. **On Mac Studio (Mother-ship Inference)**: Start your OpenAI-compatible server (MLX / vLLM / SGLang) listening on LAN, e.g. `http://mac-studio.local:8000/v1`.

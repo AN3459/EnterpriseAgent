@@ -100,6 +100,7 @@ export interface CoordinatorSource {
       mentionedAgentIds?: string[];
       author?: MessageAuthor;
       attachments?: AttachmentRef[];
+      replyToSeq?: number;
     },
   ): Promise<unknown>;
   uploadSessionAttachment(

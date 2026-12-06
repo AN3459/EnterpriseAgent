@@ -1,7 +1,7 @@
 /** Deep-link and internal navigation route codec (`enterprise-agent://v1/...`). */
 
 export type BotConfigurationTab =
-  'overview' | 'skills' | 'memories' | 'automations' | 'secrets' | 'access' | 'checkpoints';
+  'overview' | 'skills' | 'memories' | 'automations' | 'secrets' | 'access' | 'channels' | 'checkpoints';
 
 export type AppRoute =
   | { kind: 'agent'; agentId: string; sessionId?: string; tab?: BotConfigurationTab }
@@ -15,6 +15,7 @@ const ALLOWED_TABS = new Set<BotConfigurationTab>([
   'automations',
   'secrets',
   'access',
+  'channels',
   'checkpoints',
 ]);
 

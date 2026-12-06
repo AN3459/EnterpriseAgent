@@ -15,7 +15,8 @@ use ea_core::{
     validate_and_copy_attachments,
 };
 use ea_protocol::{
-    AgentKind, AgentProfile, EventMsg, GroupMemberActivity, Op, Submission, TurnEndStatus,
+    AgentKind, AgentProfile, AsyncBotTaskView, EventMsg, GroupMemberActivity, Op, Submission,
+    TurnEndStatus, now_ms,
 };
 use uuid::Uuid;
 
@@ -27,6 +28,8 @@ pub struct GatewayBotRouter {
     deliveries: Arc<DashMap<String, Arc<TrackedDelivery>>>,
     /// Dedicated target sessions keyed by `(scope_key, target_agent_id) -> session_id`.
     bot_sessions: DashMap<(String, String), String>,
+    /// Async / fire-and-forget cross-bot deliveries for the background-work capsule.
+    async_tasks: DashMap<String, AsyncBotTaskView>,
 }
 
 impl GatewayBotRouter {
@@ -36,6 +39,7 @@ impl GatewayBotRouter {
             quota: Arc::new(BotQuotaTracker::default()),
             deliveries: Arc::new(DashMap::new()),
             bot_sessions: DashMap::new(),
+            async_tasks: DashMap::new(),
         }
     }
 
@@ -49,6 +53,22 @@ impl GatewayBotRouter {
 
     pub fn register_worker_session(&self, key: (String, String), sid: String) {
         self.bot_sessions.insert(key, sid);
+    }
+
+    /// Returns async/fire-and-forget deliveries where `agent_id` is sender or target.
+    pub fn list_async_deliveries_for_agent(&self, agent_id: &str) -> Vec<AsyncBotTaskView> {
+        let mut rows: Vec<_> = self
+            .async_tasks
+            .iter()
+            .filter_map(|entry| {
+                let row = entry.value();
+                (row.target_agent_id == agent_id
+                    || row.sender_agent_id.as_deref() == Some(agent_id))
+                .then(|| row.clone())
+            })
+            .collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.updated_at_ms));
+        rows
     }
 
     fn upgrade_state(&self) -> Result<Arc<GatewayState>, BotRouterError> {
@@ -79,7 +99,8 @@ impl GatewayBotRouter {
             })
             .ok_or_else(|| BotRouterError::TargetNotFound(format!("Bot `{target}` not found")))?;
 
-        if !found.is_visible_to(caller_principal_id) {
+        let caller_principal = state.agent_store.resolve_principal(caller_principal_id);
+        if !found.is_visible_to_principal(&caller_principal) {
             return Err(BotRouterError::Unauthorized(format!(
                 "Principal `{caller_principal_id}` cannot access `{}`",
                 found.handle
@@ -168,6 +189,10 @@ impl GatewayBotRouter {
                     audit_store: Some(state.audit_store.clone()),
                     mcp_hub: Some(state.mcp_hub.clone()),
                     memory_store: Some(state.memory_store.clone()),
+                    review_store: Some(state.reviews.clone()),
+                    caller_can_manage_agent: target
+                        .effective_role_for(&state.agent_store.resolve_principal(caller_principal_id))
+                        .is_some_and(|r| matches!(r, ea_protocol::BotAccessRole::Owner | ea_protocol::BotAccessRole::Manager)),
                     hooks: Some(state.hooks.clone()),
                     scheduler: Some(state.scheduler.clone()),
                     notification_webhook_url: cfg.notification_webhook_url,
@@ -221,9 +246,10 @@ impl BotRouter for GatewayBotRouter {
         caller_principal_id: &str,
     ) -> Result<Vec<BotDirectoryEntry>, BotRouterError> {
         let state = self.upgrade_state()?;
+        let caller_principal = state.agent_store.resolve_principal(caller_principal_id);
         let agents = state
             .agent_store
-            .list_visible_for(caller_principal_id)
+            .list_visible_for_principal(&caller_principal)
             .map_err(|e| BotRouterError::Internal(e.to_string()))?;
 
         let entries = agents
@@ -307,6 +333,29 @@ impl BotRouter for GatewayBotRouter {
 
         let target_sid = target_handle.meta.lock().session_id.clone();
         let delivery_id = format!("dlv_{}", &Uuid::new_v4().to_string()[..10]);
+        let mode_label = match req.mode {
+            BotPromptMode::Blocking => "blocking",
+            BotPromptMode::Async => "async",
+            BotPromptMode::FireAndForget => "fire_and_forget",
+        };
+        if req.mode != BotPromptMode::Blocking {
+            let now = now_ms();
+            self.async_tasks.insert(
+                delivery_id.clone(),
+                AsyncBotTaskView {
+                    delivery_id: delivery_id.clone(),
+                    sender_agent_id: req.sender_agent_id.clone(),
+                    target_agent_id: target.id.clone(),
+                    caller_id: Some(req.caller_principal_id.clone()),
+                    mode: mode_label.to_string(),
+                    status: "running".to_string(),
+                    prompt_summary: req.prompt.chars().take(240).collect(),
+                    session_id: Some(target_sid.clone()),
+                    started_at_ms: now,
+                    updated_at_ms: now,
+                },
+            );
+        }
 
         // Copy up to 8 / <=25 MiB attachments into target session attachments/<delivery_id>/
         let attach_dir = state
@@ -385,6 +434,8 @@ impl BotRouter for GatewayBotRouter {
         let target_sid_c = target_sid.clone();
         let state_weak = self.state.clone();
         let tracked_c = tracked.clone();
+        let async_tasks_c = self.async_tasks.clone();
+        let requested_by_c = req.caller_principal_id.clone();
 
         tokio::spawn(async move {
             let _lease_guard = lease;
@@ -471,6 +522,7 @@ impl BotRouter for GatewayBotRouter {
                                                 &target_sid_c,
                                                 other,
                                                 &speaker_for_room,
+                                                &requested_by_c,
                                             );
                                         }
                                     }
@@ -500,6 +552,13 @@ impl BotRouter for GatewayBotRouter {
                 });
             }
 
+            if let Some(mut row) = async_tasks_c.get_mut(&delivery_id_c) {
+                row.status = final_status.clone();
+                row.updated_at_ms = now_ms();
+                if let Some(err) = &final_err {
+                    row.prompt_summary = format!("{} · error: {err}", row.prompt_summary);
+                }
+            }
             let result = BotTurnResult {
                 delivery_id: delivery_id_c.clone(),
                 finished: true,

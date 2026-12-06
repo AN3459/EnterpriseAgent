@@ -1,13 +1,23 @@
 /** Bot governance, secrets vault, memories & sidebar pin RPC contracts modeled on `bots.ts`. */
 import { rpcMethod } from '../ipc/declaration.js';
-import { rpcArray, rpcBoolean, rpcNullable, rpcOptional, rpcString } from '../ipc/schema.js';
+import { rpcArray, rpcBoolean, rpcNullable, rpcObject, rpcOptional, rpcString } from '../ipc/schema.js';
 import type {
   AgentProfile,
+  AgentTaskView,
+  AgentWorkSnapshot,
+  BotAccessGrant,
   BotSecretView,
+  BotVisibility,
+  ChannelIdentityLink,
+  ChannelInstallation,
+  GroupSharedArtifact,
+  GroupSharedArtifactContent,
   MemoryRecord,
   SessionMeta,
   SidebarSectionConfig,
+  TeamReviewItem,
 } from '../ea-types.js';
+import { rpcNumber } from '../ipc/schema.js';
 import {
   agentIdField,
   agentKindField,
@@ -41,6 +51,9 @@ export function createBotMethods() {
       allow_collaborator_routines: rpcOptional(rpcBoolean()),
       approver_ids: rpcOptional(rpcArray(nonBlankString)),
       suggested_prompts: rpcOptional(rpcArray(rpcString())),
+      visibility: rpcOptional(rpcString()),
+      access_grants: rpcOptional(rpcArray(rpcObject({ subject_kind: rpcString(), subject_id: rpcString(), role: rpcString() }))),
+      allow_member_add_bot: rpcOptional(rpcBoolean()),
     }),
     updateGrokBotAgent: rpcMethod<AgentProfile>().args({
       agentId: agentIdField,
@@ -52,6 +65,9 @@ export function createBotMethods() {
       avatar_color: rpcOptional(rpcString()),
       managers: rpcOptional(rpcArray(nonBlankString)),
       published: rpcOptional(rpcBoolean()),
+      visibility: rpcOptional(rpcString()),
+      access_grants: rpcOptional(rpcArray(rpcObject({ subject_kind: rpcString(), subject_id: rpcString(), role: rpcString() }))),
+      allow_member_add_bot: rpcOptional(rpcBoolean()),
       default_mode: rpcOptional(agentModeField),
       default_security: rpcOptional(securityPresetField),
       isolate_worktree: rpcOptional(rpcBoolean()),
@@ -131,12 +147,86 @@ export function createBotMethods() {
       default_mode: rpcOptional(agentModeField),
       default_security: rpcOptional(securityPresetField),
       avatar_color: rpcOptional(rpcString()),
+      client_nonce: rpcOptional(rpcString()),
+      visibility: rpcOptional(rpcString()),
+      allow_member_add_bot: rpcOptional(rpcBoolean()),
     }),
     updateGrokBotGroupMembers: rpcMethod<AgentProfile>().args({
       groupId: agentIdField,
       member_agent_ids: rpcArray(agentIdField),
       primary_agent_id: rpcOptional(rpcNullable(agentIdField)),
       human_member_ids: rpcOptional(rpcArray(nonBlankString)),
+    }),
+    duplicateGrokBotAgent: rpcMethod<{ agent: AgentProfile; clone_receipt_id: string }>().args({
+      agentId: agentIdField,
+      name: rpcOptional(rpcString()),
+      handle: rpcOptional(rpcString()),
+      as_personal: rpcOptional(rpcBoolean()),
+    }),
+    listAgentTasks: rpcMethod<AgentTaskView[]>().args({
+      agentId: agentIdField,
+      includeRecentlyDone: rpcOptional(rpcBoolean()),
+    }),
+    createAgentTask: rpcMethod<AgentTaskView>().args({
+      agentId: agentIdField,
+      title: rpcOptional(rpcString()),
+      parentSessionId: rpcOptional(rpcString()),
+      sourceEntrySeq: rpcOptional(rpcNumber()),
+      initialPrompt: rpcOptional(rpcString()),
+      cwd: rpcOptional(rpcString()),
+    }),
+    patchAgentTask: rpcMethod<AgentTaskView>().args({
+      agentId: agentIdField,
+      taskId: nonBlankString,
+      status: rpcOptional(rpcString()),
+      pinned: rpcOptional(rpcBoolean()),
+      lastReadSeq: rpcOptional(rpcNumber()),
+      title: rpcOptional(rpcString()),
+    }),
+    getAgentWork: rpcMethod<AgentWorkSnapshot>().args({ agentId: agentIdField }),
+    listAgentReviews: rpcMethod<TeamReviewItem[]>().args({
+      agentId: agentIdField,
+      status: rpcOptional(rpcString()),
+    }),
+    resolveAgentReview: rpcMethod<TeamReviewItem>().args({
+      agentId: agentIdField,
+      reviewId: nonBlankString,
+      decision: rpcString(),
+      note: rpcOptional(rpcString()),
+    }),
+    listAgentChannels: rpcMethod<ChannelInstallation[]>().args({ agentId: agentIdField }),
+    connectAgentChannel: rpcMethod<ChannelInstallation>().args({
+      agentId: agentIdField,
+      provider: rpcString(),
+      workspaceOrTenantId: nonBlankString,
+      workspaceName: rpcOptional(rpcString()),
+      botTokenSecretName: rpcOptional(rpcString()),
+      signingSecret: rpcOptional(rpcString()),
+    }),
+    approveAgentChannel: rpcMethod<ChannelInstallation>().args({
+      agentId: agentIdField,
+      provider: rpcString(),
+      workspaceOrTenantId: nonBlankString,
+    }),
+    disconnectAgentChannel: rpcMethod<{ deleted: boolean }>().args({
+      agentId: agentIdField,
+      provider: rpcString(),
+      workspaceId: nonBlankString,
+    }),
+    listSessionArtifacts: rpcMethod<GroupSharedArtifact[]>().args({ sessionId: nonBlankString }),
+    readSessionArtifact: rpcMethod<GroupSharedArtifactContent>().args({
+      sessionId: nonBlankString,
+      path: nonBlankString,
+    }),
+    linkChannelIdentity: rpcMethod<ChannelIdentityLink>().args({
+      provider: rpcString(),
+      externalUserId: nonBlankString,
+      principalId: nonBlankString,
+    }),
+    cancelGroupMemberTurn: rpcMethod<{ delivered: boolean; agent_id: string; session_id: string }>().args({
+      sessionId: nonBlankString,
+      agentId: agentIdField,
+      reason: rpcOptional(rpcString()),
     }),
   };
 }

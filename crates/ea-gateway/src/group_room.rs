@@ -11,6 +11,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ea_core::read_rollout_events_after;
+
 use ea_core::{SessionHandle, SessionRuntimeConfig};
 use ea_protocol::{
     AgentProfile, AttachmentRef, EventMsg, GroupMemberActivity, MessageAuthor, Op, Submission,
@@ -19,6 +21,227 @@ use ea_protocol::{
 use uuid::Uuid;
 
 use crate::GatewayState;
+
+/// One human/agent message retained in the in-process room transcript for incremental context.
+#[derive(Debug, Clone)]
+pub struct RoomSharedMessage {
+    /// Monotonic room message sequence (independent from rollout event seq).
+    pub seq: u64,
+    /// Latest room rollout event sequence associated with this message, when known.
+    pub event_seq: u64,
+    /// `human` | `agent`
+    pub speaker_kind: String,
+    pub speaker_id: String,
+    pub speaker_handle: String,
+    pub speaker_name: String,
+    pub text: String,
+    /// Only settled turns enter the incremental shared context (never an in-flight human turn).
+    pub completed: bool,
+}
+
+pub fn append_room_message(
+    state: &GatewayState,
+    room_session_id: &str,
+    event_seq: u64,
+    speaker_kind: &str,
+    speaker_id: &str,
+    speaker_handle: &str,
+    speaker_name: &str,
+    text: &str,
+) -> RoomSharedMessage {
+    use std::sync::atomic::Ordering;
+    let seq = state.room_message_counter.fetch_add(1, Ordering::SeqCst) + 1;
+    let msg = RoomSharedMessage {
+        seq,
+        event_seq,
+        speaker_kind: speaker_kind.to_string(),
+        speaker_id: speaker_id.to_string(),
+        speaker_handle: speaker_handle.to_string(),
+        speaker_name: speaker_name.to_string(),
+        text: text.to_string(),
+        completed: speaker_kind == "agent",
+    };
+    state
+        .room_shared_messages
+        .entry(room_session_id.to_string())
+        .or_default()
+        .push(msg.clone());
+    msg
+}
+
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+pub fn format_room_shared_context(
+    state: &GatewayState,
+    group: &AgentProfile,
+    room_session_id: &str,
+    current_member: &AgentProfile,
+    members: &[AgentProfile],
+    reply_to: Option<&RoomSharedMessage>,
+) -> String {
+    let cursor = state
+        .room_member_cursors
+        .get(&(room_session_id.to_string(), current_member.id.clone()))
+        .map(|v| *v)
+        .unwrap_or(0);
+    let messages = state
+        .room_shared_messages
+        .get(room_session_id)
+        .map(|rows| {
+            rows.iter()
+                .filter(|m| m.seq > cursor && m.completed)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if messages.is_empty() && reply_to.is_none() {
+        return String::new();
+    }
+    let mut lines = vec![format!(
+        "<room_shared_context room_id=\"{}\" room_session_id=\"{}\" room_name=\"{}\">",
+        group.id,
+        room_session_id,
+        xml_escape(&group.name)
+    )];
+    lines.push("  <peers>".to_string());
+    for peer in members {
+        lines.push(format!(
+            "    <peer id=\"{}\" handle=\"@{}\" name=\"{}\">{}</peer>",
+            peer.id,
+            xml_escape(&peer.handle),
+            xml_escape(&peer.name),
+            xml_escape(peer.description.trim())
+        ));
+    }
+    lines.push("  </peers>".to_string());
+    lines.push("  <new_messages>".to_string());
+    for msg in &messages {
+        let is_self = msg.speaker_kind == "agent" && msg.speaker_id == current_member.id;
+        lines.push(format!(
+            "    <msg speaker_kind=\"{}\" speaker_name=\"{}\" is_self=\"{}\">{}</msg>",
+            msg.speaker_kind,
+            xml_escape(&msg.speaker_name),
+            is_self,
+            xml_escape(&msg.text)
+        ));
+    }
+    lines.push("  </new_messages>".to_string());
+    if let Some(msg) = reply_to {
+        let is_self = msg.speaker_kind == "agent" && msg.speaker_id == current_member.id;
+        let speaker_name = if msg.speaker_kind == "agent" {
+            format!("@{}", msg.speaker_handle)
+        } else {
+            msg.speaker_name.clone()
+        };
+        lines.push(format!(
+            "  <reply_to speaker_kind=\"{}\" speaker_name=\"{}\" is_self=\"{}\">{}</reply_to>",
+            msg.speaker_kind,
+            xml_escape(&speaker_name),
+            is_self,
+            xml_escape(&msg.text)
+        ));
+    }
+    lines.push("</room_shared_context>".to_string());
+    lines.join("\n")
+}
+
+pub fn latest_room_message_seq(state: &GatewayState, room_session_id: &str) -> u64 {
+    state
+        .room_shared_messages
+        .get(room_session_id)
+        .and_then(|rows| rows.last().map(|m| m.seq))
+        .unwrap_or(0)
+}
+
+fn find_message_by_event_or_seq(
+    state: &GatewayState,
+    room_session_id: &str,
+    seq: u64,
+) -> Option<RoomSharedMessage> {
+    state
+        .room_shared_messages
+        .get(room_session_id)
+        .and_then(|rows| {
+            rows.iter()
+                .rev()
+                .find(|m| m.event_seq == seq || m.seq == seq)
+                .cloned()
+        })
+}
+
+fn reply_message_from_event(ev: &ea_protocol::Event) -> Option<RoomSharedMessage> {
+    match &ev.msg {
+        EventMsg::TurnStarted {
+            user_prompt,
+            author,
+            speaker,
+            ..
+        } => {
+            let (kind, id, handle, name) = match speaker.as_ref().or(author.as_ref())? {
+                MessageAuthor::Human {
+                    principal_id,
+                    display_name,
+                } => ("human", principal_id.clone(), String::new(), display_name.clone()),
+                MessageAuthor::Agent {
+                    agent_id,
+                    handle,
+                    name,
+                } => ("agent", agent_id.clone(), handle.clone(), name.clone()),
+            };
+            Some(RoomSharedMessage {
+                seq: 0,
+                event_seq: ev.seq,
+                speaker_kind: kind.to_string(),
+                speaker_id: id,
+                speaker_handle: handle,
+                speaker_name: name,
+                text: user_prompt.clone(),
+                completed: true,
+            })
+        }
+        EventMsg::TextDelta { delta, speaker } => {
+            let MessageAuthor::Agent {
+                agent_id,
+                handle,
+                name,
+            } = speaker.as_ref()?
+            else {
+                return None;
+            };
+            Some(RoomSharedMessage {
+                seq: 0,
+                event_seq: ev.seq,
+                speaker_kind: "agent".to_string(),
+                speaker_id: agent_id.clone(),
+                speaker_handle: handle.clone(),
+                speaker_name: name.clone(),
+                text: delta.clone(),
+                completed: true,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn resolve_reply_message(
+    state: &GatewayState,
+    room_handle: &SessionHandle,
+    reply_to_seq: u64,
+) -> Option<RoomSharedMessage> {
+    let room_session_id = room_handle.meta.lock().session_id.clone();
+    if let Some(msg) = find_message_by_event_or_seq(state, &room_session_id, reply_to_seq) {
+        return Some(msg);
+    }
+    read_rollout_events_after(room_handle.rollout_path(), reply_to_seq.saturating_sub(1))
+        .into_iter()
+        .find(|ev| ev.seq == reply_to_seq)
+        .and_then(|ev| reply_message_from_event(&ev))
+}
 
 pub fn agent_to_speaker(agent: &AgentProfile) -> MessageAuthor {
     MessageAuthor::Agent {
@@ -152,6 +375,10 @@ pub async fn ensure_group_worker_session(
             audit_store: Some(state.audit_store.clone()),
             mcp_hub: Some(state.mcp_hub.clone()),
             memory_store: Some(state.memory_store.clone()),
+            review_store: Some(state.reviews.clone()),
+            // Group workers are reused across human speakers; never bake one caller's manager
+            // privilege into the shared worker. All Agent-scope learning enters review.
+            caller_can_manage_agent: false,
             hooks: Some(state.hooks.clone()),
             scheduler: Some(state.scheduler.clone()),
             notification_webhook_url: cfg.notification_webhook_url,
@@ -187,6 +414,7 @@ pub fn bridge_worker_event_into_room(
     worker_session_id: &str,
     msg: EventMsg,
     speaker: &MessageAuthor,
+    requested_by: &str,
 ) {
     match msg {
         EventMsg::ReasoningDelta { delta, .. } => {
@@ -253,6 +481,9 @@ pub fn bridge_worker_event_into_room(
             state
                 .group_pending_approvals
                 .insert(approval_id.clone(), worker_session_id.to_string());
+            state
+                .group_approval_requesters
+                .insert(approval_id.clone(), requested_by.to_string());
             room_handle.emit_event_msg(EventMsg::ApprovalRequired {
                 approval_id,
                 category,
@@ -261,6 +492,7 @@ pub fn bridge_worker_event_into_room(
                 command_or_origin,
                 speaker: Some(speaker.clone()),
                 standing_grant_disabled_reason: Some("group-chat".to_string()),
+                requested_by: (!requested_by.is_empty()).then(|| requested_by.to_string()),
             });
         }
         _ => {}
@@ -277,6 +509,7 @@ pub fn spawn_group_user_turn(
     prompt: String,
     author: Option<MessageAuthor>,
     mentioned_agent_ids: Vec<String>,
+    reply_to_seq: Option<u64>,
     attachments: Vec<AttachmentRef>,
 ) {
     tokio::spawn(async move {
@@ -297,9 +530,24 @@ pub fn spawn_group_user_turn(
             return;
         }
 
+        let room_sid = room_handle.meta.lock().session_id.clone();
+        let reply_msg = reply_to_seq.and_then(|seq| resolve_reply_message(&state, &room_handle, seq));
+        let reply_target = reply_msg.as_ref().and_then(|msg| {
+            if msg.speaker_kind == "agent" {
+                members.iter().find(|m| m.id == msg.speaker_id).cloned()
+            } else {
+                None
+            }
+        });
+
         let explicit_targets = extract_explicit_mentions(&prompt, &mentioned_agent_ids, &members);
         let has_explicit = !explicit_targets.is_empty();
-        let explicit_ids: Vec<String> = explicit_targets.iter().map(|m| m.id.clone()).collect();
+        let mut mention_ids: Vec<String> = explicit_targets.iter().map(|m| m.id.clone()).collect();
+        if let Some(target) = &reply_target
+            && !mention_ids.contains(&target.id)
+        {
+            mention_ids.push(target.id.clone());
+        }
         let group_turn_id = format!("gturn_{}", &Uuid::new_v4().to_string()[..8]);
         let room_mode = room_handle.meta.lock().mode;
 
@@ -309,13 +557,33 @@ pub fn spawn_group_user_turn(
             mode: room_mode,
             author: Some(resolved_author.clone()),
             speaker: None,
-            mentioned_agent_ids: explicit_ids,
+            mentioned_agent_ids: mention_ids,
             attachments: attachments.clone(),
             client_turn_id: None,
         });
+        let human_event_seq = room_handle.meta.lock().last_seq;
+        let (human_id, human_name) = match &resolved_author {
+            MessageAuthor::Human {
+                principal_id,
+                display_name,
+            } => (principal_id.clone(), display_name.clone()),
+            MessageAuthor::Agent { agent_id, name, .. } => (agent_id.clone(), name.clone()),
+        };
+        append_room_message(
+            &state,
+            &room_sid,
+            human_event_seq,
+            "human",
+            &human_id,
+            "",
+            &human_name,
+            &prompt,
+        );
 
         let targets: Vec<AgentProfile> = if has_explicit {
             explicit_targets
+        } else if let Some(target) = reply_target.clone() {
+            vec![target]
         } else {
             let primary_id = group_profile
                 .primary_agent_id
@@ -328,6 +596,13 @@ pub fn spawn_group_user_turn(
             }
         };
 
+        let route_detail = if !has_explicit && reply_msg.is_some() {
+            "Reply-to routing"
+        } else if has_explicit {
+            "Direct @mention"
+        } else {
+            "Primary lead triaging"
+        };
         let active_init: Vec<GroupMemberActivity> = targets
             .iter()
             .map(|m| GroupMemberActivity {
@@ -335,11 +610,7 @@ pub fn spawn_group_user_turn(
                 handle: m.handle.clone(),
                 name: m.name.clone(),
                 status: "thinking".to_string(),
-                detail: Some(if !has_explicit {
-                    "Primary lead triaging".to_string()
-                } else {
-                    "Direct @mention".to_string()
-                }),
+                detail: Some(route_detail.to_string()),
             })
             .collect();
         room_handle.emit_event_msg(EventMsg::GroupTurnStateChanged {
@@ -355,14 +626,7 @@ pub fn spawn_group_user_turn(
                 format!("[Group Message from @{handle} ({name})]")
             }
         };
-        let room_sid = room_handle.meta.lock().session_id.clone();
-        let contextual_prompt = if !has_explicit {
-            format!(
-                "{author_tag}\n[GroupRoom session_id={room_sid}]\n{prompt}"
-            )
-        } else {
-            format!("{author_tag}\n{prompt}")
-        };
+        let context_cursor = latest_room_message_seq(&state, &room_sid);
 
         let mut futs = Vec::with_capacity(targets.len());
         for target in &targets {
@@ -371,13 +635,44 @@ pub fn spawn_group_user_turn(
             let gp = group_profile.clone();
             let ms = members.clone();
             let cid = caller_id.clone();
-            let p_str = contextual_prompt.clone();
             let target_c = target.clone();
             let atts_c = attachments.clone();
-
-            futs.push(tokio::spawn(async move {
-                run_single_group_member_turn(st, rh, gp, target_c, ms, cid, p_str, atts_c).await
-            }));
+            let reply_for_context = reply_msg.clone();
+            let shared_context = format_room_shared_context(
+                &state,
+                &group_profile,
+                &room_sid,
+                target,
+                &members,
+                reply_for_context.as_ref(),
+            );
+            let room_note = if has_explicit || reply_msg.is_some() {
+                String::new()
+            } else {
+                format!("\n[GroupRoom session_id={room_sid}]")
+            };
+            let p_str = if shared_context.is_empty() {
+                format!("{author_tag}{room_note}\n{prompt}")
+            } else {
+                format!("{shared_context}\n{author_tag}{room_note}\n{prompt}")
+            };
+            futs.push((
+                target.id.clone(),
+                tokio::spawn(async move {
+                    run_single_group_member_turn(
+                        st,
+                        rh,
+                        gp,
+                        target_c,
+                        ms,
+                        cid,
+                        p_str,
+                        atts_c,
+                        context_cursor,
+                    )
+                    .await
+                }),
+            ));
         }
 
         let mut combined_usage = TurnUsage {
@@ -387,7 +682,7 @@ pub fn spawn_group_user_turn(
             estimated_context_pct: 0,
         };
         let mut final_end = TurnEndStatus::Completed;
-        for f in futs {
+        for (target_id, f) in futs {
             if let Ok(Ok(u)) = f.await {
                 combined_usage.prompt_tokens += u.prompt_tokens;
                 combined_usage.completion_tokens += u.completion_tokens;
@@ -395,6 +690,9 @@ pub fn spawn_group_user_turn(
                 combined_usage.estimated_context_pct = combined_usage
                     .estimated_context_pct
                     .max(u.estimated_context_pct);
+                state
+                    .room_member_cursors
+                    .insert((room_sid.clone(), target_id), context_cursor);
             } else {
                 final_end = TurnEndStatus::Failed {
                     error: "One or more group member turns failed".to_string(),
@@ -402,6 +700,11 @@ pub fn spawn_group_user_turn(
             }
         }
 
+        if let Some(mut rows) = state.room_shared_messages.get_mut(&room_sid)
+            && let Some(msg) = rows.iter_mut().find(|m| m.event_seq == human_event_seq && !m.completed)
+        {
+            msg.completed = true;
+        }
         room_handle.emit_event_msg(EventMsg::GroupTurnStateChanged {
             active_members: Vec::new(),
         });
@@ -414,6 +717,7 @@ pub fn spawn_group_user_turn(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_single_group_member_turn(
     state: Arc<GatewayState>,
     room_handle: SessionHandle,
@@ -423,6 +727,7 @@ async fn run_single_group_member_turn(
     caller_id: String,
     prompt: String,
     attachments: Vec<AttachmentRef>,
+    context_cursor: u64,
 ) -> anyhow::Result<TurnUsage> {
     let worker_h = ensure_group_worker_session(
         &state,
@@ -456,9 +761,10 @@ async fn run_single_group_member_turn(
     let mut final_usage = TurnUsage {
         prompt_tokens: 0,
         completion_tokens: 0,
-        cached_tokens: 0,
         estimated_context_pct: 0,
+        cached_tokens: 0,
     };
+    let mut text_acc = String::new();
 
     let _ = tokio::time::timeout(Duration::from_secs(300), async {
         loop {
@@ -487,12 +793,16 @@ async fn run_single_group_member_turn(
                         }
                         other => {
                             if active_turn_id.is_some() {
+                                if let EventMsg::TextDelta { ref delta, .. } = other {
+                                    text_acc.push_str(delta);
+                                }
                                 bridge_worker_event_into_room(
                                     &state,
                                     &room_handle,
                                     &worker_sid,
                                     other,
                                     &speaker,
+                                    &caller_id,
                                 );
                             }
                         }
@@ -505,5 +815,35 @@ async fn run_single_group_member_turn(
     })
     .await;
 
+    let room_sid = room_handle.meta.lock().session_id.clone();
+    let trimmed = text_acc.trim();
+    let status = if trimmed.eq_ignore_ascii_case("[PASS]") {
+        "pass"
+    } else {
+        "completed"
+    };
+    if status != "pass" && !trimmed.is_empty() {
+        let event_seq = room_handle.meta.lock().last_seq;
+        append_room_message(
+            &state,
+            &room_sid,
+            event_seq,
+            "agent",
+            &member.id,
+            &member.handle,
+            &member.name,
+            trimmed,
+        );
+    }
+    room_handle.emit_event_msg(EventMsg::GroupMemberSettlement {
+        agent_id: member.id.clone(),
+        handle: member.handle.clone(),
+        name: member.name.clone(),
+        status: status.to_string(),
+        detail: (status == "pass").then(|| "silent acknowledgement".to_string()),
+    });
+    state
+        .room_member_cursors
+        .insert((room_sid, member.id.clone()), context_cursor);
     Ok(final_usage)
 }

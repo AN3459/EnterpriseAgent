@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
-import type { AgentProfile, MemoryScope } from '../../../shared/ea-types.js';
+import React, { useEffect, useState } from 'react';
+import type { AgentProfile, MemoryScope, TeamReviewItem } from '../../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
+import { canManageTeamBot } from '../../bot-config-navigation/index.js';
 import { CardField, CardItem, CardItems, IconButton } from '../../components/index.js';
 import { useI18n } from '../../i18n/index.js';
 
@@ -15,6 +16,24 @@ export const MemoriesTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
   const [promoteTargetId, setPromoteTargetId] = useState<string>(
     () => state.agents.find((a) => a.kind === 'team_bot' && a.id !== agent.id)?.id ?? '',
   );
+  const [pendingReviews, setPendingReviews] = useState<TeamReviewItem[]>([]);
+  const canReview = canManageTeamBot(agent, state.authSession?.principal ?? null);
+
+  const refreshReviews = async () => {
+    if (!canReview) return;
+    try {
+      setPendingReviews(
+        await runtime.mainRpc.listAgentReviews({ agentId: agent.id, status: 'pending' }),
+      );
+    } catch {
+      setPendingReviews([]);
+    }
+  };
+
+  useEffect(() => {
+    void refreshReviews();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agent.id, canReview]);
 
   const teamBots = state.agents.filter((a) => a.kind === 'team_bot' && a.id !== agent.id);
   const activeSession = state.sessions.find((s) => s.session_id === state.selectedSessionId);
@@ -41,6 +60,54 @@ export const MemoriesTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+      {canReview && pendingReviews.length > 0 && (
+        <CardItems title={t('details.pendingReviews')}>
+          {pendingReviews.map((item) => (
+            <CardItem
+              key={item.id}
+              title={`${item.kind === 'memory' ? t('details.reviewMemory') : t('details.reviewSkill')} · ${item.key_or_name}`}
+              description={item.summary || item.proposed_content.slice(0, 180)}
+              trailing={
+                <div style={{ display: 'flex', gap: '4px' }}>
+                  <button
+                    type="button"
+                    className="sand-btn"
+                    data-size="sm"
+                    onClick={() =>
+                      void runtime.mainRpc
+                        .resolveAgentReview({
+                          agentId: agent.id,
+                          reviewId: item.id,
+                          decision: 'approve',
+                        })
+                        .then(refreshReviews)
+                    }
+                  >
+                    {t('details.approve')}
+                  </button>
+                  <button
+                    type="button"
+                    className="sand-btn"
+                    data-size="sm"
+                    onClick={() =>
+                      void runtime.mainRpc
+                        .resolveAgentReview({
+                          agentId: agent.id,
+                          reviewId: item.id,
+                          decision: 'reject',
+                        })
+                        .then(refreshReviews)
+                    }
+                  >
+                    {t('details.reject')}
+                  </button>
+                </div>
+              }
+            />
+          ))}
+        </CardItems>
+      )}
+
       <CardItems title={t('tabs.memories.title')}>
         {state.memories.length === 0 ? (
           <CardItem

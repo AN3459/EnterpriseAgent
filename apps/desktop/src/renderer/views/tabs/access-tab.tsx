@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import type { AgentProfile } from '../../../shared/ea-types.js';
+import type { AgentProfile, BotAccessGrant, BotVisibility } from '../../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import { canManageAgentProfile } from '../../bot-config-navigation/index.js';
-import { CardItem, CardItems } from '../../components/index.js';
+import { CardField, CardItem, CardItems } from '../../components/index.js';
 import { useI18n } from '../../i18n/index.js';
 
 export const AccessTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
@@ -14,12 +14,18 @@ export const AccessTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
   const [managers, setManagers] = useState<string[]>(agent.managers);
   const [approvers, setApprovers] = useState<string[]>(agent.approver_ids);
   const [allowCollabRoutines, setAllowCollabRoutines] = useState(agent.allow_collaborator_routines);
+  const [visibility, setVisibility] = useState<BotVisibility>(agent.visibility ?? 'organization');
+  const [grants, setGrants] = useState<BotAccessGrant[]>(agent.access_grants ?? []);
+  const [allowMemberAdd, setAllowMemberAdd] = useState(agent.allow_member_add_bot ?? true);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     setManagers(agent.managers);
     setApprovers(agent.approver_ids);
     setAllowCollabRoutines(agent.allow_collaborator_routines);
+    setVisibility(agent.visibility ?? 'organization');
+    setGrants(agent.access_grants ?? []);
+    setAllowMemberAdd(agent.allow_member_add_bot ?? true);
   }, [agent]);
 
   const toggleId = (list: string[], id: string, setter: (next: string[]) => void) => {
@@ -34,6 +40,9 @@ export const AccessTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
         managers,
         approver_ids: approvers,
         allow_collaborator_routines: allowCollabRoutines,
+        visibility,
+        access_grants: grants.filter((g) => g.subject_id.trim().length > 0),
+        allow_member_add_bot: allowMemberAdd,
       });
     } catch (err) {
       runtime.setError(err instanceof Error ? err.message : String(err));
@@ -95,6 +104,113 @@ export const AccessTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
               />
             ))}
           </CardItems>
+
+          <CardItems title={t('tabs.access.visibility')}>
+            <div className="sand-row-2">
+              <CardField label={t('tabs.access.visibility')}>
+                <select
+                  value={visibility}
+                  disabled={!editable}
+                  onChange={(e) => setVisibility(e.target.value as BotVisibility)}
+                >
+                  <option value="private">{t('tabs.access.visibilityPrivate')}</option>
+                  <option value="restricted">{t('tabs.access.visibilityRestricted')}</option>
+                  <option value="department">{t('tabs.access.visibilityDepartment')}</option>
+                  <option value="organization">{t('tabs.access.visibilityOrganization')}</option>
+                </select>
+              </CardField>
+            </div>
+            {grants.map((grant, index) => (
+              <div className="sand-row-2" key={`grant-${index}`}>
+                <CardField label={t('tabs.access.grantSubject')}>
+                  <input
+                    value={grant.subject_id}
+                    disabled={!editable}
+                    onChange={(e) => {
+                      const next = [...grants];
+                      next[index] = { ...grant, subject_id: e.target.value };
+                      setGrants(next);
+                    }}
+                  />
+                </CardField>
+                <CardField label={t('tabs.access.grantRole')}>
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    <select
+                      value={grant.subject_kind}
+                      disabled={!editable}
+                      onChange={(e) => {
+                        const next = [...grants];
+                        next[index] = {
+                          ...grant,
+                          subject_kind: e.target.value as BotAccessGrant['subject_kind'],
+                        };
+                        setGrants(next);
+                      }}
+                    >
+                      <option value="user">{t('tabs.access.subjectUser')}</option>
+                      <option value="department">{t('tabs.access.subjectDepartment')}</option>
+                      <option value="organization">{t('tabs.access.subjectOrganization')}</option>
+                    </select>
+                    <select
+                      value={grant.role}
+                      disabled={!editable}
+                      onChange={(e) => {
+                        const next = [...grants];
+                        next[index] = {
+                          ...grant,
+                          role: e.target.value as BotAccessGrant['role'],
+                        };
+                        setGrants(next);
+                      }}
+                    >
+                      <option value="manager">{t('tabs.access.roleManager')}</option>
+                      <option value="collaborator">{t('tabs.access.roleCollaborator')}</option>
+                      <option value="viewer">{t('tabs.access.roleViewer')}</option>
+                    </select>
+                    {editable && (
+                      <button
+                        type="button"
+                        className="sand-btn"
+                        data-size="sm"
+                        onClick={() => setGrants(grants.filter((_, i) => i !== index))}
+                      >
+                        {t('common.remove')}
+                      </button>
+                    )}
+                  </div>
+                </CardField>
+              </div>
+            ))}
+            {editable && (
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  className="sand-btn"
+                  data-size="sm"
+                  onClick={() =>
+                    setGrants([
+                      ...grants,
+                      { subject_kind: 'user', subject_id: '', role: 'collaborator' },
+                    ])
+                  }
+                >
+                  {t('tabs.access.addGrant')}
+                </button>
+              </div>
+            )}
+          </CardItems>
+
+          {agent.kind === 'group' && (
+            <label className="sand-checkbox-row">
+              <input
+                type="checkbox"
+                disabled={!editable}
+                checked={allowMemberAdd}
+                onChange={(e) => setAllowMemberAdd(e.target.checked)}
+              />
+              <span>{t('tabs.access.allowMemberAdd')}</span>
+            </label>
+          )}
 
           <label className="sand-checkbox-row">
             <input

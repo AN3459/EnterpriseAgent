@@ -65,6 +65,8 @@ pub struct ToolExecEnv {
     pub repo_ledger: Option<Arc<RepoTaskLedger>>,
     pub read_file_hashes: Arc<DashMap<PathBuf, u64>>,
     pub memory_store: Option<Arc<MemoryStore>>,
+    pub review_store: Option<Arc<ea_extensions::TeamReviewStore>>,
+    pub caller_can_manage_agent: bool,
     pub hooks: Option<Arc<HookManager>>,
     pub scheduler: Option<Arc<RoutineScheduler>>,
     pub llm: Arc<dyn LlmClient>,
@@ -480,17 +482,44 @@ async fn execute_tool_dispatch(
                         .collect()
                 })
                 .unwrap_or_default();
-            match mem.upsert_with_agent(
-                scope,
-                Some(&env.memory_workspace_cwd),
-                env.agent_id.as_deref(),
-                env.caller_id.as_deref(),
-                key,
-                content,
-                tags,
-            ) {
-                Ok(rec) => (format!("Saved memory `{}` (scope={:?}).", rec.key, rec.scope), false),
-                Err(e) => (format!("memory_save error: {e}"), false),
+            if scope == MemoryScope::Agent
+                && env.agent_id.is_some()
+                && !env.caller_can_manage_agent
+                && let Some(reviews) = &env.review_store
+            {
+                match reviews.create(ea_extensions::ReviewProposal {
+                    agent_id: env.agent_id.clone().unwrap_or_default(),
+                    kind: "memory".to_string(),
+                    key_or_name: key.to_string(),
+                    summary: format!("Shared memory proposal: {key}"),
+                    proposed_content: content.to_string(),
+                    tags: tags.clone(),
+                    proposer_id: env.caller_id.clone(),
+                    proposer_name: None,
+                    source_session_id: Some(env.session_id.clone()),
+                }) {
+                    Ok(item) => (
+                        format!(
+                            "Memory proposal `{key}` submitted for Owner/Manager review (review_id={}). It is not active until approved.",
+                            item.id
+                        ),
+                        false,
+                    ),
+                    Err(e) => (format!("memory_save review error: {e}"), false),
+                }
+            } else {
+                match mem.upsert_with_agent(
+                    scope,
+                    Some(&env.memory_workspace_cwd),
+                    env.agent_id.as_deref(),
+                    env.caller_id.as_deref(),
+                    key,
+                    content,
+                    tags,
+                ) {
+                    Ok(rec) => (format!("Saved memory `{}` (scope={:?}).", rec.key, rec.scope), false),
+                    Err(e) => (format!("memory_save error: {e}"), false),
+                }
             }
         }
         "memory_search" => {
@@ -559,9 +588,35 @@ async fn execute_tool_dispatch(
             let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let desc = args.get("description").and_then(|v| v.as_str()).unwrap_or("");
             let inst = args.get("instructions").and_then(|v| v.as_str()).unwrap_or("");
-            match SkillRegistry::save_skill(&env.data_dir, name, desc, inst) {
-                Ok(sk) => (format!("Saved reusable skill `{}` at {}", sk.name, sk.path), false),
-                Err(e) => (format!("save_skill error: {e}"), false),
+            if env.agent_id.is_some()
+                && !env.caller_can_manage_agent
+                && let Some(reviews) = &env.review_store
+            {
+                match reviews.create(ea_extensions::ReviewProposal {
+                    agent_id: env.agent_id.clone().unwrap_or_default(),
+                    kind: "skill".to_string(),
+                    key_or_name: name.to_string(),
+                    summary: desc.to_string(),
+                    proposed_content: inst.to_string(),
+                    tags: Vec::new(),
+                    proposer_id: env.caller_id.clone(),
+                    proposer_name: None,
+                    source_session_id: Some(env.session_id.clone()),
+                }) {
+                    Ok(item) => (
+                        format!(
+                            "Skill proposal `{name}` submitted for Owner/Manager review (review_id={}). It is not active until approved.",
+                            item.id
+                        ),
+                        false,
+                    ),
+                    Err(e) => (format!("save_skill review error: {e}"), false),
+                }
+            } else {
+                match SkillRegistry::save_skill(&env.data_dir, name, desc, inst) {
+                    Ok(sk) => (format!("Saved reusable skill `{}` at {}", sk.name, sk.path), false),
+                    Err(e) => (format!("save_skill error: {e}"), false),
+                }
             }
         }
         "schedule_routine" => {
@@ -1479,6 +1534,8 @@ mod tests {
             repo_ledger: None,
             read_file_hashes: Arc::new(DashMap::new()),
             memory_store: None,
+            review_store: None,
+            caller_can_manage_agent: false,
             hooks: None,
             scheduler: None,
             llm: Arc::new(DummyLlm),

@@ -129,17 +129,22 @@ export function createCoordinatorHandlers(deps: {
         args.author && typeof args.author === 'object'
           ? (args.author as MessageAuthor)
           : undefined;
+      const submissionId = `sub_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
       const submission = {
-        id: `sub_${Date.now()}`,
+        id: submissionId,
         session_id: sessionId,
         op: {
           type: 'user_turn' as const,
           prompt,
+          client_turn_id: submissionId,
           ...(mentionedAgentIds && mentionedAgentIds.length > 0
             ? { mentioned_agent_ids: mentionedAgentIds }
             : {}),
           ...(author ? { author } : {}),
           ...(attachments.length > 0 ? { attachments } : {}),
+          ...(typeof args.replyToSeq === 'number' && Number.isFinite(args.replyToSeq)
+            ? { reply_to_seq: args.replyToSeq }
+            : {}),
         },
       };
       if (!ws.sendSubmission(sessionId, submission)) {

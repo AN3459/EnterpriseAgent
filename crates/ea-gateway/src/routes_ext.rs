@@ -7,7 +7,7 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use ea_extensions::SkillRegistry;
 use ea_protocol::{
-    AgentKind, AgentMode, AgentProfile, AuthSessionInfo, BotSecretView, HookRuleRecord,
+    AgentKind, BotAccessGrant, BotAccessRole, BotVisibility, AgentMode, AgentProfile, AuthSessionInfo, BotSecretView, HookRuleRecord,
     McpServerStatus, McpTransportSpec, MemoryRecord, MemoryScope, PeerTaskSummary,
     PrincipalRecord, ProviderConfig, RoutineRecord, RoutineTrigger, SecurityPreset, SessionMeta,
     SkillRecord, Submission, SystemRole, now_ms,
@@ -17,6 +17,19 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::GatewayState;
+
+pub fn session_read_allowed(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    caller: &PrincipalRecord,
+    meta: &SessionMeta,
+) -> bool {
+    state.is_open_legacy_request(headers) || state.can_read_session(caller, meta)
+}
+
+fn actor_is_viewer(agent: &AgentProfile, caller: &PrincipalRecord) -> bool {
+    agent.effective_role_for(caller) == Some(BotAccessRole::Viewer)
+}
 
 pub fn extract_caller_id(headers: &HeaderMap) -> String {
     headers
@@ -194,6 +207,7 @@ fn ensure_personal_assistant_for_principal(
         avatar_color: "cobalt".to_string(),
         owner_id: principal.id.clone(),
         owner_display_name: principal.display_name.clone(),
+        owner_department: principal.department.clone(),
         managers: vec![],
         published: false,
         default_mode: AgentMode::Execute,
@@ -215,6 +229,17 @@ fn ensure_personal_assistant_for_principal(
         member_agent_ids: vec![],
         primary_agent_id: None,
         human_member_ids: vec![],
+        visibility: BotVisibility::Private,
+        access_grants: vec![],
+        allow_member_add_bot: true,
+        viewer_is_owner: None,
+        viewer_can_manage: None,
+        viewer_role: None,
+        viewer_session_id: None,
+        running_session_ids: vec![],
+        awaiting_session_ids: vec![],
+        active_group_room_ids: vec![],
+        last_publish_receipt: None,
         created_at_ms: now,
         updated_at_ms: now,
     };
@@ -316,20 +341,66 @@ pub struct ToggleRoutineRequest {
 pub struct TriggerRoutineResponse {
     pub routine_id: String,
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cooldown_or_running: bool,
 }
 
 pub async fn list_routines(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     Query(q): Query<RoutineQuery>,
-) -> Result<Json<Vec<RoutineRecord>>, StatusCode> {
+) -> Result<Json<Vec<RoutineRecord>>, (StatusCode, String)> {
     if !state.is_authorized(&headers, None) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
-    let list = state
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let mut list = state
         .scheduler
         .list_for_agent(q.agent_id.as_deref())
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    list.retain(|routine| {
+        if routine.created_by.as_deref() == Some(caller.id.as_str())
+            || caller.system_role.can_configure_system()
+        {
+            return true;
+        }
+        match routine.agent_id.as_deref() {
+            Some(aid) => state
+                .agent_store
+                .get(aid)
+                .ok()
+                .flatten()
+                .is_some_and(|agent| agent.is_visible_to_principal(&caller)),
+            None => false,
+        }
+    });
+    for routine in &mut list {
+        let creator = routine
+            .created_by
+            .as_deref()
+            .map(|id| state.agent_store.resolve_principal(id));
+        routine.run_as_display_name = creator.as_ref().map(|p| p.display_name.clone());
+        routine.run_as_is_viewer = Some(
+            routine.created_by.as_deref() == Some(caller.id.as_str()),
+        );
+        let agent = routine
+            .agent_id
+            .as_deref()
+            .and_then(|aid| state.agent_store.get(aid).ok().flatten());
+        let role = agent.as_ref().and_then(|a| a.effective_role_for(&caller));
+        let manager = role == Some(BotAccessRole::Owner)
+            || role == Some(BotAccessRole::Manager);
+        let collaborator_routine_access = agent.as_ref().is_some_and(|a| {
+            a.allow_collaborator_routines && role == Some(BotAccessRole::Collaborator)
+        });
+        let creator_self = routine.created_by.as_deref() == Some(caller.id.as_str());
+        routine.viewer_can_trigger = Some(
+            role != Some(BotAccessRole::Viewer)
+                && (manager || collaborator_routine_access || creator_self),
+        );
+        routine.viewer_can_toggle = Some(manager || creator_self);
+        routine.viewer_can_delete = Some(manager || creator_self);
+    }
     Ok(Json(list))
 }
 
@@ -370,6 +441,28 @@ pub async fn create_routine(
     Ok(Json(rec))
 }
 
+fn can_manage_routine(
+    state: &GatewayState,
+    caller: &PrincipalRecord,
+    routine: &RoutineRecord,
+) -> bool {
+    if caller.system_role.can_configure_system() {
+        return true;
+    }
+    if routine.created_by.as_deref() == Some(caller.id.as_str()) {
+        return true;
+    }
+    if let Some(aid) = routine.agent_id.as_deref()
+        && let Ok(Some(agent)) = state.agent_store.get(aid)
+    {
+        return matches!(
+            agent.effective_role_for(caller),
+            Some(BotAccessRole::Owner | BotAccessRole::Manager)
+        );
+    }
+    false
+}
+
 pub async fn patch_routine(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -378,6 +471,15 @@ pub async fn patch_routine(
 ) -> Result<Json<RoutineRecord>, (StatusCode, String)> {
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let routine = state
+        .scheduler
+        .get(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "routine not found".to_string()))?;
+    if !can_manage_routine(&state, &caller, &routine) {
+        return Err((StatusCode::FORBIDDEN, "not permitted to toggle this routine".to_string()));
     }
     let updated = state
         .scheduler
@@ -391,14 +493,23 @@ pub async fn delete_routine(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<Value>, (StatusCode, String)> {
     if !state.is_authorized(&headers, None) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let routine = state
+        .scheduler
+        .get(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "routine not found".to_string()))?;
+    if !can_manage_routine(&state, &caller, &routine) {
+        return Err((StatusCode::FORBIDDEN, "not permitted to delete this routine".to_string()));
     }
     let deleted = state
         .scheduler
         .delete(&id)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({ "deleted": deleted })))
 }
 
@@ -410,15 +521,71 @@ pub async fn run_routine_now(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let routine = state
+        .scheduler
+        .get(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "routine not found".to_string()))?;
+    if routine.agent_id.is_none() && !can_manage_routine(&state, &caller, &routine) {
+        return Err((StatusCode::FORBIDDEN, "not permitted to trigger this routine".to_string()));
+    }
+    if let Some(aid) = routine.agent_id.as_deref()
+        && let Some(agent) = state
+            .agent_store
+            .get(aid)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        let role = agent.effective_role_for(&caller);
+        let manager = matches!(role, Some(BotAccessRole::Owner | BotAccessRole::Manager));
+        let collaborator_ok = matches!(role, Some(BotAccessRole::Collaborator))
+            && agent.allow_collaborator_routines;
+        if role == Some(BotAccessRole::Viewer)
+            || (!manager
+                && !collaborator_ok
+                && routine.created_by.as_deref() != Some(caller.id.as_str()))
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "not permitted to trigger this routine".to_string(),
+            ));
+        }
+    }
+
+    let key = (
+        routine.agent_id.clone().unwrap_or_else(|| "global".to_string()),
+        id.clone(),
+    );
+    let now = now_ms();
+    if let Some(entry) = state.routine_manual_runs.get(&key) {
+        let (last_ms, active_sid) = (entry.0, entry.1.clone());
+        let still_running = active_sid
+            .as_deref()
+            .and_then(|sid| state.sessions.get(sid).map(|h| h.is_turn_active()))
+            .unwrap_or(false);
+        if now - last_ms < 3_000 || still_running {
+            return Ok(Json(TriggerRoutineResponse {
+                routine_id: id,
+                session_id: active_sid.unwrap_or_default(),
+                cooldown_or_running: true,
+            }));
+        }
+    }
+    state.routine_manual_runs.insert(key.clone(), (now, None));
+
     let exec: Arc<dyn ea_scheduler::RoutineExecutor> = state.clone();
     let session_id = state
         .scheduler
         .trigger_now(&id, &exec, "manual", None)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    state
+        .routine_manual_runs
+        .insert(key, (now_ms(), Some(session_id.clone())));
     Ok(Json(TriggerRoutineResponse {
         routine_id: id,
         session_id,
+        cooldown_or_running: false,
     }))
 }
 
@@ -472,6 +639,7 @@ pub async fn inbound_webhook(
     Ok(Json(TriggerRoutineResponse {
         routine_id: id,
         session_id,
+        cooldown_or_running: false,
     }))
 }
 
@@ -658,25 +826,55 @@ pub async fn upsert_memory(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     Json(req): Json<UpsertMemoryRequest>,
-) -> Result<Json<MemoryRecord>, (StatusCode, String)> {
+) -> Result<Json<Value>, (StatusCode, String)> {
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
     let caller = resolve_caller_principal(&state, &headers)?;
-    let caller_id = caller.id;
+    if req.scope == MemoryScope::Agent
+        && let Some(aid) = req.agent_id.as_deref()
+    {
+        let agent = state
+            .agent_store
+            .get(aid)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .ok_or((StatusCode::NOT_FOUND, "target agent not found".to_string()))?;
+        if actor_is_viewer(&agent, &caller) {
+            return Err((StatusCode::FORBIDDEN, "Viewer access is read-only".to_string()));
+        }
+        if !agent.can_manage_by(&caller) {
+            if agent.kind != AgentKind::TeamBot {
+                return Err((StatusCode::FORBIDDEN, "no access to target agent memory".to_string()));
+            }
+            let proposal = crate::review_routes::enqueue_memory_proposal(
+                &state,
+                aid,
+                &caller,
+                &req.key,
+                &req.content,
+                req.tags.clone(),
+                None,
+            )
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            return Ok(Json(json!({
+                "pending_review": proposal,
+                "message": "Shared memory proposal submitted for Owner/Manager review"
+            })));
+        }
+    }
     let rec = state
         .memory_store
         .upsert_with_agent(
             req.scope,
             req.workspace_cwd.as_deref(),
             req.agent_id.as_deref(),
-            Some(&caller_id),
+            Some(&caller.id),
             &req.key,
             &req.content,
             req.tags,
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok(Json(rec))
+    Ok(Json(json!(rec)))
 }
 
 #[derive(Deserialize)]
@@ -690,25 +888,51 @@ pub async fn promote_memory(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<PromoteMemoryRequest>,
-) -> Result<Json<MemoryRecord>, (StatusCode, String)> {
+) -> Result<Json<Value>, (StatusCode, String)> {
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
     let caller = resolve_caller_principal(&state, &headers)?;
-    let caller_id = caller.id;
     let agent = state
         .agent_store
         .get(&req.agent_id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "target agent not found".to_string()))?;
-    if !agent.is_visible_to(&caller_id) {
+    if !agent.is_visible_to_principal(&caller) {
         return Err((StatusCode::FORBIDDEN, "no access to target agent".to_string()));
+    }
+    if actor_is_viewer(&agent, &caller) {
+        return Err((StatusCode::FORBIDDEN, "Viewer access is read-only".to_string()));
+    }
+    let source = state
+        .memory_store
+        .get(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "memory not found".to_string()))?;
+    if !agent.can_manage_by(&caller) {
+        if agent.kind != AgentKind::TeamBot {
+            return Err((StatusCode::FORBIDDEN, "only Team Bot collaborators can propose shared memory".to_string()));
+        }
+        let proposal = crate::review_routes::enqueue_memory_proposal(
+            &state,
+            &req.agent_id,
+            &caller,
+            &source.key,
+            &source.content,
+            source.tags.clone(),
+            None,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        return Ok(Json(json!({
+            "pending_review": proposal,
+            "message": "Shared memory proposal submitted for Owner/Manager review"
+        })));
     }
     let rec = state
         .memory_store
-        .promote_to_agent(&id, &req.agent_id, Some(&caller_id))
+        .promote_to_agent(&id, &req.agent_id, Some(&caller.id))
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok(Json(rec))
+    Ok(Json(json!(rec)))
 }
 
 pub async fn delete_memory(
@@ -955,6 +1179,86 @@ pub async fn delete_principal(
     Ok(Json(json!({ "deleted": deleted })))
 }
 
+/// Projects dynamic viewer-specific fields onto an agent profile without persisting them.
+pub fn project_agent_for_viewer(
+    state: &GatewayState,
+    caller: &PrincipalRecord,
+    agent: &AgentProfile,
+) -> Option<AgentProfile> {
+    let role = agent.effective_role_for(caller)?;
+    let mut out = agent.clone();
+    out.viewer_is_owner = Some(role == BotAccessRole::Owner);
+    out.viewer_can_manage = Some(matches!(role, BotAccessRole::Owner | BotAccessRole::Manager));
+    out.viewer_role = Some(role);
+
+    let sessions = state.session_store.list().unwrap_or_default();
+    let visible_meta = |meta: &SessionMeta| {
+        meta.agent_id.as_deref() == Some(agent.id.as_str())
+            && state.can_read_session(caller, meta)
+            && !meta.title.starts_with("[Routine]")
+            && !meta.session_id.starts_with("gw_")
+    };
+
+    let viewer_session_id = sessions
+        .iter()
+        .filter(|meta| {
+            visible_meta(meta)
+                && if agent.kind == AgentKind::Group {
+                    true
+                } else {
+                    meta.parent_session_id.is_none()
+                        && meta.task_id.is_none()
+                        && meta.caller_id.as_deref().is_none_or(|cid| cid == caller.id)
+                }
+        })
+        .max_by_key(|meta| meta.updated_at_ms)
+        .map(|meta| meta.session_id.clone());
+    out.viewer_session_id = viewer_session_id;
+
+    let mut running = Vec::new();
+    let mut awaiting = Vec::new();
+    for entry in state.sessions.iter() {
+        let meta = entry.value().meta.lock().clone();
+        if !visible_meta(&meta) {
+            continue;
+        }
+        if entry.value().has_any_pending_approval() {
+            awaiting.push(meta.session_id);
+        } else if entry.value().is_turn_active() {
+            running.push(meta.session_id);
+        }
+    }
+    running.sort();
+    awaiting.sort();
+    out.running_session_ids = running;
+    out.awaiting_session_ids = awaiting;
+
+    let mut active_group_room_ids = Vec::new();
+    if let Ok(all_agents) = state.agent_store.list_all() {
+        for group in all_agents
+            .into_iter()
+            .filter(|a| a.kind == AgentKind::Group)
+        {
+            if !group.member_agent_ids.iter().any(|m| m == &agent.id)
+                || !group.is_visible_to_principal(caller)
+            {
+                continue;
+            }
+            let active = state.sessions.iter().any(|entry| {
+                let meta = entry.value().meta.lock().clone();
+                meta.agent_id.as_deref() == Some(group.id.as_str())
+                    && entry.value().is_turn_active()
+            });
+            if active {
+                active_group_room_ids.push(group.id);
+            }
+        }
+    }
+    active_group_room_ids.sort();
+    out.active_group_room_ids = active_group_room_ids;
+    Some(out)
+}
+
 pub async fn list_agents(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -965,9 +1269,13 @@ pub async fn list_agents(
     let caller = resolve_caller_principal(&state, &headers)?;
     let list = state
         .agent_store
-        .list_visible_for(&caller.id)
+        .list_visible_for_principal(&caller)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(list))
+    Ok(Json(
+        list.iter()
+            .filter_map(|agent| project_agent_for_viewer(&state, &caller, agent))
+            .collect(),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -986,6 +1294,12 @@ pub struct CreateAgentRequest {
     pub managers: Vec<String>,
     #[serde(default)]
     pub published: Option<bool>,
+    #[serde(default)]
+    pub visibility: Option<BotVisibility>,
+    #[serde(default)]
+    pub access_grants: Vec<BotAccessGrant>,
+    #[serde(default = "default_true")]
+    pub allow_member_add_bot: bool,
     #[serde(default)]
     pub default_mode: AgentMode,
     #[serde(default)]
@@ -1068,9 +1382,17 @@ pub async fn create_agent(
             }
         }),
         owner_id: caller.id.clone(),
-        owner_display_name: caller.display_name,
+        owner_display_name: caller.display_name.clone(),
         managers,
         published: req.published.unwrap_or(req.kind == AgentKind::TeamBot),
+        owner_department: caller.department.clone(),
+        visibility: if req.kind == AgentKind::Personal {
+            BotVisibility::Private
+        } else {
+            req.visibility.unwrap_or(BotVisibility::Organization)
+        },
+        access_grants: req.access_grants,
+        allow_member_add_bot: req.allow_member_add_bot,
         default_mode: req.default_mode,
         default_security: req.default_security,
         isolate_worktree: req.isolate_worktree,
@@ -1086,6 +1408,14 @@ pub async fn create_agent(
         member_agent_ids: Vec::new(),
         primary_agent_id: None,
         human_member_ids: Vec::new(),
+        viewer_is_owner: None,
+        viewer_can_manage: None,
+        viewer_role: None,
+        viewer_session_id: None,
+        running_session_ids: vec![],
+        awaiting_session_ids: vec![],
+        active_group_room_ids: vec![],
+        last_publish_receipt: None,
         created_at_ms: now,
         updated_at_ms: now,
     };
@@ -1093,7 +1423,9 @@ pub async fn create_agent(
         .agent_store
         .upsert(&profile)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(profile))
+    Ok(Json(
+        project_agent_for_viewer(&state, &caller, &profile).unwrap_or(profile),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1110,6 +1442,14 @@ pub struct CreateGroupRequest {
     #[serde(default)]
     pub default_security: SecurityPreset,
     pub avatar_color: Option<String>,
+    #[serde(default)]
+    pub client_nonce: Option<String>,
+    #[serde(default)]
+    pub visibility: Option<BotVisibility>,
+    #[serde(default)]
+    pub access_grants: Vec<BotAccessGrant>,
+    #[serde(default = "default_true")]
+    pub allow_member_add_bot: bool,
 }
 
 /// Creates a Composite Group Chat Room (`AgentKind::Group`) aggregating >= 2 bots + human principals.
@@ -1124,6 +1464,22 @@ pub async fn create_group(
     let name = req.name.trim();
     if name.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "group name cannot be empty".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    if let Some(nonce) = req
+        .client_nonce
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        && let Some(existing_id) = state
+            .group_create_nonces
+            .get(&(caller.id.clone(), nonce.to_string()))
+            .map(|v| v.clone())
+        && let Ok(Some(existing)) = state.agent_store.get(&existing_id)
+    {
+        return Ok(Json(
+            project_agent_for_viewer(&state, &caller, &existing).unwrap_or(existing),
+        ));
     }
     let mut member_ids: Vec<String> = Vec::new();
     for raw in req.member_agent_ids {
@@ -1140,13 +1496,25 @@ pub async fn create_group(
                     format!("cannot nest group `{id}` inside another group"),
                 ));
             }
+            if !member.is_visible_to_principal(&caller) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("member agent `{id}` is not visible to the caller"),
+                ));
+            }
             member_ids.push(id);
         }
     }
-    if member_ids.len() < 2 {
+    if member_ids.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
-            "Group chat room requires at least 2 member bots".to_string(),
+            "Group chat room requires at least 1 member bot".to_string(),
+        ));
+    }
+    if member_ids.len() > 8 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Group chat room supports at most 8 member bots".to_string(),
         ));
     }
 
@@ -1162,10 +1530,15 @@ pub async fn create_group(
         ));
     }
 
-    let caller = resolve_caller_principal(&state, &headers)?;
     let mut human_members = req.human_member_ids;
     if !human_members.contains(&caller.id) {
         human_members.push(caller.id.clone());
+    }
+    if human_members.len() > 20 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Group chat room supports at most 20 human members".to_string(),
+        ));
     }
     let now = now_ms();
     let id = format!("agt_group_{}", &Uuid::new_v4().to_string()[..8]);
@@ -1183,9 +1556,13 @@ pub async fn create_group(
         avatar_shape: "group".to_string(),
         avatar_color: req.avatar_color.unwrap_or_else(|| "emerald".to_string()),
         owner_id: caller.id.clone(),
-        owner_display_name: caller.display_name,
+        owner_display_name: caller.display_name.clone(),
+        owner_department: caller.department.clone(),
         managers: vec![caller.id.clone()],
         published: true,
+        visibility: req.visibility.unwrap_or(BotVisibility::Organization),
+        access_grants: req.access_grants,
+        allow_member_add_bot: req.allow_member_add_bot,
         default_mode: req.default_mode,
         default_security: req.default_security,
         isolate_worktree: false,
@@ -1203,6 +1580,14 @@ pub async fn create_group(
         member_agent_ids: member_ids,
         primary_agent_id: Some(primary_id),
         human_member_ids: human_members,
+        viewer_is_owner: None,
+        viewer_can_manage: None,
+        viewer_role: None,
+        viewer_session_id: None,
+        running_session_ids: vec![],
+        awaiting_session_ids: vec![],
+        active_group_room_ids: vec![],
+        last_publish_receipt: None,
         created_at_ms: now,
         updated_at_ms: now,
     };
@@ -1211,7 +1596,19 @@ pub async fn create_group(
         .agent_store
         .upsert(&profile)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(profile))
+    if let Some(nonce) = req
+        .client_nonce
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        state
+            .group_create_nonces
+            .insert((caller.id.clone(), nonce.to_string()), profile.id.clone());
+    }
+    Ok(Json(
+        project_agent_for_viewer(&state, &caller, &profile).unwrap_or(profile),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1240,8 +1637,20 @@ pub async fn update_group_members(
     if group.kind != AgentKind::Group && !group.is_group {
         return Err((StatusCode::BAD_REQUEST, "target agent is not a group".to_string()));
     }
-    if !group.can_manage_by(&caller) {
-        return Err((StatusCode::FORBIDDEN, "Only group managers may edit membership".to_string()));
+    let existing_members = group.member_agent_ids.clone();
+    let can_manage = group.can_manage_by(&caller);
+    let is_human_member = group.human_member_ids.iter().any(|h| h == &caller.id);
+    if !can_manage
+        && (!group.allow_member_add_bot
+            || !is_human_member
+            || req.primary_agent_id.is_some()
+            || req.human_member_ids.is_some())
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Only group managers may edit membership (non-owners may only add Bots when enabled)"
+                .to_string(),
+        ));
     }
 
     let mut member_ids: Vec<String> = Vec::new();
@@ -1256,13 +1665,31 @@ pub async fn update_group_members(
             if member.kind == AgentKind::Group {
                 return Err((StatusCode::BAD_REQUEST, "cannot add group as member".to_string()));
             }
+            if !member.is_visible_to_principal(&caller) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("member agent `{mid}` is not visible to the caller"),
+                ));
+            }
             member_ids.push(mid);
         }
     }
-    if member_ids.len() < 2 {
+    if member_ids.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
-            "Group must keep at least 2 member bots".to_string(),
+            "Group must keep at least 1 member bot".to_string(),
+        ));
+    }
+    if member_ids.len() > 8 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Group supports at most 8 member bots".to_string(),
+        ));
+    }
+    if !can_manage && existing_members.iter().any(|m| !member_ids.contains(m)) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Non-owner members may add Bots but cannot remove existing seats".to_string(),
         ));
     }
 
@@ -1283,7 +1710,9 @@ pub async fn update_group_members(
         .agent_store
         .upsert(&group)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(group))
+    Ok(Json(
+        project_agent_for_viewer(&state, &caller, &group).unwrap_or(group),
+    ))
 }
 
 pub async fn get_agent(
@@ -1300,10 +1729,9 @@ pub async fn get_agent(
         .get(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
-    if !agent.is_visible_to(&caller.id) {
-        return Err((StatusCode::FORBIDDEN, "agent is private".to_string()));
-    }
-    Ok(Json(agent))
+    project_agent_for_viewer(&state, &caller, &agent)
+        .map(Json)
+        .ok_or((StatusCode::FORBIDDEN, "agent is private".to_string()))
 }
 
 #[derive(Deserialize)]
@@ -1316,6 +1744,9 @@ pub struct UpdateAgentRequest {
     pub avatar_color: Option<String>,
     pub managers: Option<Vec<String>>,
     pub published: Option<bool>,
+    pub visibility: Option<BotVisibility>,
+    pub access_grants: Option<Vec<BotAccessGrant>>,
+    pub allow_member_add_bot: Option<bool>,
     pub default_mode: Option<AgentMode>,
     pub default_security: Option<SecurityPreset>,
     pub isolate_worktree: Option<bool>,
@@ -1375,6 +1806,16 @@ pub async fn update_agent(
     if let Some(v) = req.published {
         agent.published = v;
     }
+    if let Some(v) = req.visibility {
+        agent.visibility = v;
+    }
+    if let Some(v) = req.access_grants {
+        agent.access_grants = v;
+    }
+    if let Some(v) = req.allow_member_add_bot {
+        agent.allow_member_add_bot = v;
+    }
+    agent.normalize_visibility();
     if let Some(v) = req.default_mode {
         agent.default_mode = v;
     }
@@ -1413,7 +1854,120 @@ pub async fn update_agent(
         .agent_store
         .upsert(&agent)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(agent))
+    Ok(Json(
+        project_agent_for_viewer(&state, &caller, &agent).unwrap_or(agent),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct CloneAgentRequest {
+    pub name: Option<String>,
+    pub handle: Option<String>,
+    pub as_personal: Option<bool>,
+}
+
+#[derive(Serialize)]
+pub struct CloneAgentResponse {
+    pub agent: AgentProfile,
+    pub clone_receipt_id: String,
+}
+
+/// Duplicates a visible Team Bot blueprint as a private draft owned by the caller.
+/// Bot secrets/service credentials are intentionally never copied.
+pub async fn clone_agent(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<CloneAgentRequest>,
+) -> Result<Json<CloneAgentResponse>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let source = state
+        .agent_store
+        .get(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
+    if !source.is_visible_to_principal(&caller) {
+        return Err((StatusCode::FORBIDDEN, "source agent is not visible".to_string()));
+    }
+
+    let now = now_ms();
+    let as_personal = req
+        .as_personal
+        .unwrap_or(source.kind == AgentKind::Personal);
+    let kind = if as_personal {
+        AgentKind::Personal
+    } else {
+        AgentKind::TeamBot
+    };
+    let base_name = req
+        .name
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| format!("{} (Copy)", source.name));
+    let base_handle = req
+        .handle
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| sanitize_handle(&h))
+        .unwrap_or_else(|| sanitize_handle(&format!("{}-copy", source.handle)));
+    let mut clone = AgentProfile {
+        id: format!("agt_clone_{}", &Uuid::new_v4().to_string()[..10]),
+        kind,
+        name: base_name.trim().to_string(),
+        handle: base_handle,
+        description: source.description,
+        instructions: source.instructions,
+        avatar_shape: source.avatar_shape,
+        avatar_color: source.avatar_color,
+        owner_id: caller.id.clone(),
+        owner_display_name: caller.display_name.clone(),
+        owner_department: caller.department.clone(),
+        managers: vec![caller.id.clone()],
+        published: false,
+        default_mode: source.default_mode,
+        default_security: source.default_security,
+        isolate_worktree: source.isolate_worktree,
+        service_account_label: None,
+        skill_names: source.skill_names,
+        mcp_server_ids: source.mcp_server_ids,
+        mcp_inheritance: source.mcp_inheritance,
+        allow_bot_collaboration: source.allow_bot_collaboration,
+        allow_collaborator_routines: source.allow_collaborator_routines,
+        approver_ids: vec![caller.id.clone()],
+        suggested_prompts: source.suggested_prompts,
+        is_group: false,
+        member_agent_ids: Vec::new(),
+        primary_agent_id: None,
+        human_member_ids: Vec::new(),
+        visibility: if kind == AgentKind::Personal {
+            BotVisibility::Private
+        } else {
+            BotVisibility::Organization
+        },
+        access_grants: Vec::new(),
+        allow_member_add_bot: true,
+        viewer_is_owner: None,
+        viewer_can_manage: None,
+        viewer_role: None,
+        viewer_session_id: None,
+        running_session_ids: Vec::new(),
+        awaiting_session_ids: Vec::new(),
+        active_group_room_ids: Vec::new(),
+        last_publish_receipt: None,
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    clone.normalize_visibility();
+    state
+        .agent_store
+        .upsert(&clone)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let projected = project_agent_for_viewer(&state, &caller, &clone).unwrap_or(clone);
+    Ok(Json(CloneAgentResponse {
+        agent: projected,
+        clone_receipt_id: format!("clone-receipt-{}", Uuid::new_v4()),
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1448,17 +2002,27 @@ pub async fn publish_agent(
             ));
         }
         agent.kind = AgentKind::TeamBot;
+        if agent.visibility == BotVisibility::Private {
+            agent.visibility = BotVisibility::Organization;
+        }
         if !agent.managers.contains(&agent.owner_id) {
             agent.managers.push(agent.owner_id.clone());
         }
     }
     agent.published = req.published;
+    agent.last_publish_receipt = if req.published {
+        Some(format!("publish-receipt-{}", Uuid::new_v4()))
+    } else {
+        None
+    };
     agent.updated_at_ms = now_ms();
     state
         .agent_store
         .upsert(&agent)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(agent))
+    Ok(Json(
+        project_agent_for_viewer(&state, &caller, &agent).unwrap_or(agent),
+    ))
 }
 
 pub async fn delete_agent(
@@ -1745,10 +2309,14 @@ pub async fn get_session_worktree_diff(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
+    let caller = resolve_caller_principal(&state, &headers)?;
     let Some(handle) = state.ensure_session_loaded(&id).await else {
         return Err((StatusCode::NOT_FOUND, "session not found".to_string()));
     };
     let meta = handle.meta.lock().clone();
+    if !session_read_allowed(&state, &headers, &caller, &meta) {
+        return Err((StatusCode::FORBIDDEN, "access denied to session".to_string()));
+    }
     let diff = ea_workspace::checkpoint::diff_worktree_status(&meta.cwd)
         .unwrap_or_else(|e| format!("Failed to inspect worktree diff: {e}"));
     Ok(Json(WorktreeDiffResponse {
@@ -1880,6 +2448,11 @@ pub async fn submit_session_op(
     let Some(handle) = state.ensure_session_loaded(&id).await else {
         return Err((StatusCode::NOT_FOUND, "session not found".to_string()));
     };
+    let is_approval = matches!(sub.op, ea_protocol::Op::ApprovalDecision { .. });
+    let meta = handle.meta.lock().clone();
+    if !is_approval && !session_read_allowed(&state, &headers, &caller, &meta) {
+        return Err((StatusCode::FORBIDDEN, "access denied to session".to_string()));
+    }
     state
         .submit_with_rbac(&handle, &caller.id, sub)
         .map_err(|e| (StatusCode::FORBIDDEN, e))?;
@@ -1904,6 +2477,15 @@ pub async fn rename_session(
     let title = req.title.trim();
     if title.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "title cannot be empty".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let existing_meta = state
+        .session_store
+        .get(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "session not found".to_string()))?;
+    if !session_read_allowed(&state, &headers, &caller, &existing_meta) {
+        return Err((StatusCode::FORBIDDEN, "access denied to session".to_string()));
     }
     if let Some((_, handle)) = state
         .sessions
@@ -1946,6 +2528,15 @@ pub async fn delete_session(
 ) -> Result<Json<Value>, (StatusCode, String)> {
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    if let Some(meta) = state
+        .session_store
+        .get(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        && !session_read_allowed(&state, &headers, &caller, &meta)
+    {
+        return Err((StatusCode::FORBIDDEN, "access denied to session".to_string()));
     }
     if let Some((_, handle)) = state.sessions.remove(&id) {
         handle.shutdown();

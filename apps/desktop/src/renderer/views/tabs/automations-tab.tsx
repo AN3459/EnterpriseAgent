@@ -39,6 +39,7 @@ export const AutomationsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => 
   const [triggerKind, setTriggerKind] = useState<'interval' | 'cron' | 'webhook'>('cron');
   const [cronExpr, setCronExpr] = useState('0 0 9 * * *');
   const [intervalSec, setIntervalSec] = useState('3600');
+  const [runningIds, setRunningIds] = useState<Set<string>>(() => new Set());
 
   const agentRoutines = state.routines.filter((r) => r.agent_id === agent.id);
   const daemonUrl = state.endpointSettings?.daemonUrl ?? 'http://127.0.0.1:9800';
@@ -89,19 +90,38 @@ export const AutomationsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => 
                   <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
                     <IconButton
                       icon="play"
-                      label={t('tabs.automations.runNow', { name: routine.name })}
+                      label={
+                        runningIds.has(routine.id)
+                          ? t('tabs.automations.cooldown')
+                          : t('tabs.automations.runNow', { name: routine.name })
+                      }
                       size="sm"
-                      onClick={() => void runtime.runRoutineNow(routine)}
+                      disabled={runningIds.has(routine.id) || routine.viewer_can_trigger === false}
+                      onClick={() => {
+                        setRunningIds((prev) => new Set(prev).add(routine.id));
+                        void runtime
+                          .runRoutineNow(routine)
+                          .finally(() =>
+                            window.setTimeout(() => {
+                              setRunningIds((prev) => {
+                                const next = new Set(prev);
+                                next.delete(routine.id);
+                                return next;
+                              });
+                            }, 3000),
+                          );
+                      }}
                     />
                     <button
                       type="button"
                       className="sand-btn"
                       data-size="sm"
+                      disabled={routine.viewer_can_toggle === false}
                       onClick={() => void runtime.toggleRoutineEnabled(routine)}
                     >
                       {routine.enabled ? t('tabs.automations.pause') : t('tabs.automations.enable')}
                     </button>
-                    {canManage && (
+                    {canManage && routine.viewer_can_delete !== false && (
                       <IconButton
                         icon="trash"
                         label={t('tabs.automations.delete', { name: routine.name })}

@@ -51,9 +51,21 @@ impl LlmClient for MockLlmClient {
         }
 
         let step_count = tool_results_since_last_user.len();
-
+        // Composite group rooms prepend settled `<room_shared_context>` to the user message and
+        // append a tail `<system-reminder>` that may contain peer prompts. Intent detection must
+        // inspect only the current human prompt, never historical/peer text.
+        let before_reminder = last_user_text
+            .split("<system-reminder>")
+            .next()
+            .unwrap_or(last_user_text.as_str());
+        let current_user_text = match before_reminder.rfind("</room_shared_context>") {
+            Some(idx) => before_reminder[idx + "</room_shared_context>".len()..]
+                .trim()
+                .to_string(),
+            None => before_reminder.trim().to_string(),
+        };
         // Handle Compaction summary requests cleanly.
-        if tools.is_empty() && last_user_text.to_lowercase().contains("summarize") {
+        if tools.is_empty() && current_user_text.to_lowercase().contains("summarize") {
             let summary = "Goal: Demo task. Completed: Inspected workspace. Next: Continue.";
             let _ = chunk_tx.send(StreamChunk::Text(summary.to_string()));
             return Ok(LlmResponse {
@@ -69,7 +81,7 @@ impl LlmClient for MockLlmClient {
         }
 
         // Composite Group Chat triage / direct @mention / delegation test patterns.
-        if last_user_text.contains("[TEST_GROUP_SEC_CHECK]") {
+        if current_user_text.contains("[TEST_GROUP_SEC_CHECK]") {
             let text = "@sec-fixer specialist report: zero critical CVEs found.".to_string();
             let _ = chunk_tx.send(StreamChunk::Text(text.clone()));
             return Ok(LlmResponse {
@@ -83,7 +95,7 @@ impl LlmClient for MockLlmClient {
                 },
             });
         }
-        if last_user_text.contains("[TEST_GROUP_DIRECT_MENTION]") {
+        if current_user_text.contains("[TEST_GROUP_DIRECT_MENTION]") {
             let text = "Direct specialist response from @release-steward without Primary Bot.".to_string();
             let _ = chunk_tx.send(StreamChunk::Text(text.clone()));
             return Ok(LlmResponse {
@@ -97,9 +109,9 @@ impl LlmClient for MockLlmClient {
                 },
             });
         }
-        if last_user_text.contains("[TEST_GROUP_DELEGATE]") {
+        if current_user_text.contains("[TEST_GROUP_DELEGATE]") {
             if step_count == 0 {
-                let room_sid = extract_tag_value(&last_user_text, "[GroupRoom session_id=", "]")
+                let room_sid = extract_tag_value(&current_user_text, "[GroupRoom session_id=", "]")
                     .unwrap_or_default();
                 return Ok(LlmResponse {
                     content: String::new(),
@@ -138,8 +150,8 @@ impl LlmClient for MockLlmClient {
         }
 
         // Handle direct bot-to-bot test tokens first before general workflows.
-        if last_user_text.contains("<bot_reply") && last_user_text.contains("[TEST_BOT_ASYNC_DELEGATE]")
-            || last_user_text.contains("<bot_reply") && last_user_text.contains("MOCK_BOT_B_ASYNC_ACK")
+        if current_user_text.contains("<bot_reply") && current_user_text.contains("[TEST_BOT_ASYNC_DELEGATE]")
+            || current_user_text.contains("<bot_reply") && current_user_text.contains("MOCK_BOT_B_ASYNC_ACK")
         {
             let text = "Async delegation summary: received reply from @sec-fixer.".to_string();
             let _ = chunk_tx.send(StreamChunk::Text(text.clone()));
@@ -154,7 +166,7 @@ impl LlmClient for MockLlmClient {
                 },
             });
         }
-        if last_user_text.contains("[TEST_BOT_ASYNC_DELEGATE]") {
+        if current_user_text.contains("[TEST_BOT_ASYNC_DELEGATE]") {
             if step_count == 0 {
                 return Ok(LlmResponse {
                     content: String::new(),
@@ -190,7 +202,7 @@ impl LlmClient for MockLlmClient {
                 },
             });
         }
-        if last_user_text.contains("MOCK_BOT_B_ASYNC_ACK") {
+        if current_user_text.contains("MOCK_BOT_B_ASYNC_ACK") {
             let text = "MOCK_BOT_B_ASYNC_ACK completed cleanly.".to_string();
             let _ = chunk_tx.send(StreamChunk::Text(text.clone()));
             return Ok(LlmResponse {
@@ -204,7 +216,7 @@ impl LlmClient for MockLlmClient {
                 },
             });
         }
-        if last_user_text.contains("MOCK_BOT_B_BLOCKING_ACK") {
+        if current_user_text.contains("MOCK_BOT_B_BLOCKING_ACK") {
             let text = "MOCK_BOT_B_BLOCKING_ACK completed cleanly.".to_string();
             let _ = chunk_tx.send(StreamChunk::Text(text.clone()));
             return Ok(LlmResponse {
@@ -219,7 +231,7 @@ impl LlmClient for MockLlmClient {
             });
         }
 
-        let in_plan_mode = last_user_text.contains("Plan Mode")
+        let in_plan_mode = current_user_text.contains("Plan Mode")
             || messages.iter().rev().take(2).any(|m| match m {
                 LlmMessage::User { content } | LlmMessage::Tool { content, .. } => {
                     content.contains("current_mode=plan")
@@ -228,13 +240,13 @@ impl LlmClient for MockLlmClient {
             });
 
         // Team Bot SecOps specialized mock workflow (triggered by CVE/OSS/vulnerability prompts).
-        let prompt_lower = last_user_text.to_ascii_lowercase();
+        let prompt_lower = current_user_text.to_ascii_lowercase();
         let is_vuln_workflow = prompt_lower.contains("scan_oss")
             || prompt_lower.contains("vulnerability")
             || prompt_lower.contains("vulnerabilities")
             || prompt_lower.contains("cve")
-            || last_user_text.contains("漏洞")
-            || last_user_text.contains("依赖");
+            || current_user_text.contains("漏洞")
+            || current_user_text.contains("依赖");
 
         if is_vuln_workflow {
             return mock_oss_vuln_workflow(
@@ -247,8 +259,8 @@ impl LlmClient for MockLlmClient {
         // Personal Assistant (Muse) briefing/memory mock workflow.
         let is_briefing_workflow = prompt_lower.contains("briefing")
             || prompt_lower.contains("personal memory")
-            || last_user_text.contains("日报")
-            || last_user_text.contains("待办");
+            || current_user_text.contains("日报")
+            || current_user_text.contains("待办");
         if is_briefing_workflow {
             return mock_personal_briefing_workflow(step_count, &chunk_tx);
         }

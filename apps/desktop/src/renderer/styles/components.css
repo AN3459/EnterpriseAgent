@@ -3569,3 +3569,19 @@ code,
   background: rgba(16, 185, 129, 0.16);
   color: #6ee7b7;
 }
+
+/* Task-thread unread badge in the details pane */
+.sand-unread-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--sand-danger, #ef4444);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+}

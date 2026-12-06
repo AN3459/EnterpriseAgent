@@ -68,6 +68,16 @@ export interface AuthSessionInfo {
 
 export type AgentKind = 'personal' | 'team_bot' | 'group';
 
+export type BotVisibility = 'private' | 'restricted' | 'department' | 'organization';
+export type BotAccessRole = 'owner' | 'manager' | 'collaborator' | 'viewer';
+export type GrantSubjectKind = 'user' | 'department' | 'organization';
+
+export interface BotAccessGrant {
+  subject_kind: GrantSubjectKind;
+  subject_id: string;
+  role: BotAccessRole;
+}
+
 export type McpInheritance =
   | { mode: 'all' }
   | { mode: 'none' }
@@ -97,8 +107,12 @@ export interface AgentProfile {
   avatar_color: string;
   owner_id: string;
   owner_display_name: string;
+  owner_department?: string;
   managers: string[];
   published: boolean;
+  visibility?: BotVisibility;
+  access_grants?: BotAccessGrant[];
+  allow_member_add_bot?: boolean;
   default_mode: AgentMode;
   default_security: SecurityPreset;
   isolate_worktree: boolean;
@@ -114,6 +128,14 @@ export interface AgentProfile {
   member_agent_ids?: string[];
   primary_agent_id?: string | null;
   human_member_ids?: string[];
+  viewer_is_owner?: boolean | null;
+  viewer_can_manage?: boolean | null;
+  viewer_role?: BotAccessRole | null;
+  viewer_session_id?: string | null;
+  running_session_ids?: string[];
+  awaiting_session_ids?: string[];
+  active_group_room_ids?: string[];
+  last_publish_receipt?: string | null;
   created_at_ms: number;
   updated_at_ms: number;
 }
@@ -144,6 +166,114 @@ export interface SessionMeta {
   caller_id?: string | null;
   caller_display_name?: string | null;
   source_repo_cwd?: string | null;
+  parent_session_id?: string | null;
+  task_id?: string | null;
+}
+
+export interface AgentTaskView {
+  task_id: string;
+  agent_id: string;
+  owner_principal_id: string;
+  parent_session_id?: string | null;
+  thread_session_id: string;
+  source_entry_seq?: number | null;
+  source_quote?: string | null;
+  title: string;
+  status: 'open' | 'done';
+  pinned_at_ms?: number | null;
+  last_read_seq: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+  completed_at_ms?: number | null;
+  runtime_state: 'blocked' | 'in_progress' | 'idle' | 'done';
+  unread_count: number;
+}
+
+export interface SubagentRecord {
+  subagent_id: string;
+  role: string;
+  status: string;
+  summary?: string | null;
+  started_at_ms: number;
+  fresh_until_ms: number;
+}
+
+export interface AsyncBotTaskView {
+  delivery_id: string;
+  sender_agent_id?: string | null;
+  target_agent_id: string;
+  caller_id?: string | null;
+  mode: string;
+  status: string;
+  prompt_summary: string;
+  session_id?: string | null;
+  started_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface AgentWorkSnapshot {
+  agent_id: string;
+  tasks: AgentTaskView[];
+  subagents: SubagentRecord[];
+  async_tasks: AsyncBotTaskView[];
+  routines: RoutineRecord[];
+  generated_at_ms: number;
+}
+
+export interface TeamReviewItem {
+  id: string;
+  agent_id: string;
+  kind: 'memory' | 'skill';
+  status: 'pending' | 'approved' | 'rejected';
+  key_or_name: string;
+  summary: string;
+  proposed_content: string;
+  tags: string[];
+  proposer_id?: string | null;
+  proposer_name?: string | null;
+  source_session_id?: string | null;
+  reviewer_id?: string | null;
+  reviewer_name?: string | null;
+  review_note?: string | null;
+  created_at_ms: number;
+  reviewed_at_ms?: number | null;
+}
+
+export interface ChannelInstallation {
+  id: string;
+  agent_id: string;
+  provider: 'slack' | 'teams';
+  workspace_or_tenant_id: string;
+  workspace_name: string;
+  status: 'not_connected' | 'pending_admin_approval' | 'connected' | 'update_required' | 'error';
+  bot_token_secret_name?: string | null;
+  signing_secret?: string | null;
+  installed_by?: string | null;
+  approved_by?: string | null;
+  updated_at_ms: number;
+}
+
+export interface ChannelIdentityLink {
+  provider: 'slack' | 'teams';
+  external_user_id: string;
+  principal_id: string;
+  updated_at_ms: number;
+}
+
+export interface GroupSharedArtifact {
+  name: string;
+  path: string;
+  kind: string;
+  byte_size: number;
+  updated_at_ms: number;
+}
+
+export interface GroupSharedArtifactContent {
+  name: string;
+  path: string;
+  kind: 'markdown' | 'html' | 'svg' | 'json' | 'csv';
+  text: string;
+  truncated: boolean;
 }
 
 export interface CheckpointRecord {
@@ -329,9 +459,18 @@ export type EventMsg =
       command_or_origin: string;
       speaker?: MessageAuthor | null;
       standing_grant_disabled_reason?: string | null;
+      requested_by?: string | null;
     }
   | { type: 'approval_resolved'; approval_id: string; decision: DecisionKind }
   | { type: 'group_turn_state_changed'; active_members: GroupMemberActivity[] }
+  | {
+      type: 'group_member_settlement';
+      agent_id: string;
+      handle: string;
+      name: string;
+      status: string;
+      detail?: string | null;
+    }
   | {
       type: 'checkpoint_created';
       checkpoint_id: string;
@@ -444,6 +583,11 @@ export interface RoutineRecord {
   last_status?: string | null;
   agent_id?: string | null;
   created_by?: string | null;
+  run_as_display_name?: string | null;
+  run_as_is_viewer?: boolean | null;
+  viewer_can_trigger?: boolean | null;
+  viewer_can_toggle?: boolean | null;
+  viewer_can_delete?: boolean | null;
 }
 
 export type MemoryScope = 'global' | 'workspace' | 'agent';

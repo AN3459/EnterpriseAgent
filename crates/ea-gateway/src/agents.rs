@@ -6,6 +6,7 @@ use std::path::Path;
 
 use ea_extensions::SkillRegistry;
 use ea_protocol::{
+    BotVisibility,
     AgentKind, AgentMode, AgentProfile, AuthCapabilities, AuthSessionInfo, BotSecretView,
     PrincipalRecord, SecurityPreset, SystemRole, now_ms,
 };
@@ -476,6 +477,11 @@ impl AgentStore {
         Ok(n > 0)
     }
 
+    fn normalize_profile(mut profile: AgentProfile) -> AgentProfile {
+        profile.normalize_visibility();
+        profile
+    }
+
     pub fn list_all(&self) -> anyhow::Result<Vec<AgentProfile>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
@@ -485,7 +491,7 @@ impl AgentStore {
         let mut out = Vec::new();
         for r in rows {
             if let Ok(p) = serde_json::from_str::<AgentProfile>(&r?) {
-                out.push(p);
+                out.push(Self::normalize_profile(p));
             }
         }
         Ok(out)
@@ -499,6 +505,17 @@ impl AgentStore {
             .collect())
     }
 
+    pub fn list_visible_for_principal(
+        &self,
+        principal: &PrincipalRecord,
+    ) -> anyhow::Result<Vec<AgentProfile>> {
+        Ok(self
+            .list_all()?
+            .into_iter()
+            .filter(|a| a.is_visible_to_principal(principal))
+            .collect())
+    }
+
     pub fn get(&self, id: &str) -> anyhow::Result<Option<AgentProfile>> {
         let conn = self.conn.lock();
         let res = conn.query_row(
@@ -507,7 +524,9 @@ impl AgentStore {
             |row| row.get::<_, String>(0),
         );
         match res {
-            Ok(json_str) => Ok(serde_json::from_str(&json_str).ok()),
+            Ok(json_str) => Ok(serde_json::from_str::<AgentProfile>(&json_str)
+                .ok()
+                .map(Self::normalize_profile)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -728,6 +747,21 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
         store.upsert(&existing)?;
     }
 
+    // Forward-migrate existing profiles with visibility defaults and owner department projections.
+    for mut existing in store.list_all()? {
+        let dept = store.resolve_principal(&existing.owner_id).department;
+        let mut changed = false;
+        if existing.owner_department.trim().is_empty() && !dept.trim().is_empty() {
+            existing.owner_department = dept;
+            changed = true;
+        }
+        existing.normalize_visibility();
+        if changed {
+            existing.updated_at_ms = now_ms();
+            store.upsert(&existing)?;
+        }
+    }
+
     if !store.list_all()?.is_empty() {
         return Ok(());
     }
@@ -766,6 +800,18 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
             member_agent_ids: vec![],
             primary_agent_id: None,
             human_member_ids: vec![],
+            visibility: BotVisibility::Organization,
+            access_grants: vec![],
+            allow_member_add_bot: true,
+            viewer_is_owner: None,
+            viewer_can_manage: None,
+            viewer_role: None,
+            viewer_session_id: None,
+            running_session_ids: vec![],
+            awaiting_session_ids: vec![],
+            active_group_room_ids: vec![],
+            last_publish_receipt: None,
+            owner_department: String::new(),
             created_at_ms: now,
             updated_at_ms: now,
         },
@@ -801,6 +847,18 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
             member_agent_ids: vec![],
             primary_agent_id: None,
             human_member_ids: vec![],
+            visibility: BotVisibility::Organization,
+            access_grants: vec![],
+            allow_member_add_bot: true,
+            viewer_is_owner: None,
+            viewer_can_manage: None,
+            viewer_role: None,
+            viewer_session_id: None,
+            running_session_ids: vec![],
+            awaiting_session_ids: vec![],
+            active_group_room_ids: vec![],
+            last_publish_receipt: None,
+            owner_department: String::new(),
             created_at_ms: now,
             updated_at_ms: now,
         },
@@ -835,12 +893,26 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
             member_agent_ids: vec![],
             primary_agent_id: None,
             human_member_ids: vec![],
+            visibility: BotVisibility::Organization,
+            access_grants: vec![],
+            allow_member_add_bot: true,
+            viewer_is_owner: None,
+            viewer_can_manage: None,
+            viewer_role: None,
+            viewer_session_id: None,
+            running_session_ids: vec![],
+            awaiting_session_ids: vec![],
+            active_group_room_ids: vec![],
+            last_publish_receipt: None,
+            owner_department: String::new(),
             created_at_ms: now,
             updated_at_ms: now,
         },
     ];
 
-    for p in presets {
+    for mut p in presets {
+        p.normalize_visibility();
+        p.owner_department = store.resolve_principal(&p.owner_id).department;
         store.upsert(&p)?;
     }
 

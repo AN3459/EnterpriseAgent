@@ -8,11 +8,14 @@ import type {
   AgentKind,
   AgentMode,
   AgentProfile,
+  AgentTaskView,
   AttachmentPreviewPayload,
   AttachmentRef,
   AuditRecord,
   AuthSessionInfo,
+  BotAccessGrant,
   BotSecretView,
+  BotVisibility,
   DaemonConfig,
   DecisionKind,
   HookRuleRecord,
@@ -781,12 +784,21 @@ export class AppRuntime {
   }
 
   async selectAgent(agentId: string, preferredSessionId?: string | null): Promise<void> {
-    const sessions = this.appStore.get().sessions;
-    const agentSessions = sessions.filter((s) => s.agent_id === agentId);
+    const state = this.appStore.get();
+    const sessions = state.sessions;
+    const agent = state.agents.find((a) => a.id === agentId);
+    const callerId = state.authSession?.principal.id;
+    const agentSessions = sessions.filter(
+      (s) =>
+        s.agent_id === agentId &&
+        !s.parent_session_id &&
+        !s.task_id &&
+        (!callerId || !s.caller_id || s.caller_id === callerId),
+    );
     const nextSessionId =
       preferredSessionId !== undefined
         ? preferredSessionId
-        : (agentSessions[0]?.session_id ?? null);
+        : (agent?.viewer_session_id ?? agentSessions[0]?.session_id ?? null);
 
     this.appStore.update((prev) => ({
       ...prev,
@@ -902,6 +914,8 @@ export class AppRuntime {
       stagedAttachments?: StagedAttachment[];
       targetAgentId?: string;
       workspaceCwd?: string;
+      replyToSeq?: number;
+      preferredSessionId?: string;
     },
   ): Promise<void> {
     const text = prompt.trim();
@@ -910,17 +924,32 @@ export class AppRuntime {
 
     const coord = this.requireCoordinator();
     const state = this.appStore.get();
-    let sessionId = state.selectedSessionId;
-    if (!sessionId || options?.targetAgentId) {
+    const preferredSessionValid = Boolean(
+      options?.preferredSessionId &&
+        state.sessions.some((s) => s.session_id === options.preferredSessionId),
+    );
+    let sessionId = preferredSessionValid
+      ? options!.preferredSessionId!
+      : state.selectedSessionId;
+    if (!preferredSessionValid && (!sessionId || options?.targetAgentId)) {
       const targetId = options?.targetAgentId ?? state.selectedAgentId;
       const agent =
         state.agents.find((a) => a.id === targetId) ?? resolvePrimaryBoroAgent(state.agents);
       if (!agent) {
         throw new Error(translate(getActiveLocale(), 'app.errors.boroUnavailable'));
       }
-      const existing = state.sessions.find(
-        (s) => s.agent_id === agent.id && !s.title.startsWith('[Routine]'),
+      const callerId = state.authSession?.principal.id;
+      const ownSessions = state.sessions.filter(
+        (s) =>
+          s.agent_id === agent.id &&
+          !s.title.startsWith('[Routine]') &&
+          !s.parent_session_id &&
+          !s.task_id &&
+          (!callerId || !s.caller_id || s.caller_id === callerId),
       );
+      const existing = agent.viewer_session_id
+        ? ownSessions.find((s) => s.session_id === agent.viewer_session_id)
+        : ownSessions[0];
       if (existing) {
         sessionId = existing.session_id;
         await this.selectSession(sessionId);
@@ -949,7 +978,7 @@ export class AppRuntime {
           }),
         ),
       );
-      await this.refreshSessionAttachments(sessionId).catch(() => {});
+      await this.refreshSessionAttachments(sessionId!).catch(() => {});
     }
 
     const freshState = this.appStore.get();
@@ -965,14 +994,15 @@ export class AppRuntime {
       : undefined;
 
     // Natural human-like follow-up: if responding and no new attachments, steer mid-turn seamlessly.
-    if (uploadedRefs.length === 0 && this.transcripts.getOrCreate(sessionId).get().turnActive) {
-      await coord.steerAgentRun(sessionId, text);
+    if (uploadedRefs.length === 0 && this.transcripts.getOrCreate(sessionId!).get().turnActive) {
+      await coord.steerAgentRun(sessionId!, text);
       return;
     }
-    await coord.sendPrompt(sessionId, text, {
+    await coord.sendPrompt(sessionId!, text, {
       mentionedAgentIds: options?.mentionedAgentIds,
       author,
       attachments: uploadedRefs.length > 0 ? uploadedRefs : undefined,
+      replyToSeq: options?.replyToSeq,
     });
   }
 
@@ -997,11 +1027,15 @@ export class AppRuntime {
       if (input.workspaceCwd) {
         // An explicit server/local workspace means "start a thread here" rather than
         // silently reusing the agent's previous continuous chat in another directory.
+        const callerId = state.authSession?.principal.id;
         const existing = state.sessions.find(
           (s) =>
             s.agent_id === targetId &&
             s.cwd === input.workspaceCwd &&
-            !s.title.startsWith('[Routine]'),
+            !s.title.startsWith('[Routine]') &&
+            !s.parent_session_id &&
+            !s.task_id &&
+            (!callerId || !s.caller_id || s.caller_id === callerId),
         );
         if (existing) {
           await this.selectSession(existing.session_id);
@@ -1024,6 +1058,7 @@ export class AppRuntime {
           targetAgentId: targetId,
           stagedAttachments: input.stagedAttachments,
           workspaceCwd: input.workspaceCwd,
+          preferredSessionId: this.appStore.get().selectedSessionId ?? undefined,
         });
       }
       return;
@@ -1047,6 +1082,7 @@ export class AppRuntime {
       await this.sendOrCreateAndSend(input.prompt, {
         targetAgentId: createdGroup.id,
         stagedAttachments: input.stagedAttachments,
+        preferredSessionId: this.appStore.get().selectedSessionId ?? undefined,
       });
     }
   }
@@ -1059,7 +1095,11 @@ export class AppRuntime {
     const boro = resolvePrimaryBoroAgent(state.agents);
     if (!boro) return;
     const primarySession = state.sessions.find(
-      (s) => s.agent_id === boro.id && !s.title.startsWith('[Routine]'),
+      (s) =>
+        s.agent_id === boro.id &&
+        !s.title.startsWith('[Routine]') &&
+        !s.parent_session_id &&
+        !s.task_id,
     );
     if (primarySession) {
       await this.selectSession(primarySession.session_id);
@@ -1083,7 +1123,11 @@ export class AppRuntime {
     const boro = resolvePrimaryBoroAgent(state.agents);
     if (!boro) return;
     const chatSessions = state.sessions.filter(
-      (s) => s.agent_id === boro.id && !s.title.startsWith('[Routine]'),
+      (s) =>
+        s.agent_id === boro.id &&
+        !s.title.startsWith('[Routine]') &&
+        !s.parent_session_id &&
+        !s.task_id,
     );
     for (const ses of chatSessions) {
       await this.deleteSession(ses.session_id);
@@ -1177,6 +1221,9 @@ export class AppRuntime {
       avatar_color?: string;
       managers?: string[];
       published?: boolean;
+      visibility?: BotVisibility;
+      access_grants?: BotAccessGrant[];
+      allow_member_add_bot?: boolean;
       default_mode?: AgentMode;
       default_security?: SecurityPreset;
       isolate_worktree?: boolean;
@@ -1227,6 +1274,41 @@ export class AppRuntime {
     }));
     await this.refreshAgentInspectorData(cloned.id);
     return cloned;
+  }
+
+  async duplicateAgent(agentId: string): Promise<AgentProfile> {
+    const result = await this.mainRpc.duplicateGrokBotAgent({ agentId });
+    const cloned = result.agent;
+    this.appStore.update((prev) => ({
+      ...prev,
+      agents: [...prev.agents, cloned],
+      // Receipt guard: only navigate away if the user is still looking at the source Bot.
+      ...(prev.selectedAgentId === agentId
+        ? { selectedAgentId: cloned.id, selectedSessionId: null }
+        : {}),
+    }));
+    if (this.appStore.get().selectedAgentId === cloned.id) {
+      await this.refreshAgentInspectorData(cloned.id);
+    }
+    return cloned;
+  }
+
+  async cancelGroupMemberTurn(sessionId: string, agentId: string, reason?: string): Promise<void> {
+    await this.mainRpc.cancelGroupMemberTurn({ sessionId, agentId, reason });
+  }
+
+  async createTaskThread(input: {
+    agentId: string;
+    title?: string;
+    parentSessionId?: string;
+    sourceEntrySeq?: number;
+    initialPrompt?: string;
+    cwd?: string;
+  }): Promise<AgentTaskView> {
+    const task = await this.mainRpc.createAgentTask(input);
+    await this.refreshRosterAndSessions();
+    await this.selectSession(task.thread_session_id).catch(() => {});
+    return task;
   }
 
   async saveSkill(name: string, description: string, instructions: string): Promise<void> {
@@ -1339,7 +1421,13 @@ export class AppRuntime {
     default_security?: SecurityPreset;
     workspaceCwd?: string;
   }): Promise<AgentProfile> {
-    const created = await this.mainRpc.createGrokBotGroup(input);
+    const created = await this.mainRpc.createGrokBotGroup({
+      ...input,
+      client_nonce:
+        typeof crypto !== 'undefined' && 'randomUUID' in crypto
+          ? crypto.randomUUID()
+          : `group-${Date.now()}`,
+    });
     const state = this.appStore.get();
     this.appStore.update((prev) => ({
       ...prev,

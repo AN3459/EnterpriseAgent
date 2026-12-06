@@ -279,6 +279,37 @@ export const OverviewTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
           </button>
         </div>
       )}
+
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          gap: '12px',
+          borderTop: '1px solid var(--sand-border-subtle)',
+          paddingTop: '12px',
+        }}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+          <strong style={{ fontSize: '13px' }}>{t('tabs.overview.duplicate')}</strong>
+          <span style={{ fontSize: '11px', color: 'var(--sand-text-tertiary)' }}>
+            {t('tabs.overview.duplicateDesc')}
+          </span>
+        </div>
+        <button
+          type="button"
+          className="sand-btn"
+          data-size="sm"
+          onClick={() =>
+            void runtime
+              .duplicateAgent(agent.id)
+              .then(() => runtime.openModal(null))
+              .catch((err) => runtime.setError(err instanceof Error ? err.message : String(err)))
+          }
+        >
+          {t('tabs.overview.duplicate')}
+        </button>
+      </div>
     </div>
   );
 };

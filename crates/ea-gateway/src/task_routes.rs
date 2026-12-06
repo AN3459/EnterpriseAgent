@@ -1,0 +1,412 @@
+//! Task Threads + Background Work API implementation.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use ea_core::read_rollout_events_after;
+use ea_protocol::{
+    AgentTaskView, AgentWorkSnapshot, AsyncBotTaskView, EventMsg, MessageAuthor, Op, SessionMeta,
+    SubagentRecord, Submission, now_ms,
+};
+use serde::Deserialize;
+
+use crate::GatewayState;
+use crate::routes_ext::{project_agent_for_viewer, resolve_caller_principal};
+
+#[derive(Deserialize)]
+pub struct CreateTaskRequest {
+    pub title: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub source_entry_seq: Option<u64>,
+    pub initial_prompt: Option<String>,
+    pub cwd: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+pub struct TaskListQuery {
+    #[serde(default)]
+    pub include_recently_done: bool,
+}
+
+#[derive(Deserialize)]
+pub struct PatchTaskRequest {
+    pub status: Option<String>,
+    pub pinned: Option<bool>,
+    pub last_read_seq: Option<u64>,
+    pub title: Option<String>,
+}
+
+fn runtime_state(state: &GatewayState, rec: &crate::tasks::AgentTaskRecord) -> (String, u64) {
+    let meta = state
+        .session_store
+        .get(&rec.thread_session_id)
+        .ok()
+        .flatten();
+    let unread = meta
+        .as_ref()
+        .map(|m| m.last_seq.saturating_sub(rec.last_read_seq))
+        .unwrap_or(0);
+    if rec.status == "done" {
+        return ("done".to_string(), unread);
+    }
+    if let Some(handle) = state.sessions.get(&rec.thread_session_id) {
+        if handle.has_any_pending_approval() {
+            return ("blocked".to_string(), unread);
+        }
+        if handle.is_turn_active() {
+            return ("in_progress".to_string(), unread);
+        }
+    }
+    ("idle".to_string(), unread)
+}
+
+fn task_view(state: &GatewayState, rec: &crate::tasks::AgentTaskRecord) -> AgentTaskView {
+    let (runtime, unread) = runtime_state(state, rec);
+    rec.to_view(&runtime, unread)
+}
+
+fn quote_from_parent(data_dir: &Path, parent: &SessionMeta, seq: u64) -> Option<String> {
+    let rollout = data_dir
+        .join("sessions")
+        .join(&parent.session_id)
+        .join("rollout.jsonl");
+    let events = read_rollout_events_after(&rollout, seq.saturating_sub(1));
+    let event = events.into_iter().find(|e| e.seq == seq)?;
+    let text = match &event.msg {
+        EventMsg::TurnStarted { user_prompt, .. } => user_prompt.clone(),
+        EventMsg::TextDelta { delta, .. }
+        | EventMsg::ReasoningDelta { delta, .. }
+        | EventMsg::ToolOutputDelta { chunk: delta, .. } => delta.clone(),
+        EventMsg::ToolCallStarted {
+            tool_name,
+            args_summary,
+            ..
+        } => format!("{tool_name} {args_summary}"),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    };
+    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let compact = if compact.is_empty() {
+        text.trim().to_string()
+    } else {
+        compact
+    };
+    if compact.is_empty() {
+        None
+    } else {
+        Some(compact.chars().take(1200).collect())
+    }
+}
+
+fn default_task_title(quote: Option<&str>) -> String {
+    let raw = quote
+        .unwrap_or("Task thread")
+        .trim()
+        .trim_start_matches(|c: char| c == '#' || c == '-' || c == '>')
+        .trim();
+    let first = raw
+        .split(['\n', '。', '.', '!', '?', '！', '？'])
+        .next()
+        .unwrap_or(raw)
+        .trim();
+    first.chars().take(72).collect()
+}
+
+fn thread_origin_block(parent: &SessionMeta, seq: Option<u64>, quote: &str) -> String {
+    format!(
+        "<thread_origin parent_session_id=\"{}\" entry_seq=\"{}\">{}</thread_origin>",
+        parent.session_id,
+        seq.map(|s| s.to_string()).unwrap_or_default(),
+        quote
+    )
+}
+
+fn submit_initial_prompt(
+    state: &Arc<GatewayState>,
+    handle: &ea_core::SessionHandle,
+    session_id: &str,
+    caller: &ea_protocol::PrincipalRecord,
+    prompt: String,
+) -> anyhow::Result<()> {
+    state
+        .submit_with_rbac(
+            handle,
+            &caller.id,
+            Submission {
+                id: format!("sub_{}", uuid::Uuid::new_v4()),
+                session_id: session_id.to_string(),
+                op: Op::UserTurn {
+                    prompt,
+                    author: Some(MessageAuthor::Human {
+                        principal_id: caller.id.clone(),
+                        display_name: caller.display_name.clone(),
+                    }),
+                    mentioned_agent_ids: Vec::new(),
+                    reply_to_seq: None,
+                    attachments: Vec::new(),
+                    client_turn_id: None,
+                },
+            },
+        )
+        .map_err(anyhow::Error::msg)
+}
+
+pub async fn create_task_thread(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(agent_id): AxumPath<String>,
+    Json(req): Json<CreateTaskRequest>,
+) -> Result<Json<AgentTaskView>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let agent = state
+        .agent_store
+        .get(&agent_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
+    if project_agent_for_viewer(&state, &caller, &agent).is_none() {
+        return Err((StatusCode::FORBIDDEN, "agent is not visible".to_string()));
+    }
+
+    let parent_meta = if let Some(pid) = req.parent_session_id.as_deref() {
+        let meta = state
+            .session_store
+            .get(pid)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .ok_or((StatusCode::NOT_FOUND, "parent session not found".to_string()))?;
+        if !state.can_read_session(&caller, &meta) {
+            return Err((StatusCode::FORBIDDEN, "access denied to parent session".to_string()));
+        }
+        Some(meta)
+    } else {
+        None
+    };
+
+    let source_quote = match (&parent_meta, req.source_entry_seq) {
+        (Some(parent), Some(seq)) => quote_from_parent(&state.data_dir, parent, seq),
+        _ => None,
+    };
+    if let Some(quote) = &source_quote {
+        tracing::debug!(
+            parent = parent_meta.as_ref().map(|m| m.session_id.as_str()),
+            quote_chars = quote.chars().count(),
+            "captured task thread origin"
+        );
+    }
+    let title = req
+        .title
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| default_task_title(source_quote.as_deref()));
+
+    let cwd = req.cwd.or_else(|| {
+        parent_meta.as_ref().map(|p| {
+            p.source_repo_cwd
+                .clone()
+                .unwrap_or_else(|| p.cwd.clone())
+        })
+    });
+    // Only allocate a fresh worktree when the parent actually points at an external Git repo.
+    // Group-room workspaces and managed sandboxes are not Git repositories.
+    let use_worktree = Some(
+        parent_meta
+            .as_ref()
+            .is_some_and(|p| p.source_repo_cwd.is_some())
+            && agent.isolate_worktree,
+    );
+    let meta = state
+        .create_session_for_agent(
+            Some(format!("Task · {title}")),
+            cwd,
+            None,
+            None,
+            None,
+            Some(agent_id.clone()),
+            Some(caller.id.clone()),
+            use_worktree,
+        )
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let task = state
+        .tasks
+        .create(
+            &agent_id,
+            &caller.id,
+            req.parent_session_id.as_deref(),
+            &meta.session_id,
+            req.source_entry_seq,
+            source_quote.as_deref(),
+            &title,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if let Some(handle) = state.sessions.get(&meta.session_id).map(|h| h.clone()) {
+        {
+            let mut m = handle.meta.lock();
+            m.parent_session_id = req.parent_session_id.clone();
+            m.task_id = Some(task.task_id.clone());
+            m.updated_at_ms = now_ms();
+            let _ = state.session_store.upsert(&m);
+            drop(m);
+        }
+        let origin = parent_meta.as_ref().map(|parent| {
+            thread_origin_block(
+                parent,
+                req.source_entry_seq,
+                source_quote.as_deref().unwrap_or(""),
+            )
+        });
+        let initial = req
+            .initial_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        let prompt = match (origin, initial) {
+            (Some(origin), Some(initial)) => Some(format!("{origin}\n\n{initial}")),
+            (Some(origin), None) => Some(origin),
+            (None, Some(initial)) => Some(initial.to_string()),
+            (None, None) => None,
+        };
+        if let Some(prompt) = prompt {
+            let _ = submit_initial_prompt(&state, &handle, &meta.session_id, &caller, prompt);
+        }
+    }
+
+    Ok(Json(task_view(&state, &task)))
+}
+
+pub async fn list_task_threads(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(agent_id): AxumPath<String>,
+    Query(q): Query<TaskListQuery>,
+) -> Result<Json<Vec<AgentTaskView>>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let agent = state
+        .agent_store
+        .get(&agent_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
+    if !agent.is_visible_to_principal(&caller) {
+        return Err((StatusCode::FORBIDDEN, "agent is not visible".to_string()));
+    }
+    let rows = state
+        .tasks
+        .list_for_owner(&agent_id, &caller.id, q.include_recently_done)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(
+        rows.iter().map(|r| task_view(&state, r)).collect(),
+    ))
+}
+
+pub async fn patch_task_thread(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath((agent_id, task_id)): AxumPath<(String, String)>,
+    Json(req): Json<PatchTaskRequest>,
+) -> Result<Json<AgentTaskView>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let existing = state
+        .tasks
+        .get(&task_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "task not found".to_string()))?;
+    if existing.agent_id != agent_id {
+        return Err((StatusCode::NOT_FOUND, "task not found".to_string()));
+    }
+    if existing.owner_principal_id != caller.id {
+        return Err((StatusCode::FORBIDDEN, "task belongs to another member".to_string()));
+    }
+    let updated = state
+        .tasks
+        .update(
+            &task_id,
+            req.status.as_deref(),
+            req.pinned,
+            req.last_read_seq,
+            req.title.as_deref(),
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "task not found".to_string()))?;
+    Ok(Json(task_view(&state, &updated)))
+}
+
+pub async fn get_agent_work(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(agent_id): AxumPath<String>,
+) -> Result<Json<AgentWorkSnapshot>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let agent = state
+        .agent_store
+        .get(&agent_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
+    if !agent.is_visible_to_principal(&caller) {
+        return Err((StatusCode::FORBIDDEN, "agent is not visible".to_string()));
+    }
+    let tasks = state
+        .tasks
+        .list_for_owner(&agent_id, &caller.id, true)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .iter()
+        .map(|r| task_view(&state, r))
+        .collect();
+
+    let mut subagents: Vec<SubagentRecord> = Vec::new();
+    for entry in state.sessions.iter() {
+        let meta = entry.value().meta.lock().clone();
+        if meta.agent_id.as_deref() != Some(agent_id.as_str())
+            || !state.can_read_session(&caller, &meta)
+        {
+            continue;
+        }
+        for record in entry.value().list_subagents() {
+            if !subagents.iter().any(|s| s.subagent_id == record.subagent_id) {
+                subagents.push(record);
+            }
+        }
+    }
+    subagents.sort_by_key(|s| s.started_at_ms);
+    let async_tasks: Vec<AsyncBotTaskView> = state
+        .bot_router
+        .list_async_deliveries_for_agent(&agent_id)
+        .into_iter()
+        .filter(|t| t.caller_id.as_deref().is_none_or(|c| c == caller.id))
+        .collect();
+    let can_manage_agent = agent
+        .effective_role_for(&caller)
+        .is_some_and(|r| matches!(r, ea_protocol::BotAccessRole::Owner | ea_protocol::BotAccessRole::Manager));
+    let routines = state
+        .scheduler
+        .list_for_agent(Some(&agent_id))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| {
+            can_manage_agent || r.created_by.as_deref() == Some(caller.id.as_str())
+        })
+        .collect();
+
+    Ok(Json(AgentWorkSnapshot {
+        agent_id,
+        tasks,
+        subagents,
+        async_tasks,
+        routines,
+        generated_at_ms: now_ms(),
+    }))
+}
+

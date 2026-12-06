@@ -183,6 +183,16 @@ impl MemoryStore {
         Ok(out)
     }
 
+    pub fn get(&self, memory_id: &str) -> anyhow::Result<Option<MemoryRecord>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, scope, workspace_cwd, key, content, tags_json, updated_at_ms, agent_id, author_id
+             FROM memories WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![memory_id], map_mem_row)?;
+        Ok(rows.next().transpose()?)
+    }
+
     /// Promotes a personal or workspace memory into a Team Bot's shared operational memory.
     pub fn promote_to_agent(
         &self,

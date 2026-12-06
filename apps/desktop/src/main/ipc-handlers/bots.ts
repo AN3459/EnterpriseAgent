@@ -1,9 +1,16 @@
 import type { MainArguments } from '../../shared/desktop-contracts/edges.js';
 import type {
   AgentProfile,
+  AgentTaskView,
+  AgentWorkSnapshot,
   BotSecretView,
+  ChannelIdentityLink,
+  ChannelInstallation,
+  GroupSharedArtifact,
+  GroupSharedArtifactContent,
   MemoryRecord,
   SessionMeta,
+  TeamReviewItem,
 } from '../../shared/ea-types.js';
 import type { MainHandlerHost } from './types.js';
 
@@ -123,5 +130,130 @@ export function createBotHandlers(host: MainHandlerHost) {
       ...body
     }: MainArguments<'updateGrokBotGroupMembers'>) =>
       http.put<AgentProfile>(`/api/groups/${encodeURIComponent(groupId)}/members`, body),
+
+    duplicateGrokBotAgent: async ({ agentId, ...body }: MainArguments<'duplicateGrokBotAgent'>) =>
+      http.post<{ agent: AgentProfile; clone_receipt_id: string }>(
+        `/api/agents/${encodeURIComponent(agentId)}/clone`,
+        body,
+      ),
+
+    listAgentTasks: async ({
+      agentId,
+      includeRecentlyDone,
+    }: MainArguments<'listAgentTasks'>) => {
+      const q = includeRecentlyDone ? '?include_recently_done=true' : '';
+      return http.get<AgentTaskView[]>(
+        `/api/agents/${encodeURIComponent(agentId)}/tasks${q}`,
+      );
+    },
+
+    createAgentTask: async ({ agentId, ...body }: MainArguments<'createAgentTask'>) =>
+      http.post<AgentTaskView>(`/api/agents/${encodeURIComponent(agentId)}/tasks`, body),
+
+    patchAgentTask: async ({
+      agentId,
+      taskId,
+      ...body
+    }: MainArguments<'patchAgentTask'>) =>
+      http.patch<AgentTaskView>(
+        `/api/agents/${encodeURIComponent(agentId)}/tasks/${encodeURIComponent(taskId)}`,
+        body,
+      ),
+
+    getAgentWork: async ({ agentId }: MainArguments<'getAgentWork'>) =>
+      http.get<AgentWorkSnapshot>(`/api/agents/${encodeURIComponent(agentId)}/work`),
+
+    listAgentReviews: async ({ agentId, status }: MainArguments<'listAgentReviews'>) => {
+      const q = status ? `?status=${encodeURIComponent(status)}` : '';
+      return http.get<TeamReviewItem[]>(
+        `/api/agents/${encodeURIComponent(agentId)}/reviews${q}`,
+      );
+    },
+
+    resolveAgentReview: async ({
+      agentId,
+      reviewId,
+      decision,
+      note,
+    }: MainArguments<'resolveAgentReview'>) =>
+      http.post<TeamReviewItem>(
+        `/api/agents/${encodeURIComponent(agentId)}/reviews/${encodeURIComponent(reviewId)}/resolve`,
+        { decision, note },
+      ),
+
+    listAgentChannels: async ({ agentId }: MainArguments<'listAgentChannels'>) =>
+      http.get<ChannelInstallation[]>(
+        `/api/agents/${encodeURIComponent(agentId)}/channels`,
+      ),
+
+    connectAgentChannel: async ({
+      agentId,
+      provider,
+      workspaceOrTenantId,
+      workspaceName,
+      botTokenSecretName,
+      signingSecret,
+    }: MainArguments<'connectAgentChannel'>) =>
+      http.post<ChannelInstallation>(
+        `/api/agents/${encodeURIComponent(agentId)}/channels/${encodeURIComponent(provider)}/connect`,
+        {
+          workspace_or_tenant_id: workspaceOrTenantId,
+          workspace_name: workspaceName ?? '',
+          bot_token_secret_name: botTokenSecretName,
+          signing_secret: signingSecret,
+        },
+      ),
+
+    approveAgentChannel: async ({
+      agentId,
+      provider,
+      workspaceOrTenantId,
+    }: MainArguments<'approveAgentChannel'>) =>
+      http.post<ChannelInstallation>(
+        `/api/agents/${encodeURIComponent(agentId)}/channels/${encodeURIComponent(provider)}/approve`,
+        { workspace_or_tenant_id: workspaceOrTenantId },
+      ),
+
+    disconnectAgentChannel: async ({
+      agentId,
+      provider,
+      workspaceId,
+    }: MainArguments<'disconnectAgentChannel'>) =>
+      http.delete<{ deleted: boolean }>(
+        `/api/agents/${encodeURIComponent(agentId)}/channels/${encodeURIComponent(provider)}?workspace_id=${encodeURIComponent(workspaceId)}`,
+      ),
+
+    listSessionArtifacts: async ({ sessionId }: MainArguments<'listSessionArtifacts'>) =>
+      http.get<GroupSharedArtifact[]>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/artifacts`,
+      ),
+
+    readSessionArtifact: async ({
+      sessionId,
+      path,
+    }: MainArguments<'readSessionArtifact'>) =>
+      http.get<GroupSharedArtifactContent>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/artifacts/content?path=${encodeURIComponent(path)}`,
+      ),
+
+    linkChannelIdentity: async ({
+      provider,
+      externalUserId,
+      principalId,
+    }: MainArguments<'linkChannelIdentity'>) =>
+      http.post<ChannelIdentityLink>(`/api/channels/${encodeURIComponent(provider)}/identities`, {
+        external_user_id: externalUserId,
+        principal_id: principalId,
+      }),
+
+    cancelGroupMemberTurn: async ({
+      sessionId,
+      agentId,
+      reason,
+    }: MainArguments<'cancelGroupMemberTurn'>) =>
+      http.post<{ delivered: boolean; agent_id: string; session_id: string }>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/group-turns/${encodeURIComponent(agentId)}/cancel`,
+        { reason },
+      ),
   };
 }

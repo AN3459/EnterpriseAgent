@@ -173,10 +173,7 @@ async fn resolve_authorized_session(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Session not found: {session_id}")))?;
 
-    if let Some(aid) = &meta.agent_id
-        && let Ok(Some(agent)) = state.agent_store.get(aid)
-        && !agent.is_visible_to(&caller.id)
-    {
+    if !crate::routes_ext::session_read_allowed(state, headers, &caller, &meta) {
         return Err((
             StatusCode::FORBIDDEN,
             "Access denied to session attachments".to_string(),

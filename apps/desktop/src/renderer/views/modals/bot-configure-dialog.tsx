@@ -12,6 +12,7 @@ import { AgentAvatar, CardDialog } from '../../components/index.js';
 import { useI18n } from '../../i18n/index.js';
 import type { MessageKey } from '../../i18n/index.js';
 import { AccessTab } from '../tabs/access-tab.js';
+import { ChannelsTab } from '../tabs/channels-tab.js';
 import { AutomationsTab } from '../tabs/automations-tab.js';
 import { MemoriesTab } from '../tabs/memories-tab.js';
 import { OverviewTab } from '../tabs/overview-tab.js';
@@ -32,6 +33,7 @@ const TEAM_BOT_TABS: readonly { id: BotConfigurationTab; labelKey: MessageKey }[
   { id: 'memories', labelKey: 'botConfig.tabs.sharedMemories' },
   { id: 'secrets', labelKey: 'botConfig.tabs.secrets' },
   { id: 'access', labelKey: 'botConfig.tabs.access' },
+  { id: 'channels', labelKey: 'botConfig.tabs.channels' },
 ];
 
 export const BotConfigureDialog: React.FC<{
@@ -50,7 +52,7 @@ export const BotConfigureDialog: React.FC<{
   const tabsList = isTeamBot
     ? isAdmin
       ? TEAM_BOT_TABS
-      : TEAM_BOT_TABS.filter((t) => t.id !== 'secrets' && t.id !== 'access')
+      : TEAM_BOT_TABS.filter((t) => t.id !== 'secrets' && t.id !== 'access' && t.id !== 'channels')
     : PERSONAL_TABS;
 
   const resolvedInitial: BotConfigurationTab = tabsList.some((t) => t.id === initialTab)
@@ -109,6 +111,7 @@ export const BotConfigureDialog: React.FC<{
       {tab === 'skills' && <SkillsTab agent={agent} />}
       {tab === 'secrets' && isTeamBot && isAdmin && <SecretsTab agent={agent} />}
       {tab === 'access' && isTeamBot && isAdmin && <AccessTab agent={agent} />}
+      {tab === 'channels' && isTeamBot && isAdmin && <ChannelsTab agent={agent} />}
     </CardDialog>
   );
 };

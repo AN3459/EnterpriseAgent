@@ -16,6 +16,8 @@ export interface ReplyTarget {
   id: string;
   author: 'user' | 'boro';
   quote: string;
+  /** Rollout event sequence used for group-room reply routing. */
+  seq?: number;
 }
 
 /**

@@ -1,6 +1,6 @@
 /**
  * Modal dialog for assembling a composite multi-bot Group Chat Room (`AgentKind::Group`),
- * selecting at least 2 member bots, designating a Primary Lead (`primary_agent_id`),
+ * selecting at least 1 member bot, designating a Primary Lead (`primary_agent_id`),
  * and enrolling human Principals.
  */
 import React, { useMemo, useState } from 'react';
@@ -53,7 +53,7 @@ export const CreateGroupModal: React.FC = () => {
       setError(t('groupModal.errorName'));
       return;
     }
-    if (selectedIds.length < 2) {
+    if (selectedIds.length < 1) {
       setError(t('groupModal.errorMembers'));
       return;
     }
@@ -193,7 +193,7 @@ export const CreateGroupModal: React.FC = () => {
             type="submit"
             className="sand-btn"
             data-variant="primary"
-            disabled={submitting || selectedIds.length < 2 || !name.trim()}
+            disabled={submitting || selectedIds.length < 1 || !name.trim()}
           >
             {submitting ? t('groupModal.creating') : t('groupModal.create')}
           </button>

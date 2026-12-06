@@ -448,6 +448,15 @@ export function reduceSessionEvent(
         groupActiveMembers: msg.active_members,
       };
 
+    case 'group_member_settlement':
+      return {
+        ...prev,
+        maxSeq,
+        groupActiveMembers: prev.groupActiveMembers.filter(
+          (member) => member.agent_id !== msg.agent_id,
+        ),
+      };
+
     case 'error':
       return {
         ...prev,

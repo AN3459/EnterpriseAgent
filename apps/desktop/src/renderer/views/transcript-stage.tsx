@@ -393,6 +393,7 @@ export const TranscriptStage: React.FC = () => {
       await runtime.sendOrCreateAndSend(packaged, {
         mentionedAgentIds: mentionedAgentIds.length > 0 ? mentionedAgentIds : undefined,
         stagedAttachments: filesToSend,
+        replyToSeq: replyTarget?.seq,
       });
     } catch (err) {
       runtime.setError(err instanceof Error ? err.message : String(err));
@@ -803,6 +804,7 @@ export const TranscriptStage: React.FC = () => {
                                   id: item.id,
                                   author: 'user',
                                   quote: item.prompt,
+                                  seq: Number.parseInt(item.id.split('-')[1] ?? '', 10),
                                 });
                                 textareaRef.current?.focus();
                               }}
@@ -813,6 +815,29 @@ export const TranscriptStage: React.FC = () => {
                               size="sm"
                               onClick={() => handleCopy(item.id, item.prompt)}
                             />
+                            {(isGroupRoom ? primaryLead : activeAgent) && activeSession && (
+                              <IconButton
+                                icon="git-branch"
+                                label={t('chat.startThread')}
+                                size="sm"
+                                onClick={() => {
+                                  const seq = Number.parseInt(item.id.split('-')[1] ?? '', 10);
+                                  const taskAgent = isGroupRoom ? primaryLead : activeAgent;
+                                  if (!Number.isFinite(seq) || !taskAgent) return;
+                                  void runtime
+                                    .createTaskThread({
+                                      agentId: taskAgent.id,
+                                      parentSessionId: activeSession.session_id,
+                                      sourceEntrySeq: seq,
+                                    })
+                                    .catch((err) =>
+                                      runtime.setError(
+                                        err instanceof Error ? err.message : String(err),
+                                      ),
+                                    );
+                                }}
+                              />
+                            )}
                           </div>
                           <div className="sand-user-bubble">{item.prompt}</div>
                         </div>
@@ -846,6 +871,8 @@ export const TranscriptStage: React.FC = () => {
                     isGroupRoom && agentSpeaker && !isLeadSpeaker,
                   );
                   const waitingForText = item.status === 'running' && item.text.trim().length === 0;
+                  const isPassAcknowledgement =
+                    isGroupRoom && item.text.trim().toUpperCase() === '[PASS]';
 
                   rowContent = (
                     <div
@@ -898,7 +925,9 @@ export const TranscriptStage: React.FC = () => {
                           {isSpecialistSpeaker && (
                             <span className="sand-collab-pill">{t('chat.collabDelegate')}</span>
                           )}
-                          {item.status !== 'running' && item.text.trim().length > 0 && (
+                          {item.status !== 'running' &&
+                            item.text.trim().length > 0 &&
+                            !isPassAcknowledgement && (
                             <div className="sand-message-hover-actions" data-align="left">
                               <IconButton
                                 icon="reply"
@@ -909,6 +938,7 @@ export const TranscriptStage: React.FC = () => {
                                     id: item.id,
                                     author: isBoroSpeaker ? 'boro' : 'user',
                                     quote: item.text,
+                                    seq: Number.parseInt(item.id.split('-')[1] ?? '', 10),
                                   });
                                   textareaRef.current?.focus();
                                 }}
@@ -919,6 +949,23 @@ export const TranscriptStage: React.FC = () => {
                                 size="sm"
                                 onClick={() => handleCopy(item.id, item.text)}
                               />
+                              {(isGroupRoom ? speakerAgent : activeAgent) && activeSession && (
+                                <IconButton
+                                  icon="git-branch"
+                                  label={t('chat.startThread')}
+                                  size="sm"
+                                  onClick={() => {
+                                    const seq = Number.parseInt(item.id.split('-')[1] ?? '', 10);
+                                    const taskAgent = isGroupRoom ? speakerAgent : activeAgent;
+                                    if (!Number.isFinite(seq) || !taskAgent) return;
+                                    void runtime.createTaskThread({
+                                      agentId: taskAgent.id,
+                                      parentSessionId: activeSession.session_id,
+                                      sourceEntrySeq: seq,
+                                    });
+                                  }}
+                                />
+                              )}
                             </div>
                           )}
                         </div>
@@ -936,7 +983,7 @@ export const TranscriptStage: React.FC = () => {
                           </div>
                         )}
 
-                        {item.text && (
+                        {item.text && !isPassAcknowledgement && (
                           <div className="sand-agent-bubble">
                             <MarkdownContent content={item.text} />
                           </div>

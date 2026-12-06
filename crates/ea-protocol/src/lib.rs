@@ -184,6 +184,12 @@ pub struct SessionMeta {
     /// Original repository directory when the session runs inside an isolated Team Bot worktree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_repo_cwd: Option<PathBuf>,
+    /// Parent conversation session for task-thread child sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    /// Owning task-thread id when this session was spawned by a Task Thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
 }
 
 /// Checkpoints produced by the Shadow Git engine.
@@ -437,6 +443,9 @@ pub enum EventMsg {
         /// Set to `"group-chat"` inside composite group chat rooms to forbid persistent session grants.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         standing_grant_disabled_reason: Option<String>,
+        /// Human principal whose turn triggered this approval (used for group-room approver attribution).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_by: Option<String>,
     },
     ApprovalResolved {
         approval_id: String,
@@ -445,6 +454,16 @@ pub enum EventMsg {
     GroupTurnStateChanged {
         #[serde(default)]
         active_members: Vec<GroupMemberActivity>,
+    },
+    /// Per-member settlement result for a group turn (`pass` suppresses acknowledgement bubbles).
+    GroupMemberSettlement {
+        agent_id: String,
+        handle: String,
+        name: String,
+        /// `pass` | `completed` | `failed` | `cancelled`
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     CheckpointCreated {
         checkpoint_id: String,
@@ -594,6 +613,16 @@ pub struct RoutineRecord {
     /// Enterprise principal who created this routine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_as_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_as_is_viewer: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_can_trigger: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_can_toggle: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_can_delete: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -780,7 +809,203 @@ fn default_true() -> bool {
     true
 }
 
-/// Top-level Agent category matching Muse (Personal), Team Bot (Digital Employee), or Group Chat Room.
+/// Visibility tier governing who can discover and use a published Team Bot / Group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BotVisibility {
+    /// Visible only to owner and explicit managers.
+    Private,
+    /// Visible only to principals/departments listed in `access_grants` (when `published == true`).
+    Restricted,
+    /// Visible to principals in the owner's department (plus explicit grants) when published.
+    Department,
+    /// Visible to all authenticated enterprise employees when published (default Team Bot).
+    #[default]
+    Organization,
+}
+
+/// Four-tier Team Bot access role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotAccessRole {
+    Owner,
+    Manager,
+    Collaborator,
+    Viewer,
+}
+
+/// Subject kind for a fine-grained Team Bot access grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantSubjectKind {
+    User,
+    Department,
+    Organization,
+}
+
+/// Fine-grained visible/read/write grant for a Team Bot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotAccessGrant {
+    pub subject_kind: GrantSubjectKind,
+    /// Principal ID, exact department name, or `"*"` for Organization.
+    pub subject_id: String,
+    pub role: BotAccessRole,
+}
+
+/// Projected task-thread view returned by `/api/agents/{id}/tasks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTaskView {
+    pub task_id: String,
+    pub agent_id: String,
+    pub owner_principal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    pub thread_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_entry_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_quote: Option<String>,
+    pub title: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_at_ms: Option<i64>,
+    pub last_read_seq: u64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ms: Option<i64>,
+    /// `blocked` | `in_progress` | `idle` | `done`
+    pub runtime_state: String,
+    pub unread_count: u64,
+}
+
+/// Lightweight live record of a running/recent subagent for the background-work capsule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentRecord {
+    pub subagent_id: String,
+    pub role: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub started_at_ms: i64,
+    pub fresh_until_ms: i64,
+}
+
+/// Cross-Bot async delivery view for the background-work capsule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsyncBotTaskView {
+    pub delivery_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_agent_id: Option<String>,
+    pub target_agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_id: Option<String>,
+    pub mode: String,
+    pub status: String,
+    pub prompt_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub started_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Aggregated background work snapshot for a Bot/Team Bot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentWorkSnapshot {
+    pub agent_id: String,
+    pub tasks: Vec<AgentTaskView>,
+    pub subagents: Vec<SubagentRecord>,
+    pub async_tasks: Vec<AsyncBotTaskView>,
+    pub routines: Vec<RoutineRecord>,
+    pub generated_at_ms: i64,
+}
+
+/// Pending/approved Team Bot shared-learning proposal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamReviewItem {
+    pub id: String,
+    pub agent_id: String,
+    /// `memory` | `skill`
+    pub kind: String,
+    /// `pending` | `approved` | `rejected`
+    pub status: String,
+    pub key_or_name: String,
+    pub summary: String,
+    pub proposed_content: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposer_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_note: Option<String>,
+    pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_at_ms: Option<i64>,
+}
+
+/// Per-Bot Slack/Teams channel installation state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelInstallation {
+    pub id: String,
+    pub agent_id: String,
+    /// `slack` | `teams`
+    pub provider: String,
+    pub workspace_or_tenant_id: String,
+    pub workspace_name: String,
+    /// `not_connected` | `pending_admin_approval` | `connected` | `update_required` | `error`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_token_secret_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+/// External IM identity mapping to an enterprise principal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelIdentityLink {
+    pub provider: String,
+    pub external_user_id: String,
+    pub principal_id: String,
+    pub updated_at_ms: i64,
+}
+
+/// Normalized inbound Slack/Teams event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelInboundEvent {
+    pub workspace_id: String,
+    pub external_user_id: String,
+    /// `dm` | `channel`
+    pub channel_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_thread_id: Option<String>,
+    pub text: String,
+}
+
+/// Generated Markdown/HTML/JSON/CSV artifact shared by a group room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupSharedArtifact {
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+    pub byte_size: u64,
+    pub updated_at_ms: i64,
+}
+
+/// Top-level Agent category matching Muse (Personal), Team Bot (Digital Employee), or
+/// Group Chat Room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentKind {
@@ -807,6 +1032,8 @@ pub struct AgentProfile {
     pub avatar_color: String,
     pub owner_id: String,
     pub owner_display_name: String,
+    #[serde(default)]
+    pub owner_department: String,
     #[serde(default)]
     pub managers: Vec<String>,
     pub published: bool,
@@ -842,11 +1069,125 @@ pub struct AgentProfile {
     pub primary_agent_id: Option<String>,
     #[serde(default)]
     pub human_member_ids: Vec<String>,
+    #[serde(default)]
+    pub visibility: BotVisibility,
+    #[serde(default)]
+    pub access_grants: Vec<BotAccessGrant>,
+    #[serde(default = "default_true")]
+    pub allow_member_add_bot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_is_owner: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_can_manage: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_role: Option<BotAccessRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub running_session_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaiting_session_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_group_room_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_publish_receipt: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
 
 impl AgentProfile {
+    /// Normalizes legacy rows: Personal agents are always private, regardless of serde defaults.
+    pub fn normalize_visibility(&mut self) {
+        if self.kind == AgentKind::Personal {
+            self.visibility = BotVisibility::Private;
+        }
+    }
+
+    fn grant_role_for(&self, principal: &PrincipalRecord) -> Option<BotAccessRole> {
+        // Personal grant wins over department, which wins over organization-wide grants.
+        let mut dept_match: Option<BotAccessRole> = None;
+        let mut org_match: Option<BotAccessRole> = None;
+        for grant in &self.access_grants {
+            match grant.subject_kind {
+                GrantSubjectKind::User
+                    if grant.subject_id.trim().eq_ignore_ascii_case(&principal.id) =>
+                {
+                    return Some(grant.role);
+                }
+                GrantSubjectKind::Department
+                    if !principal.department.trim().is_empty()
+                        && grant
+                            .subject_id
+                            .trim()
+                            .eq_ignore_ascii_case(&principal.department) =>
+                {
+                    dept_match = Some(grant.role);
+                }
+                GrantSubjectKind::Organization => {
+                    org_match = Some(grant.role);
+                }
+                _ => {}
+            }
+        }
+        dept_match.or(org_match)
+    }
+
+    /// Computes the effective access role for a principal, honoring ownership, management,
+    /// explicit grants, publication state and visibility tier.
+    pub fn effective_role_for(&self, principal: &PrincipalRecord) -> Option<BotAccessRole> {
+        if self.kind == AgentKind::Personal {
+            return (principal.id == self.owner_id).then_some(BotAccessRole::Owner);
+        }
+        if principal.id == self.owner_id {
+            return Some(BotAccessRole::Owner);
+        }
+        if principal.system_role == SystemRole::SystemAdmin
+            || self.can_manage_by(principal)
+            || matches!(self.grant_role_for(principal), Some(BotAccessRole::Manager))
+        {
+            return Some(BotAccessRole::Manager);
+        }
+        if let Some(role) = self.grant_role_for(principal) {
+            return Some(role);
+        }
+        match self.kind {
+            AgentKind::Personal => None,
+            AgentKind::Group => {
+                if self.human_member_ids.iter().any(|h| h == &principal.id) {
+                    Some(BotAccessRole::Collaborator)
+                } else if self.published && self.visibility == BotVisibility::Organization {
+                    Some(BotAccessRole::Collaborator)
+                } else {
+                    None
+                }
+            }
+            AgentKind::TeamBot => {
+                if !self.published {
+                    return None;
+                }
+                match self.visibility {
+                    BotVisibility::Organization if self.published => Some(BotAccessRole::Collaborator),
+                    BotVisibility::Department
+                        if self.published
+                            && !principal.department.trim().is_empty()
+                            && principal
+                                .department
+                                .trim()
+                                .eq_ignore_ascii_case(self.owner_department.trim()) =>
+                    {
+                        Some(BotAccessRole::Collaborator)
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// Principal-aware visibility check (department and restricted grants included).
+    pub fn is_visible_to_principal(&self, principal: &PrincipalRecord) -> bool {
+        self.effective_role_for(principal).is_some()
+    }
+
     /// Effective MCP inheritance policy, honoring legacy `mcp_server_ids` allowlists when set.
     pub fn effective_mcp_inheritance(&self) -> McpInheritance {
         if matches!(self.mcp_inheritance, McpInheritance::All) && !self.mcp_server_ids.is_empty() {
@@ -864,6 +1205,10 @@ impl AgentProfile {
 
     /// Role-aware management check honoring `SystemRole` (`SystemAdmin` & `TeamBotAdmin`) in addition to per-bot managers.
     pub fn can_manage_by(&self, principal: &PrincipalRecord) -> bool {
+        // Personal assistants are always private, even from System Administrators.
+        if self.kind == AgentKind::Personal {
+            return self.owner_id == principal.id;
+        }
         if principal.system_role.can_configure_system() {
             return true;
         }
@@ -873,9 +1218,7 @@ impl AgentProfile {
                     || self.owner_id == principal.id
                     || self.managers.iter().any(|m| m == &principal.id)
             }
-            AgentKind::Personal => {
-                self.owner_id == principal.id || self.id == "agt_personal_muse"
-            }
+            AgentKind::Personal => self.owner_id == principal.id,
             AgentKind::Group => {
                 principal.system_role == SystemRole::TeamBotAdmin
                     || self.owner_id == principal.id

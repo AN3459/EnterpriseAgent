@@ -1,5 +1,11 @@
 pub mod agents;
 pub mod attachments;
+pub mod tasks;
+pub mod task_routes;
+pub mod review_routes;
+pub mod group_routes;
+pub mod channels;
+pub mod channel_routes;
 pub mod bot_router_impl;
 pub mod group_room;
 pub mod routes_ext;
@@ -24,7 +30,8 @@ use ea_mcp::McpHub;
 use ea_policy::AuditStore;
 use ea_protocol::{
     AgentKind, AgentMode, AgentProfile, AuditRecord, CheckpointRecord, DaemonConfig, DecisionKind,
-    Event, Op, ProviderConfig, RoutineRecord, SecurityPreset, SessionMeta, Submission, now_ms,
+    Event, EventMsg, Op, ProviderConfig, RoutineRecord, SecurityPreset, SessionMeta, Submission,
+    TurnEndStatus, now_ms,
 };
 use ea_scheduler::{RoutineExecutor, RoutineScheduler};
 use futures_util::{SinkExt, StreamExt};
@@ -49,12 +56,23 @@ pub struct GatewayState {
     pub memory_store: Arc<MemoryStore>,
     pub hooks: Arc<HookManager>,
     pub scheduler: Arc<RoutineScheduler>,
+    pub reviews: Arc<ea_extensions::TeamReviewStore>,
+    pub channels: Arc<channels::ChannelStore>,
+    pub tasks: Arc<tasks::AgentTaskStore>,
     pub llm: Arc<dyn LlmClient>,
     pub bot_router: Arc<GatewayBotRouter>,
     /// Tracks active and unmerged sessions per Git repo + per-repo `RawDirWriteLock` mutexes.
     pub repo_ledger: Arc<RepoTaskLedger>,
     /// Tracks `approval_id -> worker_session_id` for delegated group chat turns.
     pub group_pending_approvals: DashMap<String, String>,
+    pub group_approval_requesters: DashMap<String, String>,
+    pub room_shared_messages: DashMap<String, Vec<group_room::RoomSharedMessage>>,
+    pub room_member_cursors: DashMap<(String, String), u64>,
+    pub room_message_counter: std::sync::atomic::AtomicU64,
+    pub group_create_nonces: DashMap<(String, String), String>,
+    pub group_message_nonces: DashMap<(String, String, String), ()>,
+    /// `(agent_or_global, routine_id) -> (last_manual_trigger_ms, active_session_id)`
+    pub routine_manual_runs: DashMap<(String, String), (i64, Option<String>)>,
 }
 
 impl GatewayState {
@@ -79,6 +97,9 @@ impl GatewayState {
         let memory_store = Arc::new(MemoryStore::open(&db_path)?);
         let hooks = Arc::new(HookManager::open(&db_path)?);
         let scheduler = Arc::new(RoutineScheduler::open(&db_path)?);
+        let reviews = Arc::new(ea_extensions::TeamReviewStore::open(&db_path)?);
+        let channels = Arc::new(channels::ChannelStore::open(&db_path)?);
+        let tasks = Arc::new(tasks::AgentTaskStore::open(&db_path)?);
 
         let state = Arc::new_cyclic(|weak| Self {
             data_dir,
@@ -92,10 +113,20 @@ impl GatewayState {
             memory_store,
             hooks,
             scheduler,
+            reviews,
+            channels,
+            tasks,
             llm,
             bot_router: Arc::new(GatewayBotRouter::new(weak.clone())),
             repo_ledger: Arc::new(RepoTaskLedger::new()),
             group_pending_approvals: DashMap::new(),
+            group_approval_requesters: DashMap::new(),
+            room_shared_messages: DashMap::new(),
+            room_member_cursors: DashMap::new(),
+            room_message_counter: std::sync::atomic::AtomicU64::new(0),
+            group_create_nonces: DashMap::new(),
+            group_message_nonces: DashMap::new(),
+            routine_manual_runs: DashMap::new(),
         });
 
         Ok(state)
@@ -176,13 +207,18 @@ impl GatewayState {
 
         let caller_str = caller_id.unwrap_or_else(|| "usr_alice".to_string());
         let caller = self.agent_store.resolve_principal(&caller_str);
-        if let Some(ref agent) = agent_profile
-            && !agent.is_visible_to(&caller.id)
-        {
+        let viewer_role = agent_profile
+            .as_ref()
+            .and_then(|agent| agent.effective_role_for(&caller));
+        let caller_can_manage_agent = matches!(
+            viewer_role,
+            Some(ea_protocol::BotAccessRole::Owner | ea_protocol::BotAccessRole::Manager)
+        );
+        if agent_profile.is_some() && viewer_role.is_none() {
             anyhow::bail!(
                 "principal `{}` is not permitted to invoke private agent `{}`",
                 caller.id,
-                agent.name
+                agent_profile.as_ref().map(|a| a.name.as_str()).unwrap_or("")
             );
         }
 
@@ -206,12 +242,27 @@ impl GatewayState {
             }
             (canonical_cwd, false)
         } else {
-            let caller_dir = sanitize_workspace_component(&caller.id);
-            let managed = self
-                .data_dir
-                .join("workspaces")
-                .join(caller_dir)
-                .join(&session_id);
+            // Group rooms share one persistent per-room workspace; personal/Team Bot 1:1 chats
+            // remain isolated per caller + session.
+            let managed = if agent_profile
+                .as_ref()
+                .is_some_and(|a| a.kind == AgentKind::Group)
+            {
+                self.data_dir
+                    .join("workspaces")
+                    .join("rooms")
+                    .join(sanitize_workspace_component(
+                        agent_profile
+                            .as_ref()
+                            .map(|a| a.id.as_str())
+                            .unwrap_or("group"),
+                    ))
+            } else {
+                self.data_dir
+                    .join("workspaces")
+                    .join(sanitize_workspace_component(&caller.id))
+                    .join(&session_id)
+            };
             std::fs::create_dir_all(&managed)?;
             let managed = dunce::canonicalize(&managed).unwrap_or(managed);
             (managed, true)
@@ -233,9 +284,13 @@ impl GatewayState {
             (base_cwd.clone(), None)
         };
 
-        let effective_mode = mode_override
-            .or_else(|| agent_profile.as_ref().map(|a| a.default_mode))
-            .unwrap_or(AgentMode::Execute);
+        let effective_mode = if viewer_role == Some(ea_protocol::BotAccessRole::Viewer) {
+            AgentMode::Plan
+        } else {
+            mode_override
+                .or_else(|| agent_profile.as_ref().map(|a| a.default_mode))
+                .unwrap_or(AgentMode::Execute)
+        };
         let effective_security = security_override
             .or_else(|| agent_profile.as_ref().map(|a| a.default_security))
             .unwrap_or(cfg.security);
@@ -269,6 +324,8 @@ impl GatewayState {
             caller_id: Some(caller.id.clone()),
             caller_display_name: Some(caller.display_name.clone()),
             source_repo_cwd,
+            parent_session_id: None,
+            task_id: None,
         };
 
         self.session_store.upsert(&meta)?;
@@ -284,6 +341,8 @@ impl GatewayState {
                 audit_store: Some(self.audit_store.clone()),
                 mcp_hub: Some(self.mcp_hub.clone()),
                 memory_store: Some(self.memory_store.clone()),
+                review_store: Some(self.reviews.clone()),
+                caller_can_manage_agent,
                 hooks: Some(self.hooks.clone()),
                 scheduler: Some(self.scheduler.clone()),
                 notification_webhook_url: cfg.notification_webhook_url,
@@ -307,6 +366,36 @@ impl GatewayState {
         let mut redacted = meta;
         redacted.provider = redacted.provider.redacted();
         Ok(redacted)
+    }
+
+    /// Compatibility for unauthenticated local daemons (no auth token and no principal header):
+    /// legacy desktop builds relied on the implicit local `usr_alice` principal.
+    pub fn is_open_legacy_request(&self, headers: &HeaderMap) -> bool {
+        self.auth_token.is_none()
+            && !headers.contains_key("x-ea-principal")
+            && !headers.contains_key("x-ea-session-token")
+    }
+
+    /// Returns whether `caller` may read/subscribe to a session transcript.
+    /// Group rooms are shared, task threads and 1:1 private chats stay caller-scoped, and ephemeral
+    /// `gw_*` worker sessions are never exposed through the public API.
+    pub fn can_read_session(&self, caller: &ea_protocol::PrincipalRecord, meta: &SessionMeta) -> bool {
+        if meta.session_id.starts_with("gw_") {
+            return false;
+        }
+        if meta.agent_kind == Some(AgentKind::Group) {
+            return meta
+                .agent_id
+                .as_deref()
+                .and_then(|aid| self.agent_store.get(aid).ok().flatten())
+                .is_some_and(|group| group.is_visible_to_principal(caller));
+        }
+        if meta.title.starts_with("[Routine]") {
+            return meta.caller_id.as_deref() == Some(caller.id.as_str());
+        }
+        meta.caller_id
+            .as_deref()
+            .is_none_or(|cid| cid == caller.id)
     }
 
     /// Rehydrates a stored session lazily if the daemon restarted.
@@ -333,6 +422,13 @@ impl GatewayState {
             .caller_id
             .as_deref()
             .map(|cid| self.agent_store.resolve_principal(cid));
+        let caller_can_manage_agent = match (&caller_profile, &agent_profile) {
+            (Some(caller), Some(agent)) => matches!(
+                agent.effective_role_for(caller),
+                Some(ea_protocol::BotAccessRole::Owner | ea_protocol::BotAccessRole::Manager)
+            ),
+            _ => false,
+        };
         let store_ref = self.session_store.clone();
         let handle = SessionHandle::spawn(
             meta,
@@ -344,6 +440,8 @@ impl GatewayState {
                 audit_store: Some(self.audit_store.clone()),
                 mcp_hub: Some(self.mcp_hub.clone()),
                 memory_store: Some(self.memory_store.clone()),
+                review_store: Some(self.reviews.clone()),
+                caller_can_manage_agent,
                 hooks: Some(self.hooks.clone()),
                 scheduler: Some(self.scheduler.clone()),
                 notification_webhook_url: cfg.notification_webhook_url,
@@ -378,6 +476,25 @@ impl GatewayState {
         let meta = handle.meta.lock().clone();
         let is_group = meta.agent_kind == Some(AgentKind::Group) || handle.is_group_session();
 
+        if let Some(aid) = meta.agent_id.as_deref()
+            && let Ok(Some(agent)) = self.agent_store.get(aid)
+        {
+            let caller = self.agent_store.resolve_principal(caller_id);
+            let viewer_read_only = agent.effective_role_for(&caller)
+                == Some(ea_protocol::BotAccessRole::Viewer);
+            let mutating_control = matches!(
+                &sub.op,
+                Op::ConfigureSession { .. } | Op::UndoToCheckpoint { .. } | Op::CompactNow
+            );
+            if viewer_read_only && mutating_control {
+                let msg =
+                    "Viewer access is read-only; configuration and workspace mutations are forbidden."
+                        .to_string();
+                handle.emit_error(msg.clone());
+                return Err(msg);
+            }
+        }
+
         if let Op::ConfigureSession {
             provider: Some(_),
             ..
@@ -407,15 +524,22 @@ impl GatewayState {
             if let Some(aid) = &meta.agent_id
                 && let Ok(Some(agent)) = self.agent_store.get(aid)
                 && matches!(agent.kind, AgentKind::TeamBot | AgentKind::Group)
-                && !agent.can_approve(caller_id)
             {
-                let msg = format!(
-                    "Approval escalation required: principal `{caller_id}` is not an authorized approver for `{}` ({}).",
-                    agent.name,
-                    agent.approver_ids.join(", ")
-                );
-                handle.emit_error(msg.clone());
-                return Err(msg);
+                let is_current_requester = is_group
+                    && agent.approver_ids.is_empty()
+                    && self
+                        .group_approval_requesters
+                        .get(approval_id)
+                        .is_some_and(|r| r.value() == caller_id);
+                if !agent.can_approve(caller_id) && !is_current_requester {
+                    let msg = format!(
+                        "Approval escalation required: principal `{caller_id}` is not an authorized approver for `{}` ({}).",
+                        agent.name,
+                        agent.approver_ids.join(", ")
+                    );
+                    handle.emit_error(msg.clone());
+                    return Err(msg);
+                }
             }
 
             if is_group
@@ -447,12 +571,21 @@ impl GatewayState {
                 ref prompt,
                 ref author,
                 ref mentioned_agent_ids,
+                reply_to_seq,
                 ref attachments,
-                ..
+                ref client_turn_id,
             } = sub.op
             && let Some(aid) = &meta.agent_id
             && let Ok(Some(group_profile)) = self.agent_store.get(aid)
         {
+            if let Some(nonce) = client_turn_id.as_deref().filter(|n| !n.trim().is_empty())
+                && self
+                    .group_message_nonces
+                    .insert((meta.session_id.clone(), caller_id.to_string(), nonce.to_string()), ())
+                    .is_some()
+            {
+                return Ok(());
+            }
             group_room::spawn_group_user_turn(
                 self.clone(),
                 handle.clone(),
@@ -461,6 +594,7 @@ impl GatewayState {
                 prompt.clone(),
                 author.clone(),
                 mentioned_agent_ids.clone(),
+                reply_to_seq,
                 attachments.clone(),
             );
             return Ok(());
@@ -493,7 +627,9 @@ impl RoutineExecutor for GatewayState {
             .await?;
 
         let prompt = prompt_override.unwrap_or(routine.prompt);
-        if let Some(handle) = self.sessions.get(&meta.session_id) {
+        if let Some(handle) = self.sessions.get(&meta.session_id).map(|h| h.clone()) {
+            // Subscribe before submitting so a fast mock/real turn cannot finish before we watch.
+            let mut rx = handle.subscribe();
             handle.submit(Submission {
                 id: format!("rtn_sub_{}", Uuid::new_v4()),
                 session_id: meta.session_id.clone(),
@@ -506,6 +642,36 @@ impl RoutineExecutor for GatewayState {
                     client_turn_id: None,
                 },
             })?;
+
+            let scheduler = self.scheduler.clone();
+            let routine_id = routine.id.clone();
+            let sid = meta.session_id.clone();
+            tokio::spawn(async move {
+                let status = tokio::time::timeout(std::time::Duration::from_secs(600), async {
+                    loop {
+                        match rx.recv().await {
+                            Ok(ev) => {
+                                if let EventMsg::TurnCompleted { end, .. } = ev.msg {
+                                    return match end {
+                                        TurnEndStatus::Completed => "completed".to_string(),
+                                        TurnEndStatus::Interrupted => "interrupted".to_string(),
+                                        TurnEndStatus::Failed { error } => {
+                                            format!("failed: {error}")
+                                        }
+                                    };
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                return "failed: session channel closed".to_string();
+                            }
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| "failed: routine turn timed out".to_string());
+                scheduler.update_run_result(&routine_id, Some(&sid), &status);
+            });
         }
         Ok(meta.session_id)
     }
@@ -544,6 +710,48 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
                 .delete(routes_ext::delete_agent),
         )
         .route("/api/agents/{id}/publish", post(routes_ext::publish_agent))
+        .route("/api/agents/{id}/clone", post(routes_ext::clone_agent))
+        .route(
+            "/api/agents/{id}/tasks",
+            get(task_routes::list_task_threads).post(task_routes::create_task_thread),
+        )
+        .route(
+            "/api/agents/{id}/tasks/{task_id}",
+            patch(task_routes::patch_task_thread),
+        )
+        .route("/api/agents/{id}/work", get(task_routes::get_agent_work))
+        .route(
+            "/api/agents/{id}/channels",
+            get(channel_routes::list_channels),
+        )
+        .route(
+            "/api/agents/{id}/channels/{provider}/connect",
+            post(channel_routes::connect_channel),
+        )
+        .route(
+            "/api/agents/{id}/channels/{provider}/approve",
+            post(channel_routes::approve_channel),
+        )
+        .route(
+            "/api/agents/{id}/channels/{provider}",
+            delete(channel_routes::disconnect_channel),
+        )
+        .route(
+            "/api/channels/{provider}/identities",
+            post(channel_routes::link_identity),
+        )
+        .route(
+            "/api/channels/{provider}/{agent_id}/events",
+            post(channel_routes::inbound_channel_event),
+        )
+        .route(
+            "/api/agents/{id}/reviews",
+            get(review_routes::list_reviews),
+        )
+        .route(
+            "/api/agents/{id}/reviews/{review_id}/resolve",
+            post(review_routes::resolve_review),
+        )
         .route(
             "/api/agents/{id}/secrets",
             get(routes_ext::list_agent_secrets).post(routes_ext::put_agent_secret),
@@ -594,6 +802,18 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             get(attachments::preview_session_attachment),
         )
         .route("/api/sessions/{id}/submit", post(routes_ext::submit_session_op))
+        .route(
+            "/api/sessions/{id}/group-turns/{agent_id}/cancel",
+            post(group_routes::cancel_group_member_turn),
+        )
+        .route(
+            "/api/sessions/{id}/artifacts",
+            get(group_routes::list_session_artifacts),
+        )
+        .route(
+            "/api/sessions/{id}/artifacts/content",
+            get(group_routes::read_session_artifact),
+        )
         .route("/api/audit", get(list_audit_handler))
         .route(
             "/api/routines",
@@ -750,16 +970,23 @@ async fn list_sessions_handler(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     Query(q): Query<SessionListQuery>,
-) -> Result<Json<Vec<SessionMeta>>, StatusCode> {
+) -> Result<Json<Vec<SessionMeta>>, (StatusCode, String)> {
     if !state.is_authorized(&headers, None) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
+    let caller = routes_ext::resolve_caller_principal(&state, &headers)?;
     let mut list = state
         .session_store
         .list()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !state.is_open_legacy_request(&headers) {
+        list.retain(|meta| state.can_read_session(&caller, meta));
+    }
     if let Some(aid) = q.agent_id.as_deref().filter(|s| !s.is_empty()) {
         list.retain(|s| s.agent_id.as_deref() == Some(aid));
+    }
+    for meta in &mut list {
+        meta.provider = meta.provider.redacted();
     }
     Ok(Json(list))
 }
@@ -793,13 +1020,19 @@ async fn list_checkpoints_handler(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
-) -> Result<Json<Vec<CheckpointRecord>>, StatusCode> {
+) -> Result<Json<Vec<CheckpointRecord>>, (StatusCode, String)> {
     if !state.is_authorized(&headers, None) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
+    let caller = routes_ext::resolve_caller_principal(&state, &headers)?;
     let Some(handle) = state.ensure_session_loaded(&id).await else {
-        return Err(StatusCode::NOT_FOUND);
+        return Err((StatusCode::NOT_FOUND, "session not found".to_string()));
     };
+    if !state.is_open_legacy_request(&headers)
+        && !state.can_read_session(&caller, &handle.meta.lock().clone())
+    {
+        return Err((StatusCode::FORBIDDEN, "access denied to session".to_string()));
+    }
     Ok(Json(handle.list_checkpoints()))
 }
 
@@ -862,6 +1095,12 @@ async fn ws_handler(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| routes_ext::extract_caller_id(&headers))
     };
+    let principal = state.agent_store.resolve_principal(&caller_id);
+    if !state.is_open_legacy_request(&headers)
+        && !state.can_read_session(&principal, &handle.meta.lock().clone())
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let after_seq = q.after_seq;
     ws.on_upgrade(move |socket| handle_ws_connection(socket, state, handle, after_seq, caller_id))
 }
