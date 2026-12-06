@@ -19,7 +19,7 @@ use ea_protocol::{
 use ea_sandbox::egress::EgressProxyBridge;
 use ea_scheduler::RoutineScheduler;
 use ea_workspace::checkpoint::ShadowGitCheckpointManager;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -83,6 +83,8 @@ pub struct SessionRuntimeConfig {
     pub memory_write_policy: ea_protocol::MemoryWritePolicy,
     /// Optional callback after memory mutation/coaching turn.
     pub memory_change_notifier: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    /// Generic state invalidation callback for routines, skills and other families.
+    pub state_change_notifier: Option<crate::tools::StateChangeNotifierFn>,
 }
 
 #[derive(Clone)]
@@ -100,12 +102,18 @@ pub struct SessionHandle {
     subagents: Arc<DashMap<String, SubagentRecord>>,
     emit: EmitFn,
     explicit_notified: Arc<std::sync::atomic::AtomicBool>,
+    live_agent_profile: Arc<RwLock<Option<AgentProfile>>>,
 }
 
 impl SessionHandle {
     /// Shared per-session flag; the gateway watcher reads it after TurnCompleted.
     pub fn explicit_notified_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
         self.explicit_notified.clone()
+    }
+
+    /// Hot-updates the Agent profile used by the next turn's tail reminder and MCP resolution.
+    pub fn update_live_agent_profile(&self, updated: AgentProfile) {
+        *self.live_agent_profile.write() = Some(updated);
     }
 
     pub async fn spawn(
@@ -316,6 +324,7 @@ impl SessionHandle {
             ));
         }
 
+        let live_agent_profile = Arc::new(RwLock::new(runtime_cfg.agent_profile.clone()));
         let handle = Self {
             meta: meta_arc.clone(),
             is_group_session: is_group,
@@ -330,6 +339,7 @@ impl SessionHandle {
             subagents: subagents.clone(),
             emit: emit_raw.clone(),
             explicit_notified: runtime_cfg.explicit_notified.clone(),
+            live_agent_profile: live_agent_profile.clone(),
         };
 
         tokio::spawn(run_session_actor(
@@ -355,10 +365,12 @@ impl SessionHandle {
             runtime_cfg.memory_agent_id,
             runtime_cfg.memory_write_policy,
             runtime_cfg.memory_change_notifier,
+            runtime_cfg.state_change_notifier,
             runtime_cfg.hooks,
             runtime_cfg.scheduler,
             runtime_cfg.notification_webhook_url,
             runtime_cfg.agent_profile,
+            live_agent_profile,
             runtime_cfg.bot_router,
             runtime_cfg.repo_ledger,
             pty_manager,
@@ -500,6 +512,84 @@ impl SessionHandle {
     }
 }
 
+fn stable_text_hash(text: &str) -> u64 {
+    let mut hash = 0u64;
+    for b in text.as_bytes() {
+        hash = hash.wrapping_mul(1099511628211).wrapping_add(u64::from(*b));
+    }
+    hash
+}
+
+fn profile_fingerprint(profile: Option<&AgentProfile>) -> u64 {
+    let text = profile
+        .map(|p| {
+            format!(
+                "{}\n{}\n{}\n{}\n{}\n{}",
+                p.name,
+                p.title.clone().unwrap_or_default(),
+                p.role.clone().unwrap_or_default(),
+                p.description,
+                p.instructions,
+                p.skill_names.join(",")
+            )
+        })
+        .unwrap_or_default();
+    stable_text_hash(&text)
+}
+
+fn current_memory_block(
+    memory_store: Option<&ea_extensions::MemoryStore>,
+    policy: &ea_protocol::MemoryWritePolicy,
+    memory_agent_id: Option<&str>,
+    agent_id: Option<&str>,
+    memory_workspace_cwd: &Path,
+    caller_id: Option<&str>,
+) -> String {
+    let Some(mem) = memory_store else {
+        return String::new();
+    };
+    match policy {
+        ea_protocol::MemoryWritePolicy::GroupBoro { scope_agent_id, .. } => {
+            mem.format_bootstrap_block_for_agent_strict(scope_agent_id)
+                .unwrap_or_default()
+        }
+        ea_protocol::MemoryWritePolicy::TeamBotAdminCoaching { agent_id } => mem
+            .format_bootstrap_block_for_agent_strict(agent_id)
+            .unwrap_or_default(),
+        ea_protocol::MemoryWritePolicy::LockedReadOnly => memory_agent_id
+            .or(agent_id)
+            .and_then(|id| mem.format_bootstrap_block_for_agent_strict(id))
+            .unwrap_or_default(),
+        ea_protocol::MemoryWritePolicy::PersonalOwner => mem
+            .format_bootstrap_block_for_session(
+                memory_workspace_cwd,
+                memory_agent_id.or(agent_id),
+                caller_id,
+            )
+            .unwrap_or_default(),
+    }
+}
+
+fn append_live_state_reminder(messages: &mut Vec<LlmMessage>, parts: &[String]) {
+    if parts.is_empty() {
+        return;
+    }
+    let reminder = format!(
+        "<system-reminder>\n{}\n</system-reminder>",
+        parts.join("\n\n")
+    );
+    if let Some(LlmMessage::User { content }) = messages
+        .iter_mut()
+        .rev()
+        .find(|m| matches!(m, LlmMessage::User { .. }))
+    {
+        content.push_str("\n\n");
+        content.push_str(&reminder);
+    } else {
+        messages.push(LlmMessage::User { content: reminder });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_session_actor(
     mut sq_rx: mpsc::UnboundedReceiver<Submission>,
@@ -524,10 +614,12 @@ async fn run_session_actor(
     memory_agent_id: Option<String>,
     memory_write_policy: ea_protocol::MemoryWritePolicy,
     memory_change_notifier: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    state_change_notifier: Option<crate::tools::StateChangeNotifierFn>,
     hooks: Option<Arc<HookManager>>,
     scheduler: Option<Arc<RoutineScheduler>>,
     notification_webhook_url: Option<String>,
     agent_profile: Option<AgentProfile>,
+    live_agent_profile: Arc<RwLock<Option<AgentProfile>>>,
     bot_router: Option<Arc<dyn BotRouter>>,
     repo_ledger: Option<Arc<RepoTaskLedger>>,
     pty_manager: Arc<PtySessionManager>,
@@ -565,6 +657,19 @@ async fn run_session_actor(
         memory_agent_id.as_deref(),
         &memory_write_policy,
     );
+    let initial_profile_hash = profile_fingerprint(agent_profile.as_ref());
+    let initial_memory_block = current_memory_block(
+        memory_store.as_deref(),
+        &memory_write_policy,
+        memory_agent_id.as_deref(),
+        agent_profile.as_ref().map(|a| a.id.as_str()),
+        &memory_workspace_cwd,
+        caller_profile.as_ref().map(|p| p.id.as_str()),
+    );
+    let initial_memory_hash = stable_text_hash(&initial_memory_block);
+    let initial_skills_block =
+        ea_extensions::SkillRegistry::format_catalog_block(&data_dir, &cwd).unwrap_or_default();
+    let initial_skills_hash = stable_text_hash(&initial_skills_block);
     let mut history: Vec<LlmMessage> = load_session_history(&history_path);
     let mut last_tree_sha: Option<String> = None;
     let read_file_hashes: Arc<DashMap<PathBuf, u64>> = Arc::new(DashMap::new());
@@ -666,6 +771,9 @@ async fn run_session_actor(
                         &snapshot.session_id,
                         &memory_write_policy,
                     );
+                    if let Some(notify) = &state_change_notifier {
+                        notify(snapshot.agent_id.as_deref().unwrap_or("*"), &["memoryFacts", "teamSummary", "memoryDoc"]);
+                    }
                 }
                 if let Some((before, after, summary)) =
                     maybe_compact_history(true, &bootstrap, &mut history, &prov, llm.as_ref(), cancel).await
@@ -933,12 +1041,58 @@ async fn run_session_actor(
                             latest_overlap_hint.as_deref(),
                         )
                     });
-                    let assembled = assemble_messages_for_call_with_peers(
+                    let current_agent_profile = live_agent_profile
+                        .read()
+                        .clone()
+                        .or_else(|| agent_profile.clone());
+                    let mut assembled = assemble_messages_for_call_with_peers(
                         &bootstrap,
                         &history,
                         current_mode,
                         peer_reminder.as_deref(),
                     );
+                    let mut live_parts: Vec<String> = Vec::new();
+                    if profile_fingerprint(current_agent_profile.as_ref()) != initial_profile_hash {
+                        if let Some(profile) = current_agent_profile.as_ref() {
+                            live_parts.push(format!(
+                                "<live_soul_updated>\nThe user/administrator updated your SOUL configuration during this session. Follow these latest persona & operating instructions strictly (superseding earlier <agent_identity> instructions):\nTitle: {}\nRole: {}\nInstructions:\n{}\nPreferred Skills: {}\n</live_soul_updated>",
+                                profile.title.clone().unwrap_or_default(),
+                                profile.role.clone().unwrap_or_default(),
+                                profile.instructions,
+                                profile.skill_names.join(", ")
+                            ));
+                        }
+                    }
+                    let current_memory_block = current_memory_block(
+                        memory_store.as_deref(),
+                        &memory_write_policy,
+                        memory_agent_id.as_deref(),
+                        current_agent_profile.as_ref().map(|a| a.id.as_str()),
+                        &memory_workspace_cwd,
+                        turn_caller_id.as_deref(),
+                    );
+                    if stable_text_hash(&current_memory_block) != initial_memory_hash {
+                        let memory_text = if current_memory_block.trim().is_empty() {
+                            "All prior memories were cleared.".to_string()
+                        } else {
+                            current_memory_block
+                        };
+                        live_parts.push(format!(
+                            "<live_memory_synced>\nActive memory was updated since this session started. Use this authoritative current snapshot (entries removed from here were intentionally deleted by the user/admin):\n{}\n</live_memory_synced>",
+                            memory_text
+                        ));
+                    }
+                    let current_skills_block =
+                        ea_extensions::SkillRegistry::format_catalog_block(&data_dir, &cwd)
+                            .unwrap_or_default();
+                    if stable_text_hash(&current_skills_block) != initial_skills_hash {
+                        live_parts.push(format!(
+                            "<live_skills_updated>\nThe skill catalog changed during this session. Prefer the latest available skills below:\n{}\n</live_skills_updated>",
+                            current_skills_block
+                        ));
+                    }
+                    append_live_state_reminder(&mut assembled, &live_parts);
+                    let assembled = assembled;
 
                     let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<StreamChunk>();
                     let emit_stream = emit.clone();
@@ -1010,7 +1164,7 @@ async fn run_session_actor(
 
                     let agent_id = meta.lock().agent_id.clone();
                     let caller_id = turn_caller_id.clone();
-                    let mcp_inheritance = agent_profile
+                    let mcp_inheritance = current_agent_profile
                         .as_ref()
                         .map(|a| a.effective_mcp_inheritance())
                         .unwrap_or_default();
@@ -1045,6 +1199,7 @@ async fn run_session_actor(
                         memory_agent_id: memory_agent_id.clone(),
                         memory_write_policy: memory_write_policy.clone(),
                         memory_change_notifier: memory_change_notifier.clone(),
+                        state_change_notifier: state_change_notifier.clone(),
                         hooks: hooks.clone(),
                         scheduler: scheduler.clone(),
                         llm: llm.clone(),
@@ -1134,6 +1289,9 @@ async fn run_session_actor(
                     && let Some(notify) = &memory_change_notifier
                 {
                     notify(agent_id);
+                    if let Some(state_notify) = &state_change_notifier {
+                        state_notify(agent_id, &["memoryFacts", "teamSummary", "memoryDoc"]);
+                    }
                     (emit)(EventMsg::AgentStateChanged {
                         agent_id: agent_id.clone(),
                         families: vec!["memoryFacts".to_string(), "teamSummary".to_string()],

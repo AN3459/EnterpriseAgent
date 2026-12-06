@@ -393,7 +393,7 @@ pub async fn put_soul_doc(
         .agent_store
         .upsert(&agent)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    state.invalidate_brain_doc_sessions(&agent);
+    state.sync_agent_profile_to_live_sessions(&agent);
     state.notify_agent_state_changed(&agent.id, &["soulProfile", "soulDoc"]);
     let mut view = render_soul_markdown(&agent);
     view.can_edit = true;
@@ -428,7 +428,7 @@ pub async fn put_memory_doc(
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     state.notify_agent_state_changed(
         &agent.id,
-        &["memoryFacts", "teamSummary", "memoryDoc"],
+        &["memoryFacts", "teamSummary", "memoryDoc", "reviews"],
     );
     let mut view = render_memory_markdown(&state, &agent);
     view.can_edit = true;

@@ -331,3 +331,14 @@ pub fn memory_change_notifier(
         }
     })
 }
+
+/// Generic state invalidation bridge used by core tools and background workers.
+pub fn state_change_notifier(
+    state: std::sync::Weak<crate::GatewayState>,
+) -> ea_core::tools::StateChangeNotifierFn {
+    std::sync::Arc::new(move |agent_id: &str, families: &[&str]| {
+        if let Some(state) = state.upgrade() {
+            state.notify_agent_state_changed(agent_id, families);
+        }
+    })
+}

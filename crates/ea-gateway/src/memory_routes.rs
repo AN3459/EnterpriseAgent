@@ -272,6 +272,10 @@ pub async fn import_memory(
         .map_err(|e| (StatusCode::FORBIDDEN, e))?;
     state.notify_agent_state_changed(&target.id, &["memoryFacts"]);
 
+    state.notify_agent_state_changed(
+        &target.id,
+        &["memoryFacts", "teamSummary", "memoryDoc", "reviews"],
+    );
     Ok(Json(ImportMemoryResponse {
         session_id: session_meta.session_id,
         target_agent_id: target.id,
@@ -398,6 +402,10 @@ pub async fn promote_batch(
         state
             .notify_agent_state_changed(&agent.id, &["memoryFacts", "teamSummary"]);
     }
+    state.notify_agent_state_changed(
+        &agent.id,
+        &["memoryFacts", "teamSummary", "memoryDoc", "reviews"],
+    );
     Ok(Json(BatchPromoteMemoriesResponse {
         target_agent_id: agent.id,
         created_count,

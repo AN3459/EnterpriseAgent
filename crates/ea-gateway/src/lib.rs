@@ -386,6 +386,7 @@ impl GatewayState {
                     ea_protocol::MemoryWritePolicy::PersonalOwner
                 },
                 memory_change_notifier: Some(notifications::memory_change_notifier(self.self_weak.clone())),
+                state_change_notifier: Some(notifications::state_change_notifier(self.self_weak.clone())),
                 hooks: Some(self.hooks.clone()),
                 scheduler: Some(self.scheduler.clone()),
                 notification_webhook_url: cfg.notification_webhook_url,
@@ -442,6 +443,20 @@ impl GatewayState {
             return true;
         }
         meta.caller_id.as_deref() == Some(caller.id.as_str())
+    }
+
+    /// Pushes a freshly persisted AgentProfile into every live session/worker that binds it.
+    pub fn sync_agent_profile_to_live_sessions(&self, updated: &AgentProfile) {
+        let group_scope = format!("group_boro:{}", updated.id);
+        for entry in self.sessions.iter() {
+            let agent_id = entry.value().meta.lock().agent_id.clone();
+            let matches = agent_id.as_deref() == Some(updated.id.as_str())
+                || (updated.kind == AgentKind::Group
+                    && agent_id.as_deref() == Some(group_scope.as_str()));
+            if matches {
+                entry.value().update_live_agent_profile(updated.clone());
+            }
+        }
     }
 
     /// Drops idle cached sessions so a newly edited SOUL.md governs the next turn.
@@ -531,6 +546,7 @@ impl GatewayState {
                     ea_protocol::MemoryWritePolicy::PersonalOwner
                 },
                 memory_change_notifier: Some(notifications::memory_change_notifier(self.self_weak.clone())),
+                state_change_notifier: Some(notifications::state_change_notifier(self.self_weak.clone())),
                 hooks: Some(self.hooks.clone()),
                 scheduler: Some(self.scheduler.clone()),
                 notification_webhook_url: cfg.notification_webhook_url,
@@ -909,6 +925,12 @@ impl RoutineExecutor for GatewayState {
                 .await
                 .unwrap_or_else(|_| "failed: routine turn timed out".to_string());
                 scheduler.update_run_result(&routine_id, Some(&sid), &status);
+                if let Some(state) = state_weak.upgrade() {
+                    state.notify_agent_state_changed(
+                        routine_clone.agent_id.as_deref().unwrap_or("*"),
+                        &["routines", "sessions"],
+                    );
+                }
                 if let Some(state) = state_weak.upgrade()
                     && routine_clone.notify_on_complete
                 {

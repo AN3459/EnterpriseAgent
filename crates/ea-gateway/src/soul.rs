@@ -62,6 +62,7 @@ impl SoulUpdater for GatewaySoulUpdater {
                 }
                 Self::apply(&mut agent, &request);
                 state.agent_store.upsert(&agent).map_err(|e| e.to_string())?;
+                state.sync_agent_profile_to_live_sessions(&agent);
                 let _ = state.audit_store.record(
                     &request.session_id,
                     &caller.id,
@@ -70,7 +71,7 @@ impl SoulUpdater for GatewaySoulUpdater {
                     "update",
                     "Personal Bot owner updated SOUL",
                 );
-                state.notify_agent_state_changed(&agent.id, &["soulProfile"]);
+                state.notify_agent_state_changed(&agent.id, &["soulProfile", "soulDoc"]);
                 Ok(SoulUpdateOutcome {
                     applied: true,
                     queued_for_review: false,
@@ -82,6 +83,7 @@ impl SoulUpdater for GatewaySoulUpdater {
                 if matches!(role, Some(BotAccessRole::Owner | BotAccessRole::Manager)) {
                     Self::apply(&mut agent, &request);
                     state.agent_store.upsert(&agent).map_err(|e| e.to_string())?;
+                    state.sync_agent_profile_to_live_sessions(&agent);
                     let _ = state.audit_store.record(
                         &request.session_id,
                         &caller.id,
@@ -90,7 +92,7 @@ impl SoulUpdater for GatewaySoulUpdater {
                         "update",
                         "Team Bot Owner/Manager updated SOUL",
                     );
-                    state.notify_agent_state_changed(&agent.id, &["soulProfile"]);
+                    state.notify_agent_state_changed(&agent.id, &["soulProfile", "soulDoc"]);
                     Ok(SoulUpdateOutcome {
                         applied: true,
                         queued_for_review: false,

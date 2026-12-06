@@ -109,7 +109,7 @@ export const BotBrainDocsCards: React.FC<{
     return () => {
       cancelled = true;
     };
-  }, [agent.id, agent.updated_at_ms, refreshTrigger, refreshKey, nonce, runtime]);
+  }, [agent.id, agent.updated_at_ms, refreshTrigger, refreshKey, nonce, runtime, state.stateRevisions.memories, state.stateRevisions.soul, state.stateRevisions.byAgent[agent.id]]);
 
   const meta = brainSectionMeta(agent.kind, t);
   const card = (
@@ -238,6 +238,10 @@ export const SoulMemoryDocModal: React.FC<{
       setDraft(savedDoc.markdown);
       setSaved(true);
       onSaved(savedDoc);
+      runtime.handleAgentStateChanged(
+        agent.id,
+        kind === 'soul' ? ['soulProfile', 'soulDoc'] : ['memoryFacts', 'teamSummary', 'memoryDoc'],
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {

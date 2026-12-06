@@ -175,6 +175,18 @@ pub async fn resolve_review(
         )
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "review item not found".to_string()))?;
+    state.notify_agent_state_changed(
+        &agent_id,
+        &[
+            "reviews",
+            "memoryFacts",
+            "teamSummary",
+            "memoryDoc",
+            "soulProfile",
+            "soulDoc",
+            "skills",
+        ],
+    );
     Ok(Json(resolved))
 }
 

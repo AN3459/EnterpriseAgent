@@ -205,6 +205,7 @@ impl GatewayBotRouter {
                     memory_agent_id: Some(target.id.clone()),
                     memory_write_policy: ea_protocol::MemoryWritePolicy::LockedReadOnly,
                     memory_change_notifier: Some(crate::notifications::memory_change_notifier(Arc::downgrade(&state))),
+                    state_change_notifier: Some(crate::notifications::state_change_notifier(Arc::downgrade(&state))),
                     hooks: Some(state.hooks.clone()),
                     scheduler: Some(state.scheduler.clone()),
                     notification_webhook_url: cfg.notification_webhook_url,

@@ -93,6 +93,19 @@ export function resolvePrimaryBoroAgent(agents: readonly AgentProfile[]): AgentP
   );
 }
 
+export interface StateRevisions {
+  routines: number;
+  memories: number;
+  soul: number;
+  skills: number;
+  secrets: number;
+  reviews: number;
+  tasks: number;
+  artifacts: number;
+  integrations: number;
+  byAgent: Record<string, number>;
+}
+
 export interface AppStateSnapshot {
   booting: boolean;
   authChecked: boolean;
@@ -129,6 +142,7 @@ export interface AppStateSnapshot {
   notificationToasts: NotificationToast[];
   composingNewChat: boolean;
   modal: ActiveModalState;
+  stateRevisions: StateRevisions;
 }
 
 function getDesktopBridge(): GrokDesktopGlobal {
@@ -202,6 +216,18 @@ export class AppRuntime {
       notificationCenterOpen: false,
       notificationToasts: [],
       composingNewChat: false,
+      stateRevisions: {
+        routines: 0,
+        memories: 0,
+        soul: 0,
+        skills: 0,
+        secrets: 0,
+        reviews: 0,
+        tasks: 0,
+        artifacts: 0,
+        integrations: 0,
+        byAgent: {},
+      },
       modal: null,
     },
     'app-state',
@@ -376,6 +402,18 @@ export class AppRuntime {
       selectedSessionId: null,
       composingNewChat: false,
       modal: null,
+      stateRevisions: {
+        routines: 0,
+        memories: 0,
+        soul: 0,
+        skills: 0,
+        secrets: 0,
+        reviews: 0,
+        tasks: 0,
+        artifacts: 0,
+        integrations: 0,
+        byAgent: {},
+      },
       errorBanner: null,
     }));
   }
@@ -476,6 +514,12 @@ export class AppRuntime {
           }));
         } else if (event.msg.type === 'checkpoint_created') {
           if (this.appStore.get().selectedSessionId === sessionId) {
+            void this.refreshSelectedSessionArtifacts(sessionId);
+          }
+        } else if (event.msg.type === 'turn_completed') {
+          if (this.appStore.get().selectedSessionId === sessionId) {
+            const agentId = this.appStore.get().selectedAgentId;
+            if (agentId) void this.refreshAgentInspectorData(agentId);
             void this.refreshSelectedSessionArtifacts(sessionId);
           }
         }
@@ -809,6 +853,18 @@ export class AppRuntime {
       daemonConfig,
       daemonStatus,
     }));
+  }
+
+  async refreshAgentRoutines(agentId: string): Promise<RoutineRecord[]> {
+    const coord = this.requireCoordinator();
+    const routines = await coord.getAgentAutomations(agentId);
+    const latest = this.appStore.get();
+    const modalBotId =
+      latest.modal && latest.modal.kind === 'bot-config' ? latest.modal.agentId : null;
+    if (latest.selectedAgentId === agentId || modalBotId === agentId) {
+      this.appStore.update((prev) => ({ ...prev, routines }));
+    }
+    return routines;
   }
 
   async refreshAgentInspectorData(agentId: string): Promise<void> {
@@ -1679,34 +1735,134 @@ export class AppRuntime {
 
   /** Public cache-invalidation entry point used by WS `AgentStateChanged` frames and tests. */
   handleAgentStateChanged(agentId: string, families: string[]): void {
+    const known = new Set([
+      'routines', 'memoryFacts', 'teamSummary', 'memoryDoc', 'soulProfile', 'soulDoc',
+      'skills', 'secrets', 'reviews', 'tasks', 'artifacts', 'sessions', 'integrations',
+    ]);
+    const supported = [...new Set(families.filter((family) => known.has(family)))];
+    if (supported.length === 0) return;
+
     if (
       agentId &&
-      families.some((family) =>
-        ['memoryFacts', 'teamSummary', 'soulProfile', 'memoryDoc'].includes(family),
-      ) &&
       typeof window !== 'undefined' &&
       typeof window.dispatchEvent === 'function'
     ) {
       window.dispatchEvent(
-        new CustomEvent('ea:brain-docs-changed', { detail: { agentId } }),
+        new CustomEvent('ea:brain-docs-changed', { detail: { agentId, families: supported } }),
       );
     }
-    const supported = families.filter((family) =>
-      ['memoryFacts', 'teamSummary', 'soulProfile'].includes(family),
-    );
-    if (supported.length === 0) return;
-    if (supported.includes('soulProfile')) {
+
+    const current = this.appStore.get();
+    const modalBotId =
+      current.modal && current.modal.kind === 'bot-config' ? current.modal.agentId : null;
+    const targetAgentId =
+      agentId === '*' ? (current.selectedAgentId ?? modalBotId) : agentId;
+    const isCurrent =
+      agentId === '*' ||
+      agentId === current.selectedAgentId ||
+      agentId === modalBotId;
+    const bump = (patch: Partial<StateRevisions>) => {
+      this.appStore.update((prev) => {
+        const byAgent = { ...prev.stateRevisions.byAgent };
+        byAgent[agentId] = (byAgent[agentId] ?? 0) + 1;
+        return {
+          ...prev,
+          stateRevisions: {
+            ...prev.stateRevisions,
+            ...Object.fromEntries(
+              Object.entries(patch).map(([key, value]) => [
+                key,
+                ((prev.stateRevisions as unknown as Record<string, number>)[key] ?? 0) +
+                  Number(value ?? 0),
+              ]),
+            ),
+            byAgent,
+          },
+        };
+      });
+    };
+
+    if (supported.some((f) => ['routines'].includes(f)) && targetAgentId) {
+      bump({ routines: 1 });
+      try {
+        void this.requireCoordinator()
+          .getAgentAutomations(targetAgentId)
+          .then((routines) => {
+            const latest = this.appStore.get();
+            const relevant =
+              targetAgentId === latest.selectedAgentId ||
+              targetAgentId ===
+                (latest.modal && latest.modal.kind === 'bot-config' ? latest.modal.agentId : null);
+            if (relevant) {
+              this.appStore.update((prev) => ({ ...prev, routines }));
+            }
+          })
+          .catch(() => {});
+      } catch {
+        // Coordinator not attached yet; revisions still notify subscribers.
+      }
+    }
+    if (supported.some((f) => ['memoryFacts', 'teamSummary', 'memoryDoc'].includes(f))) {
+      bump({ memories: 1 });
+      if (targetAgentId) this.refreshMemorySlot(targetAgentId);
+    }
+    if (supported.some((f) => ['soulProfile', 'soulDoc'].includes(f))) {
+      bump({ soul: 1 });
       void this.refreshRosterAndSessions();
     }
-    if (supported.every((f) => f === 'soulProfile')) return;
+    if (supported.includes('skills')) {
+      bump({ skills: 1 });
+      void this.refreshGlobalIntegrations();
+    }
+    if (supported.includes('secrets')) {
+      bump({ secrets: 1 });
+      if (targetAgentId && isCurrent) {
+        void this.mainRpc
+          .listGrokBotSecrets({ agentId: targetAgentId })
+          .then((secrets) => this.appStore.update((prev) => ({ ...prev, secrets })))
+          .catch(() => {});
+      }
+    }
+    if (supported.includes('reviews')) bump({ reviews: 1 });
+    if (supported.includes('tasks')) bump({ tasks: 1 });
+    if (supported.includes('artifacts')) bump({ artifacts: 1 });
+    if (supported.includes('sessions')) {
+      void this.refreshSessionsSilently();
+    }
+    if (supported.includes('integrations')) {
+      bump({ integrations: 1 });
+      void this.refreshGlobalIntegrations();
+    }
+  }
+
+  private refreshMemorySlot(agentId: string): void {
     const principalId = this.appStore.get().activePrincipalId;
-    if (!principalId || !agentId) return;
+    if (!principalId) return;
     const key = `${principalId}::${agentId}`;
     if (this.memoryRefreshInFlight.has(key)) {
       this.memoryRefreshPending.add(key);
       return;
     }
     void this.runMemoryRefreshPass(key, agentId, principalId);
+  }
+
+  private async refreshSessionsSilently(): Promise<void> {
+    try {
+      const coord = this.requireCoordinator();
+      const roster = await coord.getServerAgentRoster();
+      this.appStore.update((prev) => {
+        const selectedStillExists = roster.sessions.some(
+          (s) => s.session_id === prev.selectedSessionId,
+        );
+        return {
+          ...prev,
+          sessions: roster.sessions,
+          selectedSessionId: selectedStillExists ? prev.selectedSessionId : prev.selectedSessionId,
+        };
+      });
+    } catch {
+      // Keep the last known session catalog.
+    }
   }
 
   private async runMemoryRefreshPass(
@@ -1728,6 +1884,23 @@ export class AppRuntime {
             this.memorySlotCache.set(key, { memories, summary });
             this.userBotMemoriesCache[key] = memories;
             this.teamSummaryCache[key] = summary;
+            const latest = this.appStore.get();
+            const modalBotId =
+              latest.modal && latest.modal.kind === 'bot-config' ? latest.modal.agentId : null;
+            if (agentId === latest.selectedAgentId || agentId === modalBotId) {
+              this.appStore.update((prev) => ({
+                ...prev,
+                memories,
+                stateRevisions: {
+                  ...prev.stateRevisions,
+                  memories: prev.stateRevisions.memories + 1,
+                  byAgent: {
+                    ...prev.stateRevisions.byAgent,
+                    [agentId]: (prev.stateRevisions.byAgent[agentId] ?? 0) + 1,
+                  },
+                },
+              }));
+            }
           }
         } catch {
           // Keep the previous slot snapshot; the next invalidation retries.

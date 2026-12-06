@@ -104,7 +104,7 @@ export const BotDetailsPane: React.FC = () => {
     const timer = window.setInterval(() => void loadAgentPanels(), 10_000);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.selectedAgentId, state.selectedSessionId, state.authSession?.principal.id]);
+  }, [state.selectedAgentId, state.selectedSessionId, state.authSession?.principal.id, state.stateRevisions.tasks, state.stateRevisions.reviews, state.stateRevisions.artifacts, state.stateRevisions.routines, state.stateRevisions.byAgent[state.selectedAgentId ?? '']]);
 
   if (!sidebar.infoPaneOpen || state.composingNewChat) {
     return null;
@@ -182,6 +182,13 @@ export const BotDetailsPane: React.FC = () => {
 
   const agentRoutines = boro
     ? state.routines.filter((r) => !r.agent_id || r.agent_id === boro.id)
+    : [];
+  const activeAgentRoutines = activeAgent
+    ? state.routines.filter((r) =>
+        activeAgent.kind === 'personal'
+          ? !r.agent_id || r.agent_id === activeAgent.id
+          : r.agent_id === activeAgent.id,
+      )
     : [];
   const agentMemories = boro
     ? state.memories.filter((m) => !m.agent_id || m.agent_id === boro.id)
@@ -649,6 +656,21 @@ export const BotDetailsPane: React.FC = () => {
             )}
           </CardItems>
 
+          <CardItems title={t('botConfig.tabs.automations')}>
+            <CardItem
+              title={t('botConfig.tabs.automations')}
+              description={t('details.routines', { count: activeAgentRoutines.length })}
+              leading={<Icon name="clock" size="md" />}
+              onClick={() =>
+                runtime.openModal({
+                  kind: 'bot-config',
+                  agentId: activeAgent.id,
+                  initialTab: 'automations',
+                })
+              }
+            />
+          </CardItems>
+
           {canTuneTeamBot && (
             <label className="sand-checkbox-row">
               <input
@@ -837,6 +859,18 @@ export const BotDetailsPane: React.FC = () => {
           )}
 
           <CardItems title={t('details.teamBotManagement')}>
+            <CardItem
+              title={t('botConfig.tabs.automations')}
+              description={t('details.routines', { count: activeAgentRoutines.length })}
+              leading={<Icon name="clock" size="md" />}
+              onClick={() =>
+                runtime.openModal({
+                  kind: 'bot-config',
+                  agentId: activeAgent.id,
+                  initialTab: 'automations',
+                })
+              }
+            />
             <CardItem
               title={t('details.skills', { count: activeAgent.skill_names.length })}
               description={

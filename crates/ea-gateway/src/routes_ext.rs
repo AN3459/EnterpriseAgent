@@ -451,6 +451,7 @@ pub async fn create_routine(
             req.notify_on_complete.unwrap_or(true),
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.notify_agent_state_changed(rec.agent_id.as_deref().unwrap_or("*"), &["routines"]);
     Ok(Json(rec))
 }
 
@@ -499,6 +500,7 @@ pub async fn patch_routine(
         .set_enabled(&id, req.enabled)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "routine not found".to_string()))?;
+    state.notify_agent_state_changed(updated.agent_id.as_deref().unwrap_or("*"), &["routines"]);
     Ok(Json(updated))
 }
 
@@ -523,6 +525,7 @@ pub async fn delete_routine(
         .scheduler
         .delete(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state.notify_agent_state_changed(routine.agent_id.as_deref().unwrap_or("*"), &["routines"]);
     Ok(Json(json!({ "deleted": deleted })))
 }
 
@@ -703,6 +706,7 @@ pub async fn upsert_mcp_server(
         .upsert_and_connect(req.id, req.name, req.enabled, req.spec)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.notify_agent_state_changed("*", &["integrations"]);
     Ok(Json(status))
 }
 
@@ -726,6 +730,7 @@ pub async fn refresh_mcp_server(
         .refresh_server(&id)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.notify_agent_state_changed("*", &["integrations"]);
     Ok(Json(status))
 }
 
@@ -788,6 +793,7 @@ pub async fn delete_mcp_server(
         .mcp_hub
         .remove_server(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state.notify_agent_state_changed("*", &["integrations"]);
     Ok(Json(json!({ "deleted": deleted })))
 }
 
@@ -936,10 +942,10 @@ pub async fn upsert_memory(
     if let Some(agent_id) = req.agent_id.as_deref() {
         if req.scope == MemoryScope::Agent {
             let _ = state.memory_store.bump_team_context_summary(agent_id);
-            state.notify_agent_state_changed(agent_id, &["memoryFacts", "teamSummary"]);
-        } else if req.scope == MemoryScope::User {
-            state.notify_agent_state_changed(agent_id, &["memoryFacts"]);
         }
+        state.notify_agent_state_changed(agent_id, &["memoryFacts", "teamSummary", "memoryDoc"]);
+    } else {
+        state.notify_agent_state_changed("*", &["memoryFacts", "teamSummary", "memoryDoc"]);
     }
     Ok(Json(json!(rec)))
 }
@@ -1020,7 +1026,7 @@ pub async fn promote_memory(
     let _ = state
         .memory_store
         .bump_team_context_summary(&req.agent_id);
-    state.notify_agent_state_changed(&req.agent_id, &["memoryFacts", "teamSummary"]);
+    state.notify_agent_state_changed(&req.agent_id, &["memoryFacts", "teamSummary", "memoryDoc", "reviews"]);
     Ok(Json(json!(rec)))
 }
 
@@ -1064,7 +1070,20 @@ pub async fn delete_memory(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if deleted && let Some(record) = existing {
         if let Some(agent_id) = record.agent_id.as_deref() {
-            state.notify_agent_state_changed(agent_id, &["memoryFacts", "teamSummary"]);
+            let prose = state
+                .memory_store
+                .render_deterministic_summary(agent_id)
+                .unwrap_or_default();
+            let model = state.config.read().provider.model.clone();
+            let _ = state
+                .memory_store
+                .upsert_team_context_summary(agent_id, &prose, &model);
+            let target = agent_id
+                .strip_prefix(crate::group_room::GROUP_BORO_PREFIX)
+                .unwrap_or(agent_id);
+            state.notify_agent_state_changed(target, &["memoryFacts", "teamSummary", "memoryDoc"]);
+        } else {
+            state.notify_agent_state_changed("*", &["memoryFacts", "teamSummary", "memoryDoc"]);
         }
     }
     Ok(Json(json!({ "deleted": deleted })))
@@ -1113,6 +1132,7 @@ pub async fn save_skill(
     }
     let rec = SkillRegistry::save_skill(&state.data_dir, &req.name, &req.description, &req.instructions)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.notify_agent_state_changed("*", &["skills"]);
     Ok(Json(rec))
 }
 
@@ -1167,6 +1187,7 @@ pub async fn create_hook(
             req.enabled,
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.notify_agent_state_changed("*", &["integrations"]);
     Ok(Json(rec))
 }
 
@@ -1955,6 +1976,8 @@ pub async fn update_group_members(
         .agent_store
         .upsert(&group)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state.sync_agent_profile_to_live_sessions(&group);
+    state.notify_agent_state_changed(&group.id, &["soulProfile", "soulDoc"]);
     let added: Vec<String> = group
         .human_member_ids
         .iter()
@@ -2147,6 +2170,8 @@ pub async fn update_agent(
         .agent_store
         .upsert(&agent)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state.sync_agent_profile_to_live_sessions(&agent);
+    state.notify_agent_state_changed(&agent.id, &["soulProfile", "soulDoc", "skills"]);
     Ok(Json(
         project_agent_for_viewer(&state, &caller, &agent).unwrap_or(agent),
     ))
@@ -2396,6 +2421,8 @@ pub async fn publish_agent(
         .agent_store
         .upsert(&agent)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state.sync_agent_profile_to_live_sessions(&agent);
+    state.notify_agent_state_changed(&agent.id, &["soulProfile", "soulDoc", "skills"]);
     Ok(Json(
         project_agent_for_viewer(&state, &caller, &agent).unwrap_or(agent),
     ))
@@ -2490,6 +2517,7 @@ pub async fn put_agent_secret(
             &req.value,
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.notify_agent_state_changed(&id, &["secrets"]);
     Ok(Json(rec))
 }
 
@@ -2514,6 +2542,7 @@ pub async fn delete_agent_secret(
         .agent_store
         .delete_secret(&id, &name)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state.notify_agent_state_changed(&id, &["secrets"]);
     Ok(Json(json!({ "deleted": deleted })))
 }
 

@@ -76,6 +76,9 @@ pub struct NotifySinkRequest {
 
 pub type NotificationSinkFn = Arc<dyn Fn(NotifySinkRequest) + Send + Sync>;
 
+/// Canonical state invalidation callback shared by core tools and gateway.
+pub type StateChangeNotifierFn = Arc<dyn Fn(&str, &[&str]) + Send + Sync>;
+
 #[derive(Debug, Clone)]
 pub struct ApprovalNotice {
     pub session_id: String,
@@ -121,6 +124,7 @@ pub struct ToolExecEnv {
     pub memory_agent_id: Option<String>,
     pub memory_write_policy: crate::tools::MemoryWritePolicy,
     pub memory_change_notifier: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub state_change_notifier: Option<StateChangeNotifierFn>,
     pub hooks: Option<Arc<HookManager>>,
     pub scheduler: Option<Arc<RoutineScheduler>>,
     pub llm: Arc<dyn LlmClient>,
@@ -143,6 +147,8 @@ pub fn is_mutating_tool(name: &str) -> bool {
             | "update_bot_soul"
             | "save_skill"
             | "schedule_routine"
+            | "manage_routine"
+            | "memory_delete"
     ) || name.starts_with("mcp__")
 }
 
@@ -514,6 +520,42 @@ async fn execute_tool_dispatch(
             let text = execute_web_fetch(env, &call.id, url_str, max_chars).await;
             (text, false)
         }
+        "memory_delete" => {
+            let Some(mem) = &env.memory_store else {
+                return ("Memory store unavailable.".to_string(), false);
+            };
+            let target = args.get("key_or_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if target.is_empty() {
+                return ("memory_delete error: key_or_id is required".to_string(), false);
+            }
+            let scope_agent = match &env.memory_write_policy {
+                MemoryWritePolicy::LockedReadOnly => {
+                    return ("MEMORY_LOCKED: This Team Bot's memory is strictly read-only in non-admin and group conversations.".to_string(), false);
+                }
+                MemoryWritePolicy::GroupBoro { scope_agent_id, .. } => Some(scope_agent_id.clone()),
+                MemoryWritePolicy::TeamBotAdminCoaching { agent_id } => Some(agent_id.clone()),
+                MemoryWritePolicy::PersonalOwner => env.memory_agent_id.clone().or_else(|| env.agent_id.clone()),
+            };
+            let Some(scope_agent) = scope_agent else {
+                return ("memory_delete error: no memory scope for this session".to_string(), false);
+            };
+            let records = mem.list_agent_scoped_only(&scope_agent, 500).unwrap_or_default();
+            let Some(record) = records.into_iter().find(|r| r.id == target || r.key == target) else {
+                return (format!("memory_delete error: memory `{target}` not found"), false);
+            };
+            match mem.delete(&record.id) {
+                Ok(true) => {
+                    let prose = mem.render_deterministic_summary(&scope_agent).unwrap_or_default();
+                    let _ = mem.upsert_team_context_summary(&scope_agent, &prose, &env.provider.model);
+                    if let Some(notify) = &env.state_change_notifier {
+                        notify(env.agent_id.as_deref().unwrap_or("*"), &["memoryFacts", "teamSummary", "memoryDoc"]);
+                    }
+                    (format!("Deleted memory `{}`.", record.key), false)
+                }
+                Ok(false) => (format!("memory_delete error: memory `{target}` not found"), false),
+                Err(e) => (format!("memory_delete error: {e}"), false),
+            }
+        }
         "memory_save" => {
             let Some(mem) = &env.memory_store else {
                 return ("Memory store unavailable.".to_string(), false);
@@ -571,6 +613,9 @@ async fn execute_tool_dispatch(
                             if let Some(notify) = &env.memory_change_notifier {
                                 notify(group_id);
                             }
+                            if let Some(notify) = &env.state_change_notifier {
+                                notify(env.agent_id.as_deref().unwrap_or("*"), &["memoryFacts", "teamSummary", "memoryDoc"]);
+                            }
                             (format!("Saved group memory `{}` for group `{}`.", rec.key, group_id), false)
                         }
                         Err(e) => (format!("memory_save error: {e}"), false),
@@ -605,6 +650,9 @@ async fn execute_tool_dispatch(
                             let _ = mem.upsert_team_context_summary(agent_id, &prose, &env.provider.model);
                             if let Some(notify) = &env.memory_change_notifier {
                                 notify(agent_id);
+                            }
+                            if let Some(notify) = &env.state_change_notifier {
+                                notify(env.agent_id.as_deref().unwrap_or("*"), &["memoryFacts", "teamSummary", "memoryDoc"]);
                             }
                             (format!("Saved authoritative Team Bot memory `{}`.", rec.key), false)
                         }
@@ -665,13 +713,18 @@ async fn execute_tool_dispatch(
                     proposer_name: None,
                     source_session_id: Some(env.session_id.clone()),
                 }) {
-                    Ok(item) => (
-                        format!(
-                            "Memory proposal `{key}` submitted for Owner/Manager review (review_id={}). It is not active until approved.",
-                            item.id
-                        ),
-                        false,
-                    ),
+                    Ok(item) => {
+                        if let Some(notify) = &env.state_change_notifier {
+                            notify(env.agent_id.as_deref().unwrap_or("*"), &["reviews"]);
+                        }
+                        (
+                            format!(
+                                "Memory proposal `{key}` submitted for Owner/Manager review (review_id={}). It is not active until approved.",
+                                item.id
+                            ),
+                            false,
+                        )
+                    }
                     Err(e) => (format!("memory_save review error: {e}"), false),
                 }
             } else {
@@ -697,6 +750,9 @@ async fn execute_tool_dispatch(
                             }
                             if let Some(notify) = &env.memory_change_notifier {
                                 notify(agent_id);
+                            }
+                            if let Some(notify) = &env.state_change_notifier {
+                                notify(agent_id, &["memoryFacts", "teamSummary", "memoryDoc"]);
                             }
                             (env.emit)(EventMsg::AgentStateChanged {
                                 agent_id: agent_id.to_string(),
@@ -823,7 +879,12 @@ async fn execute_tool_dispatch(
                     .map(str::to_string),
             };
             match updater.update(request) {
-                Ok(outcome) => (outcome.message, false),
+                Ok(outcome) => {
+                    if let Some(notify) = &env.state_change_notifier {
+                        notify(env.agent_id.as_deref().unwrap_or("*"), &["soulProfile", "soulDoc"]);
+                    }
+                    (outcome.message, false)
+                }
                 Err(e) => (format!("update_bot_soul error: {e}"), false),
             }
         }
@@ -852,18 +913,28 @@ async fn execute_tool_dispatch(
                     proposer_name: None,
                     source_session_id: Some(env.session_id.clone()),
                 }) {
-                    Ok(item) => (
-                        format!(
-                            "Skill proposal `{name}` submitted for Owner/Manager review (review_id={}). It is not active until approved.",
-                            item.id
-                        ),
-                        false,
-                    ),
+                    Ok(item) => {
+                        if let Some(notify) = &env.state_change_notifier {
+                            notify(env.agent_id.as_deref().unwrap_or("*"), &["reviews"]);
+                        }
+                        (
+                            format!(
+                                "Skill proposal `{name}` submitted for Owner/Manager review (review_id={}). It is not active until approved.",
+                                item.id
+                            ),
+                            false,
+                        )
+                    }
                     Err(e) => (format!("save_skill review error: {e}"), false),
                 }
             } else {
                 match SkillRegistry::save_skill(&env.data_dir, name, desc, inst) {
-                    Ok(sk) => (format!("Saved reusable skill `{}` at {}", sk.name, sk.path), false),
+                    Ok(sk) => {
+                        if let Some(notify) = &env.state_change_notifier {
+                            notify(env.agent_id.as_deref().unwrap_or("*"), &["skills"]);
+                        }
+                        (format!("Saved reusable skill `{}` at {}", sk.name, sk.path), false)
+                    }
                     Err(e) => (format!("save_skill error: {e}"), false),
                 }
             }
@@ -929,6 +1000,10 @@ async fn execute_tool_dispatch(
                 .get("notify_on_complete")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            let routine_agent_id = match &env.memory_write_policy {
+                MemoryWritePolicy::GroupBoro { group_id, .. } => Some(group_id.clone()),
+                _ => env.agent_id.clone(),
+            };
             match sched.create_full(
                 name,
                 env.memory_workspace_cwd.clone(),
@@ -936,26 +1011,94 @@ async fn execute_tool_dispatch(
                 mode,
                 trigger,
                 true,
-                env.agent_id.clone(),
+                routine_agent_id.clone(),
                 env.caller_id.clone(),
                 Some(env.session_id.clone()),
                 notify_on_complete,
             ) {
-                Ok(rec) => (
-                    format!(
-                        "Scheduled routine `{}` (id={}, next_run_ms={:?}, webhook_secret={}).",
-                        rec.name, rec.id, rec.next_run_ms, rec.webhook_secret
-                    ),
-                    false,
-                ),
+                Ok(rec) => {
+                    if let Some(notify) = &env.state_change_notifier {
+                        notify(routine_agent_id.as_deref().unwrap_or("*"), &["routines"]);
+                    }
+                    (
+                        format!(
+                            "Scheduled routine `{}` (id={}, next_run_ms={:?}, webhook_secret={}).",
+                            rec.name, rec.id, rec.next_run_ms, rec.webhook_secret
+                        ),
+                        false,
+                    )
+                }
                 Err(e) => (format!("schedule_routine error: {e}"), false),
+            }
+        }
+        "manage_routine" => {
+            let Some(sched) = &env.scheduler else {
+                return ("Routine scheduler unavailable.".to_string(), false);
+            };
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let target = args.get("routine_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if target.is_empty() {
+                return ("manage_routine error: routine_id is required".to_string(), false);
+            }
+            let routine_agent_id = match &env.memory_write_policy {
+                MemoryWritePolicy::GroupBoro { group_id, .. } => Some(group_id.clone()),
+                _ => env.agent_id.clone(),
+            };
+            let candidate = sched
+                .list_for_agent(routine_agent_id.as_deref())
+                .unwrap_or_default()
+                .into_iter()
+                .find(|r| r.id == target || r.name == target);
+            let Some(routine) = candidate else {
+                return (format!("manage_routine error: routine `{target}` not found"), false);
+            };
+            let allowed = match (&env.memory_write_policy, routine.created_by.as_deref()) {
+                (MemoryWritePolicy::LockedReadOnly, _) => false,
+                (MemoryWritePolicy::PersonalOwner, creator) => {
+                    creator == env.caller_id.as_deref() || env.caller_can_manage_agent
+                }
+                _ => true,
+            };
+            if !allowed {
+                return ("manage_routine denied: you cannot modify this routine".to_string(), false);
+            }
+            let result = match action {
+                "pause" => sched.set_enabled(&routine.id, false).map(|_| "paused".to_string()),
+                "enable" => sched.set_enabled(&routine.id, true).map(|_| "enabled".to_string()),
+                "delete" => sched.delete(&routine.id).map(|_| "deleted".to_string()),
+                _ => return ("manage_routine error: action must be pause, enable or delete".to_string(), false),
+            };
+            match result {
+                Ok(status) => {
+                    if let Some(notify) = &env.state_change_notifier {
+                        notify(routine_agent_id.as_deref().unwrap_or("*"), &["routines"]);
+                    }
+                    (format!("Routine `{}` {}.", routine.name, status), false)
+                }
+                Err(e) => (format!("manage_routine error: {e}"), false),
             }
         }
         "list_routines" => {
             let Some(sched) = &env.scheduler else {
                 return ("Routine scheduler unavailable.".to_string(), false);
             };
-            match sched.list() {
+            let routine_agent_id = match &env.memory_write_policy {
+                MemoryWritePolicy::GroupBoro { group_id, .. } => Some(group_id.clone()),
+                _ => env.agent_id.clone(),
+            };
+            let items = if let Some(aid) = routine_agent_id.as_deref() {
+                sched.list_for_agent(Some(aid))
+            } else {
+                sched.list_for_agent(None).map(|all| {
+                    all.into_iter()
+                        .filter(|r| {
+                            r.agent_id.is_none()
+                                && r.created_by.as_deref() == env.caller_id.as_deref()
+                        })
+                        .collect()
+                })
+            };
+            match items {
                 Ok(items) if items.is_empty() => ("No routines configured.".to_string(), false),
                 Ok(items) => {
                     let lines = items
@@ -1833,6 +1976,7 @@ mod tests {
             memory_agent_id: Some("agt_test".to_string()),
             memory_write_policy: MemoryWritePolicy::PersonalOwner,
             memory_change_notifier: None,
+            state_change_notifier: None,
             hooks: None,
             scheduler: None,
             llm: Arc::new(DummyLlm),

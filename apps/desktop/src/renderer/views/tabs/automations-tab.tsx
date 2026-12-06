@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { AgentProfile, RoutineTrigger } from '../../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
-import { canCreateAgentRoutine, canManageAgentProfile } from '../../bot-config-navigation/index.js';
+import { canCreateAgentRoutine, canManageTeamBot } from '../../bot-config-navigation/index.js';
 import { CardField, CardItem, CardItems, IconButton } from '../../components/index.js';
 import { useI18n } from '../../i18n/index.js';
 import type { Locale } from '../../i18n/index.js';
@@ -32,16 +32,25 @@ export const AutomationsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => 
   const state = useAppState();
   const { t, locale } = useI18n();
   const canCreate = canCreateAgentRoutine(agent, state.activePrincipalId);
-  const canManage = canManageAgentProfile(agent, state.activePrincipalId);
+  const canManage = canManageTeamBot(agent, state.authSession?.principal ?? null);
 
   const [name, setName] = useState('');
   const [prompt, setPrompt] = useState('');
-  const [triggerKind, setTriggerKind] = useState<'interval' | 'cron' | 'webhook'>('cron');
+  const [triggerKind, setTriggerKind] = useState<'interval' | 'cron' | 'once' | 'webhook'>('cron');
   const [cronExpr, setCronExpr] = useState('0 0 9 * * *');
   const [intervalSec, setIntervalSec] = useState('3600');
+  const [onceDelay, setOnceDelay] = useState('600');
   const [runningIds, setRunningIds] = useState<Set<string>>(() => new Set());
 
-  const agentRoutines = state.routines.filter((r) => r.agent_id === agent.id);
+  const agentRoutines = state.routines.filter((r) =>
+    agent.kind === 'personal'
+      ? !r.agent_id || r.agent_id === agent.id
+      : r.agent_id === agent.id,
+  );
+
+  useEffect(() => {
+    void runtime.refreshAgentRoutines(agent.id).catch(() => {});
+  }, [agent.id, state.stateRevisions.routines, runtime]);
   const daemonUrl = state.endpointSettings?.daemonUrl ?? 'http://127.0.0.1:9800';
 
   const handleCreate = async (e: React.FormEvent) => {
@@ -52,7 +61,9 @@ export const AutomationsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => 
         ? { kind: 'cron', expr: cronExpr.trim() || '0 0 9 * * *' }
         : triggerKind === 'interval'
           ? { kind: 'interval', seconds: Math.max(10, Number(intervalSec) || 3600) }
-          : { kind: 'webhook' };
+          : triggerKind === 'once'
+            ? { kind: 'once', run_at_ms: Date.now() + Math.max(5, Number(onceDelay) || 600) * 1000 }
+            : { kind: 'webhook' };
 
     try {
       await runtime.createRoutine({
@@ -162,16 +173,26 @@ export const AutomationsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => 
             <CardField label={t('tabs.automations.triggerType')}>
               <select
                 value={triggerKind}
-                onChange={(e) => setTriggerKind(e.target.value as 'interval' | 'cron' | 'webhook')}
+                onChange={(e) => setTriggerKind(e.target.value as 'interval' | 'cron' | 'once' | 'webhook')}
               >
                 <option value="cron">{t('tabs.automations.cron')}</option>
                 <option value="interval">{t('tabs.automations.interval')}</option>
+                <option value="once">{t('tabs.automations.once')}</option>
                 <option value="webhook">{t('tabs.automations.webhook')}</option>
               </select>
             </CardField>
             {triggerKind === 'cron' && (
               <CardField label={t('tabs.automations.cronLabel')}>
                 <input value={cronExpr} onChange={(e) => setCronExpr(e.target.value)} />
+              </CardField>
+            )}
+            {triggerKind === 'once' && (
+              <CardField label={t('tabs.automations.onceDelayLabel')}>
+                <input
+                  value={onceDelay}
+                  onChange={(e) => setOnceDelay(e.target.value)}
+                  inputMode="numeric"
+                />
               </CardField>
             )}
             {triggerKind === 'interval' && (

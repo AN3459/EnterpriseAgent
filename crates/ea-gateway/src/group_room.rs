@@ -685,6 +685,7 @@ pub async fn ensure_group_worker_session(
             memory_agent_id: Some(if is_group_boro { scope_id.clone() } else { member.id.clone() }),
             memory_write_policy: memory_policy,
             memory_change_notifier: Some(crate::notifications::memory_change_notifier(Arc::downgrade(&state))),
+            state_change_notifier: Some(crate::notifications::state_change_notifier(Arc::downgrade(&state))),
             hooks: Some(state.hooks.clone()),
             scheduler: Some(state.scheduler.clone()),
             notification_webhook_url: cfg.notification_webhook_url,

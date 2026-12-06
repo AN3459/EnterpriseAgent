@@ -177,6 +177,17 @@ pub fn static_tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "memory_delete".to_string(),
+            description: "Delete one memory by its memory ID or key in the current authorized memory scope.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "key_or_id": { "type": "string", "description": "Memory ID (mem_...) or exact memory key." }
+                },
+                "required": ["key_or_id"]
+            }),
+        },
+        ToolDefinition {
             name: "memory_search".to_string(),
             description: "Search Active Memory (global + current workspace) by keyword.".to_string(),
             parameters: json!({
@@ -227,6 +238,18 @@ pub fn static_tool_definitions() -> Vec<ToolDefinition> {
                     "mode": { "type": "string", "enum": ["plan", "execute"], "description": "Defaults to execute." }
                 },
                 "required": ["name", "prompt", "trigger_kind"]
+            }),
+        },
+        ToolDefinition {
+            name: "manage_routine".to_string(),
+            description: "Pause, enable, or delete one of your scheduled routines by ID or exact name.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["pause", "enable", "delete"] },
+                    "routine_id": { "type": "string", "description": "Routine ID or exact routine name." }
+                },
+                "required": ["action", "routine_id"]
             }),
         },
         ToolDefinition {

@@ -240,6 +240,8 @@ impl RoutineScheduler {
     pub fn delete(&self, id: &str) -> anyhow::Result<bool> {
         let conn = self.conn.lock();
         let n = conn.execute("DELETE FROM routines WHERE id = ?1", params![id])?;
+        drop(conn);
+        self.wake.notify_one();
         Ok(n > 0)
     }
 

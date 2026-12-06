@@ -22,6 +22,7 @@ export const MemoriesTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
   const [memKey, setMemKey] = useState('');
   const [content, setContent] = useState('');
   const [summary, setSummary] = useState<TeamContextSummaryView | null>(null);
+  const [agentMemories, setAgentMemories] = useState<MemoryRecord[]>([]);
   const [layerFilter, setLayerFilter] = useState<'all' | 'profile' | 'journal' | 'user'>('all');
   const [selectedFacts, setSelectedFacts] = useState<Set<string>>(new Set());
   const [batchNotice, setBatchNotice] = useState<string | null>(null);
@@ -54,14 +55,34 @@ export const MemoriesTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
     }
   };
 
+  const refreshMemories = async () => {
+    try {
+      setAgentMemories(
+        await runtime.mainRpc.listGrokBotMemories({
+          agentId: agent.id,
+          workspace_cwd: state.defaultWorkspace || undefined,
+        }),
+      );
+    } catch {
+      setAgentMemories([]);
+    }
+  };
+
   useEffect(() => {
     void refreshReviews();
     void refreshSummary();
+    void refreshMemories();
     setSelectedFacts(new Set());
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agent.id, canReview]);
+  }, [
+    agent.id,
+    canReview,
+    state.stateRevisions.memories,
+    state.stateRevisions.reviews,
+    state.stateRevisions.byAgent[agent.id],
+  ]);
 
-  const visibleMemories = state.memories.filter((mem) => {
+  const visibleMemories = (agentMemories.length > 0 ? agentMemories : state.memories).filter((mem) => {
     if (layerFilter === 'profile') return mem.tier === 'profile';
     if (layerFilter === 'journal') return mem.tier === 'journal' || mem.tier === 'log';
     if (layerFilter === 'user') return mem.scope === 'user';
@@ -88,6 +109,8 @@ export const MemoriesTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
       setMemKey('');
       setContent('');
       void refreshSummary();
+      void refreshMemories();
+      runtime.handleAgentStateChanged(agent.id, ['memoryFacts', 'teamSummary', 'memoryDoc']);
     } catch (err) {
       runtime.setError(err instanceof Error ? err.message : String(err));
     }
@@ -239,7 +262,7 @@ export const MemoriesTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
                     icon="trash"
                     label={t('tabs.memories.delete', { key: mem.key })}
                     size="sm"
-                    onClick={() => void runtime.deleteMemory(mem.id)}
+                    onClick={() => void runtime.deleteMemory(mem.id).then(refreshMemories)}
                   />
                 </div>
               }
