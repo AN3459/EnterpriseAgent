@@ -1,5 +1,9 @@
 /** Cross-platform system tray + native notification controller (Windows 10/11 + macOS). */
 import { BrowserWindow, Menu, Notification, Tray, app, nativeImage } from 'electron';
+import { fallbackMacOsNotification } from './mac-notification-fallback.js';
+
+export { fallbackMacOsNotification };
+export type { OsascriptRunner } from './mac-notification-fallback.js';
 import type { NotificationPriority } from '../shared/ea-types.js';
 import type { HostSettingsStore } from './settings/index.js';
 
@@ -14,6 +18,13 @@ function trayImage(unread: number) {
   const img = nativeImage.createFromDataURL(unread > 0 ? BADGE_ICON : NORMAL_ICON);
   if (process.platform === 'darwin') img.setTemplateImage(true);
   return img;
+}
+
+export type NativeDeliveryChannel = 'electron' | 'macos_osascript' | 'win_balloon' | 'blocked';
+
+export interface NativeNotificationDelivery {
+  delivered: boolean;
+  deliveredVia: NativeDeliveryChannel;
 }
 
 export interface NativeNotificationInput {
@@ -34,6 +45,7 @@ export class SystemTrayController {
   readonly #isSmokeTest: boolean;
   #tray: Tray | null = null;
   #unread = 0;
+  #lastClicked: { id: string; targetSessionId: string | null } | null = null;
 
   constructor(options: {
     settings: HostSettingsStore;
@@ -57,6 +69,12 @@ export class SystemTrayController {
       this.#tray = new Tray(trayImage(this.#unread));
       this.#tray.setToolTip('EnterpriseAgent');
       this.#tray.on('click', () => this.#showWindow());
+      this.#tray.on('balloon-click', () => {
+        this.#showWindow();
+        if (this.#lastClicked) {
+          this.#emit('notification-clicked', this.#lastClicked);
+        }
+      });
       this.#rebuildMenu();
     } catch (err) {
       console.error('[tray] unable to create system tray', err);
@@ -124,23 +142,55 @@ export class SystemTrayController {
     return this.preferences();
   }
 
-  dispatch(input: NativeNotificationInput): boolean {
+  async dispatch(input: NativeNotificationInput): Promise<NativeNotificationDelivery> {
     const settings = this.#settings.get();
     this.setUnread(input.unreadCount ?? this.#unread);
     if (
       this.#isSmokeTest ||
       !settings.desktopNotifications ||
-      settings.doNotDisturb ||
-      !Notification.isSupported()
+      settings.doNotDisturb
     ) {
-      return false;
+      return { delivered: false, deliveredVia: 'blocked' };
     }
+    this.#lastClicked = { id: input.id, targetSessionId: input.targetSessionId ?? null };
+    if (!Notification.isSupported()) {
+      if (process.platform === 'darwin') {
+        const ok = await fallbackMacOsNotification(
+          input.title,
+          input.body,
+          settings.notificationSound,
+        );
+        return { delivered: ok, deliveredVia: ok ? 'macos_osascript' : 'blocked' };
+      }
+      if (process.platform === 'win32' && this.#tray) {
+        try {
+          this.#tray.displayBalloon({
+            title: input.title,
+            content: input.body,
+            iconType: input.priority === 'urgent' ? 'warning' : 'info',
+            noSound: !settings.notificationSound,
+          });
+          return { delivered: true, deliveredVia: 'win_balloon' };
+        } catch {
+          // fall through to blocked
+        }
+      }
+      return { delivered: false, deliveredVia: 'blocked' };
+    }
+    let shownByElectron = false;
+    let failed = false;
     try {
       const notification = new Notification({
         title: input.title,
         body: input.body,
         silent: !settings.notificationSound,
         urgency: input.priority === 'urgent' ? 'critical' : 'normal',
+      });
+      notification.on('show', () => {
+        shownByElectron = true;
+      });
+      notification.on('failed', () => {
+        failed = true;
       });
       notification.on('click', () => {
         this.#showWindow();
@@ -150,19 +200,69 @@ export class SystemTrayController {
         });
       });
       notification.show();
-      const win = this.#getWindow();
-      if (win && !win.isFocused()) {
-        if (process.platform === 'win32') {
+
+      if (process.platform === 'darwin') {
+        app.dock?.bounce(input.priority === 'urgent' ? 'critical' : 'informational');
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        if (!shownByElectron || failed) {
+          const ok = await fallbackMacOsNotification(
+            input.title,
+            input.body,
+            settings.notificationSound,
+          );
+          return { delivered: ok, deliveredVia: ok ? 'macos_osascript' : 'blocked' };
+        }
+        return { delivered: true, deliveredVia: 'electron' };
+      }
+
+      if (process.platform === 'win32') {
+        const win = this.#getWindow();
+        if (win && !win.isFocused()) {
           win.flashFrame(true);
           win.once('focus', () => win.flashFrame(false));
-        } else if (process.platform === 'darwin') {
-          app.dock?.bounce(input.priority === 'urgent' ? 'critical' : 'informational');
         }
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        if (!shownByElectron || failed) {
+          if (!this.#tray) return { delivered: false, deliveredVia: 'blocked' };
+          try {
+            this.#tray.displayBalloon({
+              title: input.title,
+              content: input.body,
+              iconType: input.priority === 'urgent' ? 'warning' : 'info',
+              noSound: !settings.notificationSound,
+            });
+            return { delivered: true, deliveredVia: 'win_balloon' };
+          } catch {
+            return { delivered: false, deliveredVia: 'blocked' };
+          }
+        }
+        return { delivered: true, deliveredVia: 'electron' };
       }
-      return true;
+      return { delivered: true, deliveredVia: 'electron' };
     } catch (err) {
       console.error('[native-notification] dispatch failed', err);
-      return false;
+      if (process.platform === 'darwin') {
+        const ok = await fallbackMacOsNotification(
+          input.title,
+          input.body,
+          settings.notificationSound,
+        );
+        return { delivered: ok, deliveredVia: ok ? 'macos_osascript' : 'blocked' };
+      }
+      if (process.platform === 'win32' && this.#tray) {
+        try {
+          this.#tray.displayBalloon({
+            title: input.title,
+            content: input.body,
+            iconType: input.priority === 'urgent' ? 'warning' : 'info',
+            noSound: !settings.notificationSound,
+          });
+          return { delivered: true, deliveredVia: 'win_balloon' };
+        } catch {
+          // fall through
+        }
+      }
+      return { delivered: false, deliveredVia: 'blocked' };
     }
   }
 

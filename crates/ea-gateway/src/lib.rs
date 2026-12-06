@@ -98,6 +98,18 @@ pub struct GatewayState {
 }
 
 impl GatewayState {
+    fn purge_legacy_routine_sessions(session_store: &SessionStore, data_dir: &Path) {
+        let Ok(sessions) = session_store.list() else {
+            return;
+        };
+        for meta in sessions {
+            if meta.session_id.starts_with("rtw_") || meta.title.starts_with("[Routine]") {
+                let _ = session_store.delete(&meta.session_id);
+                let _ = std::fs::remove_dir_all(data_dir.join("sessions").join(&meta.session_id));
+            }
+        }
+    }
+
     pub fn initialize(data_dir: PathBuf, auth_token: Option<String>) -> anyhow::Result<Arc<Self>> {
         Self::initialize_with_llm(data_dir, auth_token, RouterLlmClient::arc())
     }
@@ -131,6 +143,7 @@ impl GatewayState {
         let channels = Arc::new(channels::ChannelStore::open(&db_path)?);
         let tasks = Arc::new(tasks::AgentTaskStore::open(&db_path)?);
 
+        Self::purge_legacy_routine_sessions(&session_store, &data_dir);
         let state = Arc::new_cyclic(|weak| Self {
             data_dir,
             binary_mtime_ms,
@@ -166,7 +179,6 @@ impl GatewayState {
             dream_locks: DashMap::new(),
             self_weak: weak.clone(),
         });
-
         Ok(state)
     }
 
@@ -234,6 +246,33 @@ impl GatewayState {
         caller_id: Option<String>,
         use_worktree_override: Option<bool>,
     ) -> anyhow::Result<SessionMeta> {
+        self.create_session_for_agent_with_prefix(
+            title,
+            cwd,
+            mode_override,
+            provider_override,
+            security_override,
+            agent_id,
+            caller_id,
+            use_worktree_override,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_session_for_agent_with_prefix(
+        &self,
+        title: Option<String>,
+        cwd: Option<PathBuf>,
+        mode_override: Option<AgentMode>,
+        provider_override: Option<ProviderConfig>,
+        security_override: Option<SecurityPreset>,
+        agent_id: Option<String>,
+        caller_id: Option<String>,
+        use_worktree_override: Option<bool>,
+        session_id_prefix: Option<&str>,
+    ) -> anyhow::Result<SessionMeta> {
         let agent_profile: Option<AgentProfile> = match &agent_id {
             Some(aid) => Some(
                 self.agent_store
@@ -261,7 +300,11 @@ impl GatewayState {
         }
 
         let cfg = self.config.read().clone();
-        let session_id = format!("sess_{}", &Uuid::new_v4().to_string()[..12]);
+        let session_id = format!(
+            "{}{}",
+            session_id_prefix.unwrap_or("sess_"),
+            &Uuid::new_v4().to_string()[..12]
+        );
         let now = now_ms();
 
         // `None` or an empty path means the remote/headless daemon owns the workspace location:
@@ -447,6 +490,10 @@ impl GatewayState {
     pub fn can_read_session(&self, caller: &ea_protocol::PrincipalRecord, meta: &SessionMeta) -> bool {
         if meta.session_id.starts_with("gw_") {
             return false;
+        }
+        if meta.session_id.starts_with("rtw_") {
+            return meta.caller_id.as_deref() == Some(caller.id.as_str())
+                || caller.system_role.can_configure_system();
         }
         if meta.agent_kind == Some(AgentKind::Group) {
             return meta
@@ -879,9 +926,9 @@ impl RoutineExecutor for GatewayState {
         prompt_override: Option<String>,
         trigger_source: &str,
     ) -> anyhow::Result<String> {
-        let title = format!("[Routine] {} ({trigger_source})", routine.name);
+        let title = format!("Routine Runner · {} ({trigger_source})", routine.name);
         let meta = self
-            .create_session_for_agent(
+            .create_session_for_agent_with_prefix(
                 Some(title),
                 Some(routine.cwd.clone()),
                 Some(routine.mode),
@@ -890,6 +937,7 @@ impl RoutineExecutor for GatewayState {
                 routine.agent_id.clone(),
                 routine.created_by.clone(),
                 None,
+                Some("rtw_"),
             )
             .await?;
 
@@ -971,17 +1019,53 @@ impl RoutineExecutor for GatewayState {
                     )
                     .await;
                 }
+                if let Some(state) = state_weak.upgrade() {
+                    cleanup_ephemeral_routine_session(&state, &sid).await;
+                }
             });
         }
         Ok(meta.session_id)
     }
 }
 
+fn is_ephemeral_or_legacy_routine(meta: &SessionMeta) -> bool {
+    meta.session_id.starts_with("rtw_") || meta.title.starts_with("[Routine]")
+}
+
+async fn cleanup_ephemeral_routine_session(state: &Arc<GatewayState>, sid: &str) {
+    if !sid.starts_with("rtw_") {
+        return;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    state.sessions.remove(sid);
+    let _ = state.session_store.delete(sid);
+    let _ = std::fs::remove_dir_all(state.data_dir.join("sessions").join(sid));
+}
+
+/// Finds the user's durable main chat for an agent, excluding all internal routine sessions.
+pub fn resolve_main_chat_session(state: &GatewayState, agent_id: Option<&str>, recipient: &str) -> Option<String> {
+    state.session_store
+        .list()
+        .ok()?
+        .into_iter()
+        .filter(|s| {
+            s.caller_id.as_deref() == Some(recipient)
+                && s.parent_session_id.is_none()
+                && s.task_id.is_none()
+                && !s.session_id.starts_with("gw_")
+                && !s.session_id.starts_with("rtw_")
+                && !s.title.starts_with("[Routine]")
+                && (agent_id.is_none() || s.agent_id.as_deref() == agent_id)
+        })
+        .max_by_key(|s| s.updated_at_ms)
+        .map(|s| s.session_id)
+}
+
 /// Dual-channel routine delivery: proactive chat message + durable notification.
 async fn deliver_routine_notification(
     state: &Arc<GatewayState>,
     routine: &RoutineRecord,
-    execution_session_id: &str,
+    _execution_session_id: &str,
     assistant_reply: &str,
     status: &str,
     create_notification: bool,
@@ -1001,29 +1085,24 @@ async fn deliver_routine_notification(
         .agent_id
         .as_deref()
         .and_then(|id| state.agent_store.get(id).ok().flatten());
-    let mut target_sid = if let Some(origin) = routine.origin_session_id.as_deref()
-        && state.session_store.get(origin).ok().flatten().is_some()
-    {
-        Some(origin.to_string())
-    } else {
-        let sessions = state.session_store.list().unwrap_or_default();
-        sessions
-            .into_iter()
-            .filter(|s| {
-                s.caller_id.as_deref() == Some(recipient.as_str())
-                    && !s.title.starts_with("[Routine]")
-                    && s.parent_session_id.is_none()
-                    && !s.session_id.starts_with("gw_")
-                    && (routine.agent_id.is_none() || s.agent_id == routine.agent_id)
-            })
-            .max_by_key(|s| s.updated_at_ms)
-            .map(|s| s.session_id)
-    };
+    let origin_candidate = routine.origin_session_id.as_deref().filter(|sid| {
+        state
+            .session_store
+            .get(sid)
+            .ok()
+            .flatten()
+            .is_some_and(|meta| !is_ephemeral_or_legacy_routine(&meta))
+    });
+    let mut target_sid = origin_candidate
+        .map(ToString::to_string)
+        .or_else(|| {
+            resolve_main_chat_session(state, routine.agent_id.as_deref(), &recipient)
+        });
     if target_sid.is_none()
         && let Some(agent) = &agent
         && let Ok(meta) = state
             .create_session_for_agent(
-                Some(format!("Proactive · {}", routine.name)),
+                Some(agent.name.clone()),
                 Some(routine.cwd.clone()),
                 None,
                 None,
@@ -1038,18 +1117,9 @@ async fn deliver_routine_notification(
     }
     let clean_reply = assistant_reply.trim();
     let body = if clean_reply.is_empty() {
-        format!(
-            "Routine **{}** finished with status `{}`. Execution session: `{}`.",
-            routine.name, status, execution_session_id
-        )
-    } else if clean_reply.chars().count() > 1500 {
-        format!(
-            "{}\n\n_View the full execution record in session `{}`._",
-            clean_reply.chars().take(1500).collect::<String>(),
-            execution_session_id
-        )
+        format!("Routine **{}** finished with status `{}`.", routine.name, status)
     } else {
-        clean_reply.to_string()
+        clean_reply.chars().take(12_000).collect::<String>()
     };
     if let Some(target) = target_sid.as_deref()
         && let Some(handle) = state.ensure_session_loaded(target).await
@@ -1064,7 +1134,7 @@ async fn deliver_routine_notification(
                     handle: a.handle.clone(),
                     name: a.name.clone(),
                 }),
-            Some(execution_session_id.to_string()),
+            None,
         );
     }
     if create_notification {
@@ -1087,7 +1157,7 @@ async fn deliver_routine_notification(
             routine.agent_id.as_deref(),
             agent.as_ref().map(|a| a.name.as_str()),
             target_sid.as_deref(),
-            Some(execution_session_id),
+            None,
             Some(&routine.id),
         );
     }
@@ -1501,6 +1571,9 @@ async fn list_sessions_handler(
     if !state.is_open_legacy_request(&headers) {
         list.retain(|meta| state.can_read_session(&caller, meta));
     }
+    list.retain(|meta| {
+        !meta.session_id.starts_with("rtw_") && !meta.title.starts_with("[Routine]")
+    });
     if let Some(aid) = q.agent_id.as_deref().filter(|s| !s.is_empty()) {
         list.retain(|s| s.agent_id.as_deref() == Some(aid));
     }

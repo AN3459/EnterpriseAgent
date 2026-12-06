@@ -760,6 +760,11 @@ export interface RoutineRecord {
 
 export type NotificationPriority = 'info' | 'success' | 'warning' | 'urgent';
 
+export interface NativeNotificationDelivery {
+  delivered: boolean;
+  deliveredVia: 'electron' | 'macos_osascript' | 'win_balloon' | 'blocked';
+}
+
 export interface NotificationPreferences {
   minimizeToTray: boolean;
   desktopNotifications: boolean;

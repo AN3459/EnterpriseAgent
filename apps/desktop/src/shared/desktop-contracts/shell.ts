@@ -1,7 +1,12 @@
 /** Shell & local host daemon supervision RPC contracts. */
 import { rpcMethod } from '../ipc/declaration.js';
 import { rpcBoolean, rpcNumber, rpcOptional, rpcString } from '../ipc/schema.js';
-import type { HostDaemonDiagnostics, NotificationPreferences, PickedAttachmentPayload } from '../ea-types.js';
+import type {
+  HostDaemonDiagnostics,
+  NativeNotificationDelivery,
+  NotificationPreferences,
+  PickedAttachmentPayload,
+} from '../ea-types.js';
 import type { Locale } from '../i18n/index.js';
 import { localePreferenceField, nonBlankString, themePreferenceField } from './fields.js';
 
@@ -26,7 +31,7 @@ export function createShellMethods() {
     toggleMaximizeWindow: rpcMethod<boolean>().noArgs,
     closeWindow: rpcMethod<void>().noArgs,
     quitApplication: rpcMethod<void>().noArgs,
-    showNativeNotification: rpcMethod<boolean>().args({
+    showNativeNotification: rpcMethod<NativeNotificationDelivery>().args({
       id: nonBlankString,
       title: nonBlankString,
       body: nonBlankString,
@@ -37,6 +42,7 @@ export function createShellMethods() {
     setUnreadBadgeCount: rpcMethod<void>().args({
       count: rpcNumber(),
     }),
+    openSystemNotificationSettings: rpcMethod<boolean>().noArgs,
     getNotificationPreferences: rpcMethod<NotificationPreferences>().noArgs,
     updateNotificationPreferences: rpcMethod<NotificationPreferences>().args({
       minimizeToTray: rpcOptional(rpcBoolean()),

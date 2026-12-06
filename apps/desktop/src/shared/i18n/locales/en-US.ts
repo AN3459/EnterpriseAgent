@@ -467,6 +467,11 @@ export const enUS = {
       desktopNotifications: 'Enable system notification banners',
       notificationSound: 'Notification sound',
       doNotDisturb: 'Do not disturb (center only)',
+      openSystemNotificationSettings: 'Open system notification settings',
+      testDeliveryElectron: 'System notification sent via the app notification center.',
+      testDeliveryMacos: 'System notification sent via macOS Notification Center.',
+      testDeliveryWindows: 'System notification sent via the Windows notification area.',
+      testDeliveryBlocked: 'System notification could not be delivered. Check system notification permissions or Do Not Disturb.',
       test: 'Send test notification',
     },
     account: {

@@ -458,6 +458,11 @@ export const zhCN = {
       desktopNotifications: '启用系统通知横幅',
       notificationSound: '通知提示音',
       doNotDisturb: '免打扰模式（仅记录到通知中心）',
+      openSystemNotificationSettings: '打开系统通知权限设置',
+      testDeliveryElectron: '系统级通知已发送（应用通知中心）。',
+      testDeliveryMacos: '系统级通知已发送（macOS 通知中心）。',
+      testDeliveryWindows: '系统级通知已发送（Windows 通知区域）。',
+      testDeliveryBlocked: '系统级通知未能送达，请检查系统通知权限或专注模式/勿扰模式。',
       test: '发送测试通知',
     },
     account: {

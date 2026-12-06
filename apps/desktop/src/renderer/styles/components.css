@@ -4558,3 +4558,9 @@ code,
 .sand-connector-feedback[role='alert'] {
   color: var(--sand-danger-bright, var(--sand-text-primary));
 }
+
+.sand-notification-delivery-feedback {
+  font-size: 11px;
+  color: var(--sand-text-secondary);
+  max-width: 100%;
+}

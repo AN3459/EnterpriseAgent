@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { decideNotificationDelivery } from '../src/renderer/notification-delivery.js';
+import {
+  decideNotificationDelivery,
+  planNotificationDelivery,
+} from '../src/renderer/notification-delivery.js';
+import fs from 'node:fs';
 import { translate } from '../src/shared/i18n/index.js';
 import {
   createEmptyTranscriptState,
@@ -133,4 +137,41 @@ test('notification UI strings and relative-time labels are localized in Chinese 
   assert.equal(translate('zh-CN', 'notifications.minutesAgo', { count: '5' }), '5 分钟前');
   assert.equal(translate('ja-JP', 'notifications.title'), '通知センター');
   assert.equal(translate('ja-JP', 'notifications.typeApproval'), '承認待ち');
+});
+
+
+test('reminders, routine reports and approvals always trigger OS notifications even in the foreground', () => {
+  for (const kind of ['reminder', 'routine_report', 'approval_required', 'system']) {
+    const plan = planNotificationDelivery({
+      kind,
+      isVisible: true,
+      isFocused: true,
+      activeSessionId: 'sess_main',
+      targetSessionId: 'sess_main',
+      doNotDisturb: false,
+      desktopNotifications: true,
+    });
+    assert.equal(plan.sendNativeOsNotification, true);
+    assert.equal(plan.showInAppToast, false);
+  }
+  const completion = planNotificationDelivery({
+    kind: 'turn_completed',
+    isVisible: true,
+    isFocused: true,
+    activeSessionId: 'sess_main',
+    targetSessionId: 'sess_main',
+    doNotDisturb: false,
+    desktopNotifications: true,
+  });
+  assert.equal(completion.sendNativeOsNotification, false);
+  assert.equal(completion.autoMarkReadInActiveChat, true);
+});
+
+test('sidebar no longer renders the legacy background routine log section', () => {
+  const source = fs.readFileSync(
+    new URL('../src/renderer/views/sidebar-pane.tsx', import.meta.url),
+    'utf8',
+  );
+  assert.equal(source.includes('routineSessions'), false);
+  assert.equal(source.includes('routineLogs'), false);
 });

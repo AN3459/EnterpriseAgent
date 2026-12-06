@@ -1,7 +1,11 @@
 import { spawnSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 
-const domSuites = ['chat-composer-ime.test.tsx', 'connectors-and-easy-mcp.test.tsx'];
+const domSuites = [
+  'chat-composer-ime.test.tsx',
+  'connectors-and-easy-mcp.test.tsx',
+  'routine-main-chat-os-notification.test.tsx',
+];
 const testFiles = [
   ...readdirSync('tests')
     .filter((name) => name.endsWith('.test.ts'))

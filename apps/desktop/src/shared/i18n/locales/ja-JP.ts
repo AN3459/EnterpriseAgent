@@ -465,6 +465,11 @@ export const jaJP = {
       desktopNotifications: 'システム通知バナーを有効にする',
       notificationSound: '通知音',
       doNotDisturb: 'おやすみモード（通知センターのみ）',
+      openSystemNotificationSettings: 'システム通知設定を開く',
+      testDeliveryElectron: 'システム通知を送信しました（アプリ通知センター）。',
+      testDeliveryMacos: 'システム通知を送信しました（macOS 通知センター）。',
+      testDeliveryWindows: 'システム通知を送信しました（Windows 通知領域）。',
+      testDeliveryBlocked: 'システム通知を配信できませんでした。通知権限やすやすモードを確認してください。',
       test: 'テスト通知を送信',
     },
     account: {

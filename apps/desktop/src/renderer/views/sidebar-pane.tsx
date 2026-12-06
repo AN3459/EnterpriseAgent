@@ -92,19 +92,11 @@ export const SidebarPane: React.FC = () => {
       ),
     [state.agents, q],
   );
-  const routineSessions: SessionMeta[] = useMemo(
-    () =>
-      state.sessions
-        .filter((s) => (!boro || s.agent_id === boro.id) && s.title.startsWith('[Routine]'))
-        .slice(0, 5),
-    [state.sessions, boro],
-  );
-
   const getAgentPreview = (
     agent: AgentProfile,
   ): { preview: string; time: string; active: boolean } => {
     const matchingSessions = state.sessions
-      .filter((s) => s.agent_id === agent.id && !s.title.startsWith('[Routine]'))
+      .filter((s) => s.agent_id === agent.id && !s.title.startsWith('[Routine]') && !s.session_id.startsWith('rtw_'))
       .sort((a, b) => b.updated_at_ms - a.updated_at_ms);
     const topSession = matchingSessions[0] ?? null;
     if (topSession) {
@@ -482,33 +474,6 @@ export const SidebarPane: React.FC = () => {
           </div>
         )}
 
-        {/* Background Routine Runs (subtle log access when routines have executed) */}
-        {routineSessions.length > 0 && (
-          <div className="sand-agents-section">
-            <div className="sand-section-head">
-              <span className="sand-section-label">
-                <span>{t('sidebar.routineLogs')}</span>
-                <span className="sand-section-count">{routineSessions.length}</span>
-              </span>
-            </div>
-            {routineSessions.map((session) => {
-              const isSelected = session.session_id === state.selectedSessionId;
-              const cleanTitle = session.title.replace(/^\[Routine\]\s*/i, '') || session.title;
-              return (
-                <button
-                  key={session.session_id}
-                  type="button"
-                  className="sand-thread-row"
-                  data-active={isSelected}
-                  onClick={() => void runtime.selectSession(session.session_id)}
-                >
-                  <Icon name="clock" size="xs" />
-                  <span className="sand-thread-title">{cleanTitle}</span>
-                </button>
-              );
-            })}
-          </div>
-        )}
       </div>
 
       {/* Bottom Footer: Employee Identity, Role Tier & Settings */}

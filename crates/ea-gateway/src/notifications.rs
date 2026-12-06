@@ -245,8 +245,10 @@ pub fn notification_sink(
         let agent_name = agent.as_ref().map(|a| a.name.clone());
         let target_session = if req.session_id.is_empty() {
             None
+        } else if req.session_id.starts_with("rtw_") || req.session_id.starts_with("[Routine]") {
+            crate::resolve_main_chat_session(&state, req.agent_id.as_deref(), &recipient)
         } else {
-            Some(req.session_id.as_str())
+            Some(req.session_id.to_string())
         };
         let priority = match req.priority.as_str() {
             "success" => NotificationPriority::Success,
@@ -262,7 +264,7 @@ pub fn notification_sink(
             &req.body,
             req.agent_id.as_deref(),
             agent_name.as_deref(),
-            target_session,
+            target_session.as_deref(),
             None,
             None,
         );

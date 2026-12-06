@@ -62,7 +62,7 @@ import { createSidebarUiStore } from '../sidebar-runtime/index.js';
 import type { SidebarUiState } from '../sidebar-runtime/index.js';
 import { createCoordinatorSource, createPortSession } from '../source-transport/index.js';
 import { sessionIsGroup, shouldSendAsSteer } from '../chat-stage-identity/index.js';
-import { decideNotificationDelivery } from '../notification-delivery.js';
+import { planNotificationDelivery } from '../notification-delivery.js';
 import { UserNotificationStream } from '../user-notification-stream.js';
 import type {
   CoordinatorPortClient,
@@ -1613,6 +1613,7 @@ export class AppRuntime {
   private async deliverNotification(
     notification: NotificationRecord,
     unreadCount: number,
+    suppressNative = false,
   ): Promise<void> {
     if (this.deliveredNotificationIds.has(notification.id)) return;
     this.deliveredNotificationIds.add(notification.id);
@@ -1620,7 +1621,8 @@ export class AppRuntime {
     const isVisible =
       typeof document === 'undefined' ? true : document.visibilityState === 'visible';
     const isFocused = typeof document === 'undefined' ? true : document.hasFocus();
-    const mode = decideNotificationDelivery({
+    const plan = planNotificationDelivery({
+      kind: notification.kind,
       isVisible,
       isFocused,
       activeSessionId: this.appStore.get().selectedSessionId,
@@ -1628,11 +1630,10 @@ export class AppRuntime {
       doNotDisturb: prefs?.doNotDisturb ?? false,
       desktopNotifications: prefs?.desktopNotifications ?? true,
     });
-    if (mode === 'read') {
+    if (plan.autoMarkReadInActiveChat) {
       await this.markNotificationRead(notification.id);
-      return;
     }
-    if (mode === 'native') {
+    if (plan.sendNativeOsNotification && !suppressNative) {
       const connectorApproval = notification.kind === 'connector_approval_required'
         ? formatConnectorApproval(notification.body, '', t)
         : null;
@@ -1646,9 +1647,11 @@ export class AppRuntime {
           unreadCount,
         })
         .catch(() => {});
+    }
+    if (!plan.showInAppToast) {
+      if (plan.autoMarkReadInActiveChat) return;
       return;
     }
-    if (mode !== 'toast') return;
     const toast: NotificationToast = {
       id: notification.id,
       kind: notification.kind,
@@ -1720,10 +1723,10 @@ export class AppRuntime {
     }));
   }
 
-  async sendTestNotification(): Promise<void> {
+  async sendTestNotification() {
     const result = await this.mainRpc.sendTestNotification();
     // The settings test button must exercise the native path even while the window is focused.
-    await this.mainRpc
+    const delivery = await this.mainRpc
       .showNativeNotification({
         id: result.notification.id,
         title: result.notification.title,
@@ -1731,8 +1734,10 @@ export class AppRuntime {
         priority: result.notification.priority,
         unreadCount: result.unread_count,
       })
-      .catch(() => {});
-    await this.deliverNotification(result.notification, result.unread_count);
+      .catch(() => ({ delivered: false, deliveredVia: 'blocked' as const }));
+    // The explicit native path above is enough for the diagnostic feedback; avoid a second OS banner.
+    await this.deliverNotification(result.notification, result.unread_count, true);
+    return delivery;
   }
 
   async updateNotificationPreferences(

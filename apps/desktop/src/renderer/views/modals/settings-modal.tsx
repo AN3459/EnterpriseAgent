@@ -101,6 +101,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
   const [allowPrivateIps, setAllowPrivateIps] = useState(cfg?.allow_private_egress_ips ?? false);
   const [webhookUrl, setWebhookUrl] = useState(cfg?.notification_webhook_url ?? '');
   const [saving, setSaving] = useState(false);
+  const [notificationTestFeedback, setNotificationTestFeedback] = useState<string | null>(null);
 
   // MCP form
   const [mcpName, setMcpName] = useState('');
@@ -1045,16 +1046,41 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                     <span>{t(label)}</span>
                   </label>
                 ))}
-                <div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                   <button
                     type="button"
                     className="sand-btn"
                     data-variant="primary"
                     data-size="sm"
-                    onClick={() => void runtime.sendTestNotification()}
+                    onClick={() => {
+                      void runtime.sendTestNotification().then((delivery) => {
+                        const key =
+                          delivery.deliveredVia === 'macos_osascript'
+                            ? 'settings.notifications.testDeliveryMacos'
+                            : delivery.deliveredVia === 'win_balloon'
+                              ? 'settings.notifications.testDeliveryWindows'
+                              : delivery.deliveredVia === 'electron'
+                                ? 'settings.notifications.testDeliveryElectron'
+                                : 'settings.notifications.testDeliveryBlocked';
+                        setNotificationTestFeedback(t(key));
+                      });
+                    }}
                   >
                     {t('settings.notifications.test')}
                   </button>
+                  <button
+                    type="button"
+                    className="sand-btn"
+                    data-size="sm"
+                    onClick={() => void runtime.mainRpc.openSystemNotificationSettings()}
+                  >
+                    {t('settings.notifications.openSystemNotificationSettings')}
+                  </button>
+                  {notificationTestFeedback && (
+                    <span className="sand-notification-delivery-feedback">
+                      {notificationTestFeedback}
+                    </span>
+                  )}
                 </div>
               </div>
             )}

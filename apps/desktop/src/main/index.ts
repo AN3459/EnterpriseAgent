@@ -9,8 +9,9 @@
  * - Verified `main` RPC edge (`serveMainEdge` + `appWindow` sender trust)
  * - Strict BrowserWindow navigation confinement & window bounds persistence
  */
+import fs from 'node:fs';
 import path from 'node:path';
-import { BrowserWindow, app, ipcMain } from 'electron';
+import { BrowserWindow, app, ipcMain, shell } from 'electron';
 import { createCoordinatorRuntime } from '../coordinator/orchestration/index.js';
 import { mainEdgeDeclaration } from '../shared/desktop-contracts/edges.js';
 import { rpcEventChannel } from '../shared/ipc/client.js';
@@ -27,8 +28,35 @@ import type { SystemRole } from '../shared/ea-types.js';
 import { translate } from '../shared/i18n/index.js';
 
 const isSmokeTest = process.argv.includes('--smoke-test');
-if (process.platform === 'win32') {
-  app.setAppUserModelId(APP_USER_MODEL_ID);
+app.setName('EnterpriseAgent');
+
+function ensureWindowsNotificationAumid(desktopRootPath: string): void {
+  if (process.platform !== 'win32') return;
+  if (app.isPackaged) {
+    app.setAppUserModelId(APP_USER_MODEL_ID);
+    return;
+  }
+  try {
+    const startMenuPrograms = path.join(
+      app.getPath('appData'),
+      'Microsoft',
+      'Windows',
+      'Start Menu',
+      'Programs',
+    );
+    fs.mkdirSync(startMenuPrograms, { recursive: true });
+    const lnkPath = path.join(startMenuPrograms, 'EnterpriseAgent.lnk');
+    const ok = shell.writeShortcutLink(lnkPath, 'create', {
+      target: process.execPath,
+      args: `"${desktopRootPath}"`,
+      cwd: desktopRootPath,
+      description: 'EnterpriseAgent AI Workspace',
+      appUserModelId: APP_USER_MODEL_ID,
+    });
+    app.setAppUserModelId(ok ? APP_USER_MODEL_ID : process.execPath);
+  } catch {
+    app.setAppUserModelId(process.execPath);
+  }
 }
 const appBuildRoot = path.resolve(__dirname, '..');
 const desktopRoot = path.resolve(appBuildRoot, '../..');
@@ -49,6 +77,7 @@ if (!isSmokeTest) {
 
 async function bootstrap(): Promise<void> {
   await app.whenReady();
+  ensureWindowsNotificationAumid(desktopRoot);
 
   const smokePort = Number(process.env.EA_SMOKE_PORT || '19800');
   const settings = await HostSettingsStore.load(
@@ -125,7 +154,7 @@ async function bootstrap(): Promise<void> {
         app.quit();
       },
       showMainWindow: () => {
-        if (!mainWindow) return;
+        if (!mainWindow) mainWindow = createMainWindow();
         if (mainWindow.isMinimized()) mainWindow.restore();
         mainWindow.show();
         mainWindow.focus();
@@ -226,15 +255,16 @@ async function bootstrap(): Promise<void> {
   };
 
   mainWindow = createMainWindow();
+  const showMainWindow = () => {
+    if (!mainWindow) mainWindow = createMainWindow();
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  };
   trayController = new SystemTrayController({
     settings,
     getWindow: () => mainWindow,
-    showWindow: () => {
-      if (!mainWindow) return;
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
-    },
+    showWindow: showMainWindow,
     emit: (event, payload) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send(rpcEventChannel(mainEdgeDeclaration.edge, event), payload);
@@ -271,7 +301,7 @@ async function bootstrap(): Promise<void> {
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      mainWindow = createMainWindow();
+      showMainWindow();
     } else if (mainWindow) {
       mainWindow.show();
       mainWindow.focus();
