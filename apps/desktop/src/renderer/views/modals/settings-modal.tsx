@@ -3,12 +3,11 @@
  * Left navigation rail switches cleanly between Models (full custom provider & model config),
  * Daemon Supervisor, Appearance (Sand Dark / Sand Light), Security & Audit, MCP & Hooks, and Principals.
  */
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import type {
   McpDoctorReport,
   ProviderKind,
   SecurityPreset,
-  SystemRole,
 } from '../../../shared/ea-types.js';
 import type { SettingsSectionId } from '../../app-runtime/index.js';
 import { useAppRuntime, useAppState, useSidebarState } from '../../app-runtime/index.js';
@@ -48,6 +47,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
   const state = useAppState();
   const sidebar = useSidebarState();
   const { t, locale } = useI18n();
+  const titleId = useId();
 
   const currentPrincipal = state.authSession?.principal ?? null;
   const isSysAdmin = canConfigureSystem(currentPrincipal);
@@ -115,15 +115,6 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
   const [hookMatcher, setHookMatcher] = useState('');
   const [hookCmd, setHookCmd] = useState('');
 
-  // Principal form
-  const [pId, setPId] = useState('');
-  const [pEmpId, setPEmpId] = useState('');
-  const [pName, setPName] = useState('');
-  const [pEmail, setPEmail] = useState('');
-  const [pRole, setPRole] = useState('');
-  const [pDept, setPDept] = useState('');
-  const [pSysRole, setPSysRole] = useState<SystemRole>('member');
-  const [pPassword, setPPassword] = useState('');
   const [doctorBusyId, setDoctorBusyId] = useState<string | null>(null);
   const [doctorReports, setDoctorReports] = useState<Record<string, McpDoctorReport>>({});
 
@@ -302,35 +293,6 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
     }
   };
 
-  const handleAddPrincipal = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!isSysAdmin || !pId.trim() || !pName.trim()) return;
-    try {
-      await runtime.mainRpc.upsertEnterprisePrincipal({
-        id: pId.trim(),
-        employee_id: pEmpId.trim() || undefined,
-        display_name: pName.trim(),
-        email: pEmail.trim(),
-        role_title: pRole.trim() || 'Employee',
-        department: pDept.trim() || undefined,
-        system_role: pSysRole,
-        password: pPassword.trim() || undefined,
-      });
-      const principals = await runtime.mainRpc.listEnterprisePrincipals();
-      runtime.appStore.update((prev) => ({ ...prev, principals }));
-      setPId('');
-      setPEmpId('');
-      setPName('');
-      setPEmail('');
-      setPRole('');
-      setPDept('');
-      setPSysRole('member');
-      setPPassword('');
-    } catch (err) {
-      runtime.setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
   const currentNav = visibleNavItems.find((n) => n.id === section) ?? visibleNavItems[0];
 
   return (
@@ -339,6 +301,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
         className="sand-settings-dialog"
         role="dialog"
         aria-modal="true"
+        aria-labelledby={titleId}
         onClick={(e) => e.stopPropagation()}
       >
         <nav className="sand-settings-nav" aria-label={t('settings.navAria')}>
@@ -360,6 +323,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
         <section className="sand-settings-content">
           <SettingsPaneHeader
             title={t(currentNav.labelKey)}
+            titleId={titleId}
             trailing={
               <IconButton
                 icon="close"
@@ -370,7 +334,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
             }
           />
 
-          <div className="sand-dialog-body">
+          <div className="sand-dialog-body" key={section}>
             {section === 'account' && (
               <>
                 <CardItems title={t('settings.account.profileTitle')}>
@@ -1026,7 +990,6 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
             {section === 'memory' && <MemoryImportPanel />}
             {section === 'notifications' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                <h3 style={{ margin: 0 }}>{t('settings.notifications.title')}</h3>
                 {(
                   [
                     ['minimizeToTray', 'settings.notifications.minimizeToTray'],
@@ -1085,168 +1048,6 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
               </div>
             )}
             {section === 'principals' && isSysAdmin && <AdminConsolePanel />}
-            {section === 'memory' && <MemoryImportPanel />}
-            {section === 'notifications' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                <h3 style={{ margin: 0 }}>{t('settings.notifications.title')}</h3>
-                {(
-                  [
-                    ['minimizeToTray', 'settings.notifications.minimizeToTray'],
-                    ['desktopNotifications', 'settings.notifications.desktopNotifications'],
-                    ['notificationSound', 'settings.notifications.notificationSound'],
-                    ['doNotDisturb', 'settings.notifications.doNotDisturb'],
-                  ] as const
-                ).map(([key, label]) => (
-                  <label key={key} className="sand-checkbox-row">
-                    <input
-                      type="checkbox"
-                      checked={state.notificationPreferences?.[key] ?? false}
-                      onChange={(e) =>
-                        void runtime.updateNotificationPreferences({ [key]: e.target.checked })
-                      }
-                    />
-                    <span>{t(label)}</span>
-                  </label>
-                ))}
-                <div>
-                  <button
-                    type="button"
-                    className="sand-btn"
-                    data-variant="primary"
-                    data-size="sm"
-                    onClick={() => void runtime.sendTestNotification()}
-                  >
-                    {t('settings.notifications.test')}
-                  </button>
-                </div>
-              </div>
-            )}
-            {section === 'principals' && isSysAdmin && (
-              <>
-                <CardItems title={t('settings.principals.title')}>
-                  {state.principals.map((p) => (
-                    <CardItem
-                      key={p.id}
-                      title={`${p.display_name} (${p.employee_id || p.id})`}
-                      description={`${p.role_title}${p.department ? ` · ${p.department}` : ''} · ${p.email} · ${getSystemRoleLabel(p)}`}
-                      trailing={
-                        <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-                          {p.id === state.activePrincipalId ? (
-                            <span style={{ fontSize: '11px', color: 'var(--sand-success-bright)' }}>
-                              {t('settings.principals.current')}
-                            </span>
-                          ) : (
-                            state.principals.length > 1 && (
-                              <IconButton
-                                icon="trash"
-                                label={t('settings.principals.delete', {
-                                  name: p.display_name,
-                                })}
-                                size="sm"
-                                onClick={() => {
-                                  void runtime.mainRpc
-                                    .deleteEnterprisePrincipal({ principalId: p.id })
-                                    .then(() => runtime.mainRpc.listEnterprisePrincipals())
-                                    .then((principals) =>
-                                      runtime.appStore.update((prev) => ({ ...prev, principals })),
-                                    );
-                                }}
-                              />
-                            )
-                          )}
-                        </div>
-                      }
-                    />
-                  ))}
-                </CardItems>
-
-                <form
-                  onSubmit={(e) => void handleAddPrincipal(e)}
-                  style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
-                >
-                  <div className="sand-row-3">
-                    <CardField label={t('settings.principals.principalId')}>
-                      <input
-                        placeholder={t('settings.principals.principalIdPlaceholder')}
-                        value={pId}
-                        onChange={(e) => setPId(e.target.value)}
-                      />
-                    </CardField>
-                    <CardField label={t('settings.principals.employeeId')}>
-                      <input
-                        placeholder={t('settings.principals.employeeIdPlaceholder')}
-                        value={pEmpId}
-                        onChange={(e) => setPEmpId(e.target.value)}
-                      />
-                    </CardField>
-                    <CardField label={t('settings.principals.displayName')}>
-                      <input
-                        placeholder={t('settings.principals.displayNamePlaceholder')}
-                        value={pName}
-                        onChange={(e) => setPName(e.target.value)}
-                      />
-                    </CardField>
-                  </div>
-                  <div className="sand-row-3">
-                    <CardField label={t('settings.principals.email')}>
-                      <input
-                        placeholder={t('settings.principals.emailPlaceholder')}
-                        value={pEmail}
-                        onChange={(e) => setPEmail(e.target.value)}
-                      />
-                    </CardField>
-                    <CardField label={t('settings.principals.department')}>
-                      <input
-                        placeholder={t('settings.principals.departmentPlaceholder')}
-                        value={pDept}
-                        onChange={(e) => setPDept(e.target.value)}
-                      />
-                    </CardField>
-                    <CardField label={t('settings.principals.roleTitle')}>
-                      <input
-                        placeholder={t('settings.principals.roleTitlePlaceholder')}
-                        value={pRole}
-                        onChange={(e) => setPRole(e.target.value)}
-                      />
-                    </CardField>
-                  </div>
-                  <div className="sand-row-2">
-                    <CardField label={t('settings.principals.systemRole')}>
-                      <select
-                        value={pSysRole}
-                        onChange={(e) => setPSysRole(e.target.value as SystemRole)}
-                      >
-                        <option value="member">{t('settings.principals.roleMember')}</option>
-                        <option value="team_bot_admin">
-                          {t('settings.principals.roleTeamBotAdmin')}
-                        </option>
-                        <option value="system_admin">
-                          {t('settings.principals.roleSystemAdmin')}
-                        </option>
-                      </select>
-                    </CardField>
-                    <CardField label={t('settings.principals.initialPassword')}>
-                      <input
-                        type="password"
-                        placeholder={t('settings.principals.initialPasswordPlaceholder')}
-                        value={pPassword}
-                        onChange={(e) => setPPassword(e.target.value)}
-                      />
-                    </CardField>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                    <button
-                      type="submit"
-                      className="sand-btn"
-                      data-variant="primary"
-                      data-size="sm"
-                    >
-                      {t('settings.principals.save')}
-                    </button>
-                  </div>
-                </form>
-              </>
-            )}
           </div>
         </section>
       </div>

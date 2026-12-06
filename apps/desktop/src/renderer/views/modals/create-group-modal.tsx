@@ -3,15 +3,16 @@
  * selecting at least 1 member bot, designating a Primary Lead (`primary_agent_id`),
  * and enrolling human Principals.
  */
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useId, useMemo, useState } from 'react';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
-import { CardDialog, CardField, Icon } from '../../components/index.js';
+import { CardDialog, CardField, Icon, SearchField } from '../../components/index.js';
 import { useI18n } from '../../i18n/index.js';
 
 export const CreateGroupModal: React.FC = () => {
   const runtime = useAppRuntime();
   const state = useAppState();
   const { t } = useI18n();
+  const formId = useId();
 
   const candidateBots = useMemo(
     () => state.agents.filter((a) => a.kind !== 'group'),
@@ -94,9 +95,31 @@ export const CreateGroupModal: React.FC = () => {
           <span>{t('groupModal.title')}</span>
         </span>
       }
+      footer={
+        <>
+          <button
+            type="button"
+            className="sand-btn"
+            disabled={submitting}
+            onClick={() => runtime.openModal(null)}
+          >
+            {t('common.cancel')}
+          </button>
+          <button
+            type="submit"
+            form={formId}
+            className="sand-btn"
+            data-variant="primary"
+            disabled={submitting || selectedIds.length < 1 || !name.trim()}
+          >
+            {submitting ? t('groupModal.creating') : t('groupModal.create')}
+          </button>
+        </>
+      }
       onClose={() => runtime.openModal(null)}
     >
       <form
+        id={formId}
         onSubmit={(e) => void handleSubmit(e)}
         style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}
       >
@@ -170,13 +193,12 @@ export const CreateGroupModal: React.FC = () => {
           <div className="sand-group-picker-block">
             <div className="sand-group-picker-header">
               <span>{t('groupModal.humans')}</span>
-              <input
-                value={humanQuery}
-                onChange={(e) => setHumanQuery(e.target.value)}
-                placeholder={t('adminConsole.adminSearch')}
-                aria-label={t('adminConsole.adminSearch')}
-              />
             </div>
+            <SearchField
+              label={t('details.searchHumans')}
+              value={humanQuery}
+              onChange={setHumanQuery}
+            />
             <div className="sand-group-human-chips">
               {state.principals
                 .filter((p) => {
@@ -190,43 +212,29 @@ export const CreateGroupModal: React.FC = () => {
                   );
                 })
                 .map((p) => {
-                const active = humanIds.includes(p.id);
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    className="sand-chip-btn"
-                    data-active={active ? 'true' : 'false'}
-                    onClick={() => toggleHuman(p.id)}
-                  >
-                    {p.display_name} ({p.role_title})
-                  </button>
-                );
-              })}
+                  const active = humanIds.includes(p.id);
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      className="sand-chip-btn"
+                      data-active={active ? 'true' : 'false'}
+                      aria-pressed={active}
+                      onClick={() => toggleHuman(p.id)}
+                    >
+                      {p.display_name} ({p.role_title})
+                    </button>
+                  );
+                })}
             </div>
           </div>
         )}
 
-        {error && <div className="sand-form-error">{error}</div>}
-
-        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '4px' }}>
-          <button
-            type="button"
-            className="sand-btn"
-            disabled={submitting}
-            onClick={() => runtime.openModal(null)}
-          >
-            {t('common.cancel')}
-          </button>
-          <button
-            type="submit"
-            className="sand-btn"
-            data-variant="primary"
-            disabled={submitting || selectedIds.length < 1 || !name.trim()}
-          >
-            {submitting ? t('groupModal.creating') : t('groupModal.create')}
-          </button>
-        </div>
+        {error && (
+          <div className="sand-form-error" role="alert">
+            {error}
+          </div>
+        )}
       </form>
     </CardDialog>
   );

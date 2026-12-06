@@ -19,7 +19,8 @@ import {
   canManageTeamBot,
   getSystemRoleLabel,
 } from '../bot-config-navigation/index.js';
-import { AgentAvatar, GroupAvatar, Icon, IconButton } from '../components/index.js';
+import { AgentAvatar, GroupAvatar, Icon, IconButton, SearchField } from '../components/index.js';
+import { NotificationBell } from '../components/notification-center.js';
 import { useI18n } from '../i18n/index.js';
 import type { Locale } from '../i18n/index.js';
 import { translate } from '../../shared/i18n/index.js';
@@ -218,7 +219,7 @@ export const SidebarPane: React.FC = () => {
           ))}
         </div>
 
-        <div className="sand-sidebar-footer" style={{ justifyContent: 'center' }}>
+        <div className="sand-sidebar-footer">
           {isSysAdmin && (
             <span data-testid="open-admin-console-btn">
               <IconButton
@@ -228,6 +229,7 @@ export const SidebarPane: React.FC = () => {
               />
             </span>
           )}
+          <NotificationBell />
           <IconButton
             icon="settings-gear"
             label={isSysAdmin ? t('sidebar.settingsAdmin') : t('sidebar.settingsUser')}
@@ -273,23 +275,12 @@ export const SidebarPane: React.FC = () => {
 
       {filterOpen && (
         <div className="sand-sidebar-search-bar">
-          <div className="sand-search-field">
-            <Icon name="magnifying-glass" size="xs" />
-            <input
-              type="text"
-              placeholder={t('sidebar.filterPlaceholder')}
-              value={filterQuery}
-              onChange={(e) => setFilterQuery(e.target.value)}
-            />
-            {filterQuery && (
-              <IconButton
-                icon="close"
-                label={t('sidebar.clearFilter')}
-                size="sm"
-                onClick={() => setFilterQuery('')}
-              />
-            )}
-          </div>
+          <SearchField
+            label={t('sidebar.filterPlaceholder')}
+            value={filterQuery}
+            onChange={setFilterQuery}
+            clearLabel={t('sidebar.clearFilter')}
+          />
         </div>
       )}
 
@@ -519,6 +510,7 @@ export const SidebarPane: React.FC = () => {
           </span>
         </button>
 
+        <NotificationBell />
         <IconButton
           icon="settings-gear"
           label={isSysAdmin ? t('sidebar.settingsAdmin') : t('sidebar.settingsUser')}

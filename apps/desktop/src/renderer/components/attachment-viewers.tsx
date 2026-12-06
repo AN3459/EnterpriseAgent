@@ -211,14 +211,14 @@ export const FileStageModal: React.FC<FileStageModalProps> = ({
   }, [onClose]);
 
   return (
-    <div
-      className="sand-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={attachment.filename}
-      onClick={onClose}
-    >
-      <div className="sand-file-stage" onClick={(e) => e.stopPropagation()}>
+    <div className="sand-dialog-scrim" onClick={onClose}>
+      <div
+        className="sand-file-stage"
+        role="dialog"
+        aria-modal="true"
+        aria-label={attachment.filename}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="sand-file-stage__header">
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
             <Icon name="file-text" size="md" />

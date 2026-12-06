@@ -2,7 +2,7 @@
  * Reusable Grok Bot Sand UI primitives (`CardItems`, `CardItem`, `CardField`, `PasswordField`,
  * `SegmentedControl`, `CardDialog`, `SettingsPaneHeader`).
  */
-import React, { useState } from 'react';
+import React, { useId, useState } from 'react';
 import { useI18n } from '../i18n/index.js';
 import { Icon, IconButton } from './icons.js';
 
@@ -13,14 +13,7 @@ export const CardItems: React.FC<{
 }> = ({ title, action, children }) => (
   <section className="sand-card-group">
     {(title || action) && (
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: '8px',
-        }}
-      >
+      <div className="sand-card-group-header">
         {title && <span className="sand-card-group-title">{title}</span>}
         {action}
       </div>
@@ -37,7 +30,7 @@ export const CardItem: React.FC<{
   onClick?: () => void;
 }> = ({ title, description, leading, trailing, onClick }) => {
   const interactive = Boolean(onClick);
-  const content = (
+  const details = (
     <>
       {leading && (
         <span style={{ display: 'inline-flex', color: 'var(--sand-icon-secondary)' }}>
@@ -50,22 +43,34 @@ export const CardItem: React.FC<{
           <span className="sand-card-item-desc">{description}</span>
         )}
       </span>
-      {trailing != null ? (
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>{trailing}</span>
-      ) : interactive ? (
-        <Icon name="chevron-right" size="sm" />
-      ) : null}
     </>
   );
+  const accessory = trailing != null && <div className="sand-card-item-trailing">{trailing}</div>;
 
   if (interactive && onClick) {
+    if (accessory) {
+      return (
+        <div className="sand-card-item sand-card-item-with-actions">
+          <button type="button" className="sand-card-item-link" onClick={onClick}>
+            {details}
+          </button>
+          {accessory}
+        </div>
+      );
+    }
     return (
       <button type="button" className="sand-card-item" data-interactive="true" onClick={onClick}>
-        {content}
+        {details}
+        <Icon name="chevron-right" size="sm" />
       </button>
     );
   }
-  return <div className="sand-card-item">{content}</div>;
+  return (
+    <div className="sand-card-item">
+      {details}
+      {accessory}
+    </div>
+  );
 };
 
 export const CardField: React.FC<{
@@ -74,15 +79,49 @@ export const CardField: React.FC<{
   htmlFor?: string;
   children: React.ReactNode;
   asTextarea?: boolean;
-}> = ({ label, hint, htmlFor, children, asTextarea = false }) => (
-  <div className="sand-field-root">
-    <div className="sand-field-label-row">
-      <label className="sand-field-label" htmlFor={htmlFor}>
-        {label}
-      </label>
-      {hint && <span className="sand-field-hint">{hint}</span>}
+}> = ({ label, hint, htmlFor, children, asTextarea = false }) => {
+  const generatedId = useId();
+  let controlId = htmlFor;
+  let control = children;
+  if (
+    React.isValidElement<{ id?: string }>(children) &&
+    (children.type === 'input' || children.type === 'select' || children.type === 'textarea')
+  ) {
+    controlId = children.props.id ?? htmlFor ?? generatedId;
+    control = React.cloneElement(children, { id: controlId });
+  }
+
+  return (
+    <div className="sand-field-root">
+      <div className="sand-field-label-row">
+        <label className="sand-field-label" htmlFor={controlId}>
+          {label}
+        </label>
+        {hint && <span className="sand-field-hint">{hint}</span>}
+      </div>
+      {asTextarea ? control : <div className="sand-field-control">{control}</div>}
     </div>
-    {asTextarea ? children : <div className="sand-field-control">{children}</div>}
+  );
+};
+
+export const SearchField: React.FC<{
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  clearLabel?: string;
+}> = ({ label, value, onChange, clearLabel }) => (
+  <div className="sand-field-control sand-form-search">
+    <Icon name="magnifying-glass" size="sm" />
+    <input
+      type="search"
+      aria-label={label}
+      placeholder={label}
+      value={value}
+      onChange={(event) => onChange(event.target.value)}
+    />
+    {clearLabel && value && (
+      <IconButton icon="close" label={clearLabel} size="sm" onClick={() => onChange('')} />
+    )}
   </div>
 );
 
@@ -96,11 +135,13 @@ export const PasswordField: React.FC<{
   onChange: (value: string) => void;
 }> = ({ id, label, hint, placeholder, value, disabled, onChange }) => {
   const { t } = useI18n();
+  const generatedId = useId();
+  const inputId = id ?? generatedId;
   const [revealed, setRevealed] = useState(false);
   return (
-    <CardField label={label} hint={hint} htmlFor={id}>
+    <CardField label={label} hint={hint} htmlFor={inputId}>
       <input
-        id={id}
+        id={inputId}
         type={revealed ? 'text' : 'password'}
         placeholder={placeholder}
         value={value}
@@ -149,10 +190,11 @@ export function SegmentedControl<T extends string>({
 
 export const SettingsPaneHeader: React.FC<{
   title: React.ReactNode;
+  titleId?: string;
   trailing?: React.ReactNode;
-}> = ({ title, trailing }) => (
+}> = ({ title, titleId, trailing }) => (
   <header className="sand-settings-pane-header">
-    <h2>{title}</h2>
+    <h2 id={titleId}>{title}</h2>
     {trailing ?? null}
   </header>
 );
@@ -161,11 +203,13 @@ export const CardDialog: React.FC<{
   title: React.ReactNode;
   size?: 'md' | 'lg';
   tabs?: React.ReactNode;
+  bodyKey?: string;
   footer?: React.ReactNode;
   onClose: () => void;
   children: React.ReactNode;
-}> = ({ title, size = 'md', tabs, footer, onClose, children }) => {
+}> = ({ title, size = 'md', tabs, bodyKey, footer, onClose, children }) => {
   const { t } = useI18n();
+  const titleId = useId();
   return (
     <div className="sand-dialog-scrim" onClick={onClose}>
       <div
@@ -173,11 +217,14 @@ export const CardDialog: React.FC<{
         data-size={size}
         role="dialog"
         aria-modal="true"
+        aria-labelledby={titleId}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="sand-dialog-header">
           <div className="sand-dialog-titlebar">
-            <h2 className="sand-dialog-title">{title}</h2>
+            <h2 className="sand-dialog-title" id={titleId}>
+              {title}
+            </h2>
             <IconButton
               icon="close"
               label={t('common.closeDialog')}
@@ -187,7 +234,9 @@ export const CardDialog: React.FC<{
           </div>
           {tabs ?? null}
         </div>
-        <div className="sand-dialog-body">{children}</div>
+        <div className="sand-dialog-body" key={bodyKey}>
+          {children}
+        </div>
         {footer ? <div className="sand-dialog-footer">{footer}</div> : null}
       </div>
     </div>

@@ -322,7 +322,7 @@ export const OverviewTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
           justifyContent: 'space-between',
           alignItems: 'center',
           gap: '12px',
-          borderTop: '1px solid var(--sand-border-subtle)',
+          borderTop: '1px solid var(--sand-border-secondary-translucent)',
           paddingTop: '12px',
         }}
       >

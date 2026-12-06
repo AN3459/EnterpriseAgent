@@ -8,9 +8,26 @@ import type {
 } from '../../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import { useI18n } from '../../i18n/index.js';
-import { CardField, Icon } from '../../components/index.js';
+import {
+  CardField,
+  IconButton,
+  PasswordField,
+  SearchField,
+  SegmentedControl,
+} from '../../components/index.js';
 
 type Tab = 'users' | 'bots' | 'groups';
+
+const EMPTY_NEW_USER = {
+  id: '',
+  employee_id: '',
+  display_name: '',
+  email: '',
+  department: '',
+  role_title: '',
+  system_role: 'member' as SystemRole,
+  password: '',
+};
 
 export const roleLabel = (role: SystemRole, t: ReturnType<typeof useI18n>['t']): string => {
   if (role === 'system_admin') return t('adminConsole.adminSystemAdmin');
@@ -47,14 +64,7 @@ export const AdminConsolePanel: React.FC = () => {
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [saved, setSaved] = React.useState(false);
-  const [newUser, setNewUser] = React.useState({
-    id: '',
-    employee_id: '',
-    display_name: '',
-    email: '',
-    department: '',
-    role_title: '',
-  });
+  const [newUser, setNewUser] = React.useState(EMPTY_NEW_USER);
   const [showNewUser, setShowNewUser] = React.useState(false);
   const [groupPick, setGroupPick] = React.useState<Record<string, string>>({});
 
@@ -160,13 +170,15 @@ export const AdminConsolePanel: React.FC = () => {
     try {
       await runtime.mainRpc.upsertEnterprisePrincipal({
         id: newUser.id.trim(),
-        employee_id: newUser.employee_id.trim(),
+        employee_id: newUser.employee_id.trim() || undefined,
         display_name: newUser.display_name.trim(),
         email: newUser.email.trim(),
-        role_title: newUser.role_title.trim(),
-        department: newUser.department.trim(),
+        role_title: newUser.role_title.trim() || 'Employee',
+        department: newUser.department.trim() || undefined,
+        system_role: newUser.system_role,
+        password: newUser.password.trim() || undefined,
       });
-      setNewUser({ id: '', employee_id: '', display_name: '', email: '', department: '', role_title: '' });
+      setNewUser(EMPTY_NEW_USER);
       setShowNewUser(false);
       await load();
       await runtime.refreshAuthAndCatalog();
@@ -235,13 +247,8 @@ export const AdminConsolePanel: React.FC = () => {
   return (
     <div className="sand-admin-console" data-testid="admin-console-panel">
       <div className="sand-admin-heading">
-        <div>
-          <h3>{t('adminConsole.adminTitle')}</h3>
-          <p>{t('adminConsole.adminSubtitle')}</p>
-        </div>
-        <button type="button" className="sand-btn" data-size="sm" onClick={() => void load()}>
-          <Icon name="refresh" size="sm" />
-        </button>
+        <p>{t('adminConsole.adminSubtitle')}</p>
+        <IconButton icon="refresh" label={t('adminConsole.adminRefresh')} onClick={() => void load()} />
       </div>
 
       <div className="sand-admin-stats">
@@ -276,42 +283,38 @@ export const AdminConsolePanel: React.FC = () => {
       )}
       {saved && <div className="sand-admin-saved">{t('adminConsole.adminAssignmentsSaved')}</div>}
 
-      <div className="sand-admin-tabs" role="tablist">
-        <button type="button" data-active={tab === 'users'} onClick={() => setTab('users')}>
-          {t('adminConsole.adminUsers')}
-        </button>
-        <button type="button" data-active={tab === 'bots'} onClick={() => setTab('bots')}>
-          {t('adminConsole.adminBots')}
-        </button>
-        <button type="button" data-active={tab === 'groups'} onClick={() => setTab('groups')}>
-          {t('adminConsole.adminGroups')}
-        </button>
-      </div>
+      <SegmentedControl<Tab>
+        ariaLabel={t('adminConsole.adminTitle')}
+        value={tab}
+        onChange={setTab}
+        options={[
+          { value: 'users', label: t('adminConsole.adminUsers') },
+          { value: 'bots', label: t('adminConsole.adminBots') },
+          { value: 'groups', label: t('adminConsole.adminGroups') },
+        ]}
+      />
 
       {tab === 'users' && (
         <div className="sand-admin-users">
           <div className="sand-admin-toolbar">
-            <input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder={t('adminConsole.adminSearch')}
-              aria-label={t('adminConsole.adminSearch')}
-            />
-            <select
-              value={roleFilter}
-              onChange={(e) => setRoleFilter(e.target.value as 'all' | SystemRole)}
-              aria-label={t('adminConsole.adminAllRoles')}
-            >
-              <option value="all">{t('adminConsole.adminAllRoles')}</option>
-              <option value="system_admin">{t('adminConsole.adminSystemAdmin')}</option>
-              <option value="team_bot_admin">{t('adminConsole.adminTeamBotAdmin')}</option>
-              <option value="member">{t('adminConsole.adminMember')}</option>
-            </select>
+            <SearchField label={t('adminConsole.adminSearch')} value={query} onChange={setQuery} />
+            <div className="sand-field-control">
+              <select
+                value={roleFilter}
+                onChange={(e) => setRoleFilter(e.target.value as 'all' | SystemRole)}
+                aria-label={t('adminConsole.adminAllRoles')}
+              >
+                <option value="all">{t('adminConsole.adminAllRoles')}</option>
+                <option value="system_admin">{t('adminConsole.adminSystemAdmin')}</option>
+                <option value="team_bot_admin">{t('adminConsole.adminTeamBotAdmin')}</option>
+                <option value="member">{t('adminConsole.adminMember')}</option>
+              </select>
+            </div>
             <button
               type="button"
               className="sand-btn"
-              data-size="sm"
               data-testid="admin-add-user"
+              aria-expanded={showNewUser}
               onClick={() => setShowNewUser((v) => !v)}
             >
               {t('adminConsole.adminAddUser')}
@@ -319,7 +322,13 @@ export const AdminConsolePanel: React.FC = () => {
           </div>
 
           {showNewUser && (
-            <div className="sand-admin-new-user">
+            <form
+              className="sand-admin-new-user"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void createUser();
+              }}
+            >
               {(
                 [
                   ['id', 'adminConsole.adminPrincipalId'],
@@ -337,10 +346,32 @@ export const AdminConsolePanel: React.FC = () => {
                   />
                 </CardField>
               ))}
-              <button type="button" className="sand-btn" data-variant="primary" onClick={() => void createUser()}>
-                {t('adminConsole.adminCreate')}
-              </button>
-            </div>
+              <CardField label={t('settings.principals.systemRole')}>
+                <select
+                  value={newUser.system_role}
+                  onChange={(e) => setNewUser((prev) => ({ ...prev, system_role: e.target.value as SystemRole }))}
+                >
+                  <option value="member">{t('adminConsole.adminMember')}</option>
+                  <option value="team_bot_admin">{t('adminConsole.adminTeamBotAdmin')}</option>
+                  <option value="system_admin">{t('adminConsole.adminSystemAdmin')}</option>
+                </select>
+              </CardField>
+              <PasswordField
+                label={t('settings.principals.initialPassword')}
+                value={newUser.password}
+                onChange={(password) => setNewUser((prev) => ({ ...prev, password }))}
+              />
+              <div className="sand-admin-create-action">
+                <button
+                  type="submit"
+                  className="sand-btn"
+                  data-variant="primary"
+                  disabled={saving || !newUser.id.trim() || !newUser.display_name.trim()}
+                >
+                  {t('adminConsole.adminCreate')}
+                </button>
+              </div>
+            </form>
           )}
 
           <div className="sand-admin-list">
@@ -360,25 +391,27 @@ export const AdminConsolePanel: React.FC = () => {
                       </span>
                       <small>{user.principal.email}</small>
                     </div>
-                    <select
-                      value={user.principal.system_role ?? 'member'}
-                      disabled={
-                        (user.principal.system_role ?? 'member') === 'system_admin' &&
-                        (overview?.stats.system_admin_count ?? 0) <= 1
-                      }
-                      title={
-                        (user.principal.system_role ?? 'member') === 'system_admin' &&
-                        (overview?.stats.system_admin_count ?? 0) <= 1
-                          ? t('adminConsole.adminLastAdmin')
-                          : undefined
-                      }
-                      onChange={(e) => void changeRole(user, e.target.value as SystemRole)}
-                      aria-label={t('adminConsole.adminSystemAdmin')}
-                    >
-                      <option value="member">{t('adminConsole.adminMember')}</option>
-                      <option value="team_bot_admin">{t('adminConsole.adminTeamBotAdmin')}</option>
-                      <option value="system_admin">{t('adminConsole.adminSystemAdmin')}</option>
-                    </select>
+                    <div className="sand-field-control">
+                      <select
+                        value={user.principal.system_role ?? 'member'}
+                        disabled={
+                          (user.principal.system_role ?? 'member') === 'system_admin' &&
+                          (overview?.stats.system_admin_count ?? 0) <= 1
+                        }
+                        title={
+                          (user.principal.system_role ?? 'member') === 'system_admin' &&
+                          (overview?.stats.system_admin_count ?? 0) <= 1
+                            ? t('adminConsole.adminLastAdmin')
+                            : undefined
+                        }
+                        onChange={(e) => void changeRole(user, e.target.value as SystemRole)}
+                        aria-label={t('settings.principals.systemRole')}
+                      >
+                        <option value="member">{t('adminConsole.adminMember')}</option>
+                        <option value="team_bot_admin">{t('adminConsole.adminTeamBotAdmin')}</option>
+                        <option value="system_admin">{t('adminConsole.adminSystemAdmin')}</option>
+                      </select>
+                    </div>
                   </div>
                   <div className="sand-admin-badges">
                     <span>{roleLabel(user.principal.system_role ?? 'member', t)}</span>
@@ -589,20 +622,22 @@ export const AdminConsolePanel: React.FC = () => {
                   </span>
                   <small>{visibilityLabel(group.visibility, t)}</small>
                 </div>
-                <select
-                  value={groupPick[group.id] ?? ''}
-                  onChange={(e) => setGroupPick((prev) => ({ ...prev, [group.id]: e.target.value }))}
-                  aria-label={t('adminConsole.adminSelectUser')}
-                >
-                  <option value="">{t('adminConsole.adminSelectUser')}</option>
-                  {state.principals
-                    .filter((p) => !(group.human_member_ids ?? []).includes(p.id))
-                    .map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.display_name} ({p.employee_id})
-                      </option>
-                    ))}
-                </select>
+                <div className="sand-field-control">
+                  <select
+                    value={groupPick[group.id] ?? ''}
+                    onChange={(e) => setGroupPick((prev) => ({ ...prev, [group.id]: e.target.value }))}
+                    aria-label={t('adminConsole.adminSelectUser')}
+                  >
+                    <option value="">{t('adminConsole.adminSelectUser')}</option>
+                    {state.principals
+                      .filter((p) => !(group.human_member_ids ?? []).includes(p.id))
+                      .map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.display_name} ({p.employee_id})
+                        </option>
+                      ))}
+                  </select>
+                </div>
               </div>
               <div className="sand-admin-card__actions">
                 <button

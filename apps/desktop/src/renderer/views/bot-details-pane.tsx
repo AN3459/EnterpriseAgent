@@ -32,6 +32,7 @@ import {
 import {
   BotBrainDocsCards,
   CardDialog,
+  CardField,
   CardItem,
   CardItems,
   FileStageModal,
@@ -40,6 +41,7 @@ import {
   IconButton,
   MarkdownContent,
   MediaLightboxModal,
+  SearchField,
   WorktreeApplyCard,
 } from '../components/index.js';
 import { connectorLoadErrorLabel, useAgentConnectors } from './tabs/connectors-tab.js';
@@ -520,10 +522,7 @@ export const BotDetailsPane: React.FC = () => {
                     </span>
                   }
                   trailing={
-                    <div
-                      style={{ display: 'flex', gap: '4px', alignItems: 'center' }}
-                      onClick={(e) => e.stopPropagation()}
-                    >
+                    <>
                       {isLead ? (
                         <span className="sand-lead-pill">{t('common.lead')}</span>
                       ) : (
@@ -562,7 +561,7 @@ export const BotDetailsPane: React.FC = () => {
                           }}
                         />
                       )}
-                    </div>
+                    </>
                   }
                 />
               );
@@ -582,10 +581,7 @@ export const BotDetailsPane: React.FC = () => {
                   }${isManager ? ` · ${t('details.groupManager')}` : ''}`}
                   trailing={
                     canTuneTeamBot && !isOwner ? (
-                      <div
-                        style={{ display: 'flex', gap: '4px', alignItems: 'center' }}
-                        onClick={(e) => e.stopPropagation()}
-                      >
+                      <div className="sand-group-human-actions">
                         <button
                           type="button"
                           className="sand-btn"
@@ -628,12 +624,13 @@ export const BotDetailsPane: React.FC = () => {
             })}
             {canTuneTeamBot && (
               <>
-                <input
-                  value={humanQuery}
-                  onChange={(e) => setHumanQuery(e.target.value)}
-                  placeholder={t('details.searchHumans')}
-                  aria-label={t('details.searchHumans')}
-                />
+                <div className="sand-card-inset">
+                  <SearchField
+                    label={t('details.searchHumans')}
+                    value={humanQuery}
+                    onChange={setHumanQuery}
+                  />
+                </div>
                 {candidateHumans.slice(0, 12).map((person) => (
                   <CardItem
                     key={`cand-${person.id}`}
@@ -658,24 +655,25 @@ export const BotDetailsPane: React.FC = () => {
                     }
                   />
                 ))}
-                <label className="sand-checkbox-row">
-                  <span>{t('details.visibility')}</span>
-                  <select
-                    value={activeAgent.visibility}
-                    onChange={(e) =>
-                      void runtime.setGroupMembers(activeAgent.id, {
-                        member_agent_ids: groupMemberIds,
-                        primary_agent_id: activeAgent.primary_agent_id,
-                        human_member_ids: humanMemberIds,
-                        managers: activeAgent.managers ?? [],
-                        visibility: e.target.value as AgentProfile['visibility'],
-                      })
-                    }
-                  >
-                    <option value="restricted">{t('adminConsole.adminRestricted')}</option>
-                    <option value="organization">{t('adminConsole.adminPublic')}</option>
-                  </select>
-                </label>
+                <div className="sand-card-inset">
+                  <CardField label={t('details.visibility')}>
+                    <select
+                      value={activeAgent.visibility}
+                      onChange={(e) =>
+                        void runtime.setGroupMembers(activeAgent.id, {
+                          member_agent_ids: groupMemberIds,
+                          primary_agent_id: activeAgent.primary_agent_id,
+                          human_member_ids: humanMemberIds,
+                          managers: activeAgent.managers ?? [],
+                          visibility: e.target.value as AgentProfile['visibility'],
+                        })
+                      }
+                    >
+                      <option value="restricted">{t('adminConsole.adminRestricted')}</option>
+                      <option value="organization">{t('adminConsole.adminPublic')}</option>
+                    </select>
+                  </CardField>
+                </div>
               </>
             )}
           </CardItems>

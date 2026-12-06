@@ -18,6 +18,7 @@ export {
   CardItem,
   CardItems,
   PasswordField,
+  SearchField,
   SegmentedControl,
   SettingsPaneHeader,
 } from './card-field.js';

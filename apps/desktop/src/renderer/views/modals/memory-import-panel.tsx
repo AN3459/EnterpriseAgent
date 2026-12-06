@@ -72,15 +72,16 @@ export const MemoryImportPanel: React.FC = () => {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
       <CardItems title={t('tabs.memories.miTitle')}>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+        <div className="sand-card-inset">
           <div>
             <strong>{t('tabs.memories.miPromptTitle')}</strong>
             <p style={{ color: 'var(--sand-text-secondary)', margin: '4px 0 8px' }}>
               {t('tabs.memories.miPromptDesc')}
             </p>
-            <div className="sand-memory-import-prompt" style={{ display: 'flex', gap: '8px' }}>
+            <div className="sand-memory-import-prompt">
               <textarea
                 className="sand-field-textarea"
+                aria-label={t('tabs.memories.miPromptTitle')}
                 rows={3}
                 readOnly
                 value={prompt}
@@ -105,7 +106,9 @@ export const MemoryImportPanel: React.FC = () => {
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
-              color: tooLong ? 'var(--sand-danger)' : 'var(--sand-text-secondary)',
+              color: tooLong ? 'var(--sand-danger-bright)' : 'var(--sand-text-secondary)',
+              gap: '8px',
+              flexWrap: 'wrap',
               fontSize: '12px',
             }}
           >
@@ -123,7 +126,7 @@ export const MemoryImportPanel: React.FC = () => {
             </select>
           </CardField>
           {notice && <div className="sand-standing-lock-badge">{notice}</div>}
-          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+          <div className="sand-card-actions">
             <button
               type="button"
               className="sand-btn"

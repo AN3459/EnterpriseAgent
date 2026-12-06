@@ -6,6 +6,7 @@ const domSuites = [
   'connectors-and-easy-mcp.test.tsx',
   'new-conversation-group-humans.test.tsx',
   'routine-main-chat-os-notification.test.tsx',
+  'settings-and-permission-layout.test.tsx',
 ];
 const testFiles = [
   ...readdirSync('tests')

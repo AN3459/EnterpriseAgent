@@ -70,8 +70,9 @@ export const NotificationBell: React.FC = () => {
   return (
     <button
       type="button"
-      className="sand-notification-bell sand-notification-bell--floating"
+      className="sand-icon-btn sand-notification-bell"
       aria-label={t('notifications.bellAria')}
+      aria-expanded={state.notificationCenterOpen}
       title={t('notifications.bellAria')}
       onClick={() => runtime.toggleNotificationCenter()}
     >

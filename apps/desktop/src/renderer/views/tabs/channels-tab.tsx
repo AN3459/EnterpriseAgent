@@ -118,86 +118,88 @@ export const ChannelsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
       </CardItems>
 
       {canManage ? (
-      <form
-        onSubmit={(e) => void handleConnect(e)}
-        style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
-      >
-        <div className="sand-row-2">
-          <CardField label={t('tabs.channels.provider')}>
-            <select
-              value={provider}
-              onChange={(e) => setProvider(e.target.value as 'slack' | 'teams')}
-            >
-              <option value="slack">Slack</option>
-              <option value="teams">Microsoft Teams</option>
-            </select>
-          </CardField>
-          <CardField label={t('tabs.channels.workspaceId')}>
-            <input
-              value={workspaceId}
-              placeholder={t('tabs.channels.workspaceIdPlaceholder')}
-              onChange={(e) => setWorkspaceId(e.target.value)}
-            />
-          </CardField>
-        </div>
-        <div className="sand-row-2">
-          <CardField label={t('tabs.channels.workspaceName')}>
-            <input value={workspaceName} onChange={(e) => setWorkspaceName(e.target.value)} />
-          </CardField>
-          <CardField label={t('tabs.channels.tokenSecret')}>
-            <input value={tokenSecret} onChange={(e) => setTokenSecret(e.target.value)} />
-          </CardField>
-        </div>
-        <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-          <button type="submit" className="sand-btn" data-variant="primary" data-size="sm">
-            {t('tabs.channels.connect')}
-          </button>
-        </div>
-      </form>
+        <form
+          onSubmit={(e) => void handleConnect(e)}
+          style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
+        >
+          <div className="sand-row-2">
+            <CardField label={t('tabs.channels.provider')}>
+              <select
+                value={provider}
+                onChange={(e) => setProvider(e.target.value as 'slack' | 'teams')}
+              >
+                <option value="slack">Slack</option>
+                <option value="teams">Microsoft Teams</option>
+              </select>
+            </CardField>
+            <CardField label={t('tabs.channels.workspaceId')}>
+              <input
+                value={workspaceId}
+                placeholder={t('tabs.channels.workspaceIdPlaceholder')}
+                onChange={(e) => setWorkspaceId(e.target.value)}
+              />
+            </CardField>
+          </div>
+          <div className="sand-row-2">
+            <CardField label={t('tabs.channels.workspaceName')}>
+              <input value={workspaceName} onChange={(e) => setWorkspaceName(e.target.value)} />
+            </CardField>
+            <CardField label={t('tabs.channels.tokenSecret')}>
+              <input value={tokenSecret} onChange={(e) => setTokenSecret(e.target.value)} />
+            </CardField>
+          </div>
+          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+            <button type="submit" className="sand-btn" data-variant="primary" data-size="sm">
+              {t('tabs.channels.connect')}
+            </button>
+          </div>
+        </form>
       ) : (
         <div className="sand-readonly-note">{t('tabs.channels.readonly')}</div>
       )}
 
       <CardItems title={t('tabs.channels.identityLinks')}>
-        <div className="sand-row-2">
-          <CardField label={t('tabs.channels.externalUser')}>
-            <input
-              value={externalUserId}
-              placeholder="U01234567"
-              onChange={(e) => setExternalUserId(e.target.value)}
-            />
-          </CardField>
-          <CardField label={t('tabs.channels.principal')}>
-            <select value={principalId} onChange={(e) => setPrincipalId(e.target.value)}>
-              {state.principals.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.display_name} ({p.id})
-                </option>
-              ))}
-            </select>
-          </CardField>
-        </div>
-        <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-          <button
-            type="button"
-            className="sand-btn"
-            data-size="sm"
-            disabled={!externalUserId.trim() || !principalId}
-            onClick={() =>
-              void runtime.mainRpc
-                .linkChannelIdentity({
-                  provider,
-                  externalUserId: externalUserId.trim(),
-                  principalId,
-                })
-                .then(() => setExternalUserId(''))
-                .catch((err) =>
-                  runtime.setError(err instanceof Error ? err.message : String(err)),
-                )
-            }
-          >
-            {t('tabs.channels.linkIdentity')}
-          </button>
+        <div className="sand-card-inset">
+          <div className="sand-row-2">
+            <CardField label={t('tabs.channels.externalUser')}>
+              <input
+                value={externalUserId}
+                placeholder="U01234567"
+                onChange={(e) => setExternalUserId(e.target.value)}
+              />
+            </CardField>
+            <CardField label={t('tabs.channels.principal')}>
+              <select value={principalId} onChange={(e) => setPrincipalId(e.target.value)}>
+                {state.principals.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.display_name} ({p.id})
+                  </option>
+                ))}
+              </select>
+            </CardField>
+          </div>
+          <div className="sand-card-actions">
+            <button
+              type="button"
+              className="sand-btn"
+              data-size="sm"
+              disabled={!externalUserId.trim() || !principalId}
+              onClick={() =>
+                void runtime.mainRpc
+                  .linkChannelIdentity({
+                    provider,
+                    externalUserId: externalUserId.trim(),
+                    principalId,
+                  })
+                  .then(() => setExternalUserId(''))
+                  .catch((err) =>
+                    runtime.setError(err instanceof Error ? err.message : String(err)),
+                  )
+              }
+            >
+              {t('tabs.channels.linkIdentity')}
+            </button>
+          </div>
         </div>
       </CardItems>
 

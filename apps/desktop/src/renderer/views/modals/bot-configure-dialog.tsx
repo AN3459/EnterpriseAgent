@@ -8,7 +8,7 @@ import React, { useState } from 'react';
 import type { BotConfigurationTab } from '../../../shared/link-registry/index.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import { canManageTeamBot } from '../../bot-config-navigation/index.js';
-import { AgentAvatar, CardDialog } from '../../components/index.js';
+import { AgentAvatar, CardDialog, SegmentedControl } from '../../components/index.js';
 import { useI18n } from '../../i18n/index.js';
 import type { MessageKey } from '../../i18n/index.js';
 import { AccessTab } from '../tabs/access-tab.js';
@@ -71,7 +71,7 @@ export const BotConfigureDialog: React.FC<{
     <CardDialog
       size="lg"
       title={
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '10px' }}>
+        <span className="sand-bot-config-title">
           {isTeamBot ? (
             <span
               className="sand-speaker-dot"
@@ -89,23 +89,14 @@ export const BotConfigureDialog: React.FC<{
       }
       tabs={
         <div className="sand-bot-config-tabs">
-          <div className="sand-segmented" role="tablist">
-            {tabsList.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                role="tab"
-                aria-selected={tab === item.id}
-                data-active={tab === item.id}
-                className="sand-seg-item"
-                onClick={() => setTab(item.id)}
-              >
-                {t(item.labelKey)}
-              </button>
-            ))}
-          </div>
+          <SegmentedControl
+            value={tab}
+            onChange={setTab}
+            options={tabsList.map((item) => ({ value: item.id, label: t(item.labelKey) }))}
+          />
         </div>
       }
+      bodyKey={tab}
       onClose={() => runtime.openModal(null)}
     >
       {tab === 'overview' && <OverviewTab agent={agent} />}
