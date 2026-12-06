@@ -31,6 +31,9 @@ import type {
   MemoryScope,
   MemoryTier,
   MessageAuthor,
+  NotificationPreferences,
+  NotificationRecord,
+  NotificationToast,
   PeerTaskSummary,
   PrincipalRecord,
   ProviderConfig,
@@ -42,6 +45,7 @@ import type {
   SkillRecord,
   TeamContextSummaryView,
   StagedAttachment,
+  UserPushEvent,
   WorktreeApplyOutcome,
   WorktreeDiffPayload,
 } from '../../shared/ea-types.js';
@@ -57,6 +61,8 @@ import { createSidebarUiStore } from '../sidebar-runtime/index.js';
 import type { SidebarUiState } from '../sidebar-runtime/index.js';
 import { createCoordinatorSource, createPortSession } from '../source-transport/index.js';
 import { sessionIsGroup, shouldSendAsSteer } from '../chat-stage-identity/index.js';
+import { decideNotificationDelivery } from '../notification-delivery.js';
+import { UserNotificationStream } from '../user-notification-stream.js';
 import type {
   CoordinatorPortClient,
   CoordinatorSource,
@@ -65,7 +71,7 @@ import type {
 import { TranscriptStoreRegistry } from '../transcript-store/index.js';
 
 export type SettingsSectionId =
-  'account' | 'models' | 'daemon' | 'appearance' | 'language' | 'security' | 'mcp' | 'principals' | 'memory';
+  'account' | 'models' | 'daemon' | 'appearance' | 'language' | 'security' | 'mcp' | 'principals' | 'memory' | 'notifications';
 
 export type ActiveModalState =
   | null
@@ -116,6 +122,11 @@ export interface AppStateSnapshot {
   worktreeApplyResult: WorktreeApplyOutcome | null;
   activeRepoPeers: PeerTaskSummary[];
   sessionAttachments: Record<string, AttachmentRef[]>;
+  notifications: NotificationRecord[];
+  unreadNotificationCount: number;
+  notificationPreferences: NotificationPreferences | null;
+  notificationCenterOpen: boolean;
+  notificationToasts: NotificationToast[];
   composingNewChat: boolean;
   modal: ActiveModalState;
 }
@@ -148,6 +159,12 @@ export class AppRuntime {
   >();
   private readonly memoryRefreshInFlight = new Set<string>();
   private readonly memoryRefreshPending = new Set<string>();
+  private readonly userStream = new UserNotificationStream(
+    (event) => this.handleUserPushEvent(event),
+    () => void this.syncNotifications(),
+  );
+  private readonly toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly deliveredNotificationIds = new Set<string>();
   readonly sidebarStore: MutableStore<SidebarUiState> = createSidebarUiStore();
   readonly appStore: MutableStore<AppStateSnapshot> = createNamedStore<AppStateSnapshot>(
     {
@@ -179,6 +196,11 @@ export class AppRuntime {
       worktreeApplyResult: null,
       activeRepoPeers: [],
       sessionAttachments: {},
+      notifications: [],
+      unreadNotificationCount: 0,
+      notificationPreferences: null,
+      notificationCenterOpen: false,
+      notificationToasts: [],
       composingNewChat: false,
       modal: null,
     },
@@ -300,6 +322,7 @@ export class AppRuntime {
       errorBanner: null,
     }));
     await this.refreshAll();
+    await this.startUserNotifications();
   }
 
   /** Signs out the current employee session and returns cleanly to `<LoginPage />`. */
@@ -328,11 +351,20 @@ export class AppRuntime {
     for (const key of Object.keys(this.teamSummaryCache)) delete this.teamSummaryCache[key];
     this.memoryRefreshInFlight.clear();
     this.memoryRefreshPending.clear();
+    this.userStream.close();
+    void this.mainRpc.setUnreadBadgeCount({ count: 0 }).catch(() => {});
+    for (const timer of this.toastTimers.values()) clearTimeout(timer);
+    this.toastTimers.clear();
+    this.deliveredNotificationIds.clear();
     this.appStore.update((prev) => ({
       ...prev,
       agents: [],
       sessions: [],
       sessionAttachments: {},
+      notifications: [],
+      unreadNotificationCount: 0,
+      notificationCenterOpen: false,
+      notificationToasts: [],
       memories: [],
       routines: [],
       secrets: [],
@@ -350,6 +382,23 @@ export class AppRuntime {
 
   private subscribeMainEvents(): void {
     const unsub = this.mainRpc.subscribe?.({
+      'notification-clicked': (raw) => {
+        const payload = raw as { id?: string; targetSessionId?: string | null } | null;
+        if (!payload?.id) return;
+        void this.markNotificationRead(payload.id);
+        if (payload.targetSessionId) {
+          void this.selectSession(payload.targetSessionId).catch(() => {});
+        }
+      },
+      'open-notification-center': () => {
+        this.appStore.update((prev) => ({ ...prev, notificationCenterOpen: true }));
+      },
+      'notification-preferences-changed': (raw) => {
+        this.appStore.update((prev) => ({
+          ...prev,
+          notificationPreferences: raw as NotificationPreferences,
+        }));
+      },
       'principal-changed': (raw) => {
         const payload = raw as { principalId?: string } | null;
         const current = this.appStore.get().authSession;
@@ -900,6 +949,16 @@ export class AppRuntime {
   }
 
   async switchPrincipal(principalId: string): Promise<void> {
+    // Close the old employee's user stream before the token/principal switch so no notification
+    // or cache slot can bleed into the next account.
+    this.userStream.close();
+    this.appStore.update((prev) => ({
+      ...prev,
+      notifications: [],
+      unreadNotificationCount: 0,
+      notificationToasts: [],
+    }));
+    void this.mainRpc.setUnreadBadgeCount({ count: 0 }).catch(() => {});
     await this.mainRpc.setActivePrincipal({ principalId });
     this.appStore.update((prev) => ({ ...prev, activePrincipalId: principalId }));
     await this.refreshRosterAndSessions();
@@ -1391,6 +1450,208 @@ export class AppRuntime {
       workspace_cwd: this.appStore.get().defaultWorkspace || undefined,
     });
     this.appStore.update((prev) => ({ ...prev, skills }));
+  }
+
+  private async startUserNotifications(): Promise<void> {
+    const state = this.appStore.get();
+    const session = state.authSession;
+    const endpoint = state.endpointSettings;
+    if (!session || !endpoint) return;
+    try {
+      const preferences = await this.mainRpc.getNotificationPreferences();
+      this.appStore.update((prev) => ({ ...prev, notificationPreferences: preferences }));
+    } catch {
+      // native preferences are optional on non-desktop hosts
+    }
+    await this.syncNotifications().catch(() => {});
+    this.userStream.connect({
+      baseUrl: endpoint.daemonUrl,
+      authToken: endpoint.authToken,
+      sessionToken: session.session_token,
+      principalId: session.principal.id,
+    });
+  }
+
+  async syncNotifications(): Promise<void> {
+    try {
+      const inbox = await this.mainRpc.listUserNotifications({ limit: 50 });
+      this.appStore.update((prev) => ({
+        ...prev,
+        notifications: inbox.notifications,
+        unreadNotificationCount: inbox.unread_count,
+      }));
+      await this.mainRpc
+        .setUnreadBadgeCount({ count: inbox.unread_count })
+        .catch(() => {});
+    } catch {
+      // offline; the stream will retry/sync on reconnect
+    }
+  }
+
+  private handleUserPushEvent(event: UserPushEvent): void {
+    if (event.type === 'connected' || event.type === 'notifications_synced') {
+      this.appStore.update((prev) => ({
+        ...prev,
+        unreadNotificationCount: event.unread_count,
+      }));
+      void this.mainRpc
+        .setUnreadBadgeCount({ count: event.unread_count })
+        .catch(() => {});
+      return;
+    }
+    if (event.type === 'agent_state_changed') {
+      this.handleAgentStateChanged(event.agent_id, event.families);
+      return;
+    }
+    if (event.type !== 'notification_created') return;
+    this.appStore.update((prev) => ({
+      ...prev,
+      notifications: [
+        event.notification,
+        ...prev.notifications.filter((n) => n.id !== event.notification.id),
+      ].slice(0, 100),
+      unreadNotificationCount: event.unread_count,
+    }));
+    void this.mainRpc
+      .setUnreadBadgeCount({ count: event.unread_count })
+      .catch(() => {});
+    void this.deliverNotification(event.notification, event.unread_count);
+  }
+
+  private async deliverNotification(
+    notification: NotificationRecord,
+    unreadCount: number,
+  ): Promise<void> {
+    if (this.deliveredNotificationIds.has(notification.id)) return;
+    this.deliveredNotificationIds.add(notification.id);
+    const prefs = this.appStore.get().notificationPreferences;
+    const isVisible =
+      typeof document === 'undefined' ? true : document.visibilityState === 'visible';
+    const isFocused = typeof document === 'undefined' ? true : document.hasFocus();
+    const mode = decideNotificationDelivery({
+      isVisible,
+      isFocused,
+      activeSessionId: this.appStore.get().selectedSessionId,
+      targetSessionId: notification.target_session_id,
+      doNotDisturb: prefs?.doNotDisturb ?? false,
+      desktopNotifications: prefs?.desktopNotifications ?? true,
+    });
+    if (mode === 'read') {
+      await this.markNotificationRead(notification.id);
+      return;
+    }
+    if (mode === 'native') {
+      await this.mainRpc
+        .showNativeNotification({
+          id: notification.id,
+          title: notification.title,
+          body: notification.body,
+          priority: notification.priority,
+          targetSessionId: notification.target_session_id ?? undefined,
+          unreadCount,
+        })
+        .catch(() => {});
+      return;
+    }
+    if (mode !== 'toast') return;
+    const toast: NotificationToast = {
+      id: notification.id,
+      title: notification.title,
+      body: notification.body,
+      priority: notification.priority,
+      targetSessionId: notification.target_session_id,
+      persistent: notification.priority === 'urgent',
+    };
+    this.appStore.update((prev) => ({
+      ...prev,
+      notificationToasts: [...prev.notificationToasts.filter((t) => t.id !== toast.id), toast],
+    }));
+    if (!toast.persistent) {
+      const timer = setTimeout(() => this.dismissNotificationToast(toast.id), 6000);
+      this.toastTimers.set(toast.id, timer);
+    }
+  }
+
+  dismissNotificationToast(id: string): void {
+    const timer = this.toastTimers.get(id);
+    if (timer) clearTimeout(timer);
+    this.toastTimers.delete(id);
+    this.appStore.update((prev) => ({
+      ...prev,
+      notificationToasts: prev.notificationToasts.filter((t) => t.id !== id),
+    }));
+  }
+
+  async openNotification(notification: NotificationRecord): Promise<void> {
+    await this.markNotificationRead(notification.id);
+    this.appStore.update((prev) => ({ ...prev, notificationCenterOpen: false }));
+    if (notification.target_session_id) {
+      await this.selectSession(notification.target_session_id).catch(() => {});
+    }
+  }
+
+  async markNotificationRead(id: string): Promise<void> {
+    const result = await this.mainRpc.markNotificationRead({ notificationId: id }).catch(() => null);
+    if (!result) return;
+    this.appStore.update((prev) => ({
+      ...prev,
+      unreadNotificationCount: result.unread_count,
+      notifications: prev.notifications.map((n) =>
+        n.id === id ? { ...n, read_at_ms: n.read_at_ms ?? Date.now() } : n,
+      ),
+    }));
+    await this.mainRpc.setUnreadBadgeCount({ count: result.unread_count }).catch(() => {});
+  }
+
+  async markAllNotificationsRead(): Promise<void> {
+    const result = await this.mainRpc.markAllNotificationsRead();
+    this.appStore.update((prev) => ({
+      ...prev,
+      unreadNotificationCount: result.unread_count,
+      notifications: prev.notifications.map((n) => ({
+        ...n,
+        read_at_ms: n.read_at_ms ?? Date.now(),
+      })),
+    }));
+    await this.mainRpc.setUnreadBadgeCount({ count: result.unread_count }).catch(() => {});
+  }
+
+  async clearReadNotifications(): Promise<void> {
+    await this.mainRpc.clearReadNotifications();
+    this.appStore.update((prev) => ({
+      ...prev,
+      notifications: prev.notifications.filter((n) => !n.read_at_ms),
+    }));
+  }
+
+  async sendTestNotification(): Promise<void> {
+    const result = await this.mainRpc.sendTestNotification();
+    // The settings test button must exercise the native path even while the window is focused.
+    await this.mainRpc
+      .showNativeNotification({
+        id: result.notification.id,
+        title: result.notification.title,
+        body: result.notification.body,
+        priority: result.notification.priority,
+        unreadCount: result.unread_count,
+      })
+      .catch(() => {});
+    await this.deliverNotification(result.notification, result.unread_count);
+  }
+
+  async updateNotificationPreferences(
+    patch: Partial<NotificationPreferences>,
+  ): Promise<NotificationPreferences> {
+    const next = await this.mainRpc.updateNotificationPreferences(patch);
+    this.appStore.update((prev) => ({ ...prev, notificationPreferences: next }));
+    return next;
+  }
+
+  toggleNotificationCenter(open?: boolean): void {
+    this.appStore.update((prev) => ({
+      ...prev,
+      notificationCenterOpen: open ?? !prev.notificationCenterOpen,
+    }));
   }
 
   /** Public cache-invalidation entry point used by WS `AgentStateChanged` frames and tests. */

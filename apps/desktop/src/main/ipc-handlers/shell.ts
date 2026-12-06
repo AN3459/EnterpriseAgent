@@ -213,8 +213,51 @@ export function createShellHandlers(host: MainHandlerHost) {
     },
 
     closeWindow: async () => {
-      host.getWindow()?.close();
+      const win = host.getWindow();
+      if (!win) return;
+      if (!host.isSmokeTest && host.settings.get().minimizeToTray) {
+        win.hide();
+        return;
+      }
+      win.close();
     },
+
+    quitApplication: async () => {
+      host.quitApplication?.();
+    },
+
+    showNativeNotification: async (args: MainArguments<'showNativeNotification'>) =>
+      host.getTray?.()?.dispatch({
+        id: args.id,
+        title: args.title,
+        body: args.body,
+        priority: args.priority as 'info' | 'success' | 'warning' | 'urgent',
+        targetSessionId: args.targetSessionId ?? null,
+        unreadCount: args.unreadCount,
+      }) ?? false,
+
+    setUnreadBadgeCount: async ({ count }: MainArguments<'setUnreadBadgeCount'>) => {
+      host.getTray?.()?.setUnread(count);
+    },
+
+    getNotificationPreferences: async () =>
+      host.getTray?.()?.preferences() ?? {
+        minimizeToTray: host.settings.get().minimizeToTray,
+        desktopNotifications: host.settings.get().desktopNotifications,
+        notificationSound: host.settings.get().notificationSound,
+        doNotDisturb: host.settings.get().doNotDisturb,
+      },
+
+    updateNotificationPreferences: async (
+      patch: MainArguments<'updateNotificationPreferences'>,
+    ) =>
+      host.getTray?.()?.updatePreferences(patch) ??
+      host.settings.update(patch).then(() => ({
+        minimizeToTray: host.settings.get().minimizeToTray,
+        desktopNotifications: host.settings.get().desktopNotifications,
+        notificationSound: host.settings.get().notificationSound,
+        doNotDisturb: host.settings.get().doNotDisturb,
+      })),
 
     getThemePreference: async () => host.settings.get().theme,
 

@@ -9,6 +9,7 @@ import { SettingsModal } from './views/modals/settings-modal.js';
 import { useI18n } from './i18n/index.js';
 import { NewConversationStage } from './views/new-conversation-stage.js';
 import { SidebarPane } from './views/sidebar-pane.js';
+import { NotificationCenter } from './components/notification-center.js';
 import { TranscriptStage } from './views/transcript-stage.js';
 
 export const AppShell: React.FC = () => {
@@ -71,6 +72,7 @@ export const AppShell: React.FC = () => {
       <SidebarPane />
       {state.composingNewChat ? <NewConversationStage /> : <TranscriptStage />}
       <BotDetailsPane />
+      <NotificationCenter />
 
       {state.modal?.kind === 'command-palette' && <CommandPaletteModal />}
       {state.modal?.kind === 'create-group' && <CreateGroupModal />}

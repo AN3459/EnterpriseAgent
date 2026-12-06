@@ -4,6 +4,7 @@ import type { CoordinatorRuntime } from '../../coordinator/orchestration/index.j
 import type { SystemRole } from '../../shared/ea-types.js';
 import type { LocalDaemonSupervisor } from '../local-exec-health/index.js';
 import type { HostSettingsStore } from '../settings/index.js';
+import type { SystemTrayController } from '../tray-and-notifications.js';
 import type { Locale } from '../../shared/i18n/index.js';
 
 export interface MainHandlerHost {
@@ -12,6 +13,10 @@ export interface MainHandlerHost {
   supervisor: LocalDaemonSupervisor;
   coordinator: CoordinatorRuntime;
   getWindow(): BrowserWindow | null;
+  getTray?(): SystemTrayController | null;
+  isSmokeTest?: boolean;
+  quitApplication?(): void;
+  showMainWindow?(): void;
   emitMainEvent(event: string, payload: unknown): void;
   getSessionToken(): string;
   setSessionToken(token: string, persist: boolean, principalId?: string): Promise<void>;

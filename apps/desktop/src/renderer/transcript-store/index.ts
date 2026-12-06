@@ -75,6 +75,13 @@ export type TranscriptItem =
     }
   | { id: string; kind: 'approval'; approval: ApprovalEntry }
   | { id: string; kind: 'steer'; message: string }
+  | {
+      id: string;
+      kind: 'proactive';
+      title: string;
+      reportSessionId?: string;
+      timestampMs?: number;
+    }
   | { id: string; kind: 'compacted'; beforeTokens: number; afterTokens: number; summary: string }
   | { id: string; kind: 'error'; message: string };
 
@@ -251,16 +258,27 @@ export function reduceSessionEvent(
         activeTurnId: msg.turn_id,
         items: [
           ...prev.items,
-          {
-            id: `u-${ev.seq}-${msg.turn_id}`,
-            kind: 'user',
-            prompt: msg.display_text?.trim() || msg.user_prompt,
-            mode: msg.mode,
-            author: msg.author ?? undefined,
-            mentionedAgentIds: msg.mentioned_agent_ids,
-            attachments: msg.attachments,
-            timestampMs: ev.timestamp_ms,
-          },
+          ...(msg.initiator === 'proactive_routine'
+            ? [
+                {
+                  id: `p-${ev.seq}-${msg.turn_id}`,
+                  kind: 'proactive' as const,
+                  title: msg.display_text?.replace(/^⏰\s*/, '') || 'Scheduled update',
+                  timestampMs: ev.timestamp_ms,
+                },
+              ]
+            : [
+                {
+                  id: `u-${ev.seq}-${msg.turn_id}`,
+                  kind: 'user' as const,
+                  prompt: msg.display_text?.trim() || msg.user_prompt,
+                  mode: msg.mode,
+                  author: msg.author ?? undefined,
+                  mentionedAgentIds: msg.mentioned_agent_ids,
+                  attachments: msg.attachments,
+                  timestampMs: ev.timestamp_ms,
+                },
+              ]),
           {
             id: `a-${ev.seq}-${msg.turn_id}`,
             kind: 'assistant-turn',

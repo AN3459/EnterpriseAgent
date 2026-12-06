@@ -10,6 +10,8 @@ pub mod bot_router_impl;
 pub mod group_room;
 pub mod routes_ext;
 mod memory_routes;
+mod notifications;
+mod notification_routes;
 pub use memory_routes::{MAX_MEMORY_IMPORT_UTF16_UNITS, resolve_memory_import_target};
 mod soul;
 pub mod templates;
@@ -34,7 +36,8 @@ use ea_mcp::McpHub;
 use ea_policy::AuditStore;
 use ea_protocol::{
     AgentKind, AgentMode, AgentProfile, AuditRecord, CheckpointRecord, DaemonConfig, DecisionKind,
-    Event, EventMsg, MessageAuthor, Op, ProviderConfig, RoutineRecord, SecurityPreset, SessionMeta,
+    Event, EventMsg, MessageAuthor, NotificationPriority, NotificationRecord, Op, ProviderConfig,
+    RoutineRecord, SecurityPreset, SessionMeta, UserPushEvent,
     Submission,
     TurnEndStatus, now_ms,
 };
@@ -84,6 +87,8 @@ pub struct GatewayState {
     /// Per-agent Dream mutexes prevent concurrent summary rewrites.
     pub dream_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     pub self_weak: std::sync::Weak<GatewayState>,
+    pub notifications: Arc<notifications::NotificationStore>,
+    pub user_push_tx: tokio::sync::broadcast::Sender<(String, UserPushEvent)>,
 }
 
 impl GatewayState {
@@ -110,6 +115,7 @@ impl GatewayState {
         let hooks = Arc::new(HookManager::open(&db_path)?);
         let scheduler = Arc::new(RoutineScheduler::open(&db_path)?);
         let reviews = Arc::new(ea_extensions::TeamReviewStore::open(&db_path)?);
+        let notifications = Arc::new(notifications::NotificationStore::open(&db_path)?);
         let channels = Arc::new(channels::ChannelStore::open(&db_path)?);
         let tasks = Arc::new(tasks::AgentTaskStore::open(&db_path)?);
 
@@ -126,6 +132,8 @@ impl GatewayState {
             hooks,
             scheduler,
             reviews,
+            notifications,
+            user_push_tx: tokio::sync::broadcast::channel(512).0,
             channels,
             tasks,
             llm,
@@ -360,6 +368,9 @@ impl GatewayState {
                 review_store: Some(self.reviews.clone()),
                 caller_can_manage_agent,
             soul_updater: Some(Arc::new(soul::GatewaySoulUpdater::new(self.self_weak.clone()))),
+            notify_sink: Some(notifications::notification_sink(self.self_weak.clone())),
+            approval_notify: Some(notifications::approval_notifier(self.self_weak.clone())),
+            explicit_notified: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 hooks: Some(self.hooks.clone()),
                 scheduler: Some(self.scheduler.clone()),
                 notification_webhook_url: cfg.notification_webhook_url,
@@ -463,6 +474,9 @@ impl GatewayState {
                 review_store: Some(self.reviews.clone()),
                 caller_can_manage_agent,
                 soul_updater: Some(Arc::new(soul::GatewaySoulUpdater::new(self.self_weak.clone()))),
+            notify_sink: Some(notifications::notification_sink(self.self_weak.clone())),
+            approval_notify: Some(notifications::approval_notifier(self.self_weak.clone())),
+            explicit_notified: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 hooks: Some(self.hooks.clone()),
                 scheduler: Some(self.scheduler.clone()),
                 notification_webhook_url: cfg.notification_webhook_url,
@@ -503,6 +517,67 @@ impl GatewayState {
             },
         };
         let _ = self.global_events_tx.send(event);
+        let _ = self.user_push_tx.send((
+            "*".to_string(),
+            UserPushEvent::AgentStateChanged {
+                agent_id: agent_id.to_string(),
+                families: families.iter().map(|f| (*f).to_string()).collect(),
+                changed_at_ms: now_ms(),
+            },
+        ));
+    }
+
+    /// Persists and fan-outs one user notification. The event payload never includes secrets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_user_notification(
+        &self,
+        recipient: &str,
+        kind: &str,
+        priority: ea_protocol::NotificationPriority,
+        title: &str,
+        body: &str,
+        agent_id: Option<&str>,
+        agent_name: Option<&str>,
+        target_session_id: Option<&str>,
+        report_session_id: Option<&str>,
+        routine_id: Option<&str>,
+    ) -> Option<NotificationRecord> {
+        let rec = self
+            .notifications
+            .insert(
+                recipient,
+                kind,
+                priority,
+                title,
+                body,
+                agent_id,
+                agent_name,
+                target_session_id,
+                report_session_id,
+                routine_id,
+            )
+            .ok()?;
+        let unread = self.notifications.count_unread(recipient);
+        let _ = self.user_push_tx.send((
+            recipient.to_string(),
+            UserPushEvent::NotificationCreated {
+                notification: rec.clone(),
+                unread_count: unread,
+            },
+        ));
+        if let Some(url) = self
+            .config
+            .read()
+            .notification_webhook_url
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+        {
+            let payload = serde_json::to_value(&rec).unwrap_or_default();
+            tokio::spawn(async move {
+                let _ = reqwest::Client::new().post(url).json(&payload).send().await;
+            });
+        }
+        Some(rec)
     }
 
     /// Validates RBAC before delivering a `Submission` to a session, enforces Team Bot escalation
@@ -517,6 +592,9 @@ impl GatewayState {
         let is_group = meta.agent_kind == Some(AgentKind::Group) || handle.is_group_session();
         let caller = self.agent_store.resolve_principal(caller_id);
         let authoritative_author = MessageAuthor::from_principal(&caller);
+        if matches!(sub.op, Op::DeliverProactiveMessage { .. }) {
+            return Err("DeliverProactiveMessage is internal-only".to_string());
+        }
 
         // Zero-trust client author: every human turn is stamped from the authenticated token.
         if let Op::UserTurn { author, .. } = &mut sub.op {
@@ -707,7 +785,7 @@ impl RoutineExecutor for GatewayState {
             )
             .await?;
 
-        let prompt = prompt_override.unwrap_or(routine.prompt);
+        let prompt = prompt_override.unwrap_or_else(|| routine.prompt.clone());
         if let Some(handle) = self.sessions.get(&meta.session_id).map(|h| h.clone()) {
             // Subscribe before submitting so a fast mock/real turn cannot finish before we watch.
             let mut rx = handle.subscribe();
@@ -729,19 +807,31 @@ impl RoutineExecutor for GatewayState {
             let scheduler = self.scheduler.clone();
             let routine_id = routine.id.clone();
             let sid = meta.session_id.clone();
+            let state_weak = self.self_weak.clone();
+            let routine_clone = routine.clone();
+            let explicit_notified = handle.explicit_notified_flag();
             tokio::spawn(async move {
+                let mut assistant_reply = String::new();
                 let status = tokio::time::timeout(std::time::Duration::from_secs(600), async {
                     loop {
                         match rx.recv().await {
                             Ok(ev) => {
-                                if let EventMsg::TurnCompleted { end, .. } = ev.msg {
-                                    return match end {
-                                        TurnEndStatus::Completed => "completed".to_string(),
-                                        TurnEndStatus::Interrupted => "interrupted".to_string(),
-                                        TurnEndStatus::Failed { error } => {
-                                            format!("failed: {error}")
-                                        }
-                                    };
+                                match &ev.msg {
+                                    EventMsg::TextDelta { delta, .. } => {
+                                        assistant_reply.push_str(delta);
+                                    }
+                                    EventMsg::TurnCompleted { end, .. } => {
+                                        return match end {
+                                            TurnEndStatus::Completed => "completed".to_string(),
+                                            TurnEndStatus::Interrupted => {
+                                                "interrupted".to_string()
+                                            }
+                                            TurnEndStatus::Failed { error } => {
+                                                format!("failed: {error}")
+                                            }
+                                        };
+                                    }
+                                    _ => {}
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -754,9 +844,138 @@ impl RoutineExecutor for GatewayState {
                 .await
                 .unwrap_or_else(|_| "failed: routine turn timed out".to_string());
                 scheduler.update_run_result(&routine_id, Some(&sid), &status);
+                if let Some(state) = state_weak.upgrade()
+                    && routine_clone.notify_on_complete
+                {
+                    deliver_routine_notification(
+                        &state,
+                        &routine_clone,
+                        &sid,
+                        &assistant_reply,
+                        &status,
+                        !explicit_notified.load(std::sync::atomic::Ordering::Relaxed),
+                    )
+                    .await;
+                }
             });
         }
         Ok(meta.session_id)
+    }
+}
+
+/// Dual-channel routine delivery: proactive chat message + durable notification.
+async fn deliver_routine_notification(
+    state: &Arc<GatewayState>,
+    routine: &RoutineRecord,
+    execution_session_id: &str,
+    assistant_reply: &str,
+    status: &str,
+    create_notification: bool,
+) {
+    let recipient = routine
+        .created_by
+        .clone()
+        .or_else(|| {
+            routine
+                .agent_id
+                .as_deref()
+                .and_then(|id| state.agent_store.get(id).ok().flatten())
+                .map(|a| a.owner_id)
+        })
+        .unwrap_or_else(|| "usr_alice".to_string());
+    let agent = routine
+        .agent_id
+        .as_deref()
+        .and_then(|id| state.agent_store.get(id).ok().flatten());
+    let mut target_sid = if let Some(origin) = routine.origin_session_id.as_deref()
+        && state.session_store.get(origin).ok().flatten().is_some()
+    {
+        Some(origin.to_string())
+    } else {
+        let sessions = state.session_store.list().unwrap_or_default();
+        sessions
+            .into_iter()
+            .filter(|s| {
+                s.caller_id.as_deref() == Some(recipient.as_str())
+                    && !s.title.starts_with("[Routine]")
+                    && s.parent_session_id.is_none()
+                    && !s.session_id.starts_with("gw_")
+                    && (routine.agent_id.is_none() || s.agent_id == routine.agent_id)
+            })
+            .max_by_key(|s| s.updated_at_ms)
+            .map(|s| s.session_id)
+    };
+    if target_sid.is_none()
+        && let Some(agent) = &agent
+        && let Ok(meta) = state
+            .create_session_for_agent(
+                Some(format!("Proactive · {}", routine.name)),
+                Some(routine.cwd.clone()),
+                None,
+                None,
+                None,
+                Some(agent.id.clone()),
+                Some(recipient.clone()),
+                None,
+            )
+            .await
+    {
+        target_sid = Some(meta.session_id);
+    }
+    let clean_reply = assistant_reply.trim();
+    let body = if clean_reply.is_empty() {
+        format!(
+            "Routine **{}** finished with status `{}`. Execution session: `{}`.",
+            routine.name, status, execution_session_id
+        )
+    } else if clean_reply.chars().count() > 1500 {
+        format!(
+            "{}\n\n_View the full execution record in session `{}`._",
+            clean_reply.chars().take(1500).collect::<String>(),
+            execution_session_id
+        )
+    } else {
+        clean_reply.to_string()
+    };
+    if let Some(target) = target_sid.as_deref()
+        && let Some(handle) = state.ensure_session_loaded(target).await
+    {
+        let _ = handle.deliver_proactive_assistant_message(
+            &routine.name,
+            &body,
+            agent
+                .as_ref()
+                .map(|a| MessageAuthor::Agent {
+                    agent_id: a.id.clone(),
+                    handle: a.handle.clone(),
+                    name: a.name.clone(),
+                }),
+            Some(execution_session_id.to_string()),
+        );
+    }
+    if create_notification {
+        let kind = if body.chars().count() <= 400 {
+            "reminder"
+        } else {
+            "routine_report"
+        };
+        let title = if kind == "reminder" {
+            format!("⏰ {}", routine.name)
+        } else {
+            format!("📊 {}", routine.name)
+        };
+        let _ = state.create_user_notification(
+            &recipient,
+            kind,
+            NotificationPriority::Info,
+            &title,
+            &body.chars().take(400).collect::<String>(),
+            routine.agent_id.as_deref(),
+            agent.as_ref().map(|a| a.name.as_str()),
+            target_sid.as_deref(),
+            Some(execution_session_id),
+            Some(&routine.id),
+        );
     }
 }
 
@@ -791,6 +1010,27 @@ fn backfill_legacy_session_owners(session_store: &SessionStore, agent_store: &Ag
 pub fn build_router(state: Arc<GatewayState>) -> Router {
     Router::new()
         .route("/api/health", get(health_handler))
+        .route("/ws/user", get(notification_routes::user_ws_handler))
+        .route(
+            "/api/notifications",
+            get(notification_routes::list_notifications),
+        )
+        .route(
+            "/api/notifications/{id}/read",
+            post(notification_routes::mark_read),
+        )
+        .route(
+            "/api/notifications/read-all",
+            post(notification_routes::mark_all_read),
+        )
+        .route(
+            "/api/notifications/read",
+            axum::routing::delete(notification_routes::clear_read),
+        )
+        .route(
+            "/api/notifications/test",
+            post(notification_routes::test_notification),
+        )
         .route("/api/auth/login", post(routes_ext::login_handler))
         .route("/api/auth/me", get(routes_ext::auth_me_handler))
         .route("/api/auth/logout", post(routes_ext::logout_handler))

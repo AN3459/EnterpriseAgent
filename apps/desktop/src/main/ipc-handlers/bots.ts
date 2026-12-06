@@ -14,6 +14,8 @@ import type {
   GroupSharedArtifact,
   GroupSharedArtifactContent,
   MemoryRecord,
+  NotificationInbox,
+  NotificationRecord,
   SessionMeta,
   TeamReviewItem,
 } from '../../shared/ea-types.js';
@@ -82,6 +84,37 @@ export function createBotHandlers(host: MainHandlerHost) {
     deleteGrokBotSecret: async ({ agentId, name }: MainArguments<'deleteGrokBotSecret'>) =>
       http.delete<{ deleted: boolean }>(
         `/api/agents/${encodeURIComponent(agentId)}/secrets/${encodeURIComponent(name)}`,
+      ),
+
+    listUserNotifications: async ({
+      unreadOnly,
+      limit,
+    }: MainArguments<'listUserNotifications'>) => {
+      const params = new URLSearchParams();
+      if (unreadOnly) params.set('unread_only', 'true');
+      if (limit) params.set('limit', String(limit));
+      const qs = params.toString();
+      return http.get<NotificationInbox>(`/api/notifications${qs ? `?${qs}` : ''}`);
+    },
+
+    markNotificationRead: async ({
+      notificationId,
+    }: MainArguments<'markNotificationRead'>) =>
+      http.post<{ unread_count: number }>(
+        `/api/notifications/${encodeURIComponent(notificationId)}/read`,
+        {},
+      ),
+
+    markAllNotificationsRead: async () =>
+      http.post<{ unread_count: number }>('/api/notifications/read-all', {}),
+
+    clearReadNotifications: async () =>
+      http.delete<{ deleted: number }>('/api/notifications/read'),
+
+    sendTestNotification: async () =>
+      http.post<{ notification: NotificationRecord; unread_count: number }>(
+        '/api/notifications/test',
+        {},
       ),
 
     listGrokBotMemories: async ({

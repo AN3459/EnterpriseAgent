@@ -928,6 +928,21 @@ export const TranscriptStage: React.FC = () => {
                   break;
                 }
 
+                case 'proactive': {
+                  rowContent = (
+                    <div
+                      className="sand-proactive-delivery-badge"
+                      ref={(el) => {
+                        if (el) rowRefs.current.set(item.id, el);
+                        else rowRefs.current.delete(item.id);
+                      }}
+                    >
+                      ⏰ 定时报告送达 · {item.title}
+                    </div>
+                  );
+                  break;
+                }
+
                 case 'assistant-turn': {
                   const liveStatus = resolveAssistantActivityLabel(item);
                   const agentSpeaker = item.speaker?.kind === 'agent' ? item.speaker : null;

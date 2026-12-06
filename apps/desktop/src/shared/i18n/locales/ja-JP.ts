@@ -311,6 +311,15 @@ export const jaJP = {
       mcp: 'MCP とフック',
       principals: 'プリンシパル',
       memory: 'メモリ取り込み',
+      notifications: '通知とバックグラウンド',
+    },
+    notifications: {
+      title: '通知とバックグラウンド実行',
+      minimizeToTray: 'ウィンドウを閉じたらシステムトレイに隠す',
+      desktopNotifications: 'システム通知バナーを有効にする',
+      notificationSound: '通知音',
+      doNotDisturb: 'おやすみモード（通知センターのみ）',
+      test: 'テスト通知を送信',
     },
     account: {
       profileTitle: 'ログイン中の従業員プロフィール',

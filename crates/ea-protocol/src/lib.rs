@@ -335,6 +335,15 @@ pub enum Op {
         checkpoint_id: String,
     },
     CompactNow,
+    /// Internal daemon-only proactive assistant delivery; external `/submit` must reject it.
+    DeliverProactiveMessage {
+        title: String,
+        markdown_body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speaker: Option<MessageAuthor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report_session_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -662,6 +671,12 @@ pub struct RoutineRecord {
     pub viewer_can_toggle: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewer_can_delete: Option<bool>,
+    /// Originating interactive session for proactive delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_session_id: Option<String>,
+    /// Whether routine completion should produce desktop/in-app notifications.
+    #[serde(default = "default_true")]
+    pub notify_on_complete: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1051,6 +1066,61 @@ pub struct BotTemplateRecipe {
     pub trusted: bool,
     #[serde(default)]
     pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationPriority {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Urgent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationRecord {
+    pub id: String,
+    pub recipient_principal_id: String,
+    /// `reminder` | `routine_report` | `approval_required` | `turn_completed` | `system`
+    pub kind: String,
+    pub priority: NotificationPriority,
+    pub title: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at_ms: Option<i64>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum UserPushEvent {
+    Connected {
+        principal_id: String,
+        unread_count: usize,
+    },
+    NotificationCreated {
+        notification: NotificationRecord,
+        unread_count: usize,
+    },
+    NotificationsSynced {
+        unread_count: usize,
+    },
+    AgentStateChanged {
+        agent_id: String,
+        families: Vec<String>,
+        changed_at_ms: i64,
+    },
 }
 
 /// Result projection for Personal → Team Bot memory migration.

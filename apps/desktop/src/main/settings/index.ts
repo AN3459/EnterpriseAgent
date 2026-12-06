@@ -27,6 +27,10 @@ export interface HostSettings {
   pinnedAgentIds: string[];
   sidebarSections: SidebarSectionConfig[];
   windowBounds: WindowBounds;
+  minimizeToTray: boolean;
+  desktopNotifications: boolean;
+  notificationSound: boolean;
+  doNotDisturb: boolean;
 }
 
 export function defaultHostSettings(
@@ -47,6 +51,10 @@ export function defaultHostSettings(
       width: 1440,
       height: 900,
     },
+    minimizeToTray: true,
+    desktopNotifications: true,
+    notificationSound: true,
+    doNotDisturb: false,
   };
 }
 

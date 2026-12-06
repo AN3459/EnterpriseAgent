@@ -313,6 +313,15 @@ export const enUS = {
       mcp: 'MCP & Hooks',
       principals: 'Principals',
       memory: 'Memory import',
+      notifications: 'Notifications & Tray',
+    },
+    notifications: {
+      title: 'Notifications and background running',
+      minimizeToTray: 'Hide to system tray when the window is closed',
+      desktopNotifications: 'Enable system notification banners',
+      notificationSound: 'Notification sound',
+      doNotDisturb: 'Do not disturb (center only)',
+      test: 'Send test notification',
     },
     account: {
       profileTitle: 'Signed-in employee profile',

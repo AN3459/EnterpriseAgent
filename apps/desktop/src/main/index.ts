@@ -22,10 +22,14 @@ import { restrictWindowNavigation } from './ipc/sender-trust.js';
 import { buildMainEdgeHandlers } from './ipc-handlers/index.js';
 import { LocalDaemonSupervisor } from './local-exec-health/index.js';
 import { FIXED_DAEMON_PORT, HostSettingsStore } from './settings/index.js';
+import { APP_USER_MODEL_ID, SystemTrayController } from './tray-and-notifications.js';
 import type { SystemRole } from '../shared/ea-types.js';
 import { translate } from '../shared/i18n/index.js';
 
 const isSmokeTest = process.argv.includes('--smoke-test');
+if (process.platform === 'win32') {
+  app.setAppUserModelId(APP_USER_MODEL_ID);
+}
 const appBuildRoot = path.resolve(__dirname, '..');
 const desktopRoot = path.resolve(appBuildRoot, '../..');
 const repoRoot = path.resolve(desktopRoot, '../..');
@@ -33,6 +37,8 @@ const rendererEntryFile = path.join(appBuildRoot, 'renderer', 'index.html');
 const preloadEntryFile = path.join(appBuildRoot, 'preload', 'index.cjs');
 
 let mainWindow: BrowserWindow | null = null;
+let isQuitting = false;
+let trayController: SystemTrayController | null = null;
 
 if (!isSmokeTest) {
   const gotLock = app.requestSingleInstanceLock();
@@ -112,6 +118,18 @@ async function bootstrap(): Promise<void> {
       supervisor,
       coordinator,
       getWindow: () => mainWindow,
+      getTray: () => trayController,
+      isSmokeTest,
+      quitApplication: () => {
+        isQuitting = true;
+        app.quit();
+      },
+      showMainWindow: () => {
+        if (!mainWindow) return;
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+      },
       emitMainEvent: (event, payload) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send(rpcEventChannel(mainEdgeDeclaration.edge, event), payload);
@@ -143,8 +161,9 @@ async function bootstrap(): Promise<void> {
       minHeight: 700,
       show: !isSmokeTest,
       title: translate(settings.get().locale, 'app.windowTitle'),
-      titleBarStyle: 'hiddenInset',
-      ...(process.platform === 'darwin' ? { trafficLightPosition: { x: 18, y: 18 } } : {}),
+      ...(process.platform === 'darwin'
+        ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 18, y: 18 } }
+        : {}),
       backgroundColor: settings.get().theme === 'light' ? '#fcfcfc' : '#121212',
       webPreferences: {
         preload: preloadEntryFile,
@@ -152,6 +171,7 @@ async function bootstrap(): Promise<void> {
         nodeIntegration: false,
         sandbox: true,
         additionalArguments: isSmokeTest ? ['--ea-smoke-test'] : [],
+        backgroundThrottling: false,
       },
     });
 
@@ -174,6 +194,13 @@ async function bootstrap(): Promise<void> {
         void settings.update({ windowBounds: { width, height, x, y } });
       }
     });
+    win.on('close', (event) => {
+      if (!isQuitting && !isSmokeTest && settings.get().minimizeToTray) {
+        event.preventDefault();
+        win.hide();
+      }
+    });
+
     win.on('closed', () => {
       owner.revoke();
       if (mainWindow === win) mainWindow = null;
@@ -199,10 +226,33 @@ async function bootstrap(): Promise<void> {
   };
 
   mainWindow = createMainWindow();
+  trayController = new SystemTrayController({
+    settings,
+    getWindow: () => mainWindow,
+    showWindow: () => {
+      if (!mainWindow) return;
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    },
+    emit: (event, payload) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send(rpcEventChannel(mainEdgeDeclaration.edge, event), payload);
+      }
+    },
+    quit: () => {
+      isQuitting = true;
+      app.quit();
+    },
+    isSmokeTest,
+  });
+  trayController.create();
+  trayController.setUnread(0);
 
   app.on('second-instance', (_event, argv) => {
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
       mainWindow.focus();
       const deepLink = argv.find(
         (a) => a.startsWith('enterprise-agent://') || a.startsWith('grokbot://'),
@@ -222,6 +272,9 @@ async function bootstrap(): Promise<void> {
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       mainWindow = createMainWindow();
+    } else if (mainWindow) {
+      mainWindow.show();
+      mainWindow.focus();
     }
   });
 
@@ -253,13 +306,20 @@ async function bootstrap(): Promise<void> {
   }
 
   app.on('before-quit', () => {
+    isQuitting = true;
+    trayController?.destroy();
+    trayController = null;
     owner.dispose();
     server.dispose();
     supervisor.stop();
   });
 
   app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin' || isSmokeTest) {
+    if (isSmokeTest || isQuitting) {
+      app.quit();
+      return;
+    }
+    if (!settings.get().minimizeToTray) {
       app.quit();
     }
   });

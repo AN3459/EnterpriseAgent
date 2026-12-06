@@ -37,6 +37,7 @@ const NAV_ITEMS: readonly { id: SettingsSectionId; labelKey: MessageKey; icon: I
   { id: 'mcp', labelKey: 'settings.sections.mcp', icon: 'sliders' },
   { id: 'principals', labelKey: 'settings.sections.principals', icon: 'users' },
   { id: 'memory', labelKey: 'settings.sections.memory', icon: 'sparkles' },
+  { id: 'notifications', labelKey: 'settings.sections.notifications', icon: 'sparkles' },
 ];
 
 export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = ({
@@ -56,7 +57,8 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
       item.id === 'account' ||
       item.id === 'appearance' ||
       item.id === 'language' ||
-      item.id === 'memory'
+      item.id === 'memory' ||
+      item.id === 'notifications'
     ) {
       return true;
     }
@@ -1020,6 +1022,41 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
             )}
 
             {section === 'memory' && <MemoryImportPanel />}
+            {section === 'notifications' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                <h3 style={{ margin: 0 }}>{t('settings.notifications.title')}</h3>
+                {(
+                  [
+                    ['minimizeToTray', 'settings.notifications.minimizeToTray'],
+                    ['desktopNotifications', 'settings.notifications.desktopNotifications'],
+                    ['notificationSound', 'settings.notifications.notificationSound'],
+                    ['doNotDisturb', 'settings.notifications.doNotDisturb'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <label key={key} className="sand-checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={state.notificationPreferences?.[key] ?? false}
+                      onChange={(e) =>
+                        void runtime.updateNotificationPreferences({ [key]: e.target.checked })
+                      }
+                    />
+                    <span>{t(label)}</span>
+                  </label>
+                ))}
+                <div>
+                  <button
+                    type="button"
+                    className="sand-btn"
+                    data-variant="primary"
+                    data-size="sm"
+                    onClick={() => void runtime.sendTestNotification()}
+                  >
+                    🔔 {t('settings.notifications.test')}
+                  </button>
+                </div>
+              </div>
+            )}
             {section === 'principals' && isSysAdmin && (
               <>
                 <CardItems title={t('settings.principals.title')}>

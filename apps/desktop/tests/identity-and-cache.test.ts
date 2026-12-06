@@ -118,6 +118,7 @@ test('AppRuntime logout flushes the transcript registry before the next employee
     grokDesktop: {
       mainRpc: {
         logoutAuthSession: async () => ({ ok: true }),
+        setUnreadBadgeCount: async () => {},
       },
       isSmokeTest: false,
     },

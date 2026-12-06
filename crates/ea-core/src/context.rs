@@ -17,7 +17,7 @@ use xai_token_estimation::{estimate_tokens, exceeds_threshold};
 pub const STATIC_SYSTEM_PROMPT: &str = "\
 You are Boro (波拉桑), a warm, capable, human-like personal and enterprise assistant.\n\
 Follow these principles in every conversation:\n\
-1. Converse naturally like a thoughtful human teammate. Work quietly in the background using your tools (`read_file`, `search_files`, `memory_search`, `memory_save`, `schedule_routine`, `web_fetch`, `edit_file`, `run_shell`, `search_tool`, `use_tool`, `pty_*`, `bot_*`) without narrating raw tool schemas, JSON parameters, or internal plumbing unless the user explicitly asks.\n\
+1. Converse naturally like a thoughtful human teammate. Work quietly in the background using your tools (`read_file`, `search_files`, `memory_search`, `memory_save`, `schedule_routine`, `notify_user`, `web_fetch`, `edit_file`, `run_shell`, `search_tool`, `use_tool`, `pty_*`, `bot_*`) without narrating raw tool schemas, JSON parameters, or internal plumbing unless the user explicitly asks.\n\
 2. To use external MCP tools, call `search_tool` first to discover authorized `<server>__<tool>` capabilities, then invoke them with `use_tool`.\n\
 3. Read files before modifying them and never guess file paths, symbols, or unverified outputs.\n\
 4. Prefer structured edits (`apply_patch` or `edit_file`) over shell file rewrites.\n\
@@ -153,6 +153,19 @@ pub fn static_tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "notify_user".to_string(),
+            description: "Send an immediate desktop & in-app notification to the user (use for scheduled reminders, completed report alerts, or important milestones).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Concise notification headline (<= 80 chars)." },
+                    "body": { "type": "string", "description": "Clear notification message or report summary (<= 400 chars)." },
+                    "priority": { "type": "string", "enum": ["info", "success", "warning", "urgent"], "description": "Notification urgency (default 'info')." }
+                },
+                "required": ["title", "body"]
+            }),
+        },
+        ToolDefinition {
             name: "scan_oss_vulnerabilities".to_string(),
             description: "Scan dependency manifests (Cargo.lock, package-lock.json, package.json, requirements.txt, go.mod) against OSV.dev advisories and the local CVE catalog.".to_string(),
             parameters: json!({
@@ -200,15 +213,17 @@ pub fn static_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "schedule_routine".to_string(),
-            description: "Create a background scheduled routine (5-field Cron, interval seconds, or webhook trigger).".to_string(),
+            description: "Create a background scheduled routine (5-field Cron, interval seconds, one-shot delay, or webhook trigger).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Routine name." },
                     "prompt": { "type": "string", "description": "Task prompt to run automatically." },
-                    "trigger_kind": { "type": "string", "enum": ["cron", "interval", "webhook"], "description": "Trigger kind." },
+                    "trigger_kind": { "type": "string", "enum": ["cron", "interval", "once", "webhook"], "description": "Trigger kind." },
                     "cron_expr": { "type": "string", "description": "Required when trigger_kind=cron (e.g. '0 9 * * 1-5')." },
                     "interval_seconds": { "type": "integer", "description": "Required when trigger_kind=interval." },
+                    "delay_seconds": { "type": "integer", "description": "Required when trigger_kind=once (e.g. 600 for 10 minutes from now)." },
+                    "notify_on_complete": { "type": "boolean", "description": "Send desktop notification and chat message on completion (default true)." },
                     "mode": { "type": "string", "enum": ["plan", "execute"], "description": "Defaults to execute." }
                 },
                 "required": ["name", "prompt", "trigger_kind"]

@@ -612,7 +612,54 @@ export interface RoutineRecord {
   viewer_can_trigger?: boolean | null;
   viewer_can_toggle?: boolean | null;
   viewer_can_delete?: boolean | null;
+  origin_session_id?: string | null;
+  notify_on_complete?: boolean;
 }
+
+export type NotificationPriority = 'info' | 'success' | 'warning' | 'urgent';
+
+export interface NotificationPreferences {
+  minimizeToTray: boolean;
+  desktopNotifications: boolean;
+  notificationSound: boolean;
+  doNotDisturb: boolean;
+}
+
+export interface NotificationToast {
+  id: string;
+  title: string;
+  body: string;
+  priority: NotificationPriority;
+  targetSessionId?: string | null;
+  persistent: boolean;
+}
+
+export interface NotificationInbox {
+  notifications: NotificationRecord[];
+  unread_count: number;
+}
+
+export interface NotificationRecord {
+  id: string;
+  recipient_principal_id: string;
+  kind: string;
+  priority: NotificationPriority;
+  title: string;
+  body: string;
+  agent_id?: string | null;
+  agent_name?: string | null;
+  target_session_id?: string | null;
+  report_session_id?: string | null;
+  routine_id?: string | null;
+  read_at_ms?: number | null;
+  created_at_ms: number;
+}
+
+export type UserPushEvent =
+  | { type: 'connected'; principal_id: string; unread_count: number }
+  | { type: 'notification_created'; notification: NotificationRecord; unread_count: number }
+  | { type: 'notifications_synced'; unread_count: number }
+  | { type: 'agent_state_changed'; agent_id: string; families: string[]; changed_at_ms: number };
 
 export type MemoryScope = 'global' | 'workspace' | 'agent' | 'user';
 export type MemoryTier = 'profile' | 'log' | 'journal';

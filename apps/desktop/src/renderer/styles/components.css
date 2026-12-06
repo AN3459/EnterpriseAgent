@@ -3643,3 +3643,188 @@ code,
   color: var(--sand-text-tertiary);
   font-size: var(--sand-font-size-xs);
 }
+
+/* Notification center, bell and foreground toasts. */
+.sand-notification-bell-wrap {
+  position: fixed;
+  top: 18px;
+  right: 22px;
+  z-index: 70;
+}
+.sand-notification-bell {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid var(--sand-border-primary);
+  background: var(--sand-bg-secondary);
+  color: var(--sand-text-primary);
+  font-size: 15px;
+  cursor: pointer;
+}
+.sand-notification-badge {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #ef4444;
+  color: #fff;
+  font-size: 10px;
+  line-height: 17px;
+  font-weight: 700;
+}
+.sand-notification-moon {
+  position: absolute;
+  bottom: -4px;
+  left: -4px;
+  font-size: 11px;
+}
+.sand-notification-drawer {
+  position: fixed;
+  top: 58px;
+  right: 18px;
+  z-index: 69;
+  width: min(430px, calc(100vw - 36px));
+  max-height: min(720px, calc(100vh - 90px));
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--sand-border-primary);
+  border-radius: 16px;
+  background: var(--sand-bg-primary);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.35);
+  overflow: hidden;
+}
+.sand-notification-drawer > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--sand-border-primary);
+}
+.sand-notification-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--sand-border-primary);
+  font-size: 12px;
+}
+.sand-notification-toolbar button {
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--sand-text-secondary);
+  padding: 4px 7px;
+  cursor: pointer;
+}
+.sand-notification-toolbar button[data-active='true'] {
+  background: var(--sand-bg-secondary);
+  color: var(--sand-text-primary);
+  border-color: var(--sand-border-primary);
+}
+.sand-notification-toolbar label {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  margin-left: auto;
+}
+.sand-notification-list {
+  overflow: auto;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sand-notification-empty {
+  padding: 28px;
+  text-align: center;
+  color: var(--sand-text-tertiary);
+}
+.sand-notification-card {
+  padding: 12px;
+  border: 1px solid var(--sand-border-primary);
+  border-radius: 12px;
+  background: var(--sand-bg-secondary);
+}
+.sand-notification-card[data-unread='true'] {
+  border-left: 3px solid #3b82f6;
+}
+.sand-notification-card[data-priority='urgent'] {
+  border-left-color: #ef4444;
+}
+.sand-notification-card__head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+}
+.sand-notification-card__head small {
+  margin-left: auto;
+  color: var(--sand-text-tertiary);
+  font-size: 10px;
+}
+.sand-notification-card p {
+  margin: 7px 0;
+  font-size: 12px;
+  color: var(--sand-text-secondary);
+  white-space: pre-wrap;
+}
+.sand-notification-source {
+  color: var(--sand-text-tertiary);
+  font-size: 11px;
+  margin-top: 3px;
+}
+.sand-notification-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.sand-notification-toasts {
+  position: fixed;
+  top: 62px;
+  right: 62px;
+  z-index: 68;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(360px, calc(100vw - 90px));
+}
+.sand-notification-toast {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 12px;
+  border: 1px solid var(--sand-border-primary);
+  border-radius: 12px;
+  background: var(--sand-bg-primary);
+  box-shadow: 0 16px 45px rgba(0, 0, 0, 0.3);
+}
+.sand-notification-toast[data-priority='urgent'] {
+  border-color: #ef4444;
+}
+.sand-notification-toast p {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--sand-text-secondary);
+}
+.sand-notification-toast__actions {
+  margin-left: auto;
+  display: flex;
+  gap: 4px;
+}
+
+.sand-proactive-delivery-badge {
+  align-self: center;
+  margin: 10px auto 2px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--sand-border-primary);
+  background: var(--sand-bg-secondary);
+  color: var(--sand-text-secondary);
+  font-size: 11px;
+  letter-spacing: 0.01em;
+}

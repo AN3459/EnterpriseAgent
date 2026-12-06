@@ -63,6 +63,30 @@ pub trait SoulUpdater: Send + Sync {
     fn update(&self, request: SoulUpdateRequest) -> Result<SoulUpdateOutcome, String>;
 }
 
+#[derive(Debug, Clone)]
+pub struct NotifySinkRequest {
+    pub caller_id: String,
+    pub agent_id: Option<String>,
+    pub session_id: String,
+    pub title: String,
+    pub body: String,
+    pub priority: String,
+}
+
+pub type NotificationSinkFn = Arc<dyn Fn(NotifySinkRequest) + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub struct ApprovalNotice {
+    pub session_id: String,
+    pub agent_id: Option<String>,
+    pub requester_id: Option<String>,
+    pub approval_id: String,
+    pub title: String,
+    pub detail: String,
+}
+
+pub type ApprovalNotifyFn = Arc<dyn Fn(ApprovalNotice) + Send + Sync>;
+
 pub struct ToolExecEnv {
     pub session_id: String,
     pub turn_id: String,
@@ -91,6 +115,8 @@ pub struct ToolExecEnv {
     pub review_store: Option<Arc<ea_extensions::TeamReviewStore>>,
     pub caller_can_manage_agent: bool,
     pub soul_updater: Option<Arc<dyn SoulUpdater>>,
+    pub notify_sink: Option<NotificationSinkFn>,
+    pub explicit_notified: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub hooks: Option<Arc<HookManager>>,
     pub scheduler: Option<Arc<RoutineScheduler>>,
     pub llm: Arc<dyn LlmClient>,
@@ -724,6 +750,32 @@ async fn execute_tool_dispatch(
                 }
             }
         }
+        "notify_user" => {
+            let Some(sink) = &env.notify_sink else {
+                return ("Notification sink unavailable.".to_string(), false);
+            };
+            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if title.is_empty() || body.is_empty() {
+                return ("notify_user error: title and body are required".to_string(), false);
+            }
+            let priority = match args.get("priority").and_then(|v| v.as_str()) {
+                Some("success") => "success",
+                Some("warning") => "warning",
+                Some("urgent") => "urgent",
+                _ => "info",
+            };
+            (sink)(NotifySinkRequest {
+                caller_id: env.caller_id.clone().unwrap_or_default(),
+                agent_id: env.agent_id.clone(),
+                session_id: env.session_id.clone(),
+                title: title.chars().take(80).collect(),
+                body: body.chars().take(400).collect(),
+                priority: priority.to_string(),
+            });
+            env.explicit_notified.store(true, std::sync::atomic::Ordering::Relaxed);
+            ("Notification sent to the user.".to_string(), false)
+        }
         "schedule_routine" => {
             let Some(sched) = &env.scheduler else {
                 return ("Routine scheduler unavailable.".to_string(), false);
@@ -743,9 +795,23 @@ async fn execute_tool_dispatch(
                     let secs = args.get("interval_seconds").and_then(|v| v.as_u64()).unwrap_or(3600);
                     RoutineTrigger::Interval { seconds: secs }
                 }
+                "once" => {
+                    let delay = args
+                        .get("delay_seconds")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(600)
+                        .max(5);
+                    RoutineTrigger::Once {
+                        run_at_ms: ea_protocol::now_ms() + i64::try_from(delay * 1000).unwrap_or(600_000),
+                    }
+                }
                 _ => RoutineTrigger::Webhook,
             };
-            match sched.create_with_agent(
+            let notify_on_complete = args
+                .get("notify_on_complete")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            match sched.create_full(
                 name,
                 env.memory_workspace_cwd.clone(),
                 prompt,
@@ -754,6 +820,8 @@ async fn execute_tool_dispatch(
                 true,
                 env.agent_id.clone(),
                 env.caller_id.clone(),
+                Some(env.session_id.clone()),
+                notify_on_complete,
             ) {
                 Ok(rec) => (
                     format!(
@@ -1642,6 +1710,8 @@ mod tests {
             review_store: None,
             caller_can_manage_agent: false,
             soul_updater: None,
+            notify_sink: None,
+            explicit_notified: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             hooks: None,
             scheduler: None,
             llm: Arc::new(DummyLlm),

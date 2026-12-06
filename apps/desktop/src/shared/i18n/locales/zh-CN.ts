@@ -304,6 +304,15 @@ export const zhCN = {
       mcp: 'MCP 与 Hooks',
       principals: '企业成员',
       memory: '记忆导入',
+      notifications: '通知与后台运行',
+    },
+    notifications: {
+      title: '通知与后台运行',
+      minimizeToTray: '关闭窗口时隐藏到系统托盘后台运行',
+      desktopNotifications: '启用系统通知横幅',
+      notificationSound: '通知提示音',
+      doNotDisturb: '免打扰模式（仅记录到通知中心）',
+      test: '发送测试通知',
     },
     account: {
       profileTitle: '当前登录员工档案',

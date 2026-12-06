@@ -17,6 +17,8 @@ import type {
   ImportMemoryResponse,
   MemoryFolderView,
   MemoryRecord,
+  NotificationInbox,
+  NotificationRecord,
   SessionMeta,
   TeamContextSummaryView,
   SidebarSectionConfig,
@@ -123,6 +125,19 @@ export function createBotMethods() {
       agentId: agentIdField,
       name: nonBlankString,
     }),
+    listUserNotifications: rpcMethod<NotificationInbox>().args({
+      unreadOnly: rpcOptional(rpcBoolean()),
+      limit: rpcOptional(rpcNumber()),
+    }),
+    markNotificationRead: rpcMethod<{ unread_count: number }>().args({
+      notificationId: nonBlankString,
+    }),
+    markAllNotificationsRead: rpcMethod<{ unread_count: number }>().noArgs,
+    clearReadNotifications: rpcMethod<{ deleted: number }>().noArgs,
+    sendTestNotification: rpcMethod<{
+      notification: NotificationRecord;
+      unread_count: number;
+    }>().noArgs,
     listGrokBotMemories: rpcMethod<MemoryRecord[]>().args({
       agentId: rpcOptional(agentIdField),
       workspace_cwd: rpcOptional(rpcString()),

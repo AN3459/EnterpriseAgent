@@ -107,6 +107,10 @@ Team Bot completion follows [`TEAM_BOT_COMPLETION_DEV_GUIDE.md`](TEAM_BOT_COMPLE
 The five Phase 7 acceptance tests live in [`crates/ea-gateway/tests/team_bot_completion.rs`](crates/ea-gateway/tests/team_bot_completion.rs).
 
 ### Multi-Employee Identity Isolation
+### Cross-Platform Notifications & Tray
+
+The desktop client keeps running in the Windows system tray / macOS menu bar after the window is closed, sends native notifications on both platforms, and mirrors every proactive reminder/report into the originating chat session so users can reply naturally. A per-employee `/ws/user` stream carries durable notification events and cache-invalidation frames only; the renderer shows foreground toasts, a notification-center drawer, unread badges, and a retry-backed inbox sync after sleep/reconnect.
+
 ### SOUL & MEMORY Generation
 
 Bots can be provisioned from literal-safe role templates (title, role, creator context, trusted skills, routines, and seeded journal memory). Personal owners and Team Bot Owner/Managers can update SOUL identity in chat through the static `update_bot_soul` tool; collaborator proposals enter the shared review queue. Memory now supports `User` scope isolation, `Profile`/`Log`/`Journal` tiers, versioned team summaries, cross-assistant import with UTF-16/credential validation, deterministic pre-compaction flush, Dream consolidation, batch promotion counters, and Personal → Team memory migration receipts. `AgentStateChanged` broadcasts carry only agent IDs and family names for renderer cache invalidation.

@@ -391,6 +391,9 @@ pub async fn ensure_group_worker_session(
             // privilege into the shared worker. All Agent-scope learning enters review.
             caller_can_manage_agent: false,
             soul_updater: Some(Arc::new(crate::soul::GatewaySoulUpdater::new(Arc::downgrade(&state)))),
+            notify_sink: Some(crate::notifications::notification_sink(Arc::downgrade(&state))),
+            approval_notify: Some(crate::notifications::approval_notifier(Arc::downgrade(&state))),
+            explicit_notified: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             hooks: Some(state.hooks.clone()),
             scheduler: Some(state.scheduler.clone()),
             notification_webhook_url: cfg.notification_webhook_url,

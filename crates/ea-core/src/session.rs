@@ -55,6 +55,12 @@ pub struct SessionRuntimeConfig {
     pub caller_can_manage_agent: bool,
     /// Gateway-backed SOUL mutation hook for `update_bot_soul`.
     pub soul_updater: Option<Arc<dyn crate::tools::SoulUpdater>>,
+    /// Gateway notification sink for the `notify_user` tool.
+    pub notify_sink: Option<crate::tools::NotificationSinkFn>,
+    /// Gateway approval notification sink.
+    pub approval_notify: Option<crate::tools::ApprovalNotifyFn>,
+    /// Per-turn flag preventing duplicate routine completion notifications.
+    pub explicit_notified: Arc<std::sync::atomic::AtomicBool>,
     /// Bound Personal Bot, Team Bot, or Group archetype.
     pub agent_profile: Option<AgentProfile>,
     /// Host-side service account HTTP headers injected via EgressProxyBridge.
@@ -87,9 +93,15 @@ pub struct SessionHandle {
     checkpoints: Arc<Mutex<Vec<CheckpointRecord>>>,
     subagents: Arc<DashMap<String, SubagentRecord>>,
     emit: EmitFn,
+    explicit_notified: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SessionHandle {
+    /// Shared per-session flag; the gateway watcher reads it after TurnCompleted.
+    pub fn explicit_notified_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.explicit_notified.clone()
+    }
+
     pub async fn spawn(
         meta: SessionMeta,
         runtime_cfg: SessionRuntimeConfig,
@@ -231,6 +243,8 @@ impl SessionHandle {
             .caller_profile
             .as_ref()
             .map(|c| c.id.clone());
+        let approval_agent_id = runtime_cfg.agent_profile.as_ref().map(|a| a.id.clone());
+        let approval_notify = runtime_cfg.approval_notify.clone();
 
         // Wire egress proxy `Ask` holds to GUI approval cards.
         if let Some(bridge) = &egress {
@@ -245,6 +259,16 @@ impl SessionHandle {
                     let (tx_decision, rx_decision) = oneshot::channel::<DecisionKind>();
                     let (tx_bool, rx_bool) = oneshot::channel::<bool>();
                     pending.insert(approval_id.clone(), tx_decision);
+                    if let Some(notify) = &approval_notify {
+                        notify(crate::tools::ApprovalNotice {
+                            session_id: sid.clone(),
+                            agent_id: approval_agent_id.clone(),
+                            requester_id: requested_by.clone(),
+                            approval_id: approval_id.clone(),
+                            title: title.clone(),
+                            detail: detail.clone(),
+                        });
+                    }
                     (emit)(EventMsg::ApprovalRequired {
                         approval_id,
                         category,
@@ -299,6 +323,7 @@ impl SessionHandle {
             checkpoints: checkpoints.clone(),
             subagents: subagents.clone(),
             emit: emit_raw.clone(),
+            explicit_notified: runtime_cfg.explicit_notified.clone(),
         };
 
         tokio::spawn(run_session_actor(
@@ -318,6 +343,9 @@ impl SessionHandle {
             runtime_cfg.review_store,
             runtime_cfg.caller_can_manage_agent,
             runtime_cfg.soul_updater,
+            runtime_cfg.notify_sink,
+            runtime_cfg.approval_notify,
+            runtime_cfg.explicit_notified,
             runtime_cfg.hooks,
             runtime_cfg.scheduler,
             runtime_cfg.notification_webhook_url,
@@ -336,6 +364,29 @@ impl SessionHandle {
         ));
 
         Ok(handle)
+    }
+
+    /// Injects a daemon-generated assistant message without starting a model turn.
+    pub fn deliver_proactive_assistant_message(
+        &self,
+        title: &str,
+        markdown_body: &str,
+        speaker: Option<MessageAuthor>,
+        report_session_id: Option<String>,
+    ) -> anyhow::Result<()> {
+        let session_id = self.meta.lock().session_id.clone();
+        self.sq_tx
+            .send(Submission {
+                id: format!("proactive_{}", Uuid::new_v4()),
+                session_id,
+                op: Op::DeliverProactiveMessage {
+                    title: title.to_string(),
+                    markdown_body: markdown_body.to_string(),
+                    speaker,
+                    report_session_id,
+                },
+            })
+            .map_err(|e| anyhow::anyhow!("session actor stopped: {e}"))
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
@@ -458,6 +509,9 @@ async fn run_session_actor(
     review_store: Option<Arc<ea_extensions::TeamReviewStore>>,
     caller_can_manage_agent: bool,
     soul_updater: Option<Arc<dyn crate::tools::SoulUpdater>>,
+    notify_sink: Option<crate::tools::NotificationSinkFn>,
+    approval_notify: Option<crate::tools::ApprovalNotifyFn>,
+    explicit_notified: Arc<std::sync::atomic::AtomicBool>,
     hooks: Option<Arc<HookManager>>,
     scheduler: Option<Arc<RoutineScheduler>>,
     notification_webhook_url: Option<String>,
@@ -485,6 +539,8 @@ async fn run_session_actor(
         )
     };
     let canonical_repo_cwd = RepoTaskLedger::canonical_repo_key(&memory_workspace_cwd);
+    let approval_agent_id = agent_profile.as_ref().map(|a| a.id.clone());
+    let approval_notify = approval_notify.clone();
     let history_path = data_dir.join("sessions").join(&session_id).join("history.json");
     let bootstrap = capture_workspace_bootstrap_with_repo_root(
         &cwd,
@@ -607,6 +663,51 @@ async fn run_session_actor(
                     });
                 }
             }
+            Op::DeliverProactiveMessage {
+                title,
+                markdown_body,
+                speaker,
+                report_session_id: _,
+            } => {
+                let turn_id = format!("turn_{}", &Uuid::new_v4().to_string()[..8]);
+                let (mode, speaker) = {
+                    let m = meta.lock();
+                    (m.mode, speaker.or_else(|| default_speaker.clone()))
+                };
+                (emit)(EventMsg::TurnStarted {
+                    turn_id: turn_id.clone(),
+                    user_prompt: String::new(),
+                    mode,
+                    author: None,
+                    speaker: speaker.clone(),
+                    mentioned_agent_ids: vec![],
+                    attachments: vec![],
+                    client_turn_id: None,
+                    display_text: Some(format!("⏰ {title}")),
+                    initiator: Some("proactive_routine".to_string()),
+                });
+                (emit)(EventMsg::TextDelta {
+                    delta: markdown_body.clone(),
+                    speaker: speaker.clone(),
+                });
+                history.push(LlmMessage::Assistant {
+                    content: format!("[Scheduled Routine Delivery: {title}]\n{markdown_body}"),
+                    reasoning_content: None,
+                    tool_calls: vec![],
+                });
+                save_session_history(&history_path, &history);
+                (emit)(EventMsg::TurnCompleted {
+                    turn_id,
+                    usage: TurnUsage {
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        cached_tokens: 0,
+                        estimated_context_pct: 0,
+                    },
+                    end: TurnEndStatus::Completed,
+                    speaker,
+                });
+            }
             Op::UserTurn {
                 prompt,
                 author,
@@ -618,6 +719,7 @@ async fn run_session_actor(
                 initiator,
             } => {
                 let turn_id = format!("turn_{}", &Uuid::new_v4().to_string()[..8]);
+                let turn_started_at = std::time::Instant::now();
                 let cancel = CancellationToken::new();
                 *active_turn_cancel.lock() = Some(cancel.clone());
 
@@ -713,6 +815,8 @@ async fn run_session_actor(
                     let ledger_apr = repo_ledger.clone();
                     let repo_apr = canonical_repo_cwd.clone();
                     let sid_apr = session_id.clone();
+                    let notify_apr = approval_notify.clone();
+                    let agent_apr = approval_agent_id.clone();
                     Arc::new(move |approval_id, category, title, detail, cmd_or_origin| {
                         let (inner_tx, inner_rx) = oneshot::channel();
                         let (outer_tx, outer_rx) = oneshot::channel();
@@ -733,6 +837,16 @@ async fn run_session_actor(
                                 let _ = outer_tx.send(dec);
                             }
                         });
+                        if let Some(notify) = &notify_apr {
+                            notify(crate::tools::ApprovalNotice {
+                                session_id: sid_apr.clone(),
+                                agent_id: agent_apr.clone(),
+                                requester_id: approved_by.clone(),
+                                approval_id: approval_id.clone(),
+                                title: title.clone(),
+                                detail: detail.clone(),
+                            });
+                        }
                         (emit)(EventMsg::ApprovalRequired {
                             approval_id,
                             category,
@@ -910,6 +1024,8 @@ async fn run_session_actor(
                         review_store: review_store.clone(),
                         caller_can_manage_agent,
                         soul_updater: soul_updater.clone(),
+                        notify_sink: notify_sink.clone(),
+                        explicit_notified: explicit_notified.clone(),
                         hooks: hooks.clone(),
                         scheduler: scheduler.clone(),
                         llm: llm.clone(),
@@ -980,9 +1096,27 @@ async fn run_session_actor(
                 {
                     let u = url.clone();
                     let sid_copy = session_id.clone();
+                    let title_for_hook = title_snap.clone();
                     let summary_body = format!("Routine `{title_snap}` finished (session `{sid_copy}`).");
                     tokio::spawn(async move {
-                        send_outbound_notification(&u, &title_snap, &summary_body).await;
+                        send_outbound_notification(&u, &title_for_hook, &summary_body).await;
+                    });
+                }
+                if turn_started_at.elapsed() >= std::time::Duration::from_secs(15)
+                    && !title_snap.starts_with("[Routine]")
+                    && !explicit_notified.load(std::sync::atomic::Ordering::Relaxed)
+                    && let Some(sink) = &notify_sink
+                {
+                    (sink)(crate::tools::NotifySinkRequest {
+                        caller_id: turn_caller_id.clone().unwrap_or_default(),
+                        agent_id: agent_id_snap.clone(),
+                        session_id: session_id.clone(),
+                        title: "Task completed".to_string(),
+                        body: format!(
+                            "Your request finished in {} seconds. Open the conversation to review the result.",
+                            turn_started_at.elapsed().as_secs()
+                        ),
+                        priority: "success".to_string(),
                     });
                 }
                 (emit)(EventMsg::TurnCompleted {

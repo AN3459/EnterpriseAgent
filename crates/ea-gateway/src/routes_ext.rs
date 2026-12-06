@@ -333,6 +333,10 @@ pub struct CreateRoutineRequest {
     #[serde(default = "default_true")]
     pub enabled: bool,
     pub agent_id: Option<String>,
+    #[serde(default)]
+    pub origin_session_id: Option<String>,
+    #[serde(default)]
+    pub notify_on_complete: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -434,7 +438,7 @@ pub async fn create_routine(
     }
     let rec = state
         .scheduler
-        .create_with_agent(
+        .create_full(
             req.name,
             req.cwd,
             req.prompt,
@@ -443,6 +447,8 @@ pub async fn create_routine(
             req.enabled,
             req.agent_id,
             Some(caller_id),
+            req.origin_session_id,
+            req.notify_on_complete.unwrap_or(true),
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(rec))

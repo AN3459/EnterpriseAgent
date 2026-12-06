@@ -16,6 +16,10 @@ const electronBin = require('electron');
 const desktopRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 async function main() {
+  // Some CI shells export ELECTRON_RUN_AS_NODE=1; the smoke runner must still launch a real
+  // Electron main process so BrowserWindow/Tray/Notification are available.
+  const electronEnv = { ...process.env };
+  delete electronEnv.ELECTRON_RUN_AS_NODE;
   const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ea-desktop-smoke-'));
   const userDataDir = path.join(tempRoot, 'user-data');
   const dataDir = path.join(tempRoot, 'daemon-data');
@@ -28,7 +32,7 @@ async function main() {
     {
       cwd: desktopRoot,
       env: {
-        ...process.env,
+        ...electronEnv,
         EA_DATA_DIR: dataDir,
         EA_SMOKE_PORT: '19800',
       },
