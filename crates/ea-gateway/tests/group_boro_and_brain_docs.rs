@@ -143,7 +143,7 @@ async fn group_boro_persona_and_isolated_memory_scope_e2e() {
         .json(&json!({
             "name": "Architecture Guild",
             "description": "Core platform decisions",
-            "member_agent_ids": [boro.id],
+            "member_agent_ids": [boro.id, "agt_team_sec_fixer"],
             "primary_agent_id": boro.id,
             "human_member_ids": ["usr_alice", "usr_bob"],
             "client_nonce": "brain-group-1"
@@ -175,6 +175,10 @@ async fn group_boro_persona_and_isolated_memory_scope_e2e() {
             1,
         )
         .unwrap();
+    let team_bot_before = state
+        .memory_store
+        .list_agent_scoped_only("agt_team_sec_fixer", 50)
+        .unwrap();
     let principal = state.agent_store.resolve_principal("usr_alice");
     ea_gateway::group_room::evolve_group_boro_memory_after_turn(
         &state,
@@ -200,6 +204,15 @@ async fn group_boro_persona_and_isolated_memory_scope_e2e() {
     assert!(group_records.iter().all(|r| r.agent_id.as_deref() == Some(group_scope.as_str())));
     let private_records = state.memory_store.list_agent_scoped_only(&boro.id, 10).unwrap();
     assert!(private_records.iter().any(|r| r.key == private_key));
+    let team_bot_after = state
+        .memory_store
+        .list_agent_scoped_only("agt_team_sec_fixer", 50)
+        .unwrap();
+    assert_eq!(team_bot_before.len(), team_bot_after.len());
+    assert_eq!(
+        team_bot_before.iter().map(|r| r.key.clone()).collect::<Vec<_>>(),
+        team_bot_after.iter().map(|r| r.key.clone()).collect::<Vec<_>>()
+    );
 
     // Ordinary member can view but cannot edit the group SOUL.
     let bob_soul = client

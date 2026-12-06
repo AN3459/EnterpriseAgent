@@ -3910,12 +3910,14 @@ code,
   color: var(--sand-danger-primary);
   font-size: 10px;
 }
-.sand-brain-cards {
+.sand-brain-cards,
+.sand-brain-docs-grid {
   display: grid;
   grid-template-columns: 1fr;
   gap: 8px;
 }
-.sand-brain-card {
+.sand-brain-card,
+.sand-brain-doc-card {
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -3929,7 +3931,8 @@ code,
   cursor: pointer;
   transition: border-color 120ms ease, background 120ms ease;
 }
-.sand-brain-card:hover {
+.sand-brain-card:hover,
+.sand-brain-doc-card:hover {
   border-color: var(--sand-border-secondary);
   background: var(--sand-bg-secondary);
 }
@@ -3966,6 +3969,9 @@ code,
 .sand-brain-card__access[data-editable='true'] {
   color: var(--sand-accent-strong, #2563eb);
   background: color-mix(in srgb, var(--sand-accent, #3b82f6) 10%, transparent);
+}
+.sand-brain-doc-badge {
+  flex-shrink: 0;
 }
 .sand-brain-card__subtitle {
   overflow: hidden;
@@ -4080,7 +4086,8 @@ code,
   color: var(--sand-text-tertiary);
   font-size: 10px;
 }
-.sand-brain-editor__textarea {
+.sand-brain-editor__textarea,
+.sand-brain-doc-modal-editor {
   width: 100%;
   min-height: 340px;
   max-height: 52vh;

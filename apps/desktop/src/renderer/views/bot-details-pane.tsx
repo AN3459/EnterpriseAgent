@@ -121,7 +121,21 @@ export const BotDetailsPane: React.FC = () => {
   const canTuneTeamBot = canManageTeamBot(activeAgent, currentPrincipal);
   const groupMemberIds = activeAgent?.member_agent_ids ?? [];
   const groupMembers = groupMemberIds
-    .map((id) => state.agents.find((a) => a.id === id))
+    .map((id) => {
+      const found = state.agents.find((a) => a.id === id);
+      if (found) return found;
+      if (id.startsWith('agt_personal_') && activeAgent) {
+        return {
+          ...(boro ?? activeAgent),
+          id,
+          kind: 'personal' as const,
+          name: `Boro · ${activeAgent.name || '群助手'}`,
+          handle: 'boro',
+          avatar_shape: 'boro',
+        };
+      }
+      return undefined;
+    })
     .filter((a): a is NonNullable<typeof a> => Boolean(a));
   const candidateToAdd = state.agents.filter(
     (a) => a.kind !== 'group' && !groupMemberIds.includes(a.id),

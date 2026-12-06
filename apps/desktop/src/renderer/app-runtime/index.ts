@@ -1657,6 +1657,18 @@ export class AppRuntime {
 
   /** Public cache-invalidation entry point used by WS `AgentStateChanged` frames and tests. */
   handleAgentStateChanged(agentId: string, families: string[]): void {
+    if (
+      agentId &&
+      families.some((family) =>
+        ['memoryFacts', 'teamSummary', 'soulProfile', 'memoryDoc'].includes(family),
+      ) &&
+      typeof window !== 'undefined' &&
+      typeof window.dispatchEvent === 'function'
+    ) {
+      window.dispatchEvent(
+        new CustomEvent('ea:brain-docs-changed', { detail: { agentId } }),
+      );
+    }
     const supported = families.filter((family) =>
       ['memoryFacts', 'teamSummary', 'soulProfile'].includes(family),
     );

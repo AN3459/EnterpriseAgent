@@ -50,10 +50,11 @@ export const brainMemorySubtitle = (
 export const BotBrainDocsCards: React.FC<{
   agent: AgentProfile;
   refreshTrigger?: number | string;
-}> = ({ agent, refreshTrigger }) => {
+  refreshKey?: number | string;
+}> = ({ agent, refreshTrigger, refreshKey }) => {
   const runtime = useAppRuntime();
   const state = useAppState();
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const transcript = useSessionTranscript(state.selectedSessionId);
   const [soulDoc, setSoulDoc] = React.useState<BotMarkdownDocView | null>(null);
   const [memoryDoc, setMemoryDoc] = React.useState<BotMarkdownDocView | null>(null);
@@ -71,6 +72,15 @@ export const BotBrainDocsCards: React.FC<{
     }
     previousTurnActive.current = Boolean(transcript?.turnActive);
   }, [transcript?.turnActive]);
+
+  React.useEffect(() => {
+    const onBrainDocsChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ agentId?: string }>).detail;
+      if (detail?.agentId === agent.id) setNonce((n) => n + 1);
+    };
+    window.addEventListener('ea:brain-docs-changed', onBrainDocsChanged);
+    return () => window.removeEventListener('ea:brain-docs-changed', onBrainDocsChanged);
+  }, [agent.id]);
 
   React.useEffect(() => {
     setSoulDoc(null);
@@ -99,7 +109,7 @@ export const BotBrainDocsCards: React.FC<{
     return () => {
       cancelled = true;
     };
-  }, [agent.id, agent.updated_at_ms, refreshTrigger, nonce, runtime]);
+  }, [agent.id, agent.updated_at_ms, refreshTrigger, refreshKey, nonce, runtime]);
 
   const meta = brainSectionMeta(agent.kind, t);
   const card = (
@@ -109,7 +119,7 @@ export const BotBrainDocsCards: React.FC<{
   ) => (
     <button
       type="button"
-      className="sand-brain-card"
+      className="sand-brain-card sand-brain-doc-card"
       data-testid={`brain-card-${kind}`}
       onClick={() => doc && setOpenDoc({ kind, doc })}
       aria-label={`${docFilename(kind)} ${agent.handle}`}
@@ -120,14 +130,14 @@ export const BotBrainDocsCards: React.FC<{
         </span>
         <code className="sand-brain-card__filename">{docFilename(kind)}</code>
         {kind === 'memory' && doc && (
-          <span className="sand-brain-card__version">
+          <span className="sand-brain-card__version sand-brain-doc-badge">
             {t('brainDocs.brainEntriesVersion', {
               count: String(doc.entry_count),
               version: String(doc.memory_version ?? 1),
             })}
           </span>
         )}
-        <span className="sand-brain-card__access" data-editable={doc?.can_edit ?? false}>
+        <span className="sand-brain-card__access sand-brain-doc-badge" data-editable={doc?.can_edit ?? false}>
           {doc?.can_edit ? t('brainDocs.brainEditable') : t('brainDocs.brainReadonly')}
         </span>
       </div>
@@ -138,7 +148,9 @@ export const BotBrainDocsCards: React.FC<{
         {doc?.preview_excerpt || (loading ? t('brainDocs.brainLoading') : t('brainDocs.brainEmpty'))}
       </p>
       <div className="sand-brain-card__hint">
-        {brainGovernanceHint(agent.kind, doc?.can_edit ?? false, t)}
+        {locale === 'zh-CN' && doc?.governance_hint
+          ? doc.governance_hint
+          : brainGovernanceHint(agent.kind, doc?.can_edit ?? false, t)}
       </div>
     </button>
   );
@@ -156,7 +168,7 @@ export const BotBrainDocsCards: React.FC<{
           {t('brainDocs.brainLoadError', { error })}
         </div>
       )}
-      <div className="sand-brain-cards">
+      <div className="sand-brain-cards sand-brain-docs-grid">
         {card('soul', soulDoc, 'file-code')}
         {card('memory', memoryDoc, 'brain')}
       </div>
@@ -186,7 +198,7 @@ export const SoulMemoryDocModal: React.FC<{
   onSaved: (doc: BotMarkdownDocView) => void;
 }> = ({ agent, kind, initialDoc, onClose, onSaved }) => {
   const runtime = useAppRuntime();
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [doc, setDoc] = React.useState(initialDoc);
   const [draft, setDraft] = React.useState(initialDoc.markdown);
   const [mode, setMode] = React.useState<DocMode>('preview');
@@ -252,7 +264,9 @@ export const SoulMemoryDocModal: React.FC<{
           <span className="sand-brain-modal-badge">{doc.filename}</span>
           <span>@{agent.handle}</span>
           <span className="sand-brain-governance">
-            {brainGovernanceHint(agent.kind, doc.can_edit, t)}
+            {locale === 'zh-CN' && doc.governance_hint
+              ? doc.governance_hint
+              : brainGovernanceHint(agent.kind, doc.can_edit, t)}
           </span>
         </span>
       }
@@ -321,7 +335,7 @@ export const SoulMemoryDocModal: React.FC<{
           <div className="sand-brain-editor">
             <div className="sand-brain-editor__label">{t('brainDocs.brainSource')}</div>
             <textarea
-              className="sand-brain-editor__textarea"
+              className="sand-brain-editor__textarea sand-brain-doc-modal-editor"
               data-testid="brain-doc-editor"
               value={draft}
               spellCheck={false}
@@ -348,7 +362,7 @@ export const SoulMemoryDocModal: React.FC<{
               </button>
             </div>
             <textarea
-              className="sand-brain-editor__textarea"
+              className="sand-brain-editor__textarea sand-brain-doc-modal-editor"
               data-testid="brain-doc-source"
               value={doc.markdown}
               readOnly

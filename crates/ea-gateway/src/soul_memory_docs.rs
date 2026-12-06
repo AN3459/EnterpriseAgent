@@ -144,7 +144,7 @@ pub fn render_memory_markdown(
         prose
     );
     if profile.is_empty() {
-        markdown.push_str("- 暂无长期指令。\n");
+        markdown.push_str("暂无长期指令。\n");
     } else {
         for rec in &profile {
             markdown.push_str(&format!("- [{}] {}\n", rec.key, rec.content));
@@ -152,7 +152,7 @@ pub fn render_memory_markdown(
     }
     markdown.push_str("\n## Learned Facts & Timeline\n");
     if rest.is_empty() {
-        markdown.push_str("- 暂无学习事实。\n");
+        markdown.push_str("暂无学习事实。\n");
     } else {
         for rec in &rest {
             markdown.push_str(&format!("- [{}] {}\n", rec.key, rec.content));
@@ -306,7 +306,19 @@ fn parse_memory_markdown(markdown: &str) -> (String, Vec<ParsedMemoryEntry>) {
     )
     .unwrap_or_default();
     let mut entries = parse_list_entries(&directives, MemoryTier::Profile);
-    entries.extend(parse_list_entries(&facts, MemoryTier::Log));
+    let profile_keys: std::collections::HashSet<String> =
+        entries.iter().map(|e| e.key.clone()).collect();
+    // Facts may live in the canonical section or any additional free-form section.
+    entries.extend(
+        parse_list_entries(&facts, MemoryTier::Log)
+            .into_iter()
+            .filter(|e| !profile_keys.contains(&e.key)),
+    );
+    for entry in parse_list_entries(markdown, MemoryTier::Log) {
+        if !entries.iter().any(|existing| existing.key == entry.key) {
+            entries.push(entry);
+        }
+    }
     if entries.is_empty() {
         let body = markdown.trim();
         if body.is_empty() {

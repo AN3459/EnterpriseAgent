@@ -695,6 +695,9 @@ async fn execute_tool_dispatch(
                             if scope == MemoryScope::Agent {
                                 let _ = mem.bump_team_context_summary(agent_id);
                             }
+                            if let Some(notify) = &env.memory_change_notifier {
+                                notify(agent_id);
+                            }
                             (env.emit)(EventMsg::AgentStateChanged {
                                 agent_id: agent_id.to_string(),
                                 families: if scope == MemoryScope::Agent {
