@@ -4,6 +4,7 @@ import { readdirSync } from 'node:fs';
 const domSuites = [
   'chat-composer-ime.test.tsx',
   'connectors-and-easy-mcp.test.tsx',
+  'new-conversation-group-humans.test.tsx',
   'routine-main-chat-os-notification.test.tsx',
 ];
 const testFiles = [

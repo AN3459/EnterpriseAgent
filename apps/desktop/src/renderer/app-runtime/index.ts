@@ -143,6 +143,7 @@ export interface AppStateSnapshot {
   notificationCenterOpen: boolean;
   notificationToasts: NotificationToast[];
   composingNewChat: boolean;
+  composingGroupMode: boolean;
   modal: ActiveModalState;
   stateRevisions: StateRevisions;
 }
@@ -218,6 +219,7 @@ export class AppRuntime {
       notificationCenterOpen: false,
       notificationToasts: [],
       composingNewChat: false,
+      composingGroupMode: false,
       stateRevisions: {
         routines: 0,
         memories: 0,
@@ -404,6 +406,7 @@ export class AppRuntime {
       selectedAgentId: null,
       selectedSessionId: null,
       composingNewChat: false,
+      composingGroupMode: false,
       modal: null,
       stateRevisions: {
         routines: 0,
@@ -695,12 +698,29 @@ export class AppRuntime {
     this.appStore.update((prev) => ({ ...prev, modal }));
   }
 
-  startNewConversation(): void {
-    this.appStore.update((prev) => ({ ...prev, composingNewChat: true, modal: null }));
+  startNewConversation(options?: { groupMode?: boolean }): void {
+    this.appStore.update((prev) => ({
+      ...prev,
+      composingNewChat: true,
+      composingGroupMode: Boolean(options?.groupMode),
+      modal: null,
+    }));
+    void this.mainRpc
+      .listEnterprisePrincipals()
+      .then((principals) => {
+        if (principals.length > 0) {
+          this.appStore.update((prev) => ({ ...prev, principals }));
+        }
+      })
+      .catch(() => {});
   }
 
   cancelNewConversation(): void {
-    this.appStore.update((prev) => ({ ...prev, composingNewChat: false }));
+    this.appStore.update((prev) => ({
+      ...prev,
+      composingNewChat: false,
+      composingGroupMode: false,
+    }));
   }
 
   setInfoTab(tab: BotConfigurationTab): void {
@@ -1231,17 +1251,32 @@ export class AppRuntime {
    */
   async launchConversationFromComposer(input: {
     recipientAgentIds: string[];
+    recipientHumanIds?: string[];
     groupName?: string;
     primaryAgentId?: string | null;
+    visibility?: BotVisibility;
     prompt: string;
     stagedAttachments?: StagedAttachment[];
     workspaceCwd?: string;
   }): Promise<void> {
-    const ids = Array.from(new Set(input.recipientAgentIds)).filter(Boolean);
-    if (ids.length === 0) return;
-
     const state = this.appStore.get();
-    if (ids.length === 1) {
+    const humanIds = Array.from(
+      new Set(
+        [state.activePrincipalId, ...(input.recipientHumanIds ?? [])].filter(
+          (id): id is string => Boolean(id),
+        ),
+      ),
+    );
+    let ids = Array.from(new Set(input.recipientAgentIds)).filter(Boolean);
+    if (ids.length === 0 && (input.recipientHumanIds?.length ?? 0) > 0) {
+      const boroId = resolvePrimaryBoroAgent(state.agents)?.id;
+      if (boroId) ids = [boroId];
+    }
+    if (ids.length === 0) return;
+    const isGroup = this.appStore.get().composingGroupMode
+      || ids.length >= 2
+      || (input.recipientHumanIds?.length ?? 0) >= 1;
+    if (!isGroup) {
       const targetId = ids[0];
       if (input.workspaceCwd) {
         // An explicit server/local workspace means "start a thread here" rather than
@@ -1292,7 +1327,8 @@ export class AppRuntime {
       member_agent_ids: ids,
       primary_agent_id:
         input.primaryAgentId && ids.includes(input.primaryAgentId) ? input.primaryAgentId : ids[0],
-      human_member_ids: [state.activePrincipalId],
+      human_member_ids: humanIds,
+      visibility: input.visibility,
       workspaceCwd: input.workspaceCwd,
     });
     this.cancelNewConversation();
@@ -2101,10 +2137,12 @@ export class AppRuntime {
     human_member_ids?: string[];
     default_mode?: AgentMode;
     default_security?: SecurityPreset;
+    visibility?: BotVisibility;
     workspaceCwd?: string;
   }): Promise<AgentProfile> {
+    const { workspaceCwd, ...groupBody } = input;
     const created = await this.mainRpc.createGrokBotGroup({
-      ...input,
+      ...groupBody,
       client_nonce:
         typeof crypto !== 'undefined' && 'randomUUID' in crypto
           ? crypto.randomUUID()
@@ -2120,7 +2158,7 @@ export class AppRuntime {
     }));
     await this.createSession({
       agentId: created.id,
-      cwd: input.workspaceCwd ?? '',
+      cwd: workspaceCwd ?? '',
       title: created.name,
       mode: created.default_mode,
       security: created.default_security,

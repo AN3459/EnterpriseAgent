@@ -352,7 +352,7 @@ export const SidebarPane: React.FC = () => {
               icon="plus"
               label={t('sidebar.newGroupAria')}
               size="sm"
-              onClick={() => runtime.startNewConversation()}
+              onClick={() => runtime.startNewConversation({ groupMode: true })}
             />
           </div>
 
@@ -360,7 +360,7 @@ export const SidebarPane: React.FC = () => {
             <button
               type="button"
               className="sand-agent-item sand-agent-item--empty-cta"
-              onClick={() => runtime.startNewConversation()}
+              onClick={() => runtime.startNewConversation({ groupMode: true })}
             >
               <span className="sand-group-header-icon">
                 <Icon name="users" size="sm" />

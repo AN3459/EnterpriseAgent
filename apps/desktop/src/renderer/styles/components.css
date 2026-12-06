@@ -4564,3 +4564,61 @@ code,
   color: var(--sand-text-secondary);
   max-width: 100%;
 }
+
+/* Compact group-creation template picker: collapsed by default, never dominates the page. */
+.sand-new-chat-templates {
+  width: 100%;
+  max-width: 680px;
+  margin: 0 auto;
+  border: 0.5px solid var(--sand-border-quaternary-translucent);
+  border-radius: 10px;
+  background: var(--sand-bg-secondary);
+  padding: 0 12px;
+}
+.sand-new-chat-templates > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 2px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--sand-text-secondary);
+}
+.sand-new-chat-templates > summary::-webkit-details-marker {
+  display: none;
+}
+.sand-new-chat-templates > summary small {
+  font-size: 10px;
+  color: var(--sand-text-tertiary);
+}
+.sand-new-chat-templates[open] {
+  padding-bottom: 10px;
+}
+.sand-new-chat-templates .sand-new-chat-roster {
+  max-height: 220px;
+  overflow-y: auto;
+}
+.sand-new-group-visibility {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--sand-text-secondary);
+}
+.sand-new-group-visibility select {
+  min-width: 150px;
+}
+.sand-recipient-pill[data-kind='human'] {
+  border-color: color-mix(in srgb, #d97706 35%, transparent);
+}
+.sand-recipient-pill[data-kind='auto-boro'] {
+  border-style: dashed;
+  color: var(--sand-text-tertiary);
+}
+.sand-new-chat-empty {
+  padding: 10px 4px;
+  font-size: 11px;
+  color: var(--sand-text-tertiary);
+}

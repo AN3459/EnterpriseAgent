@@ -8,6 +8,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AgentProfile,
   BotTemplateRecipe,
+  BotVisibility,
   PickedAttachmentPayload,
   ServerWorkspaceEntry,
   StagedAttachment,
@@ -50,6 +51,8 @@ export const NewConversationStage: React.FC = () => {
   );
 
   const [recipientIds, setRecipientIds] = useState<string[]>([]);
+  const [recipientHumanIds, setRecipientHumanIds] = useState<string[]>([]);
+  const [visibility, setVisibility] = useState<BotVisibility>('organization');
   const [query, setQuery] = useState('');
   const [groupName, setGroupName] = useState('');
   const [primaryId, setPrimaryId] = useState<string | null>(null);
@@ -97,6 +100,27 @@ export const NewConversationStage: React.FC = () => {
   }, [runtime]);
 
   useEffect(() => {
+    void runtime.mainRpc
+      .listEnterprisePrincipals()
+      .then((principals) => {
+        if (principals.length > 0) {
+          runtime.appStore.update((prev) => ({ ...prev, principals }));
+        }
+      })
+      .catch(() => {});
+  }, [runtime]);
+
+  const groupModeSeeded = useRef(false);
+  useEffect(() => {
+    if (groupModeSeeded.current || !state.composingGroupMode || recipientIds.length > 0) return;
+    const boro = state.agents.find((a) => a.kind === 'personal');
+    if (boro) {
+      groupModeSeeded.current = true;
+      setRecipientIds([boro.id]);
+    }
+  }, [state.composingGroupMode, state.agents, recipientIds.length]);
+
+  useEffect(() => {
     if (workspacePath) {
       void runtime.refreshRepoActiveClaims(workspacePath);
     }
@@ -132,9 +156,42 @@ export const NewConversationStage: React.FC = () => {
     [recipientIds, selectableBots],
   );
 
-  const isCreatingGroup = selectedBots.length >= 2;
+  const currentPrincipalId = state.authSession?.principal.id ?? state.activePrincipalId;
+  const selectableHumans = useMemo(
+    () => state.principals.filter((p) => p.id !== currentPrincipalId),
+    [state.principals, currentPrincipalId],
+  );
+  const selectedHumans = useMemo(
+    () =>
+      recipientHumanIds
+        .map((id) => state.principals.find((p) => p.id === id))
+        .filter((p): p is NonNullable<typeof p> => Boolean(p)),
+    [recipientHumanIds, state.principals],
+  );
+  const isCreatingGroup =
+    Boolean(state.composingGroupMode) ||
+    selectedBots.length >= 2 ||
+    selectedHumans.length >= 1;
+  const canLaunch = selectedBots.length > 0 || selectedHumans.length > 0;
   const resolvedPrimaryId =
     primaryId && recipientIds.includes(primaryId) ? primaryId : (recipientIds[0] ?? null);
+  const autoBoro = selectedHumans.length > 0 && selectedBots.length === 0
+    ? state.agents.find((a) => a.kind === 'personal') ?? null
+    : null;
+
+  const filteredHumans = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return selectableHumans.filter(
+      (p) =>
+        !recipientHumanIds.includes(p.id) &&
+        (!q ||
+          p.display_name.toLowerCase().includes(q) ||
+          (p.employee_id ?? '').toLowerCase().includes(q) ||
+          (p.department ?? '').toLowerCase().includes(q) ||
+          p.role_title.toLowerCase().includes(q) ||
+          p.email.toLowerCase().includes(q)),
+    );
+  }, [selectableHumans, recipientHumanIds, query]);
 
   const filteredCandidates = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -198,13 +255,20 @@ export const NewConversationStage: React.FC = () => {
   };
 
   const handleLaunch = async () => {
-    if (recipientIds.length === 0 || busy) return;
+    if (!canLaunch || busy) return;
+    const boro = state.agents.find((a) => a.kind === 'personal') ?? null;
+    const agentIds =
+      recipientIds.length === 0 && selectedHumans.length > 0 && boro
+        ? [boro.id]
+        : recipientIds;
     setBusy(true);
     try {
       await runtime.launchConversationFromComposer({
-        recipientAgentIds: recipientIds,
+        recipientAgentIds: agentIds,
+        recipientHumanIds,
         groupName: isCreatingGroup ? groupName : undefined,
-        primaryAgentId: isCreatingGroup ? resolvedPrimaryId : undefined,
+        primaryAgentId: isCreatingGroup ? resolvedPrimaryId ?? agentIds[0] : undefined,
+        visibility: isCreatingGroup ? visibility : undefined,
         prompt: draft.trim() || t('newChat.kickstartPrompt'),
         stagedAttachments,
         workspaceCwd: workspacePath,
@@ -283,7 +347,7 @@ export const NewConversationStage: React.FC = () => {
               {selectedBots.length === 0
                 ? t('newChat.subtitleEmpty')
                 : isCreatingGroup
-                  ? t('newChat.subtitleGroup', { count: selectedBots.length })
+                  ? t('newChat.subtitleGroup', { count: selectedBots.length + selectedHumans.length })
                   : t('newChat.subtitleDm', { name: selectedBots[0]?.name ?? '' })}
             </span>
           </div>
@@ -296,6 +360,7 @@ export const NewConversationStage: React.FC = () => {
               className="sand-btn"
               data-size="sm"
               data-variant="primary"
+              data-testid="new-chat-create-group"
               disabled={busy}
               onClick={() => void handleLaunch()}
             >
@@ -332,6 +397,27 @@ export const NewConversationStage: React.FC = () => {
               </button>
             </span>
           ))}
+          {selectedHumans.map((person) => (
+            <span key={person.id} className="sand-recipient-pill" data-kind="human">
+              <span className="sand-recipient-pill__dot" style={{ background: '#d97706' }} />
+              <span>{person.display_name}</span>
+              <button
+                type="button"
+                aria-label={t('newChat.remove', { name: person.display_name })}
+                onClick={() =>
+                  setRecipientHumanIds((prev) => prev.filter((id) => id !== person.id))
+                }
+              >
+                <Icon name="close" size="xs" />
+              </button>
+            </span>
+          ))}
+          {autoBoro && (
+            <span className="sand-recipient-pill" data-kind="auto-boro">
+              <span className="sand-recipient-pill__dot" style={{ background: '#1884fc' }} />
+              <span>@boro · {t('newChat.autoBoroHint')}</span>
+            </span>
+          )}
           <input
             type="text"
             className="sand-new-chat-to-input"
@@ -438,17 +524,29 @@ export const NewConversationStage: React.FC = () => {
               </button>
             ))}
           </div>
+          <label className="sand-new-group-visibility">
+            <span>{t('newChat.visibility')}</span>
+            <select
+              aria-label={t('newChat.visibility')}
+              value={visibility}
+              onChange={(e) => setVisibility(e.target.value as BotVisibility)}
+            >
+              <option value="organization">{t('newChat.visibilityOrganization')}</option>
+              <option value="restricted">{t('newChat.visibilityRestricted')}</option>
+            </select>
+          </label>
         </div>
       )}
 
       {templates.length > 0 && (
-        <div className="sand-new-chat-suggestions">
-          <div className="sand-new-chat-section-label">{t('newChat.templates')}</div>
-          <div style={{ fontSize: '12px', color: 'var(--sand-text-secondary)', marginBottom: '8px' }}>
-            {t('newChat.templatesDesc')}
-          </div>
-          <div className="sand-new-chat-roster">
-            {templates.map((template) => (
+        <details className="sand-new-chat-templates">
+          <summary>
+            <span>{t('newChat.templates')}</span>
+            <small>{t('newChat.templatesCompactHint')}</small>
+          </summary>
+          <div className="sand-new-chat-suggestions">
+            <div className="sand-new-chat-roster">
+              {templates.map((template) => (
               <button
                 key={template.id}
                 type="button"
@@ -487,13 +585,51 @@ export const NewConversationStage: React.FC = () => {
                   <small>{template.description}</small>
                 </div>
                 <Icon name="plus" size="sm" />
-              </button>
-            ))}
+                </button>
+              ))}
+            </div>
           </div>
-        </div>
+        </details>
       )}
 
       <div className="sand-new-chat-body">
+        <div className="sand-new-chat-suggestions" data-testid="new-chat-human-candidates">
+          <div className="sand-new-chat-section-label">{t('newChat.teamMembers')}</div>
+          {filteredHumans.length === 0 ? (
+            <div className="sand-new-chat-empty">{t('newChat.noMatchingMembers')}</div>
+          ) : (
+            <div className="sand-new-chat-roster">
+              {filteredHumans.map((person) => (
+                <button
+                  key={person.id}
+                  type="button"
+                  className="sand-new-chat-candidate"
+                  data-testid={`new-chat-human-${person.id}`}
+                  onClick={() => {
+                    setRecipientHumanIds((prev) =>
+                      prev.includes(person.id) ? prev : [...prev, person.id],
+                    );
+                    setQuery('');
+                  }}
+                >
+                  <span className="sand-speaker-dot" style={{ background: '#d97706' }}>
+                    {person.display_name.slice(0, 1).toUpperCase()}
+                  </span>
+                  <div className="sand-new-chat-candidate__meta">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <strong>{person.display_name}</strong>
+                      <span>{person.employee_id}</span>
+                    </div>
+                    <small>
+                      {person.role_title} · {person.department || '—'}
+                    </small>
+                  </div>
+                  <Icon name="plus" size="sm" />
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
         <div className="sand-new-chat-suggestions">
           <div className="sand-new-chat-section-label">
             {filteredCandidates.length > 0 ? t('newChat.availableMembers') : t('newChat.allJoined')}
@@ -504,6 +640,7 @@ export const NewConversationStage: React.FC = () => {
                 key={bot.id}
                 type="button"
                 className="sand-new-chat-candidate"
+                data-testid={`new-chat-bot-${bot.id}`}
                 onClick={() => {
                   setRecipientIds((prev) => [...prev, bot.id]);
                   setQuery('');
@@ -544,10 +681,10 @@ export const NewConversationStage: React.FC = () => {
         onBrowserFilesSelected={(files) => void handleBrowserFiles(files)}
         attachmentNotice={attachmentNotice}
         onSend={() => void handleLaunch()}
-        disabled={recipientIds.length === 0}
+        disabled={!canLaunch}
         busy={busy}
         placeholder={
-          recipientIds.length === 0
+          !canLaunch
             ? t('newChat.placeholderEmpty')
             : isCreatingGroup
               ? t('newChat.placeholderGroup')

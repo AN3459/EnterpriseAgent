@@ -1736,7 +1736,23 @@ pub async fn create_group(
         ));
     }
 
-    let mut human_members = req.human_member_ids;
+    let known_principals = state
+        .agent_store
+        .list_principals()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let known_principal_ids: std::collections::HashSet<&str> =
+        known_principals.iter().map(|p| p.id.as_str()).collect();
+    let mut human_members: Vec<String> = Vec::new();
+    for uid in req.human_member_ids {
+        let uid = uid.trim().to_string();
+        if uid.is_empty() || human_members.iter().any(|existing| existing == &uid) {
+            continue;
+        }
+        if !known_principal_ids.contains(uid.as_str()) {
+            return Err((StatusCode::BAD_REQUEST, format!("human member `{uid}` not found")));
+        }
+        human_members.push(uid);
+    }
     if !human_members.contains(&caller.id) {
         human_members.push(caller.id.clone());
     }
@@ -1821,6 +1837,25 @@ pub async fn create_group(
         state
             .group_create_nonces
             .insert((caller.id.clone(), nonce.to_string()), profile.id.clone());
+    }
+    for uid in profile
+        .human_member_ids
+        .iter()
+        .filter(|uid| uid.as_str() != caller.id)
+    {
+        state.notify_permissions_updated(uid, "invited_to_group");
+        state.create_user_notification(
+            uid,
+            "system",
+            ea_protocol::NotificationPriority::Info,
+            &format!("{} 邀请你加入群聊「{}」", caller.display_name, profile.name),
+            &profile.description,
+            Some(&profile.id),
+            Some(&profile.name),
+            None,
+            None,
+            None,
+        );
     }
     Ok(Json(
         project_agent_for_viewer(&state, &caller, &profile).unwrap_or(profile),

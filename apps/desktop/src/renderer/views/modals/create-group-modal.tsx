@@ -3,7 +3,7 @@
  * selecting at least 1 member bot, designating a Primary Lead (`primary_agent_id`),
  * and enrolling human Principals.
  */
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import { CardDialog, CardField, Icon } from '../../components/index.js';
 import { useI18n } from '../../i18n/index.js';
@@ -29,6 +29,18 @@ export const CreateGroupModal: React.FC = () => {
   );
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [humanQuery, setHumanQuery] = useState('');
+
+  useEffect(() => {
+    void runtime.mainRpc
+      .listEnterprisePrincipals()
+      .then((principals) => {
+        if (principals.length > 0) {
+          runtime.appStore.update((prev) => ({ ...prev, principals }));
+        }
+      })
+      .catch(() => {});
+  }, [runtime]);
 
   const toggleBot = (botId: string) => {
     setSelectedIds((prev) => {
@@ -158,9 +170,26 @@ export const CreateGroupModal: React.FC = () => {
           <div className="sand-group-picker-block">
             <div className="sand-group-picker-header">
               <span>{t('groupModal.humans')}</span>
+              <input
+                value={humanQuery}
+                onChange={(e) => setHumanQuery(e.target.value)}
+                placeholder={t('adminConsole.adminSearch')}
+                aria-label={t('adminConsole.adminSearch')}
+              />
             </div>
             <div className="sand-group-human-chips">
-              {state.principals.map((p) => {
+              {state.principals
+                .filter((p) => {
+                  const q = humanQuery.trim().toLowerCase();
+                  return (
+                    !q ||
+                    [p.display_name, p.employee_id, p.department, p.email]
+                      .join(' ')
+                      .toLowerCase()
+                      .includes(q)
+                  );
+                })
+                .map((p) => {
                 const active = humanIds.includes(p.id);
                 return (
                   <button

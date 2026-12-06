@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 const ALICE: (&str, &str) = ("X-EA-Principal", "usr_alice");
 const BOB: (&str, &str) = ("X-EA-Principal", "usr_bob");
 const CAROL: (&str, &str) = ("X-EA-Principal", "usr_carol");
+const DAVE: (&str, &str) = ("X-EA-Principal", "usr_dave");
 
 async fn start_server(state: Arc<GatewayState>) -> (Client, String) {
     let app = build_router(state);
@@ -441,4 +442,104 @@ async fn owner_transfer_and_viewer_collaborator_approver_grants_e2e() {
         .unwrap();
     assert_eq!(collaborator_session.mode, ea_protocol::AgentMode::Execute);
     let _ = (MemoryScope::Agent, MemoryTier::Profile, AgentKind::TeamBot);
+}
+
+
+#[tokio::test]
+async fn create_group_with_humans_and_one_boro_notifies_invitees_and_restricts_outsiders_e2e() {
+    let data = tempfile::tempdir().unwrap();
+    let state = mock_state(data.path());
+    let (client, base) = start_server(state.clone()).await;
+    let mut dave = state.agent_store.resolve_principal("usr_carol");
+    dave.id = "usr_dave".to_string();
+    dave.employee_id = "E1004".to_string();
+    dave.display_name = "Dave Outside".to_string();
+    dave.email = "dave@enterprise.local".to_string();
+    dave.system_role = SystemRole::Member;
+    state.agent_store.upsert_principal(&dave).unwrap();
+    let roster = agents(&client, &base, ALICE).await;
+    let boro = roster
+        .iter()
+        .find(|a| a.kind == AgentKind::Personal)
+        .expect("personal Boro")
+        .id
+        .clone();
+
+    let mut rx = state.user_push_tx.subscribe();
+    let group: ea_protocol::AgentProfile = client
+        .post(format!("{base}/api/groups"))
+        .header(ALICE.0, ALICE.1)
+        .json(&json!({
+            "name": "Human Group",
+            "description": "One Boro and three humans",
+            "member_agent_ids": [boro],
+            "primary_agent_id": boro,
+            "human_member_ids": ["usr_alice", "usr_bob", "usr_carol"],
+            "visibility": "restricted",
+            "client_nonce": "group-humans-1"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(group.member_agent_ids.len(), 1);
+    for uid in ["usr_alice", "usr_bob", "usr_carol"] {
+        assert!(group.human_member_ids.iter().any(|id| id == uid));
+    }
+
+    let mut invited = Vec::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(800), async {
+        while let Ok((target, event)) = rx.recv().await {
+            if let ea_protocol::UserPushEvent::PermissionsUpdated { reason, .. } = event
+                && reason == "invited_to_group"
+            {
+                invited.push(target);
+            }
+        }
+    })
+    .await;
+    assert!(invited.iter().any(|id| id == "usr_bob"));
+    assert!(invited.iter().any(|id| id == "usr_carol"));
+    assert!(!invited.iter().any(|id| id == "usr_alice"));
+
+    let bob_agents = agents(&client, &base, BOB).await;
+    assert!(bob_agents.iter().any(|a| a.id == group.id));
+    let dave_agents = agents(&client, &base, DAVE).await;
+    assert!(!dave_agents.iter().any(|a| a.id == group.id));
+    let dave_open = client
+        .get(format!("{base}/api/agents/{}", group.id))
+        .header(DAVE.0, DAVE.1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dave_open.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let bob_notifications: Value = client
+        .get(format!("{base}/api/notifications"))
+        .header(BOB.0, BOB.1)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(bob_notifications["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n["title"].as_str().unwrap_or("").contains("Human Group")));
+
+    let room: ea_protocol::SessionMeta = client
+        .post(format!("{base}/api/agents/{}/sessions", group.id))
+        .header(BOB.0, BOB.1)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(room.agent_id.as_deref(), Some(group.id.as_str()));
 }
