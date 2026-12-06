@@ -5,8 +5,8 @@ import {
   brainMemorySubtitle,
   brainSectionMeta,
   docFilename,
-} from '../src/renderer/components/bot-brain-docs.js';
-import { translate } from '../src/shared/i18n/index.js';
+} from '../components/bot-brain-docs.js';
+import { translate } from '../../shared/i18n/index.js';
 
 test('brain docs cards expose SOUL.md and MEMORY.md filenames', () => {
   assert.equal(docFilename('soul'), 'SOUL.md');
