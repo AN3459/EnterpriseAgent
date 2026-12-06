@@ -627,6 +627,7 @@ export interface NotificationPreferences {
 
 export interface NotificationToast {
   id: string;
+  kind: string;
   title: string;
   body: string;
   priority: NotificationPriority;

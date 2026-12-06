@@ -1,26 +1,64 @@
 import React from 'react';
 import type { NotificationRecord } from '../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../app-runtime/index.js';
-import { IconButton } from './index.js';
+import { useI18n } from '../i18n/index.js';
 
-function kindLabel(kind: string): string {
-  if (kind === 'approval_required') return 'APR';
-  if (kind === 'routine_report') return 'RPT';
-  if (kind === 'reminder') return 'REM';
-  return 'SYS';
+type Translate = ReturnType<typeof useI18n>['t'];
+
+function kindLabel(kind: string, t: Translate): string {
+  if (kind === 'approval_required') return t('notifications.typeApproval');
+  if (kind === 'routine_report') return t('notifications.typeReport');
+  if (kind === 'reminder') return t('notifications.typeReminder');
+  return t('notifications.typeSystem');
 }
 
-function relativeTime(ms: number): string {
+function displayTitle(
+  notification: { kind: string; title: string },
+  t: Translate,
+): string {
+  if (notification.kind === 'reminder' && notification.title.startsWith('Reminder: ')) {
+    return `${t('notifications.typeReminder')}: ${notification.title.slice('Reminder: '.length)}`;
+  }
+  if (notification.kind === 'routine_report' && notification.title.startsWith('Report: ')) {
+    return `${t('notifications.typeReport')}: ${notification.title.slice('Report: '.length)}`;
+  }
+  if (
+    notification.kind === 'approval_required' &&
+    notification.title.startsWith('Approval required: ')
+  ) {
+    return `${t('notifications.typeApproval')}: ${notification.title.slice('Approval required: '.length)}`;
+  }
+  if (notification.title === 'Task completed') return t('notifications.taskCompleted');
+  return notification.title;
+}
+
+function displayBody(
+  notification: { kind: string; title: string; body: string },
+  t: Translate,
+): string {
+  if (notification.kind === 'reminder' && notification.title === 'Task completed') {
+    const seconds = notification.body.match(/finished in (\d+) seconds/)?.[1] ?? '';
+    return t('notifications.taskCompletedBody', { seconds });
+  }
+  return notification.body;
+}
+
+function relativeTime(ms: number, t: Translate, locale: string): string {
   const delta = Math.max(0, Date.now() - ms);
-  if (delta < 60_000) return 'just now';
-  if (delta < 3_600_000) return `${Math.floor(delta / 60_000)}m ago`;
-  if (delta < 86_400_000) return `${Math.floor(delta / 3_600_000)}h ago`;
-  return new Date(ms).toLocaleDateString();
+  if (delta < 60_000) return t('notifications.justNow');
+  if (delta < 3_600_000)
+    return t('notifications.minutesAgo', { count: String(Math.floor(delta / 60_000)) });
+  if (delta < 86_400_000)
+    return t('notifications.hoursAgo', { count: String(Math.floor(delta / 3_600_000)) });
+  if (delta < 7 * 86_400_000)
+    return t('notifications.daysAgo', { count: String(Math.floor(delta / 86_400_000)) });
+  return new Date(ms).toLocaleDateString(locale);
 }
 
 export const NotificationCenter: React.FC = () => {
   const runtime = useAppRuntime();
   const state = useAppState();
+  const { t, locale } = useI18n();
   const [filter, setFilter] = React.useState<'all' | 'unread'>('all');
   const unread = state.unreadNotificationCount;
   const notifications = state.notifications.filter((n) =>
@@ -34,7 +72,7 @@ export const NotificationCenter: React.FC = () => {
         <button
           type="button"
           className="sand-notification-bell"
-          aria-label="Notifications"
+          aria-label={t('notifications.bellAria')}
           onClick={() => runtime.toggleNotificationCenter()}
         >
           <svg
@@ -52,30 +90,30 @@ export const NotificationCenter: React.FC = () => {
             <path d="M13.7 21a2 2 0 0 1-3.4 0" />
           </svg>
           {unread > 0 && <span className="sand-notification-badge">{unread > 99 ? '99+' : unread}</span>}
-          {prefs?.doNotDisturb && <span className="sand-notification-moon">DND</span>}
+          {prefs?.doNotDisturb && <span className="sand-notification-moon">{t('notifications.dnd')}</span>}
         </button>
       </div>
 
       {state.notificationCenterOpen && (
-        <div className="sand-notification-drawer" role="dialog" aria-label="Notification center">
+        <div className="sand-notification-drawer" role="dialog" aria-label={t('notifications.centerAria')}>
           <header>
-            <strong>Notifications</strong>
+            <strong>{t('notifications.title')}</strong>
             <button type="button" className="sand-btn" data-size="sm" onClick={() => runtime.toggleNotificationCenter(false)}>
-              Close
+              {t('notifications.close')}
             </button>
           </header>
           <div className="sand-notification-toolbar">
             <button type="button" data-active={filter === 'all'} onClick={() => setFilter('all')}>
-              All
+              {t('notifications.all')}
             </button>
             <button type="button" data-active={filter === 'unread'} onClick={() => setFilter('unread')}>
-              Unread
+              {t('notifications.unread')}
             </button>
             <button type="button" onClick={() => void runtime.markAllNotificationsRead()}>
-              Mark all read
+              {t('notifications.markAllRead')}
             </button>
             <button type="button" onClick={() => void runtime.clearReadNotifications()}>
-              Clear read
+              {t('notifications.clearRead')}
             </button>
             <label>
               <input
@@ -85,12 +123,12 @@ export const NotificationCenter: React.FC = () => {
                   void runtime.updateNotificationPreferences({ doNotDisturb: e.target.checked })
                 }
               />
-              Do not disturb
+              {t('notifications.doNotDisturb')}
             </label>
           </div>
           <div className="sand-notification-list">
             {notifications.length === 0 ? (
-              <div className="sand-notification-empty">You are all caught up.</div>
+              <div className="sand-notification-empty">{t('notifications.empty')}</div>
             ) : (
               notifications.map((item) => (
                 <article
@@ -100,12 +138,12 @@ export const NotificationCenter: React.FC = () => {
                   data-priority={item.priority}
                 >
                   <div className="sand-notification-card__head">
-                    <span className="sand-notification-kind">{kindLabel(item.kind)}</span>
-                    <strong>{item.title}</strong>
-                    <small>{relativeTime(item.created_at_ms)}</small>
+                    <span className="sand-notification-kind">{kindLabel(item.kind, t)}</span>
+                    <strong>{displayTitle(item, t)}</strong>
+                    <small>{relativeTime(item.created_at_ms, t, locale)}</small>
                   </div>
                   {item.agent_name && <div className="sand-notification-source">@{item.agent_name}</div>}
-                  <p>{item.body}</p>
+                  <p>{displayBody(item, t)}</p>
                   <div className="sand-notification-actions">
                     <button
                       type="button"
@@ -113,7 +151,7 @@ export const NotificationCenter: React.FC = () => {
                       data-size="sm"
                       onClick={() => void runtime.openNotification(item)}
                     >
-                      Open chat
+                      {t('notifications.openChat')}
                     </button>
                     {item.report_session_id && item.report_session_id !== item.target_session_id && (
                       <button
@@ -124,7 +162,7 @@ export const NotificationCenter: React.FC = () => {
                           void runtime.selectSession(item.report_session_id!).catch(() => {})
                         }
                       >
-                        Execution details
+                        {t('notifications.executionDetails')}
                       </button>
                     )}
                     {!item.read_at_ms && (
@@ -134,7 +172,7 @@ export const NotificationCenter: React.FC = () => {
                         data-size="sm"
                         onClick={() => void runtime.markNotificationRead(item.id)}
                       >
-                        Mark read
+                        {t('notifications.markRead')}
                       </button>
                     )}
                   </div>
@@ -153,8 +191,8 @@ export const NotificationCenter: React.FC = () => {
             data-priority={toast.priority}
           >
             <div>
-              <strong>{toast.title}</strong>
-              <p>{toast.body}</p>
+              <strong>{displayTitle(toast, t)}</strong>
+              <p>{displayBody(toast, t)}</p>
             </div>
             <div className="sand-notification-toast__actions">
               {toast.targetSessionId && (
@@ -167,15 +205,17 @@ export const NotificationCenter: React.FC = () => {
                     void runtime.selectSession(toast.targetSessionId!).catch(() => {});
                   }}
                 >
-                  View
+                  {t('notifications.view')}
                 </button>
               )}
-              <IconButton
-                icon="close"
-                label="Dismiss notification"
-                size="sm"
+              <button
+                type="button"
+                className="sand-btn"
+                data-size="sm"
                 onClick={() => runtime.dismissNotificationToast(toast.id)}
-              />
+              >
+                {t('notifications.dismiss')}
+              </button>
             </div>
           </article>
         ))}

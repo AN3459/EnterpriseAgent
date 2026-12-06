@@ -3804,13 +3804,17 @@ code,
 }
 .sand-notification-toasts {
   position: fixed;
-  top: 62px;
-  right: 62px;
+  left: calc(var(--sand-sidebar-width) + 18px);
+  bottom: 92px;
   z-index: 68;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  width: min(360px, calc(100vw - 90px));
+  width: min(380px, calc(100vw - var(--sand-sidebar-width) - 36px));
+}
+.sand-shell[data-sidebar-collapsed='true'] .sand-notification-toasts {
+  left: calc(var(--sand-sidebar-rail-width) + 18px);
+  width: min(380px, calc(100vw - var(--sand-sidebar-rail-width) - 36px));
 }
 .sand-notification-toast {
   display: flex;
@@ -3831,10 +3835,19 @@ code,
   font-size: 12px;
   color: var(--sand-text-secondary);
 }
+.sand-notification-toast > div:first-child {
+  min-width: 0;
+  flex: 1;
+}
 .sand-notification-toast__actions {
   margin-left: auto;
   display: flex;
+  flex-shrink: 0;
   gap: 4px;
+  align-items: flex-start;
+}
+.sand-notification-toast__actions .sand-btn {
+  white-space: nowrap;
 }
 
 .sand-proactive-delivery-badge {

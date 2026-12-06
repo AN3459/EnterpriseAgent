@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { decideNotificationDelivery } from '../src/renderer/notification-delivery.js';
+import { translate } from '../src/shared/i18n/index.js';
 import {
   createEmptyTranscriptState,
   reduceSessionEvent,
@@ -118,4 +119,18 @@ test('logout clears notification state and resets the OS badge before account sw
   } finally {
     (globalThis as { window?: unknown }).window = previousWindow;
   }
+});
+
+
+test('notification UI strings and relative-time labels are localized in Chinese and Japanese', () => {
+  assert.equal(translate('zh-CN', 'notifications.title'), '通知中心');
+  assert.equal(translate('zh-CN', 'notifications.dismiss'), '关闭提醒');
+  assert.equal(translate('zh-CN', 'notifications.openChat'), '打开对话');
+  assert.equal(
+    translate('zh-CN', 'notifications.proactiveDelivery', { title: '服务巡检' }),
+    '定时报告送达 · 服务巡检',
+  );
+  assert.equal(translate('zh-CN', 'notifications.minutesAgo', { count: '5' }), '5 分钟前');
+  assert.equal(translate('ja-JP', 'notifications.title'), '通知センター');
+  assert.equal(translate('ja-JP', 'notifications.typeApproval'), '承認待ち');
 });

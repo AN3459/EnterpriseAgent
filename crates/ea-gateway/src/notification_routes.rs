@@ -97,21 +97,45 @@ pub async fn clear_read(
     Ok(Json(json!({ "deleted": deleted })))
 }
 
+#[derive(Deserialize, Default)]
+pub struct TestNotificationRequest {
+    pub locale: Option<String>,
+}
+
 pub async fn test_notification(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
+    payload: Option<Json<TestNotificationRequest>>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
     let caller = resolve_caller_principal(&state, &headers)?;
+    let locale = payload
+        .as_ref()
+        .and_then(|Json(req)| req.locale.as_deref())
+        .unwrap_or("en-US");
+    let (title, body) = match locale {
+        "zh-CN" => (
+            "EnterpriseAgent 通知已可用",
+            "这是一条来自桌面工作区的测试通知。",
+        ),
+        "ja-JP" => (
+            "EnterpriseAgent の通知が利用できます",
+            "デスクトップワークスペースからのテスト通知です。",
+        ),
+        _ => (
+            "EnterpriseAgent notifications are working",
+            "This is a test notification from your desktop workspace.",
+        ),
+    };
     let notification = state
         .create_user_notification(
             &caller.id,
             "system",
             NotificationPriority::Info,
-            "EnterpriseAgent notifications are working",
-            "This is a test notification from your desktop workspace.",
+            title,
+            body,
             None,
             None,
             None,

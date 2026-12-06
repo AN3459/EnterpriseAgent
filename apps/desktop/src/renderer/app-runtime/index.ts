@@ -1556,6 +1556,7 @@ export class AppRuntime {
     if (mode !== 'toast') return;
     const toast: NotificationToast = {
       id: notification.id,
+      kind: notification.kind,
       title: notification.title,
       body: notification.body,
       priority: notification.priority,

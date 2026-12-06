@@ -937,7 +937,7 @@ export const TranscriptStage: React.FC = () => {
                         else rowRefs.current.delete(item.id);
                       }}
                     >
-                      定时报告送达 · {item.title}
+                      {t('notifications.proactiveDelivery', { title: item.title })}
                     </div>
                   );
                   break;

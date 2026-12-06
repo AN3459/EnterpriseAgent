@@ -114,7 +114,7 @@ export function createBotHandlers(host: MainHandlerHost) {
     sendTestNotification: async () =>
       http.post<{ notification: NotificationRecord; unread_count: number }>(
         '/api/notifications/test',
-        {},
+        { locale: host.settings.get().locale },
       ),
 
     listGrokBotMemories: async ({

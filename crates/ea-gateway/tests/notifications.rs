@@ -397,3 +397,27 @@ async fn notify_user_tool_and_approval_urgent_notification_e2e() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn test_notification_payload_is_localized_by_request_locale() {
+    let data = tempfile::tempdir().unwrap();
+    let state = mock_state(data.path());
+    let (client, base) = start_server(state).await;
+    for (locale, title) in [
+        ("zh-CN", "EnterpriseAgent 通知已可用"),
+        ("ja-JP", "EnterpriseAgent の通知が利用できます"),
+        ("en-US", "EnterpriseAgent notifications are working"),
+    ] {
+        let value: Value = client
+            .post(format!("{base}/api/notifications/test"))
+            .header(ALICE.0, ALICE.1)
+            .json(&json!({ "locale": locale }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(value["notification"]["title"], title);
+    }
+}
