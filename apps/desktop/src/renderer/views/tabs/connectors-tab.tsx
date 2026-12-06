@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import type {
   AgentConnector,
-  AgentConnectorsResponse,
+  AgentConnectorsLoadError,
+  AgentConnectorsResult,
   AgentProfile,
   DeviceCodeChallenge,
   McpPresetTemplate,
@@ -51,6 +52,13 @@ const knownIcons: Readonly<Record<string, IconName>> = {
   terminal: 'terminal',
 };
 
+export const connectorLoadErrorLabel: Record<AgentConnectorsLoadError, MessageKey> = {
+  not_found: 'connectors.endpointMissing',
+  sign_in: 'connectors.signInRequired',
+  forbidden: 'connectors.accessDenied',
+  unavailable: 'connectors.loadError',
+};
+
 export function useAgentConnectors(agentId: string | undefined) {
   const runtime = useAppRuntime();
   const snapshot = useAppState();
@@ -59,24 +67,27 @@ export function useAgentConnectors(agentId: string | undefined) {
   const [entry, setEntry] = useState<{
     login: string;
     agentId: string;
-    data: AgentConnectorsResponse | null;
+    revision: number;
+    data: AgentConnectorsResult;
   }>();
   useEffect(() => {
     if (!agentId || !login) return;
     let active = true;
     void runtime.mainRpc.listAgentConnectors({ agentId }).then(
       (data) => {
-        if (active) setEntry({ agentId, login, data });
+        if (active) setEntry({ agentId, login, revision, data });
       },
       () => {
-        if (active) setEntry({ agentId, login, data: null });
+        if (active) setEntry({ agentId, login, revision, data: { error: 'unavailable' } });
       },
     );
     return () => {
       active = false;
     };
   }, [runtime, agentId, login, revision]);
-  return login && entry?.agentId === agentId && entry?.login === login ? entry.data : undefined;
+  if (!login || !entry || entry.agentId !== agentId || entry.login !== login) return undefined;
+  if ('error' in entry.data && entry.revision !== revision) return undefined;
+  return entry.data;
 }
 
 export function ConnectorsTab({ agent }: { agent: AgentProfile }) {
@@ -168,12 +179,12 @@ export function ConnectorsPanel({
 }: {
   agentId: string;
   team: boolean;
-  result: AgentConnectorsResponse | null | undefined;
+  result: AgentConnectorsResult | undefined;
   api: ConnectorApi;
   refresh: () => void;
 }) {
   const { t, formatNumber } = useI18n();
-  const canConfigure = result?.can_configure === true;
+  const canConfigure = result != null && 'can_configure' in result && result.can_configure;
   const [presets, setPresets] = useState<McpPresetTemplate[]>([]);
   const [runtimes, setRuntimes] = useState<McpRuntimeCheck[]>([]);
   const [mode, setMode] = useState<'templates' | 'paste' | 'advanced'>('templates');
@@ -218,7 +229,18 @@ export function ConnectorsPanel({
   }, [api, canConfigure]);
 
   if (result === undefined) return <p role="status">{t('common.loading')}</p>;
-  if (result === null) return <p role="alert">{t('connectors.loadError')}</p>;
+  if ('error' in result) {
+    return (
+      <div className="sand-connector-section">
+        <p role="alert">{t(connectorLoadErrorLabel[result.error])}</p>
+        <div className="sand-connector-actions">
+          <button type="button" className="sand-btn" data-size="sm" onClick={refresh}>
+            {t('connectors.retry')}
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   async function run(action: () => Promise<void>, errorKey: MessageKey = 'connectors.actionError') {
     setFeedback(undefined);

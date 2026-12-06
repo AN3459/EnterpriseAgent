@@ -4,7 +4,7 @@ import { externalMcpSpecField } from './integrations.js';
 import { rpcLiteral, rpcUnion, rpcArray, rpcBoolean, rpcNullable, rpcObject, rpcOptional, rpcString } from '../ipc/schema.js';
 import type {
   AgentProfile,
-  AgentConnectorsResponse,
+  AgentConnectorsResult,
   DeviceCodeChallenge,
   DeviceCodePoll,
   McpPresetTemplate,
@@ -91,7 +91,7 @@ export function createBotMethods() {
     listMcpPresets: rpcMethod<McpPresetTemplate[]>().noArgs,
     checkMcpRuntimes: rpcMethod<McpRuntimeCheck[]>().noArgs,
     parseMcpSnippet: rpcMethod<{ servers: McpSnippetServer[] }>().args({ snippet: nonBlankString }),
-    listAgentConnectors: rpcMethod<AgentConnectorsResponse>().args({ agentId: agentIdField }),
+    listAgentConnectors: rpcMethod<AgentConnectorsResult>().args({ agentId: agentIdField }),
     upsertAgentConnector: rpcMethod<McpServerStatus>().args({
       agentId: agentIdField,
       id: rpcOptional(nonBlankString),

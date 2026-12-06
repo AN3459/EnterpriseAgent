@@ -543,6 +543,16 @@ export class AppRuntime {
     if (!Array.isArray(roster.agents)) {
       throw new Error('Coordinator roster missing agents array');
     }
+    const boro = roster.agents.find((agent) => agent.kind === 'personal');
+    if (!boro) throw new Error('Connector smoke test requires a personal Boro');
+    const connectors = await this.mainRpc.listAgentConnectors({ agentId: boro.id });
+    if ('error' in connectors || !connectors.can_configure || !Array.isArray(connectors.connectors)) {
+      throw new Error('Connector smoke test could not load the personal Boro configuration');
+    }
+    const presets = await this.mainRpc.listMcpPresets();
+    if (!presets.some((preset) => preset.id === 'outlook')) {
+      throw new Error('Connector smoke test could not load the Outlook preset');
+    }
     const targetAgent = roster.agents[0];
     const created = await coord.createAgentSession({
       agentId: targetAgent?.id ?? null,

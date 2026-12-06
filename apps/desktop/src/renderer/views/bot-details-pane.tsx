@@ -42,7 +42,7 @@ import {
   MediaLightboxModal,
   WorktreeApplyCard,
 } from '../components/index.js';
-import { useAgentConnectors } from './tabs/connectors-tab.js';
+import { connectorLoadErrorLabel, useAgentConnectors } from './tabs/connectors-tab.js';
 import { useI18n } from '../i18n/index.js';
 
 export const BotDetailsPane: React.FC = () => {
@@ -113,7 +113,9 @@ export const BotDetailsPane: React.FC = () => {
     sidebar.infoPaneOpen && selectedAgent?.kind !== 'group' ? selectedAgent?.id : undefined,
   );
   const renderConnectors = (agentId: string) => {
-    const active = connectorData?.connectors.filter((connector) => connector.connected) ?? [];
+    const active = connectorData && 'connectors' in connectorData
+      ? connectorData.connectors.filter((connector) => connector.connected)
+      : [];
     const accounts = active.flatMap((connector) =>
       connector.server.account_identity ? [connector.server.account_identity] : [],
     );
@@ -122,7 +124,7 @@ export const BotDetailsPane: React.FC = () => {
       title={t('botConfig.tabs.connectors')}
       description={[...accounts, ...(count ? [t('connectors.summary', { count })] : [])].join(' · ')
         || t(connectorData === undefined ? 'common.loading'
-          : connectorData === null ? 'connectors.loadError' : 'connectors.summaryEmpty')}
+          : 'error' in connectorData ? connectorLoadErrorLabel[connectorData.error] : 'connectors.summaryEmpty')}
       leading={<Icon name="globe" size="md" />}
       onClick={() => runtime.openModal({ kind: 'bot-config', agentId, initialTab: 'connectors' })}
     />;

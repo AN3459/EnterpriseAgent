@@ -1,7 +1,9 @@
+import { GatewayHttpError } from '../../coordinator/transport/gateway-http.js';
 import type { MainArguments } from '../../shared/desktop-contracts/edges.js';
 import type {
   AgentProfile,
   AgentConnectorsResponse,
+  AgentConnectorsResult,
   DeviceCodeChallenge,
   DeviceCodePoll,
   McpPresetTemplate,
@@ -38,8 +40,20 @@ export function createBotHandlers(host: MainHandlerHost) {
     checkMcpRuntimes: async () => http.get<McpRuntimeCheck[]>('/api/mcp/runtimes'),
     parseMcpSnippet: async (args: MainArguments<'parseMcpSnippet'>) =>
       http.post<{ servers: McpSnippetServer[] }>('/api/mcp/parse-snippet', args),
-    listAgentConnectors: async ({ agentId }: MainArguments<'listAgentConnectors'>) =>
-      http.get<AgentConnectorsResponse>(connectorPath(agentId)),
+    listAgentConnectors: async ({
+      agentId,
+    }: MainArguments<'listAgentConnectors'>): Promise<AgentConnectorsResult> => {
+      try {
+        return await http.get<AgentConnectorsResponse>(connectorPath(agentId));
+      } catch (error) {
+        if (error instanceof GatewayHttpError) {
+          if (error.httpStatus === 404) return { error: 'not_found' };
+          if (error.httpStatus === 401) return { error: 'sign_in' };
+          if (error.httpStatus === 403) return { error: 'forbidden' };
+        }
+        return { error: 'unavailable' };
+      }
+    },
     upsertAgentConnector: async ({ agentId, ...args }: MainArguments<'upsertAgentConnector'>) =>
       http.post<McpServerStatus>(connectorPath(agentId), args),
     deleteAgentConnector: async ({ agentId, connectorId }: MainArguments<'deleteAgentConnector'>) =>

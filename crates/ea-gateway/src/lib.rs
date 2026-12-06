@@ -57,6 +57,8 @@ use crate::store::SessionStore;
 
 pub struct GatewayState {
     pub data_dir: PathBuf,
+    /// Startup metadata for the running image. The path can point to a rebuilt binary later.
+    binary_mtime_ms: Option<i64>,
     pub auth_token: Option<String>,
     pub config: RwLock<DaemonConfig>,
     pub sessions: DashMap<String, SessionHandle>,
@@ -105,6 +107,12 @@ impl GatewayState {
         auth_token: Option<String>,
         llm: Arc<dyn LlmClient>,
     ) -> anyhow::Result<Arc<Self>> {
+        let binary_mtime_ms = std::env::current_exe()
+            .ok()
+            .and_then(|exe| std::fs::metadata(exe).ok())
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|duration| i64::try_from(duration.as_millis()).ok());
         std::fs::create_dir_all(&data_dir)?;
         let config = load_or_init_config(&data_dir)?;
         let db_path = data_dir.join("enterprise_agent.db");
@@ -125,6 +133,7 @@ impl GatewayState {
 
         let state = Arc::new_cyclic(|weak| Self {
             data_dir,
+            binary_mtime_ms,
             auth_token: auth_token.filter(|t| !t.trim().is_empty()),
             config: RwLock::new(config),
             sessions: DashMap::new(),
@@ -1396,12 +1405,7 @@ async fn health_handler(State(state): State<Arc<GatewayState>>) -> Json<HealthRe
         default_provider: cfg.provider.redacted(),
         auth_required: state.auth_token.is_some(),
         pid: std::process::id(),
-        binary_mtime_ms: std::env::current_exe()
-            .ok()
-            .and_then(|exe| std::fs::metadata(exe).ok())
-            .and_then(|meta| meta.modified().ok())
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .and_then(|duration| i64::try_from(duration.as_millis()).ok()),
+        binary_mtime_ms: state.binary_mtime_ms,
     })
 }
 

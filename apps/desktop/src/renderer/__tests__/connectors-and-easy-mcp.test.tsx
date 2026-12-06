@@ -2,8 +2,11 @@
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { GatewayHttpClient } from '../../coordinator/transport/gateway-http.js';
+import { createBotHandlers } from '../../main/ipc-handlers/bots.js';
+import type { MainHandlerHost } from '../../main/ipc-handlers/types.js';
 import type {
-  AgentConnectorsResponse,
+  AgentConnectorsResult,
   McpPresetTemplate,
   McpServerStatus,
 } from '../../shared/ea-types.js';
@@ -134,7 +137,7 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-async function mount(team: boolean, result: AgentConnectorsResponse, api = mocks()) {
+async function mount(team: boolean, result: AgentConnectorsResult, api = mocks()) {
   const refresh = vi.fn();
   await act(async () =>
     root.render(
@@ -179,6 +182,40 @@ async function type(label: string, value: string) {
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
 }
+
+it('explains a missing daemon endpoint and lets the user retry without reopening the tab', async () => {
+  const http = new GatewayHttpClient({
+    getBaseUrl: () => 'http://127.0.0.1:9800',
+    getAuthToken: () => '',
+    getPrincipalId: () => 'usr_bob',
+  });
+  const handlers = createBotHandlers({ coordinator: { http } } as MainHandlerHost);
+  const fetch = vi
+    .spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(new Response(null, { status: 404 }));
+  let result;
+  try {
+    result = await handlers.listAgentConnectors({ agentId: 'bob-boro' });
+    expect(fetch).toHaveBeenCalledWith(
+      'http://127.0.0.1:9800/api/agents/bob-boro/connectors',
+      expect.anything(),
+    );
+  } finally {
+    fetch.mockRestore();
+  }
+  const { api, refresh } = await mount(false, result);
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+    'Check that the daemon is up to date',
+  );
+  expect(api.listMcpPresets).not.toHaveBeenCalled();
+  await click('Retry');
+  expect(refresh).toHaveBeenCalledOnce();
+  for (const locale of SUPPORTED_LOCALES) {
+    const t = createTranslator(locale);
+    expect(t('connectors.endpointMissing')).not.toBe('connectors.endpointMissing');
+    expect(t('connectors.retry')).not.toBe('connectors.retry');
+  }
+});
 
 describe('Agent connector panel', () => {
   it('lets a personal Boro owner authorize Outlook using the Microsoft device flow', async () => {

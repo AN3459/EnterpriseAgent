@@ -669,6 +669,12 @@ export interface AgentConnectorsResponse {
   connectors: AgentConnector[];
 }
 
+export type AgentConnectorsLoadError = 'not_found' | 'sign_in' | 'forbidden' | 'unavailable';
+
+export type AgentConnectorsResult =
+  | AgentConnectorsResponse
+  | { error: AgentConnectorsLoadError };
+
 export interface McpPresetTemplate {
   id: string;
   icon: string;
