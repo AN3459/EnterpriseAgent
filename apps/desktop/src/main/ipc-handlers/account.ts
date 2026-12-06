@@ -1,5 +1,10 @@
 import type { MainArguments } from '../../shared/desktop-contracts/edges.js';
-import type { AuthSessionInfo, DaemonConfig, PrincipalRecord } from '../../shared/ea-types.js';
+import type {
+  AdminSystemOverview,
+  AuthSessionInfo,
+  DaemonConfig,
+  PrincipalRecord,
+} from '../../shared/ea-types.js';
 import { translate } from '../../shared/i18n/index.js';
 import type { MainHandlerHost } from './types.js';
 
@@ -91,6 +96,30 @@ export function createAccountHandlers(host: MainHandlerHost) {
       principalId,
     }: MainArguments<'deleteEnterprisePrincipal'>) =>
       http.delete<{ deleted: boolean }>(`/api/principals/${encodeURIComponent(principalId)}`),
+
+    getAdminSystemOverview: async () =>
+      http.get<AdminSystemOverview>('/api/admin/overview'),
+
+    patchUserRoleAndProfile: async ({
+      userId,
+      ...body
+    }: MainArguments<'patchUserRoleAndProfile'>) =>
+      http.patch<PrincipalRecord>(`/api/admin/users/${encodeURIComponent(userId)}/role`, body),
+
+    putUserAssignments: async ({
+      userId,
+      ...body
+    }: MainArguments<'putUserAssignments'>) =>
+      http.put<AdminSystemOverview>(
+        `/api/admin/users/${encodeURIComponent(userId)}/assignments`,
+        body,
+      ),
+
+    transferAgentOwner: async ({
+      agentId,
+      ...body
+    }: MainArguments<'transferAgentOwner'>) =>
+      http.post(`/api/agents/${encodeURIComponent(agentId)}/owner`, body),
 
     getEndpointSettings: async () => {
       const s = host.settings.get();

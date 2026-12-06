@@ -7,6 +7,7 @@
  */
 import React, { useEffect, useState } from 'react';
 import type {
+  AgentProfile,
   AgentTaskView,
   AgentWorkSnapshot,
   AttachmentPreviewPayload,
@@ -63,6 +64,7 @@ export const BotDetailsPane: React.FC = () => {
   const [taskThreads, setTaskThreads] = useState<AgentTaskView[]>([]);
   const [agentWork, setAgentWork] = useState<AgentWorkSnapshot | null>(null);
   const [pendingReviews, setPendingReviews] = useState<TeamReviewItem[]>([]);
+  const [humanQuery, setHumanQuery] = useState('');
   const [sharedArtifacts, setSharedArtifacts] = useState<GroupSharedArtifact[]>([]);
   const [artifactPreview, setArtifactPreview] = useState<GroupSharedArtifactContent | null>(null);
 
@@ -140,6 +142,21 @@ export const BotDetailsPane: React.FC = () => {
   const candidateToAdd = state.agents.filter(
     (a) => a.kind !== 'group' && !groupMemberIds.includes(a.id),
   );
+  const humanMemberIds = activeAgent?.human_member_ids ?? [];
+  const humanMembers = humanMemberIds
+    .map((id) => state.principals.find((p) => p.id === id))
+    .filter((p): p is NonNullable<typeof p> => Boolean(p));
+  const candidateHumans = state.principals.filter((p) => {
+    if (humanMemberIds.includes(p.id)) return false;
+    const q = humanQuery.trim().toLowerCase();
+    return (
+      !q ||
+      [p.display_name, p.employee_id, p.department, p.email]
+        .join(' ')
+        .toLowerCase()
+        .includes(q)
+    );
+  });
   const groupCheckpoints = transcript?.checkpoints ?? [];
 
   const sessionFiles = activeSession
@@ -519,6 +536,117 @@ export const BotDetailsPane: React.FC = () => {
                 />
               );
             })}
+          </CardItems>
+
+          <CardItems title={t('details.humanMembers', { count: humanMembers.length })}>
+            {humanMembers.map((person) => {
+              const isOwner = person.id === activeAgent.owner_id;
+              const isManager = (activeAgent.managers ?? []).includes(person.id);
+              return (
+                <CardItem
+                  key={`human-${person.id}`}
+                  title={person.display_name}
+                  description={`${person.employee_id || person.id} · ${person.department || '—'} · ${
+                    isOwner ? t('details.groupOwner') : person.role_title || '—'
+                  }${isManager ? ` · ${t('details.groupManager')}` : ''}`}
+                  trailing={
+                    canTuneTeamBot && !isOwner ? (
+                      <div
+                        style={{ display: 'flex', gap: '4px', alignItems: 'center' }}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          className="sand-btn"
+                          data-size="sm"
+                          onClick={() =>
+                            void runtime.setGroupMembers(activeAgent.id, {
+                              member_agent_ids: groupMemberIds,
+                              primary_agent_id: activeAgent.primary_agent_id,
+                              human_member_ids: humanMemberIds,
+                              managers: isManager
+                                ? (activeAgent.managers ?? []).filter((m) => m !== person.id)
+                                : [...(activeAgent.managers ?? []), person.id],
+                            })
+                          }
+                        >
+                          {isManager ? t('details.removeManager') : t('details.setManager')}
+                        </button>
+                        <button
+                          type="button"
+                          className="sand-btn"
+                          data-size="sm"
+                          onClick={() =>
+                            void runtime.setGroupMembers(activeAgent.id, {
+                              member_agent_ids: groupMemberIds,
+                              primary_agent_id: activeAgent.primary_agent_id,
+                              human_member_ids: humanMemberIds.filter((id) => id !== person.id),
+                              managers: (activeAgent.managers ?? []).filter((m) => m !== person.id),
+                            })
+                          }
+                        >
+                          {t('details.removeFromGroup')}
+                        </button>
+                      </div>
+                    ) : isOwner ? (
+                      <span className="sand-lead-pill">{t('details.groupOwner')}</span>
+                    ) : undefined
+                  }
+                />
+              );
+            })}
+            {canTuneTeamBot && (
+              <>
+                <input
+                  value={humanQuery}
+                  onChange={(e) => setHumanQuery(e.target.value)}
+                  placeholder={t('details.searchHumans')}
+                  aria-label={t('details.searchHumans')}
+                />
+                {candidateHumans.slice(0, 12).map((person) => (
+                  <CardItem
+                    key={`cand-${person.id}`}
+                    title={person.display_name}
+                    description={`${person.employee_id || person.id} · ${person.department || '—'}`}
+                    trailing={
+                      <button
+                        type="button"
+                        className="sand-btn"
+                        data-size="sm"
+                        onClick={() =>
+                          void runtime.setGroupMembers(activeAgent.id, {
+                            member_agent_ids: groupMemberIds,
+                            primary_agent_id: activeAgent.primary_agent_id,
+                            human_member_ids: [...humanMemberIds, person.id],
+                            managers: activeAgent.managers ?? [],
+                          })
+                        }
+                      >
+                        {t('adminConsole.adminAdd')}
+                      </button>
+                    }
+                  />
+                ))}
+                <label className="sand-checkbox-row">
+                  <span>{t('details.visibility')}</span>
+                  <select
+                    value={activeAgent.visibility}
+                    onChange={(e) =>
+                      void runtime.setGroupMembers(activeAgent.id, {
+                        member_agent_ids: groupMemberIds,
+                        primary_agent_id: activeAgent.primary_agent_id,
+                        human_member_ids: humanMemberIds,
+                        managers: activeAgent.managers ?? [],
+                        visibility: e.target.value as AgentProfile['visibility'],
+                      })
+                    }
+                  >
+                    <option value="restricted">{t('adminConsole.adminRestricted')}</option>
+                    <option value="organization">{t('adminConsole.adminPublic')}</option>
+                  </select>
+                </label>
+              </>
+            )}
           </CardItems>
 
           {canTuneTeamBot && (

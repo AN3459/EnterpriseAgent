@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import type { AgentProfile, BotAccessGrant, BotVisibility } from '../../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
-import { canManageAgentProfile } from '../../bot-config-navigation/index.js';
+import { canConfigureSystem, canManageTeamBot } from '../../bot-config-navigation/index.js';
 import { CardField, CardItem, CardItems } from '../../components/index.js';
 import { useI18n } from '../../i18n/index.js';
 
@@ -9,7 +9,12 @@ export const AccessTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
   const runtime = useAppRuntime();
   const state = useAppState();
   const { t } = useI18n();
-  const editable = canManageAgentProfile(agent, state.activePrincipalId);
+  const currentPrincipal = state.authSession?.principal ?? null;
+  const isSysAdmin = canConfigureSystem(currentPrincipal);
+  const editable = canManageTeamBot(agent, currentPrincipal);
+  const canTransferOwner = isSysAdmin || agent.owner_id === currentPrincipal?.id;
+  const [managerQuery, setManagerQuery] = React.useState('');
+  const [newOwnerId, setNewOwnerId] = React.useState(agent.owner_id);
 
   const [managers, setManagers] = useState<string[]>(agent.managers);
   const [approvers, setApprovers] = useState<string[]>(agent.approver_ids);
@@ -26,6 +31,7 @@ export const AccessTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
     setVisibility(agent.visibility ?? 'organization');
     setGrants(agent.access_grants ?? []);
     setAllowMemberAdd(agent.allow_member_add_bot ?? true);
+    setNewOwnerId(agent.owner_id);
   }, [agent]);
 
   const toggleId = (list: string[], id: string, setter: (next: string[]) => void) => {
@@ -58,6 +64,43 @@ export const AccessTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
           title={agent.owner_display_name}
           description={t('tabs.access.ownerId', { id: agent.owner_id })}
         />
+        {canTransferOwner && agent.kind !== 'personal' && (
+          <div className="sand-row-2">
+            <CardField label={t('tabs.access.newOwner')}>
+              <select
+                value={newOwnerId}
+                onChange={(e) => setNewOwnerId(e.target.value)}
+                aria-label={t('tabs.access.newOwner')}
+              >
+                {state.principals.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.display_name} ({p.employee_id})
+                  </option>
+                ))}
+              </select>
+            </CardField>
+            <button
+              type="button"
+              className="sand-btn"
+              data-size="sm"
+              disabled={!newOwnerId || newOwnerId === agent.owner_id}
+              onClick={() => {
+                void runtime.mainRpc
+                  .transferAgentOwner({
+                    agentId: agent.id,
+                    newOwnerId,
+                    keepPreviousAsManager: true,
+                  })
+                  .then(() => runtime.refreshAll())
+                  .catch((err) =>
+                    runtime.setError(err instanceof Error ? err.message : String(err)),
+                  );
+              }}
+            >
+              {t('tabs.access.transfer')}
+            </button>
+          </div>
+        )}
       </CardItems>
 
       {agent.kind === 'personal' ? (
@@ -67,24 +110,49 @@ export const AccessTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
       ) : (
         <>
           <CardItems title={t('tabs.access.coManagers')}>
-            {state.principals.map((p) => {
-              const isOwner = p.id === agent.owner_id;
-              return (
-                <CardItem
-                  key={`mgr-${p.id}`}
-                  title={p.display_name}
-                  description={`${p.role_title} · ${p.id}`}
-                  trailing={
-                    <input
-                      type="checkbox"
-                      disabled={!editable || isOwner}
-                      checked={isOwner || managers.includes(p.id)}
-                      onChange={() => toggleId(managers, p.id, setManagers)}
-                    />
-                  }
-                />
-              );
-            })}
+            <input
+              value={managerQuery}
+              onChange={(e) => setManagerQuery(e.target.value)}
+              placeholder={t('tabs.access.searchManagers')}
+              aria-label={t('tabs.access.searchManagers')}
+            />
+            {state.principals
+              .filter((p) => {
+                const q = managerQuery.trim().toLowerCase();
+                return (
+                  !q ||
+                  [p.display_name, p.employee_id, p.department, p.email]
+                    .join(' ')
+                    .toLowerCase()
+                    .includes(q)
+                );
+              })
+              .map((p) => {
+                const isOwner = p.id === agent.owner_id;
+                const isGlobal = p.system_role === 'system_admin' || p.system_role === 'team_bot_admin';
+                const isScoped = managers.includes(p.id);
+                return (
+                  <CardItem
+                    key={`mgr-${p.id}`}
+                    title={p.display_name}
+                    description={`${p.employee_id || p.id} · ${p.department || '—'} · ${p.role_title || '—'}${
+                      isGlobal
+                        ? ` · ${t('tabs.access.globalAdminBadge')}`
+                        : isScoped
+                          ? ` · ${t('tabs.access.scopedAdminBadge')}`
+                          : ''
+                    }`}
+                    trailing={
+                      <input
+                        type="checkbox"
+                        disabled={!editable || isOwner}
+                        checked={isOwner || isScoped}
+                        onChange={() => toggleId(managers, p.id, setManagers)}
+                      />
+                    }
+                  />
+                );
+              })}
           </CardItems>
 
           <CardItems title={t('tabs.access.approvers')}>
@@ -123,15 +191,46 @@ export const AccessTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
             {grants.map((grant, index) => (
               <div className="sand-row-2" key={`grant-${index}`}>
                 <CardField label={t('tabs.access.grantSubject')}>
-                  <input
-                    value={grant.subject_id}
-                    disabled={!editable}
-                    onChange={(e) => {
-                      const next = [...grants];
-                      next[index] = { ...grant, subject_id: e.target.value };
-                      setGrants(next);
-                    }}
-                  />
+                  {grant.subject_kind === 'user' ? (
+                    <select
+                      value={grant.subject_id}
+                      disabled={!editable}
+                      onChange={(e) => {
+                        const next = [...grants];
+                        next[index] = { ...grant, subject_id: e.target.value };
+                        setGrants(next);
+                      }}
+                    >
+                      <option value="">{t('tabs.access.selectUser')}</option>
+                      {state.principals.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.display_name} ({p.employee_id})
+                        </option>
+                      ))}
+                    </select>
+                  ) : grant.subject_kind === 'department' ? (
+                    <input
+                      list="ea-access-departments"
+                      value={grant.subject_id}
+                      disabled={!editable}
+                      placeholder={t('tabs.access.selectDepartment')}
+                      onChange={(e) => {
+                        const next = [...grants];
+                        next[index] = { ...grant, subject_id: e.target.value };
+                        setGrants(next);
+                      }}
+                    />
+                  ) : (
+                    <input
+                      value={grant.subject_id || '*'}
+                      disabled
+                      onChange={(e) => {
+                        const next = [...grants];
+                        next[index] = { ...grant, subject_id: e.target.value };
+                        setGrants(next);
+                      }}
+                    />
+                  )}
                 </CardField>
                 <CardField label={t('tabs.access.grantRole')}>
                   <div style={{ display: 'flex', gap: '6px' }}>
@@ -235,6 +334,11 @@ export const AccessTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
               </button>
             </div>
           )}
+          <datalist id="ea-access-departments">
+            {[...new Set(state.principals.map((p) => p.department).filter(Boolean))].map((d) => (
+              <option key={d} value={d} />
+            ))}
+          </datalist>
         </>
       )}
     </div>

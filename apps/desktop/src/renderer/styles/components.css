@@ -4124,3 +4124,223 @@ code,
   gap: 6px;
   flex-shrink: 0;
 }
+
+/* System administrator organization & permissions console */
+.sand-admin-console {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.sand-admin-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+.sand-admin-heading h3 {
+  margin: 0;
+  font-size: 16px;
+  color: var(--sand-text-primary);
+}
+.sand-admin-heading p {
+  margin: 3px 0 0;
+  font-size: 11px;
+  color: var(--sand-text-tertiary);
+}
+.sand-admin-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.sand-admin-stat {
+  padding: 10px 12px;
+  border: 0.5px solid var(--sand-border-primary);
+  border-radius: 10px;
+  background: var(--sand-bg-elevated);
+}
+.sand-admin-stat strong {
+  display: block;
+  font-size: 20px;
+  line-height: 24px;
+  color: var(--sand-text-primary);
+}
+.sand-admin-stat span {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.sand-admin-stat small {
+  display: block;
+  margin-top: 2px;
+  font-size: 9px;
+  color: var(--sand-text-tertiary);
+}
+.sand-admin-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  width: fit-content;
+  border-radius: 8px;
+  background: var(--sand-bg-secondary);
+}
+.sand-admin-tabs button {
+  border: 0;
+  background: transparent;
+  color: var(--sand-text-secondary);
+  font-size: 11px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.sand-admin-tabs button[data-active='true'] {
+  background: var(--sand-bg-elevated);
+  color: var(--sand-text-primary);
+}
+.sand-admin-toolbar {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.sand-admin-toolbar input {
+  flex: 1;
+  min-width: 100px;
+}
+.sand-admin-error {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--sand-danger-soft);
+  color: var(--sand-danger-primary);
+  font-size: 11px;
+}
+.sand-admin-saved {
+  color: var(--sand-success-primary);
+  font-size: 11px;
+}
+.sand-admin-new-user {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px;
+  border: 0.5px solid var(--sand-border-primary);
+  border-radius: 10px;
+  background: var(--sand-bg-secondary);
+}
+.sand-admin-new-user .sand-btn {
+  align-self: end;
+}
+.sand-admin-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sand-admin-card {
+  padding: 10px 12px;
+  border: 0.5px solid var(--sand-border-primary);
+  border-radius: 10px;
+  background: var(--sand-bg-elevated);
+}
+.sand-admin-card__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.sand-admin-card__head strong {
+  display: block;
+  font-size: 12px;
+  color: var(--sand-text-primary);
+}
+.sand-admin-card__head span,
+.sand-admin-card__head small {
+  display: block;
+  margin-top: 2px;
+  font-size: 10px;
+  color: var(--sand-text-secondary);
+}
+.sand-admin-card__head select {
+  max-width: 150px;
+}
+.sand-admin-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 7px;
+}
+.sand-admin-badges span {
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--sand-bg-secondary);
+  color: var(--sand-text-secondary);
+  font-size: 9px;
+}
+.sand-admin-badges span[data-tone='scoped'] {
+  background: color-mix(in srgb, #7c3aed 12%, transparent);
+  color: #7c3aed;
+}
+.sand-admin-card__actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+.sand-admin-assignments {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 0.5px solid var(--sand-border-primary);
+}
+.sand-admin-assignment-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.sand-admin-assignment-grid h4 {
+  margin: 0 0 5px;
+  font-size: 10px;
+  color: var(--sand-text-secondary);
+}
+.sand-admin-check {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 0;
+  font-size: 10px;
+  color: var(--sand-text-secondary);
+}
+.sand-admin-check small {
+  color: var(--sand-text-tertiary);
+}
+.sand-admin-assignment-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 8px;
+}
+.sand-admin-empty {
+  padding: 20px;
+  text-align: center;
+  color: var(--sand-text-tertiary);
+  font-size: 11px;
+}
+.sand-admin-personal {
+  display: flex;
+  justify-content: space-between;
+  padding: 8px 2px;
+  color: var(--sand-text-tertiary);
+  font-size: 10px;
+}
+@media (max-width: 900px) {
+  .sand-admin-stats,
+  .sand-admin-assignment-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+
+/* Fixed lower-left system console shortcut (kept out of footer layout so the account label stays readable). */
+[data-testid='open-admin-console-btn'] {
+  position: fixed;
+  left: 58px;
+  bottom: 94px;
+  z-index: 70;
+  display: inline-flex;
+}

@@ -1103,6 +1103,48 @@ impl MemoryWritePolicy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminUserSummary {
+    pub principal: PrincipalRecord,
+    pub managed_bot_ids: Vec<String>,
+    pub managed_group_ids: Vec<String>,
+    pub approver_agent_ids: Vec<String>,
+    pub joined_group_ids: Vec<String>,
+    pub has_personal_boro: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminPersonalBotSummary {
+    pub id: String,
+    pub name: String,
+    pub owner_id: String,
+    pub owner_display_name: String,
+    pub owner_department: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AdminSystemStats {
+    pub total_users: usize,
+    pub system_admin_count: usize,
+    pub team_bot_admin_count: usize,
+    pub bot_scoped_manager_count: usize,
+    pub total_team_bots: usize,
+    pub published_team_bots: usize,
+    pub total_groups: usize,
+    pub total_personal_bots: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminSystemOverview {
+    pub users: Vec<AdminUserSummary>,
+    pub virtual_employees: Vec<AgentProfile>,
+    pub groups: Vec<AgentProfile>,
+    pub personal_bots: Vec<AdminPersonalBotSummary>,
+    pub stats: AdminSystemStats,
+    pub generated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotMarkdownDocView {
     pub agent_id: String,
     /// `soul` | `memory`
@@ -1172,6 +1214,11 @@ pub enum UserPushEvent {
         agent_id: String,
         families: Vec<String>,
         changed_at_ms: i64,
+    },
+    PermissionsUpdated {
+        principal_id: String,
+        reason: String,
+        updated_at_ms: i64,
     },
 }
 

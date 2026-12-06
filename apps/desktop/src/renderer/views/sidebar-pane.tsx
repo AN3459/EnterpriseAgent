@@ -227,6 +227,15 @@ export const SidebarPane: React.FC = () => {
         </div>
 
         <div className="sand-sidebar-footer" style={{ justifyContent: 'center' }}>
+          {isSysAdmin && (
+            <span data-testid="open-admin-console-btn">
+              <IconButton
+                icon="shield"
+                label={t('sidebar.adminConsole')}
+                onClick={() => runtime.openModal({ kind: 'settings', section: 'principals' })}
+              />
+            </span>
+          )}
           <IconButton
             icon="settings-gear"
             label={isSysAdmin ? t('sidebar.settingsAdmin') : t('sidebar.settingsUser')}

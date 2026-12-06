@@ -15,6 +15,7 @@ mod notification_routes;
 pub use memory_routes::{MAX_MEMORY_IMPORT_UTF16_UNITS, resolve_memory_import_target};
 mod soul;
 mod soul_memory_docs;
+pub mod admin_routes;
 pub mod templates;
 pub mod store;
 
@@ -554,6 +555,17 @@ impl GatewayState {
     }
 
     /// Broadcasts a cache-invalidation frame. Only the agent id and family names are included.
+    pub fn notify_permissions_updated(&self, principal_id: &str, reason: &str) {
+        let _ = self.user_push_tx.send((
+            principal_id.to_string(),
+            ea_protocol::UserPushEvent::PermissionsUpdated {
+                principal_id: principal_id.to_string(),
+                reason: reason.to_string(),
+                updated_at_ms: ea_protocol::now_ms(),
+            },
+        ));
+    }
+
     pub fn notify_agent_state_changed(&self, agent_id: &str, families: &[&str]) {
         let seq = self
             .global_event_seq
@@ -1273,6 +1285,19 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             get(memory_routes::memory_folder),
         )
         .route("/api/agents/{id}/dream", post(memory_routes::dream))
+        .route("/api/admin/overview", get(admin_routes::get_admin_overview))
+        .route(
+            "/api/admin/users/{id}/role",
+            axum::routing::patch(admin_routes::patch_user_role),
+        )
+        .route(
+            "/api/admin/users/{id}/assignments",
+            put(admin_routes::put_user_assignments),
+        )
+        .route(
+            "/api/agents/{id}/owner",
+            post(admin_routes::transfer_agent_owner),
+        )
         .route(
             "/api/agents/{id}/soul-doc",
             get(soul_memory_docs::get_soul_doc).put(soul_memory_docs::put_soul_doc),

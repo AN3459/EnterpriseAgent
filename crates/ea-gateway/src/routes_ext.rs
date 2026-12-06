@@ -1292,6 +1292,31 @@ pub async fn delete_principal(
             "System Administrator privileges required to delete directory principals".to_string(),
         ));
     }
+    if id == caller.id {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Cannot delete the currently signed-in principal".to_string(),
+        ));
+    }
+    let principals = state
+        .agent_store
+        .list_principals()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Some(target) = principals
+        .iter()
+        .find(|p| p.id == id || p.employee_id.eq_ignore_ascii_case(&id))
+        && target.system_role == ea_protocol::SystemRole::SystemAdmin
+        && principals
+            .iter()
+            .filter(|p| p.system_role == ea_protocol::SystemRole::SystemAdmin)
+            .count()
+            <= 1
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Cannot delete the last System Administrator".to_string(),
+        ));
+    }
     let deleted = state
         .agent_store
         .delete_principal(&id)
@@ -1685,10 +1710,10 @@ pub async fn create_group(
     if !human_members.contains(&caller.id) {
         human_members.push(caller.id.clone());
     }
-    if human_members.len() > 20 {
+    if human_members.len() > 200 {
         return Err((
             StatusCode::BAD_REQUEST,
-            "Group chat room supports at most 20 human members".to_string(),
+            "Group chat room supports at most 200 human members".to_string(),
         ));
     }
     let now = now_ms();
@@ -1777,6 +1802,10 @@ pub struct UpdateGroupMembersRequest {
     pub member_agent_ids: Vec<String>,
     pub primary_agent_id: Option<String>,
     pub human_member_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub managers: Option<Vec<String>>,
+    #[serde(default)]
+    pub visibility: Option<ea_protocol::BotVisibility>,
 }
 
 /// Updates member bots, Primary Lead selection, and human members on an existing group room.
@@ -1805,7 +1834,9 @@ pub async fn update_group_members(
         && (!group.allow_member_add_bot
             || !is_human_member
             || req.primary_agent_id.is_some()
-            || req.human_member_ids.is_some())
+            || req.human_member_ids.is_some()
+            || req.managers.is_some()
+            || req.visibility.is_some())
     {
         return Err((
             StatusCode::FORBIDDEN,
@@ -1860,16 +1891,63 @@ pub async fn update_group_members(
         ));
     }
 
+    let known_principals = state
+        .agent_store
+        .list_principals()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let known_principal_ids: std::collections::HashSet<&str> =
+        known_principals.iter().map(|p| p.id.as_str()).collect();
+    if let Some(humans) = &req.human_member_ids {
+        if humans.len() > 200 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Group chat room supports at most 200 human members".to_string(),
+            ));
+        }
+        for uid in humans {
+            if !known_principal_ids.contains(uid.trim()) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("human member `{uid}` not found"),
+                ));
+            }
+        }
+    }
+    if let Some(managers) = &req.managers {
+        for uid in managers {
+            if !known_principal_ids.contains(uid.trim()) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("group manager `{uid}` not found"),
+                ));
+            }
+        }
+    }
+
     let primary_id = req
         .primary_agent_id
         .or_else(|| group.primary_agent_id.clone())
         .filter(|p| member_ids.contains(p))
         .unwrap_or_else(|| member_ids[0].clone());
 
+    let previous_humans = group.human_member_ids.clone();
+    let mut next_humans = req
+        .human_member_ids
+        .unwrap_or_else(|| group.human_member_ids.clone());
+    if let Some(managers) = req.managers {
+        // A group manager always belongs to the room's human membership.
+        for manager in &managers {
+            if !next_humans.iter().any(|m| m == manager) {
+                next_humans.push(manager.clone());
+            }
+        }
+        group.managers = managers;
+    }
     group.member_agent_ids = member_ids;
     group.primary_agent_id = Some(primary_id);
-    if let Some(humans) = req.human_member_ids {
-        group.human_member_ids = humans;
+    group.human_member_ids = next_humans;
+    if let Some(visibility) = req.visibility {
+        group.visibility = visibility;
     }
     group.updated_at_ms = now_ms();
 
@@ -1877,6 +1955,46 @@ pub async fn update_group_members(
         .agent_store
         .upsert(&group)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let added: Vec<String> = group
+        .human_member_ids
+        .iter()
+        .filter(|id| !previous_humans.contains(id))
+        .cloned()
+        .collect();
+    let removed: Vec<String> = previous_humans
+        .iter()
+        .filter(|id| !group.human_member_ids.contains(id))
+        .cloned()
+        .collect();
+    let session_id = state
+        .session_store
+        .list()
+        .ok()
+        .and_then(|sessions| {
+            sessions
+                .into_iter()
+                .filter(|s| s.agent_id.as_deref() == Some(group.id.as_str()))
+                .max_by_key(|s| s.updated_at_ms)
+                .map(|s| s.session_id)
+        });
+    for uid in &added {
+        state.notify_permissions_updated(uid, "added_to_group");
+        state.create_user_notification(
+            uid,
+            "system",
+            ea_protocol::NotificationPriority::Info,
+            &format!("已加入群组：{}", group.name),
+            "你已被加入该群组，可进入群聊查看历史并参与协作。",
+            Some(&group.id),
+            Some(&group.name),
+            session_id.as_deref(),
+            None,
+            None,
+        );
+    }
+    for uid in &removed {
+        state.notify_permissions_updated(uid, "removed_from_group");
+    }
     Ok(Json(
         project_agent_for_viewer(&state, &caller, &group).unwrap_or(group),
     ))

@@ -704,6 +704,24 @@ export class AppRuntime {
     }
   }
 
+  /** Rehydrates auth capabilities, principals and visible catalog after a permission push. */
+  async refreshAuthAndCatalog(): Promise<void> {
+    const [session, principals] = await Promise.all([
+      this.mainRpc.getCurrentAuthSession().catch(() => null),
+      this.mainRpc.listEnterprisePrincipals().catch(() => []),
+    ]);
+    if (session) {
+      this.appStore.update((prev) => ({
+        ...prev,
+        authSession: session,
+        principals: principals.length > 0 ? principals : prev.principals,
+      }));
+    } else if (principals.length > 0) {
+      this.appStore.update((prev) => ({ ...prev, principals }));
+    }
+    await this.refreshAll();
+  }
+
   async refreshAll(): Promise<void> {
     await Promise.all([this.refreshRosterAndSessions(), this.refreshGlobalIntegrations()]);
   }
@@ -1503,6 +1521,10 @@ export class AppRuntime {
       this.handleAgentStateChanged(event.agent_id, event.families);
       return;
     }
+    if (event.type === 'permissions_updated') {
+      void this.refreshAuthAndCatalog();
+      return;
+    }
     if (event.type !== 'notification_created') return;
     this.appStore.update((prev) => ({
       ...prev,
@@ -1917,6 +1939,8 @@ export class AppRuntime {
       member_agent_ids: string[];
       primary_agent_id?: string | null;
       human_member_ids?: string[];
+      managers?: string[];
+      visibility?: AgentProfile['visibility'];
     },
   ): Promise<AgentProfile> {
     const updated = await this.mainRpc.updateGrokBotGroupMembers({

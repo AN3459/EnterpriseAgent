@@ -15,6 +15,7 @@ import { useAppRuntime, useAppState, useSidebarState } from '../../app-runtime/i
 import { LOCALE_META, SUPPORTED_LOCALES, useI18n } from '../../i18n/index.js';
 import type { MessageKey } from '../../i18n/index.js';
 import { canConfigureSystem, getSystemRoleLabel } from '../../bot-config-navigation/index.js';
+import { AdminConsolePanel } from './admin-console-panel.js';
 import { MemoryImportPanel } from './memory-import-panel.js';
 import {
   CardField,
@@ -1021,6 +1022,43 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
               </>
             )}
 
+            {section === 'memory' && <MemoryImportPanel />}
+            {section === 'notifications' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                <h3 style={{ margin: 0 }}>{t('settings.notifications.title')}</h3>
+                {(
+                  [
+                    ['minimizeToTray', 'settings.notifications.minimizeToTray'],
+                    ['desktopNotifications', 'settings.notifications.desktopNotifications'],
+                    ['notificationSound', 'settings.notifications.notificationSound'],
+                    ['doNotDisturb', 'settings.notifications.doNotDisturb'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <label key={key} className="sand-checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={state.notificationPreferences?.[key] ?? false}
+                      onChange={(e) =>
+                        void runtime.updateNotificationPreferences({ [key]: e.target.checked })
+                      }
+                    />
+                    <span>{t(label)}</span>
+                  </label>
+                ))}
+                <div>
+                  <button
+                    type="button"
+                    className="sand-btn"
+                    data-variant="primary"
+                    data-size="sm"
+                    onClick={() => void runtime.sendTestNotification()}
+                  >
+                    {t('settings.notifications.test')}
+                  </button>
+                </div>
+              </div>
+            )}
+            {section === 'principals' && isSysAdmin && <AdminConsolePanel />}
             {section === 'memory' && <MemoryImportPanel />}
             {section === 'notifications' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>

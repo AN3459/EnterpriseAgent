@@ -103,6 +103,44 @@ export interface GroupMemberActivity {
   detail?: string | null;
 }
 
+export interface AdminUserSummary {
+  principal: PrincipalRecord;
+  managed_bot_ids: string[];
+  managed_group_ids: string[];
+  approver_agent_ids: string[];
+  joined_group_ids: string[];
+  has_personal_boro: boolean;
+}
+
+export interface AdminPersonalBotSummary {
+  id: string;
+  name: string;
+  owner_id: string;
+  owner_display_name: string;
+  owner_department: string;
+  updated_at_ms: number;
+}
+
+export interface AdminSystemStats {
+  total_users: number;
+  system_admin_count: number;
+  team_bot_admin_count: number;
+  bot_scoped_manager_count: number;
+  total_team_bots: number;
+  published_team_bots: number;
+  total_groups: number;
+  total_personal_bots: number;
+}
+
+export interface AdminSystemOverview {
+  users: AdminUserSummary[];
+  virtual_employees: AgentProfile[];
+  groups: AgentProfile[];
+  personal_bots: AdminPersonalBotSummary[];
+  stats: AdminSystemStats;
+  generated_at_ms: number;
+}
+
 export interface BotMarkdownDocView {
   agent_id: string;
   doc_kind: 'soul' | 'memory';
@@ -674,7 +712,13 @@ export type UserPushEvent =
   | { type: 'connected'; principal_id: string; unread_count: number }
   | { type: 'notification_created'; notification: NotificationRecord; unread_count: number }
   | { type: 'notifications_synced'; unread_count: number }
-  | { type: 'agent_state_changed'; agent_id: string; families: string[]; changed_at_ms: number };
+  | { type: 'agent_state_changed'; agent_id: string; families: string[]; changed_at_ms: number }
+  | {
+      type: 'permissions_updated';
+      principal_id: string;
+      reason: string;
+      updated_at_ms: number;
+    };
 
 export type MemoryScope = 'global' | 'workspace' | 'agent' | 'user';
 export type MemoryTier = 'profile' | 'log' | 'journal';

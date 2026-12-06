@@ -213,6 +213,8 @@ export function createBotMethods() {
       member_agent_ids: rpcArray(agentIdField),
       primary_agent_id: rpcOptional(rpcNullable(agentIdField)),
       human_member_ids: rpcOptional(rpcArray(nonBlankString)),
+      managers: rpcOptional(rpcArray(nonBlankString)),
+      visibility: rpcOptional(rpcString()),
     }),
     duplicateGrokBotAgent: rpcMethod<{ agent: AgentProfile; clone_receipt_id: string }>().args({
       agentId: agentIdField,

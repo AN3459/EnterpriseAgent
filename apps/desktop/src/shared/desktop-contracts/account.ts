@@ -10,8 +10,14 @@ import {
   rpcOptional,
   rpcString,
 } from '../ipc/schema.js';
-import type { AuthSessionInfo, DaemonConfig, PrincipalRecord } from '../ea-types.js';
-import { nonBlankString, securityPresetField, systemRoleField } from './fields.js';
+import type {
+  AdminSystemOverview,
+  AgentProfile,
+  AuthSessionInfo,
+  DaemonConfig,
+  PrincipalRecord,
+} from '../ea-types.js';
+import { agentIdField, nonBlankString, securityPresetField, systemRoleField } from './fields.js';
 
 const providerConfigField = rpcObject({
   kind: rpcEnum('ProviderKind', ['deep_seek', 'open_ai_compat', 'mock'] as const),
@@ -51,6 +57,29 @@ export function createAccountMethods() {
     }),
     deleteEnterprisePrincipal: rpcMethod<{ deleted: boolean }>().args({
       principalId: nonBlankString,
+    }),
+    getAdminSystemOverview: rpcMethod<AdminSystemOverview>().noArgs,
+    patchUserRoleAndProfile: rpcMethod<PrincipalRecord>().args({
+      userId: nonBlankString,
+      system_role: rpcOptional(systemRoleField),
+      display_name: rpcOptional(rpcString()),
+      role_title: rpcOptional(rpcString()),
+      department: rpcOptional(rpcString()),
+      email: rpcOptional(rpcString()),
+      location: rpcOptional(rpcString()),
+      reset_password: rpcOptional(rpcString()),
+    }),
+    putUserAssignments: rpcMethod<AdminSystemOverview>().args({
+      userId: nonBlankString,
+      managed_bot_ids: rpcOptional(rpcArray(nonBlankString)),
+      joined_group_ids: rpcOptional(rpcArray(nonBlankString)),
+      managed_group_ids: rpcOptional(rpcArray(nonBlankString)),
+      approver_agent_ids: rpcOptional(rpcArray(nonBlankString)),
+    }),
+    transferAgentOwner: rpcMethod<AgentProfile>().args({
+      agentId: agentIdField,
+      newOwnerId: nonBlankString,
+      keepPreviousAsManager: rpcOptional(rpcBoolean()),
     }),
     getEndpointSettings: rpcMethod<{ daemonUrl: string; authToken: string }>().noArgs,
     setEndpointSettings: rpcMethod<{ daemonUrl: string; authToken: string }>().args({
