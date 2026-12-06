@@ -25,3 +25,5 @@ export { Icon, IconButton } from './icons.js';
 export type { IconName } from './icons.js';
 export { MarkdownContent } from './markdown-content.js';
 export { TeamBotTeammateIntro } from './team-bot-teammate-intro.js';
+
+export { BotBrainDocsCards, SoulMemoryDocModal } from './bot-brain-docs.js';

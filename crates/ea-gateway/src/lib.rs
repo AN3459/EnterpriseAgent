@@ -14,6 +14,7 @@ mod notifications;
 mod notification_routes;
 pub use memory_routes::{MAX_MEMORY_IMPORT_UTF16_UNITS, resolve_memory_import_target};
 mod soul;
+mod soul_memory_docs;
 pub mod templates;
 pub mod store;
 
@@ -371,6 +372,19 @@ impl GatewayState {
             notify_sink: Some(notifications::notification_sink(self.self_weak.clone())),
             approval_notify: Some(notifications::approval_notifier(self.self_weak.clone())),
             explicit_notified: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                memory_agent_id: agent_profile.as_ref().map(|a| a.id.clone()),
+                memory_write_policy: if agent_profile.as_ref().is_some_and(|a| a.kind == AgentKind::TeamBot) {
+                    if caller_can_manage_agent {
+                        ea_protocol::MemoryWritePolicy::TeamBotAdminCoaching {
+                            agent_id: agent_profile.as_ref().map(|a| a.id.clone()).unwrap_or_default(),
+                        }
+                    } else {
+                        ea_protocol::MemoryWritePolicy::LockedReadOnly
+                    }
+                } else {
+                    ea_protocol::MemoryWritePolicy::PersonalOwner
+                },
+                memory_change_notifier: Some(notifications::memory_change_notifier(self.self_weak.clone())),
                 hooks: Some(self.hooks.clone()),
                 scheduler: Some(self.scheduler.clone()),
                 notification_webhook_url: cfg.notification_webhook_url,
@@ -429,6 +443,32 @@ impl GatewayState {
         meta.caller_id.as_deref() == Some(caller.id.as_str())
     }
 
+    /// Drops idle cached sessions so a newly edited SOUL.md governs the next turn.
+    pub fn invalidate_brain_doc_sessions(&self, agent: &AgentProfile) {
+        let targets: Vec<String> = if agent.kind == AgentKind::Group {
+            vec![group_room::group_boro_scope_id(&agent.id)]
+        } else {
+            vec![agent.id.clone()]
+        };
+        let removed: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|entry| {
+                let meta = entry.value().meta.lock();
+                meta.agent_id
+                    .as_deref()
+                    .is_some_and(|id| targets.iter().any(|target| target == id))
+                    && meta.agent_kind != Some(AgentKind::Group)
+            })
+            .map(|entry| entry.key().clone())
+            .collect();
+        let removed_set: std::collections::HashSet<String> = removed.iter().cloned().collect();
+        for sid in &removed {
+            self.sessions.remove(sid);
+        }
+        self.bot_router.remove_worker_sessions(&removed_set);
+    }
+
     /// Rehydrates a stored session lazily if the daemon restarted.
     pub async fn ensure_session_loaded(self: &Arc<Self>, session_id: &str) -> Option<SessionHandle> {
         if let Some(h) = self.sessions.get(session_id) {
@@ -477,6 +517,19 @@ impl GatewayState {
             notify_sink: Some(notifications::notification_sink(self.self_weak.clone())),
             approval_notify: Some(notifications::approval_notifier(self.self_weak.clone())),
             explicit_notified: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                memory_agent_id: agent_profile.as_ref().map(|a| a.id.clone()),
+                memory_write_policy: if agent_profile.as_ref().is_some_and(|a| a.kind == AgentKind::TeamBot) {
+                    if caller_can_manage_agent {
+                        ea_protocol::MemoryWritePolicy::TeamBotAdminCoaching {
+                            agent_id: agent_profile.as_ref().map(|a| a.id.clone()).unwrap_or_default(),
+                        }
+                    } else {
+                        ea_protocol::MemoryWritePolicy::LockedReadOnly
+                    }
+                } else {
+                    ea_protocol::MemoryWritePolicy::PersonalOwner
+                },
+                memory_change_notifier: Some(notifications::memory_change_notifier(self.self_weak.clone())),
                 hooks: Some(self.hooks.clone()),
                 scheduler: Some(self.scheduler.clone()),
                 notification_webhook_url: cfg.notification_webhook_url,
@@ -1220,6 +1273,14 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             get(memory_routes::memory_folder),
         )
         .route("/api/agents/{id}/dream", post(memory_routes::dream))
+        .route(
+            "/api/agents/{id}/soul-doc",
+            get(soul_memory_docs::get_soul_doc).put(soul_memory_docs::put_soul_doc),
+        )
+        .route(
+            "/api/agents/{id}/memory-doc",
+            get(soul_memory_docs::get_memory_doc).put(soul_memory_docs::put_memory_doc),
+        )
         .route("/api/memories/{id}", delete(routes_ext::delete_memory))
         .route(
             "/api/memories/{id}/promote",

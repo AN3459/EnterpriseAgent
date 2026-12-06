@@ -1068,6 +1068,58 @@ pub struct BotTemplateRecipe {
     pub tags: Vec<String>,
 }
 
+/// Authoritative runtime governance policy controlling whether a session may mutate
+/// persistent bot memory (`MEMORY.md`) or persona (`SOUL.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum MemoryWritePolicy {
+    #[default]
+    PersonalOwner,
+    GroupBoro {
+        group_id: String,
+        scope_agent_id: String,
+    },
+    TeamBotAdminCoaching {
+        agent_id: String,
+    },
+    LockedReadOnly,
+}
+
+impl MemoryWritePolicy {
+    pub fn allows_memory_write(&self) -> bool {
+        !matches!(self, Self::LockedReadOnly)
+    }
+
+    pub fn allows_soul_or_skill_write(&self) -> bool {
+        matches!(
+            self,
+            Self::PersonalOwner | Self::TeamBotAdminCoaching { .. }
+        )
+    }
+
+    pub fn allows_compaction_flush(&self) -> bool {
+        !matches!(self, Self::LockedReadOnly)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotMarkdownDocView {
+    pub agent_id: String,
+    /// `soul` | `memory`
+    pub doc_kind: String,
+    /// `SOUL.md` | `MEMORY.md`
+    pub filename: String,
+    pub subtitle: String,
+    pub markdown: String,
+    pub preview_excerpt: String,
+    pub entry_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_version: Option<u64>,
+    pub can_edit: bool,
+    pub governance_hint: String,
+    pub updated_at_ms: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationPriority {

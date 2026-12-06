@@ -29,7 +29,7 @@ use xai_token_estimation::usage_percentage_truncated_u8;
 
 use crate::bot_router::BotRouter;
 use crate::context::{
-    assemble_messages_for_call_with_peers, capture_workspace_bootstrap_with_repo_root,
+    assemble_messages_for_call_with_peers,
     estimate_history_tokens, maybe_compact_history, tool_definitions_for_session_with_filter,
 };
 use crate::pty_manager::PtySessionManager;
@@ -77,6 +77,12 @@ pub struct SessionRuntimeConfig {
     pub group_roster_block: Option<String>,
     /// Authenticated enterprise employee profile injected into Block 1 `<current_user>`.
     pub caller_profile: Option<PrincipalRecord>,
+    /// Overrides memory lookup/storage (e.g. `group_boro:<group_id>`).
+    pub memory_agent_id: Option<String>,
+    /// Strict governance policy for memory/SOUL writes.
+    pub memory_write_policy: ea_protocol::MemoryWritePolicy,
+    /// Optional callback after memory mutation/coaching turn.
+    pub memory_change_notifier: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 #[derive(Clone)]
@@ -346,6 +352,9 @@ impl SessionHandle {
             runtime_cfg.notify_sink,
             runtime_cfg.approval_notify,
             runtime_cfg.explicit_notified,
+            runtime_cfg.memory_agent_id,
+            runtime_cfg.memory_write_policy,
+            runtime_cfg.memory_change_notifier,
             runtime_cfg.hooks,
             runtime_cfg.scheduler,
             runtime_cfg.notification_webhook_url,
@@ -512,6 +521,9 @@ async fn run_session_actor(
     notify_sink: Option<crate::tools::NotificationSinkFn>,
     approval_notify: Option<crate::tools::ApprovalNotifyFn>,
     explicit_notified: Arc<std::sync::atomic::AtomicBool>,
+    memory_agent_id: Option<String>,
+    memory_write_policy: ea_protocol::MemoryWritePolicy,
+    memory_change_notifier: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     hooks: Option<Arc<HookManager>>,
     scheduler: Option<Arc<RoutineScheduler>>,
     notification_webhook_url: Option<String>,
@@ -542,7 +554,7 @@ async fn run_session_actor(
     let approval_agent_id = agent_profile.as_ref().map(|a| a.id.clone());
     let approval_notify = approval_notify.clone();
     let history_path = data_dir.join("sessions").join(&session_id).join("history.json");
-    let bootstrap = capture_workspace_bootstrap_with_repo_root(
+    let bootstrap = crate::context::capture_workspace_bootstrap_for_policy(
         &cwd,
         Some(&memory_workspace_cwd),
         &data_dir,
@@ -550,6 +562,8 @@ async fn run_session_actor(
         agent_profile.as_ref(),
         group_roster_block.as_deref(),
         caller_profile.as_ref(),
+        memory_agent_id.as_deref(),
+        &memory_write_policy,
     );
     let mut history: Vec<LlmMessage> = load_session_history(&history_path);
     let mut last_tree_sha: Option<String> = None;
@@ -650,6 +664,7 @@ async fn run_session_actor(
                         review_store.as_deref(),
                         caller_can_manage_agent,
                         &snapshot.session_id,
+                        &memory_write_policy,
                     );
                 }
                 if let Some((before, after, summary)) =
@@ -888,6 +903,7 @@ async fn run_session_actor(
                             review_store.as_deref(),
                             caller_can_manage_agent,
                             &session_id,
+                            &memory_write_policy,
                         );
                     }
                     if let Some((before, after, summary)) = maybe_compact_history(
@@ -1026,6 +1042,9 @@ async fn run_session_actor(
                         soul_updater: soul_updater.clone(),
                         notify_sink: notify_sink.clone(),
                         explicit_notified: explicit_notified.clone(),
+                        memory_agent_id: memory_agent_id.clone(),
+                        memory_write_policy: memory_write_policy.clone(),
+                        memory_change_notifier: memory_change_notifier.clone(),
                         hooks: hooks.clone(),
                         scheduler: scheduler.clone(),
                         llm: llm.clone(),
@@ -1100,6 +1119,25 @@ async fn run_session_actor(
                     let summary_body = format!("Routine `{title_snap}` finished (session `{sid_copy}`).");
                     tokio::spawn(async move {
                         send_outbound_notification(&u, &title_for_hook, &summary_body).await;
+                    });
+                }
+                if let ea_protocol::MemoryWritePolicy::TeamBotAdminCoaching { agent_id } =
+                    &memory_write_policy
+                    && let Some(mem) = &memory_store
+                    && crate::context::capture_admin_coaching_directives(
+                        &prompt,
+                        mem,
+                        agent_id,
+                        turn_caller_id.as_deref(),
+                        &provider.model,
+                    )
+                    && let Some(notify) = &memory_change_notifier
+                {
+                    notify(agent_id);
+                    (emit)(EventMsg::AgentStateChanged {
+                        agent_id: agent_id.clone(),
+                        families: vec!["memoryFacts".to_string(), "teamSummary".to_string()],
+                        changed_at_ms: ea_protocol::now_ms(),
                     });
                 }
                 if turn_started_at.elapsed() >= std::time::Duration::from_secs(15)

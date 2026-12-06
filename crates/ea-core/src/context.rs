@@ -453,6 +453,31 @@ pub fn capture_workspace_bootstrap_with_repo_root(
     group_roster_block: Option<&str>,
     caller_profile: Option<&PrincipalRecord>,
 ) -> String {
+    capture_workspace_bootstrap_for_policy(
+        workspace_cwd,
+        memory_workspace_cwd,
+        data_dir,
+        memory_store,
+        agent,
+        group_roster_block,
+        caller_profile,
+        None,
+        &ea_protocol::MemoryWritePolicy::PersonalOwner,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn capture_workspace_bootstrap_for_policy(
+    workspace_cwd: &Path,
+    memory_workspace_cwd: Option<&Path>,
+    data_dir: &Path,
+    memory_store: Option<&MemoryStore>,
+    agent: Option<&AgentProfile>,
+    group_roster_block: Option<&str>,
+    caller_profile: Option<&PrincipalRecord>,
+    memory_agent_id: Option<&str>,
+    memory_write_policy: &ea_protocol::MemoryWritePolicy,
+) -> String {
     let mut sections = Vec::new();
     if let Some(a) = agent {
         let kind_str = match a.kind {
@@ -540,14 +565,34 @@ pub fn capture_workspace_bootstrap_with_repo_root(
     }
     let agent_id_opt = agent.map(|a| a.id.as_str());
     let effective_mem_cwd = memory_workspace_cwd.unwrap_or(workspace_cwd);
-    if let Some(mem) = memory_store
-        && let Some(mem_block) = mem.format_bootstrap_block_for_session(
-            effective_mem_cwd,
-            agent_id_opt,
-            caller_profile.map(|c| c.id.as_str()),
-        )
-    {
-        sections.push(mem_block);
+    let strict_memory_agent = match memory_write_policy {
+        ea_protocol::MemoryWritePolicy::GroupBoro { scope_agent_id, .. } => {
+            Some(scope_agent_id.as_str())
+        }
+        ea_protocol::MemoryWritePolicy::TeamBotAdminCoaching { agent_id } => {
+            Some(agent_id.as_str())
+        }
+        _ => {
+            if agent.is_some_and(|a| a.kind == AgentKind::TeamBot) {
+                agent_id_opt
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(mem) = memory_store {
+        let mem_block = if let Some(strict_id) = strict_memory_agent {
+            mem.format_bootstrap_block_for_agent_strict(strict_id)
+        } else {
+            mem.format_bootstrap_block_for_session(
+                effective_mem_cwd,
+                memory_agent_id.or(agent_id_opt),
+                caller_profile.map(|c| c.id.as_str()),
+            )
+        };
+        if let Some(mem_block) = mem_block {
+            sections.push(mem_block);
+        }
     }
     if let Some(skill_block) = SkillRegistry::format_catalog_block(data_dir, workspace_cwd) {
         sections.push(skill_block);
@@ -701,7 +746,20 @@ pub fn flush_memories_before_compaction(
     review_store: Option<&ea_extensions::TeamReviewStore>,
     caller_can_manage_agent: bool,
     session_id: &str,
+    policy: &ea_protocol::MemoryWritePolicy,
 ) {
+    if !policy.allows_compaction_flush() {
+        return;
+    }
+    let forced_agent = match policy {
+        ea_protocol::MemoryWritePolicy::GroupBoro { scope_agent_id, .. } => {
+            Some(scope_agent_id.as_str())
+        }
+        ea_protocol::MemoryWritePolicy::TeamBotAdminCoaching { agent_id } => {
+            Some(agent_id.as_str())
+        }
+        _ => None,
+    };
     let keywords = [
         "prefer", "always", "never", "decision", "decided", "must", "convention",
         "偏好", "始终", "绝不", "决定", "约定", "记住",
@@ -737,7 +795,20 @@ pub fn flush_memories_before_compaction(
                 }
                 hash
             });
-            if is_preference && let Some(caller) = caller_id {
+            if let Some(scope_agent) = forced_agent {
+                let _ = memory.upsert_detailed(
+                    MemoryScope::Agent,
+                    None,
+                    Some(scope_agent),
+                    caller_id,
+                    &key,
+                    cleaned,
+                    vec!["pre_compaction".to_string()],
+                    if is_preference { MemoryTier::Profile } else { MemoryTier::Log },
+                    now_ms(),
+                );
+                emitted += 1;
+            } else if is_preference && let Some(caller) = caller_id {
                 let _ = memory.upsert_detailed(
                     MemoryScope::User,
                     None,
@@ -798,10 +869,68 @@ pub fn flush_memories_before_compaction(
                 emitted += 1;
             }
             if emitted >= 8 {
-                return;
+                break;
             }
         }
+        if emitted >= 8 {
+            break;
+        }
     }
+    if let Some(scope_agent) = forced_agent {
+        let prose = memory
+            .render_deterministic_summary(scope_agent)
+            .unwrap_or_default();
+        let _ = memory.upsert_team_context_summary(scope_agent, &prose, "deterministic-v1");
+    }
+}
+
+/// Captures explicit admin coaching directives even when the model forgets `memory_save`.
+pub fn capture_admin_coaching_directives(
+    prompt: &str,
+    memory: &MemoryStore,
+    agent_id: &str,
+    caller_id: Option<&str>,
+    model_label: &str,
+) -> bool {
+    let text = prompt.trim();
+    if text.chars().count() < 12
+        || ea_extensions::memory::contains_credential_pattern(text)
+        || ![
+            "记住", "规范", "必须", "禁止", "统一", "以后", "默认", "always", "never", "must",
+            "policy", "rule", "decision",
+        ]
+        .iter()
+        .any(|keyword| text.to_ascii_lowercase().contains(keyword))
+    {
+        return false;
+    }
+    let mut hash = 0u64;
+    for b in text.as_bytes() {
+        hash = hash.wrapping_mul(1099511628211).wrapping_add(u64::from(*b));
+    }
+    let key = format!("coaching_{hash:016x}");
+    let content: String = text.chars().take(1000).collect();
+    if memory
+        .upsert_detailed(
+            MemoryScope::Agent,
+            None,
+            Some(agent_id),
+            caller_id,
+            &key,
+            &content,
+            vec!["admin_coaching".to_string()],
+            MemoryTier::Profile,
+            now_ms(),
+        )
+        .is_err()
+    {
+        return false;
+    }
+    let prose = memory
+        .render_deterministic_summary(agent_id)
+        .unwrap_or_default();
+    let _ = memory.upsert_team_context_summary(agent_id, &prose, model_label);
+    true
 }
 
 pub async fn maybe_compact_history(

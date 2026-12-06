@@ -70,6 +70,14 @@ fn day_key(ms: i64) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+#[derive(Debug, Clone)]
+pub struct ParsedMemoryEntry {
+    pub key: String,
+    pub content: String,
+    pub tier: MemoryTier,
+    pub tags: Vec<String>,
+}
+
 pub struct MemoryStore {
     conn: Mutex<Connection>,
 }
@@ -467,6 +475,169 @@ impl MemoryStore {
         let conn = self.conn.lock();
         let n = conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
         Ok(n > 0)
+    }
+
+    pub fn delete_agent_memory_key(&self, agent_id: &str, key: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM memories WHERE scope = 'agent' AND agent_id = ?1 AND key = ?2",
+            params![agent_id, key],
+        )?;
+        Ok(())
+    }
+
+    /// Only the exact `MemoryScope::Agent` rows belonging to one bot/scope.
+    pub fn list_agent_scoped_only(
+        &self,
+        agent_id: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<MemoryRecord>> {
+        let aid = agent_id.trim();
+        if aid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock();
+        let limit_i64 = i64::try_from(limit.min(1000)).unwrap_or(200);
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLUMNS}
+             FROM memories
+             WHERE scope = 'agent' AND agent_id = ?1
+             ORDER BY CASE tier WHEN 'profile' THEN 0 WHEN 'log' THEN 1 ELSE 2 END,
+                      updated_at_ms DESC
+             LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![aid, limit_i64], map_mem_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Strict Block 1 memory for Team Bots and Group Boro: only the approved Agent scope.
+    pub fn format_bootstrap_block_for_agent_strict(&self, agent_id: &str) -> Option<String> {
+        let records = self.list_agent_scoped_only(agent_id, 40).ok()?;
+        let mut sections = Vec::new();
+        let profile: Vec<_> = records
+            .iter()
+            .filter(|r| r.tier == MemoryTier::Profile)
+            .collect();
+        let recent: Vec<_> = records
+            .iter()
+            .filter(|r| r.tier != MemoryTier::Profile)
+            .collect();
+        if !profile.is_empty() {
+            sections.push(format!(
+                "[Profile Directives]\n{}",
+                profile
+                    .iter()
+                    .map(|r| format!("- [agent/profile] `{}`: {}", r.key, r.content))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ));
+        }
+        if let Ok(summary) = self.get_team_context_summary(agent_id, 0)
+            && !summary.prose.trim().is_empty()
+        {
+            sections.push(format!(
+                "[Team Context Summary v{}]\n{}",
+                summary.memory_version, summary.prose
+            ));
+        }
+        if !recent.is_empty() {
+            sections.push(format!(
+                "[Recent Agent Facts]\n{}",
+                recent
+                    .iter()
+                    .map(|r| format!("- [agent] `{}`: {}", r.key, r.content))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ));
+        }
+        if sections.is_empty() {
+            None
+        } else {
+            Some(format!("<active_memory>\n{}\n</active_memory>", sections.join("\n\n")))
+        }
+    }
+
+    /// Atomically replaces the Agent-scoped memory rows for an admin-edited MEMORY.md.
+    pub fn sync_agent_memory_markdown(
+        &self,
+        agent_id: &str,
+        summary_prose: &str,
+        entries: &[ParsedMemoryEntry],
+        author_id: Option<&str>,
+        model_label: &str,
+    ) -> anyhow::Result<TeamContextSummaryView> {
+        if contains_credential_pattern(summary_prose) {
+            anyhow::bail!("credential-like summary cannot be stored");
+        }
+        for entry in entries {
+            if contains_credential_pattern(&entry.key)
+                || contains_credential_pattern(&entry.content)
+            {
+                anyhow::bail!("credential-like memory cannot be stored");
+            }
+        }
+        let now = now_ms();
+        let author = author_id.unwrap_or("").trim().to_string();
+        {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction()?;
+            let mut learned_by_key: std::collections::HashMap<String, i64> =
+                std::collections::HashMap::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT key, learned_at_ms FROM memories
+                     WHERE scope = 'agent' AND agent_id = ?1",
+                )?;
+                let rows = stmt.query_map(params![agent_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1).unwrap_or(0)))
+                })?;
+                for row in rows {
+                    let (key, learned) = row?;
+                    learned_by_key.insert(key, learned);
+                }
+            }
+            tx.execute(
+                "DELETE FROM memories WHERE scope = 'agent' AND agent_id = ?1",
+                params![agent_id],
+            )?;
+            for entry in entries {
+                let learned = learned_by_key
+                    .get(&entry.key)
+                    .copied()
+                    .filter(|v| *v > 0)
+                    .unwrap_or(now);
+                let tags_json = serde_json::to_string(&entry.tags)?;
+                tx.execute(
+                    "INSERT INTO memories
+                       (id, scope, workspace_cwd, agent_id, author_id, key, content,
+                        tags_json, updated_at_ms, tier, learned_at_ms)
+                     VALUES (?1, 'agent', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        format!("mem_{}", &Uuid::new_v4().to_string()[..10]),
+                        format!("agent:{agent_id}"),
+                        agent_id,
+                        author,
+                        entry.key,
+                        entry.content,
+                        tags_json,
+                        now,
+                        tier_str(entry.tier),
+                        learned,
+                    ],
+                )?;
+            }
+            tx.commit()?;
+        }
+        let prose = if summary_prose.trim().is_empty() {
+            self.render_deterministic_summary(agent_id)?
+        } else {
+            summary_prose.trim().to_string()
+        };
+        self.upsert_team_context_summary(agent_id, &prose, model_label)
     }
 
     pub fn get_memory_folder(

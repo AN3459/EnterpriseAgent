@@ -7,7 +7,6 @@ use std::sync::Weak;
 
 use ea_core::tools::{SoulUpdateOutcome, SoulUpdateRequest, SoulUpdater};
 use ea_protocol::{AgentKind, BotAccessRole, now_ms};
-use serde_json::json;
 
 use crate::GatewayState;
 
@@ -98,33 +97,7 @@ impl SoulUpdater for GatewaySoulUpdater {
                         message: "Updated Team Bot SOUL.".to_string(),
                     })
                 } else if agent.is_visible_to_principal(&caller) {
-                    let proposal = ea_extensions::ReviewProposal {
-                        agent_id: agent.id.clone(),
-                        kind: "soul".to_string(),
-                        key_or_name: "soul".to_string(),
-                        summary: "SOUL update proposal".to_string(),
-                        proposed_content: json!({
-                            "title": request.title,
-                            "role": request.role,
-                            "description": request.description,
-                            "instructions": request.instructions,
-                        })
-                        .to_string(),
-                        tags: vec!["soul".to_string(), "identity".to_string()],
-                        proposer_id: Some(caller.id.clone()),
-                        proposer_name: Some(caller.display_name.clone()),
-                        source_session_id: Some(request.session_id.clone()),
-                    };
-                    state
-                        .reviews
-                        .create(proposal)
-                        .map_err(|e| format!("soul review error: {e}"))?;
-                    Ok(SoulUpdateOutcome {
-                        applied: false,
-                        queued_for_review: true,
-                        message: "Queued SOUL update proposal for Team Bot Owner/Manager approval."
-                            .to_string(),
-                    })
+                    Err("SOUL_LOCKED: Only System Administrators or Team Bot Managers may modify this Team Bot's SOUL".to_string())
                 } else {
                     Err("You cannot access this Team Bot.".to_string())
                 }

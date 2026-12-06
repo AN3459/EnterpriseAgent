@@ -29,6 +29,7 @@ import {
   formatAttachmentExtension,
 } from '../chat-composer-draft-flow/attachments.js';
 import {
+  BotBrainDocsCards,
   CardDialog,
   CardItem,
   CardItems,
@@ -111,6 +112,7 @@ export const BotDetailsPane: React.FC = () => {
   const isSysAdmin = canConfigureSystem(currentPrincipal);
   const boro = resolvePrimaryBoroAgent(state.agents);
   const activeAgent = state.agents.find((a) => a.id === state.selectedAgentId) ?? boro;
+  const brainRefreshTrigger = `${activeAgent?.updated_at_ms ?? 0}:${transcript?.turnActive ? 'running' : 'idle'}`;
   const activeSession =
     state.sessions.find((s) => s.session_id === state.selectedSessionId) ?? null;
 
@@ -436,6 +438,8 @@ export const BotDetailsPane: React.FC = () => {
             )}
           </div>
 
+          {activeAgent && <BotBrainDocsCards agent={activeAgent} refreshTrigger={brainRefreshTrigger} />}
+
           <CardItems title={t('details.members', { count: groupMembers.length })}>
             {groupMembers.map((member) => {
               const isLead = activeAgent.primary_agent_id === member.id;
@@ -665,6 +669,8 @@ export const BotDetailsPane: React.FC = () => {
             )}
           </div>
 
+          <BotBrainDocsCards agent={activeAgent} refreshTrigger={brainRefreshTrigger} />
+
           {renderSharedFilesSection()}
           {renderTaskSection()}
           {renderBackgroundWorkSection()}
@@ -761,6 +767,8 @@ export const BotDetailsPane: React.FC = () => {
               </p>
             )}
           </div>
+
+          <BotBrainDocsCards agent={boro} refreshTrigger={brainRefreshTrigger} />
 
           {renderSharedFilesSection()}
           {renderTaskSection()}

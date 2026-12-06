@@ -12,10 +12,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ea_core::read_rollout_events_after;
+use tokio::sync::mpsc;
 
 use ea_core::{SessionHandle, SessionRuntimeConfig};
+use ea_llm::LlmMessage;
+use ea_protocol::ProviderKind;
 use ea_protocol::{
-    AgentProfile, AttachmentRef, EventMsg, GroupMemberActivity, MessageAuthor, Op, Submission,
+    AgentKind, AgentProfile, AttachmentRef, EventMsg, GroupMemberActivity, MessageAuthor, Op, Submission,
     TurnEndStatus, TurnUsage,
 };
 use uuid::Uuid;
@@ -330,6 +333,249 @@ pub fn extract_explicit_mentions(
     chosen
 }
 
+pub const GROUP_BORO_PREFIX: &str = "group_boro:";
+
+pub fn group_boro_scope_id(group_id: &str) -> String {
+    format!("{GROUP_BORO_PREFIX}{group_id}")
+}
+
+pub fn is_group_boro_member(agent: &AgentProfile) -> bool {
+    agent.kind == AgentKind::Personal
+        || agent.handle.eq_ignore_ascii_case("boro")
+        || agent.avatar_shape.eq_ignore_ascii_case("boro")
+}
+
+pub fn group_member_speaker(agent: &AgentProfile) -> MessageAuthor {
+    if is_group_boro_member(agent) {
+        MessageAuthor::Agent {
+            agent_id: agent.id.clone(),
+            handle: "boro".to_string(),
+            name: "Boro".to_string(),
+        }
+    } else {
+        agent_to_speaker(agent)
+    }
+}
+
+fn spawn_group_llm_consolidation(
+    state: Arc<GatewayState>,
+    group_id: String,
+    human_prompt: String,
+    bot_replies: Vec<(String, String)>,
+) {
+    tokio::spawn(async move {
+        let scope = group_boro_scope_id(&group_id);
+        let lock = state
+            .dream_locks
+            .entry(scope.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let _guard = lock.lock().await;
+        let cfg = state.config.read().provider.clone();
+        let records = state
+            .memory_store
+            .list_agent_scoped_only(&scope, 40)
+            .unwrap_or_default();
+        let existing = records
+            .iter()
+            .map(|r| format!("{} [{:?}]: {}", r.key, r.tier, r.content))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let replies = bot_replies
+            .iter()
+            .map(|(name, text)| format!("{name}: {text}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let prompt = format!(
+            "你是群聊 Boro 的记忆整理器。请根据本轮最新群聊内容，增量更新该群的长期记忆：合并重复项；若群内推翻或修改了先前的方案/时间/负责人，请用最新结论替换旧结论；剔除寒暄噪音。\n已有记忆：\n{existing}\n\n本轮群聊：\n{human_prompt}\n{replies}\n\n只输出 JSON，结构为 {{\"summary\":\"...\",\"upserts\":[{{\"key\":\"...\",\"tier\":\"profile|log\",\"content\":\"...\"}}],\"obsolete_keys\":[]}}"
+        );
+        let (chunk_tx, _chunk_rx) = mpsc::unbounded_channel();
+        let response = state
+            .llm
+            .complete_streaming(
+                &cfg,
+                &[LlmMessage::User { content: prompt }],
+                &[],
+                chunk_tx,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        let Ok(response) = response else {
+            return;
+        };
+        let text = response.content.trim();
+        let Some(start) = text.find('{') else { return };
+        let Some(end) = text.rfind('}') else { return };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text[start..=end]) else {
+            return;
+        };
+        if let Some(obsolete) = value.get("obsolete_keys").and_then(|v| v.as_array()) {
+            for key in obsolete.iter().filter_map(|v| v.as_str()) {
+                let _ = state.memory_store.delete_agent_memory_key(&scope, key);
+            }
+        }
+        if let Some(upserts) = value.get("upserts").and_then(|v| v.as_array()) {
+            for item in upserts {
+                let Some(key) = item.get("key").and_then(|v| v.as_str()) else { continue };
+                let Some(content) = item.get("content").and_then(|v| v.as_str()) else { continue };
+                if content.trim().is_empty()
+                    || ea_extensions::memory::contains_credential_pattern(content)
+                {
+                    continue;
+                }
+                let tier = if item.get("tier").and_then(|v| v.as_str()) == Some("profile") {
+                    ea_protocol::MemoryTier::Profile
+                } else {
+                    ea_protocol::MemoryTier::Log
+                };
+                let _ = state.memory_store.upsert_detailed(
+                    ea_protocol::MemoryScope::Agent,
+                    None,
+                    Some(&scope),
+                    None,
+                    key,
+                    content,
+                    vec!["group_llm_consolidation".to_string()],
+                    tier,
+                    ea_protocol::now_ms(),
+                );
+            }
+        }
+        let summary = value
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                state
+                    .memory_store
+                    .render_deterministic_summary(&scope)
+                    .unwrap_or_default()
+            });
+        let _ = state
+            .memory_store
+            .upsert_team_context_summary(&scope, &summary, &cfg.model);
+        state.notify_agent_state_changed(
+            &group_id,
+            &["memoryFacts", "teamSummary", "memoryDoc"],
+        );
+    });
+}
+
+pub fn format_group_living_memory(state: &GatewayState, group_id: &str) -> String {
+    let scope = group_boro_scope_id(group_id);
+    let Ok(summary) = state.memory_store.get_team_context_summary(&scope, 0) else {
+        return String::new();
+    };
+    let records = state
+        .memory_store
+        .list_agent_scoped_only(&scope, 15)
+        .unwrap_or_default();
+    let mut lines = vec![format!(
+        "<group_living_memory version=\"v{}\" group_id=\"{}\">",
+        summary.memory_version,
+        xml_escape(group_id)
+    )];
+    if !summary.prose.trim().is_empty() {
+        lines.push("  <summary>".to_string());
+        lines.push(summary.prose.chars().take(1800).collect());
+        lines.push("  </summary>".to_string());
+    }
+    for rec in records {
+        lines.push(format!(
+            "  <fact key=\"{}\" tier=\"{:?}\">{}</fact>",
+            xml_escape(&rec.key),
+            rec.tier,
+            xml_escape(&rec.content)
+        ));
+    }
+    lines.push("</group_living_memory>".to_string());
+    lines.join("\n")
+}
+
+fn group_evolution_key(prefix: &str, text: &str) -> String {
+    let mut hash = 0u64;
+    for b in text.as_bytes() {
+        hash = hash.wrapping_mul(1099511628211).wrapping_add(u64::from(*b));
+    }
+    format!("{prefix}_{hash:016x}")
+}
+
+/// Deterministic group Boro memory evolution; always runs in Mock mode and seeds facts for
+/// non-Mock consolidation. The scope is strictly `group_boro:<group_id>`.
+pub fn evolve_group_boro_memory_after_turn(
+    state: &GatewayState,
+    group_id: &str,
+    speaker: &ea_protocol::PrincipalRecord,
+    human_prompt: &str,
+    bot_replies: &[(String, String)],
+) {
+    let prompt = human_prompt.trim();
+    if prompt.chars().count() < 8
+        || ea_extensions::memory::contains_credential_pattern(prompt)
+    {
+        return;
+    }
+    let scope = group_boro_scope_id(group_id);
+    let lower = prompt.to_ascii_lowercase();
+    let is_rule = [
+        "决定", "约定", "统一", "规范", "必须", "禁止", "记住", "切换为", "改为",
+        "decision", "agreed", "convention", "must", "switch to", "use ",
+    ]
+    .iter()
+    .any(|keyword| lower.contains(keyword));
+    let mut content = format!("{}: {}", speaker.display_name, prompt);
+    if let Some((_, reply)) = bot_replies.iter().find(|(_, reply)| !reply.trim().is_empty()) {
+        content.push_str(&format!(
+            "\n群回复摘要: {}",
+            reply.chars().take(500).collect::<String>()
+        ));
+    }
+    let learned_at = ea_protocol::now_ms();
+    let key = group_evolution_key(if is_rule { "group_rule" } else { "group_topic" }, prompt);
+    if state
+        .memory_store
+        .upsert_detailed(
+            ea_protocol::MemoryScope::Agent,
+            None,
+            Some(&scope),
+            Some(&speaker.id),
+            &key,
+            &content,
+            vec!["group_living_memory".to_string()],
+            if is_rule {
+                ea_protocol::MemoryTier::Profile
+            } else {
+                ea_protocol::MemoryTier::Log
+            },
+            learned_at,
+        )
+        .is_ok()
+    {
+        if let Ok(records) = state.memory_store.list_agent_scoped_only(&scope, 200) {
+            for rec in records
+                .iter()
+                .filter(|r| r.tier != ea_protocol::MemoryTier::Profile)
+                .skip(20)
+            {
+                let _ = state.memory_store.delete_agent_memory_key(&scope, &rec.key);
+            }
+        }
+        let prose = state
+            .memory_store
+            .render_deterministic_summary(&scope)
+            .unwrap_or_default();
+        let model = state.config.read().provider.model.clone();
+        let _ = state
+            .memory_store
+            .upsert_team_context_summary(&scope, &prose, &model);
+        state.notify_agent_state_changed(
+            group_id,
+            &["memoryFacts", "teamSummary", "memoryDoc"],
+        );
+    }
+}
+
 /// Resolves or lazily creates the per-(room_session, member_agent) worker session sharing the room `cwd`.
 pub async fn ensure_group_worker_session(
     state: &Arc<GatewayState>,
@@ -355,14 +601,56 @@ pub async fn ensure_group_worker_session(
 
     let roster_block =
         format_group_roster_block(group_profile, all_members, &room_meta.session_id);
+    let is_group_boro = is_group_boro_member(member);
+    let scope_id = group_boro_scope_id(&group_profile.id);
+    let (worker_profile, memory_policy) = if is_group_boro {
+        let mut profile = member.clone();
+        profile.id = scope_id.clone();
+        profile.name = format!("Boro · {}", group_profile.name);
+        profile.handle = "boro".to_string();
+        profile.title = group_profile
+            .title
+            .clone()
+            .or_else(|| Some(format!("{} · 群聊协调助手", group_profile.name)));
+        profile.role = group_profile
+            .role
+            .clone()
+            .or_else(|| Some("group-coordinator".to_string()));
+        profile.description = group_profile.description.clone();
+        let legacy_default = group_profile.instructions.trim().is_empty()
+            || group_profile
+                .instructions
+                .contains("multi-bot & human group chat collaboration room");
+        profile.instructions = if legacy_default {
+            crate::routes_ext::default_group_boro_soul(
+                &group_profile.name,
+                &group_profile.description,
+            )
+            .2
+        } else {
+            group_profile.instructions.clone()
+        };
+        (
+            profile,
+            ea_protocol::MemoryWritePolicy::GroupBoro {
+                group_id: group_profile.id.clone(),
+                scope_agent_id: scope_id.clone(),
+            },
+        )
+    } else {
+        (
+            member.clone(),
+            ea_protocol::MemoryWritePolicy::LockedReadOnly,
+        )
+    };
     let worker_sid = format!("gw_{}", &Uuid::new_v4().to_string()[..10]);
     let mut worker_meta = room_meta.clone();
     worker_meta.session_id = worker_sid.clone();
     worker_meta.title = format!("[Group Worker] @{} in {}", member.handle, group_profile.name);
     worker_meta.mode = member.default_mode;
     worker_meta.security = member.default_security;
-    worker_meta.agent_id = Some(member.id.clone());
-    worker_meta.agent_kind = Some(member.kind);
+    worker_meta.agent_id = Some(worker_profile.id.clone());
+    worker_meta.agent_kind = Some(worker_profile.kind);
     // Shared group workers serve every human in the room and never belong to one employee.
     worker_meta.caller_id = None;
     worker_meta.caller_display_name = None;
@@ -394,15 +682,18 @@ pub async fn ensure_group_worker_session(
             notify_sink: Some(crate::notifications::notification_sink(Arc::downgrade(&state))),
             approval_notify: Some(crate::notifications::approval_notifier(Arc::downgrade(&state))),
             explicit_notified: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            memory_agent_id: Some(if is_group_boro { scope_id.clone() } else { member.id.clone() }),
+            memory_write_policy: memory_policy,
+            memory_change_notifier: Some(crate::notifications::memory_change_notifier(Arc::downgrade(&state))),
             hooks: Some(state.hooks.clone()),
             scheduler: Some(state.scheduler.clone()),
             notification_webhook_url: cfg.notification_webhook_url,
-            agent_profile: Some(member.clone()),
+            agent_profile: Some(worker_profile),
             extra_egress_headers,
             bot_router: Some(state.bot_router.clone()),
             repo_ledger: Some(state.repo_ledger.clone()),
             is_group_session: true,
-            default_speaker: Some(agent_to_speaker(member)),
+            default_speaker: Some(group_member_speaker(member)),
             group_roster_block: Some(roster_block),
             caller_profile: None,
         },
@@ -531,6 +822,7 @@ pub fn spawn_group_user_turn(
         // Never trust a client-supplied author; the gateway already re-stamped the submission and
         // the group room uses the same authenticated principal for its room events.
         let resolved_author = MessageAuthor::from_principal(&principal);
+        let principal_clone = principal.clone();
 
         let mut members = Vec::new();
         for mid in &group_profile.member_agent_ids {
@@ -702,10 +994,15 @@ pub fn spawn_group_user_turn(
             } else {
                 format!("\n[GroupRoom session_id={room_sid}]")
             };
-            let p_str = if shared_context.is_empty() {
-                format!("{speaker_block}\n{author_tag}{room_note}\n{prompt}")
+            let living_memory = if is_group_boro_member(target) {
+                format_group_living_memory(&state, &group_profile.id)
             } else {
-                format!("{speaker_block}\n{shared_context}\n{author_tag}{room_note}\n{prompt}")
+                String::new()
+            };
+            let p_str = if shared_context.is_empty() {
+                format!("{speaker_block}\n{living_memory}\n{author_tag}{room_note}\n{prompt}")
+            } else {
+                format!("{speaker_block}\n{shared_context}\n{living_memory}\n{author_tag}{room_note}\n{prompt}")
             };
             futs.push((
                 target.id.clone(),
@@ -733,8 +1030,19 @@ pub fn spawn_group_user_turn(
             estimated_context_pct: 0,
         };
         let mut final_end = TurnEndStatus::Completed;
+        let mut bot_replies: Vec<(String, String)> = Vec::new();
         for (target_id, f) in futs {
-            if let Ok(Ok(u)) = f.await {
+            if let Ok(Ok((u, reply))) = f.await {
+                if !reply.trim().is_empty() {
+                    bot_replies.push((
+                        targets
+                            .iter()
+                            .find(|t| t.id == target_id)
+                            .map(|t| t.name.clone())
+                            .unwrap_or_else(|| target_id.clone()),
+                        reply,
+                    ));
+                }
                 combined_usage.prompt_tokens += u.prompt_tokens;
                 combined_usage.completion_tokens += u.completion_tokens;
                 combined_usage.cached_tokens += u.cached_tokens;
@@ -756,6 +1064,23 @@ pub fn spawn_group_user_turn(
         {
             msg.completed = true;
         }
+        if members.iter().any(is_group_boro_member) {
+            evolve_group_boro_memory_after_turn(
+                &state,
+                &group_profile.id,
+                &principal_clone,
+                &prompt,
+                &bot_replies,
+            );
+            if state.config.read().provider.kind != ProviderKind::Mock {
+                spawn_group_llm_consolidation(
+                    state.clone(),
+                    group_profile.id.clone(),
+                    prompt.clone(),
+                    bot_replies.clone(),
+                );
+            }
+        }
         room_handle.emit_event_msg(EventMsg::GroupTurnStateChanged {
             active_members: Vec::new(),
         });
@@ -763,7 +1088,7 @@ pub fn spawn_group_user_turn(
             turn_id: group_turn_id,
             usage: combined_usage,
             end: final_end,
-            speaker: targets.first().map(agent_to_speaker),
+            speaker: targets.first().map(group_member_speaker),
         });
     });
 }
@@ -779,7 +1104,7 @@ async fn run_single_group_member_turn(
     prompt: String,
     attachments: Vec<AttachmentRef>,
     context_cursor: u64,
-) -> anyhow::Result<TurnUsage> {
+) -> anyhow::Result<(TurnUsage, String)> {
     let worker_h = ensure_group_worker_session(
         &state,
         &room_handle,
@@ -790,7 +1115,7 @@ async fn run_single_group_member_turn(
     )
     .await?;
     let worker_sid = worker_h.meta.lock().session_id.clone();
-    let speaker = agent_to_speaker(&member);
+    let speaker = group_member_speaker(&member);
     let baseline_seq = worker_h.meta.lock().last_seq;
     let mut rx = worker_h.subscribe();
     let my_client_turn_id = format!("gct_{}", Uuid::new_v4());
@@ -900,5 +1225,5 @@ async fn run_single_group_member_turn(
     state
         .room_member_cursors
         .insert((room_sid, member.id.clone()), context_cursor);
-    Ok(final_usage)
+    Ok((final_usage, trimmed.to_string()))
 }

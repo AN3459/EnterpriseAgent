@@ -867,6 +867,23 @@ pub async fn upsert_memory(
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
     let caller = resolve_caller_principal(&state, &headers)?;
+    let mut req = req;
+    if let Some(aid) = req.agent_id.clone()
+        && let Ok(Some(target_agent)) = state.agent_store.get(&aid)
+    {
+        if matches!(target_agent.kind, AgentKind::TeamBot | AgentKind::Group)
+            && !target_agent.can_manage_by(&caller)
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Only System Administrators or designated Team Bot / Group Managers may edit shared memory".to_string(),
+            ));
+        }
+        if target_agent.kind == AgentKind::Group {
+            req.scope = MemoryScope::Agent;
+            req.agent_id = Some(crate::group_room::group_boro_scope_id(&target_agent.id));
+        }
+    }
     if req.scope == MemoryScope::Agent
         && let Some(aid) = req.agent_id.as_deref()
     {
@@ -1025,10 +1042,20 @@ pub async fn delete_memory(
         }
         if record.scope == MemoryScope::Agent
             && let Some(agent_id) = record.agent_id.as_deref()
-            && let Ok(Some(agent)) = state.agent_store.get(agent_id)
-            && !agent.can_manage_by(&caller)
         {
-            return Err(StatusCode::FORBIDDEN);
+            let managed = state
+                .agent_store
+                .get(agent_id)
+                .ok()
+                .flatten()
+                .is_some_and(|agent| agent.can_manage_by(&caller));
+            let group_managed = agent_id
+                .strip_prefix(crate::group_room::GROUP_BORO_PREFIX)
+                .and_then(|gid| state.agent_store.get(gid).ok().flatten())
+                .is_some_and(|group| group.can_manage_by(&caller));
+            if !managed && !group_managed {
+                return Err(StatusCode::FORBIDDEN);
+            }
         }
     }
     let deleted = state
@@ -1528,9 +1555,25 @@ pub async fn create_agent(
         .agent_store
         .upsert(&profile)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = state.memory_store.reset_team_context_summary(
+        &format!("group_boro:{}", profile.id),
+        "",
+        &state.config.read().provider.model,
+    );
     Ok(Json(
         project_agent_for_viewer(&state, &caller, &profile).unwrap_or(profile),
     ))
+}
+
+/// Default persona for a group's dedicated Boro seat.
+pub fn default_group_boro_soul(group_name: &str, group_desc: &str) -> (String, String, String) {
+    (
+        format!("{group_name} · 群聊协调助手与记忆官"),
+        "group-coordinator".to_string(),
+        format!(
+            "你是「{group_name}」群聊专属的 Boro（@boro）。\n1. 专属身份：你只服务于本群聊房间（群简介：{group_desc}），拥有独立于任何个人私聊的群聊人设与群聊专属记忆（MEMORY.md）。严禁引用或泄露任何成员在 1v1 私聊中的私人记忆。\n2. 多人识别：始终查看每条消息头部的 `<current_speaker>` 与 `<room_shared_context>` 中的发言人姓名/部门，精准回应当前提问的同事。\n3. 职责与协作：承接群内日常讨论、梳理阶段结论与待办；遇到需要专项 Team Bot 处理的任务时，通过 `bot_send_prompt` 点名群内专员协作。\n4. 持续演进记忆：紧跟 `<group_living_memory>` 中的本群最新共识、架构决策、规范与负责人变动；当群内达成新决定或推翻旧约定时，主动以最新群聊事实为准。"
+        ),
+    )
 }
 
 #[derive(Deserialize)]
@@ -1601,7 +1644,10 @@ pub async fn create_group(
                     format!("cannot nest group `{id}` inside another group"),
                 ));
             }
-            if !member.is_visible_to_principal(&caller) {
+            let is_group_boro = member.kind == AgentKind::Personal
+                && (member.handle.eq_ignore_ascii_case("boro")
+                    || member.avatar_shape.eq_ignore_ascii_case("boro"));
+            if !member.is_visible_to_principal(&caller) && !is_group_boro {
                 return Err((
                     StatusCode::FORBIDDEN,
                     format!("member agent `{id}` is not visible to the caller"),
@@ -1647,17 +1693,20 @@ pub async fn create_group(
     }
     let now = now_ms();
     let id = format!("agt_group_{}", &Uuid::new_v4().to_string()[..8]);
+    let description = if req.description.trim().is_empty() {
+        format!("Composite team group room led by @{}", primary_id)
+    } else {
+        req.description.trim().to_string()
+    };
+    let (group_title, group_role, group_instructions) =
+        default_group_boro_soul(name, &description);
     let profile = AgentProfile {
         id,
         kind: AgentKind::Group,
         name: name.to_string(),
         handle: sanitize_handle(name),
-        description: if req.description.trim().is_empty() {
-            format!("Composite team group room led by @{}", primary_id)
-        } else {
-            req.description.trim().to_string()
-        },
-        instructions: "You are participating in a multi-bot & human group chat collaboration room.".to_string(),
+        description,
+        instructions: group_instructions,
         avatar_shape: "group".to_string(),
         avatar_color: req.avatar_color.unwrap_or_else(|| "emerald".to_string()),
         owner_id: caller.id.clone(),
@@ -1668,8 +1717,8 @@ pub async fn create_group(
         visibility: req.visibility.unwrap_or(BotVisibility::Organization),
         access_grants: req.access_grants,
         allow_member_add_bot: req.allow_member_add_bot,
-        title: None,
-        role: None,
+        title: Some(group_title),
+        role: Some(group_role),
         creator_context: None,
         template_id: None,
         setup_completed: false,
@@ -1777,7 +1826,13 @@ pub async fn update_group_members(
             if member.kind == AgentKind::Group {
                 return Err((StatusCode::BAD_REQUEST, "cannot add group as member".to_string()));
             }
-            if !member.is_visible_to_principal(&caller) {
+            let is_group_boro = member.kind == AgentKind::Personal
+                && (member.handle.eq_ignore_ascii_case("boro")
+                    || member.avatar_shape.eq_ignore_ascii_case("boro"));
+            if !member.is_visible_to_principal(&caller)
+                && !is_group_boro
+                && !existing_members.contains(&mid)
+            {
                 return Err((
                     StatusCode::FORBIDDEN,
                     format!("member agent `{mid}` is not visible to the caller"),

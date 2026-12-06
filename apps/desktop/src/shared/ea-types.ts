@@ -103,6 +103,20 @@ export interface GroupMemberActivity {
   detail?: string | null;
 }
 
+export interface BotMarkdownDocView {
+  agent_id: string;
+  doc_kind: 'soul' | 'memory';
+  filename: 'SOUL.md' | 'MEMORY.md' | string;
+  subtitle: string;
+  markdown: string;
+  preview_excerpt: string;
+  entry_count: number;
+  memory_version?: number | null;
+  can_edit: boolean;
+  governance_hint: string;
+  updated_at_ms: number;
+}
+
 export interface AgentProfile {
   id: string;
   kind: AgentKind;

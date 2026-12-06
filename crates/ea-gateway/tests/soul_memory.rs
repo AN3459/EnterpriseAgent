@@ -253,7 +253,7 @@ async fn soul_creator_context_template_provisioning_and_kickstart_e2e() {
     assert_eq!(personal.role.as_deref(), Some("personal-coach"));
     assert!(personal.instructions.contains("Alice concisely"));
 
-    // Team Bot collaborator cannot rewrite online SOUL; a `soul` review is queued instead.
+    // Team Bot collaborators are strictly read-only: no SOUL mutation and no review proposal.
     let team_session = session_for(&client, &base, "agt_team_sec_fixer", BOB).await;
     let before = state
         .agent_store
@@ -275,34 +275,35 @@ async fn soul_creator_context_template_provisioning_and_kickstart_e2e() {
         .unwrap()
         .unwrap();
     assert_eq!(after.title, before.title);
+    assert_eq!(after.instructions, before.instructions);
     let pending = state
         .reviews
         .list("agt_team_sec_fixer", Some("pending"))
         .unwrap();
-    let soul_review = pending
-        .iter()
-        .find(|r| r.kind == "soul" && r.proposer_id.as_deref() == Some("usr_bob"))
-        .unwrap();
-    let approved: Value = client
-        .post(format!(
-            "{base}/api/agents/agt_team_sec_fixer/reviews/{}/resolve",
-            soul_review.id
-        ))
-        .header(ALICE.0, ALICE.1)
-        .json(&json!({ "decision": "approve" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(approved["status"], "approved");
-    let after_approval = state
+    assert!(
+        !pending
+            .iter()
+            .any(|r| r.kind == "soul" && r.proposer_id.as_deref() == Some("usr_bob")),
+        "ordinary members must not create SOUL review proposals"
+    );
+
+    // A Team Bot administrator coaching the same bot in 1:1 can update SOUL directly.
+    let admin_session = session_for(&client, &base, "agt_team_sec_fixer", ALICE).await;
+    submit(
+        &client,
+        &base,
+        &admin_session.session_id,
+        ALICE,
+        json!({ "type": "user_turn", "prompt": "SOUL_ALICE" }),
+    )
+    .await;
+    wait_for_completion(data.path(), &admin_session.session_id).await;
+    let after_admin = state
         .agent_store
         .get("agt_team_sec_fixer")
         .unwrap()
         .unwrap();
-    assert_eq!(after_approval.title.as_deref(), Some("Compromised"));
+    assert_eq!(after_admin.title.as_deref(), Some("Principal Assistant"));
 }
 
 #[tokio::test]

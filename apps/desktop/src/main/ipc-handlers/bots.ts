@@ -6,6 +6,7 @@ import type {
   BotSecretView,
   BotTemplateRecipe,
   BatchPromoteMemoriesResponse,
+  BotMarkdownDocView,
   ImportMemoryResponse,
   MemoryFolderView,
   TeamContextSummaryView,
@@ -344,6 +345,18 @@ export function createBotHandlers(host: MainHandlerHost) {
         principal_id: principalId,
       }),
 
+    getBotSoulDoc: async ({ agentId }: MainArguments<'getBotSoulDoc'>) =>
+      http.get<BotMarkdownDocView>(`/api/agents/${encodeURIComponent(agentId)}/soul-doc`),
+    putBotSoulDoc: async ({ agentId, markdown }: MainArguments<'putBotSoulDoc'>) =>
+      http.put<BotMarkdownDocView>(`/api/agents/${encodeURIComponent(agentId)}/soul-doc`, {
+        markdown,
+      }),
+    getBotMemoryDoc: async ({ agentId }: MainArguments<'getBotMemoryDoc'>) =>
+      http.get<BotMarkdownDocView>(`/api/agents/${encodeURIComponent(agentId)}/memory-doc`),
+    putBotMemoryDoc: async ({ agentId, markdown }: MainArguments<'putBotMemoryDoc'>) =>
+      http.put<BotMarkdownDocView>(`/api/agents/${encodeURIComponent(agentId)}/memory-doc`, {
+        markdown,
+      }),
     cancelGroupMemberTurn: async ({
       sessionId,
       agentId,

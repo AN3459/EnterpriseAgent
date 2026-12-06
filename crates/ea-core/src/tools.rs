@@ -10,6 +10,7 @@ use ea_mcp::McpHub;
 use ea_policy::{PolicyVerdict, SentinelPolicy, normalize_shell_key};
 use ea_protocol::{
     AgentMode, ApprovalCategory, DecisionKind, EventMsg, McpInheritance, MemoryScope, MemoryTier,
+    MemoryWritePolicy,
     MessageAuthor, ProviderConfig, RoutineTrigger, SecurityPreset,
 };
 use ea_sandbox::ShellExecRequest;
@@ -117,6 +118,9 @@ pub struct ToolExecEnv {
     pub soul_updater: Option<Arc<dyn SoulUpdater>>,
     pub notify_sink: Option<NotificationSinkFn>,
     pub explicit_notified: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub memory_agent_id: Option<String>,
+    pub memory_write_policy: crate::tools::MemoryWritePolicy,
+    pub memory_change_notifier: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     pub hooks: Option<Arc<HookManager>>,
     pub scheduler: Option<Arc<RoutineScheduler>>,
     pub llm: Arc<dyn LlmClient>,
@@ -527,6 +531,88 @@ async fn execute_tool_dispatch(
                     false,
                 );
             }
+            match &env.memory_write_policy {
+                MemoryWritePolicy::LockedReadOnly => {
+                    return (
+                        "MEMORY_LOCKED: This Team Bot's memory is strictly read-only in non-admin and group conversations. Only System Administrators or designated Team Bot Managers can record memories or rules for this bot in 1:1 coaching chats. Continue assisting the user normally without saving memory.".to_string(),
+                        false,
+                    );
+                }
+                MemoryWritePolicy::GroupBoro {
+                    group_id,
+                    scope_agent_id,
+                } => {
+                    let tier = match args.get("tier").and_then(|v| v.as_str()) {
+                        Some("profile") => MemoryTier::Profile,
+                        Some("journal") => MemoryTier::Journal,
+                        _ => MemoryTier::Log,
+                    };
+                    let tags: Vec<String> = args
+                        .get("tags")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(ToString::to_string)).collect())
+                        .unwrap_or_default();
+                    let learned_at_ms = args.get("learned_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let saved = mem.upsert_detailed(
+                        MemoryScope::Agent,
+                        None,
+                        Some(scope_agent_id.as_str()),
+                        env.caller_id.as_deref(),
+                        key,
+                        content,
+                        tags,
+                        tier,
+                        learned_at_ms,
+                    );
+                    return match saved {
+                        Ok(rec) => {
+                            let prose = mem.render_deterministic_summary(scope_agent_id).unwrap_or_default();
+                            let _ = mem.upsert_team_context_summary(scope_agent_id, &prose, &env.provider.model);
+                            if let Some(notify) = &env.memory_change_notifier {
+                                notify(group_id);
+                            }
+                            (format!("Saved group memory `{}` for group `{}`.", rec.key, group_id), false)
+                        }
+                        Err(e) => (format!("memory_save error: {e}"), false),
+                    };
+                }
+                MemoryWritePolicy::TeamBotAdminCoaching { agent_id } => {
+                    let tier = match args.get("tier").and_then(|v| v.as_str()) {
+                        Some("profile") => MemoryTier::Profile,
+                        Some("journal") => MemoryTier::Journal,
+                        _ => MemoryTier::Log,
+                    };
+                    let tags: Vec<String> = args
+                        .get("tags")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(ToString::to_string)).collect())
+                        .unwrap_or_default();
+                    let learned_at_ms = args.get("learned_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let saved = mem.upsert_detailed(
+                        MemoryScope::Agent,
+                        None,
+                        Some(agent_id.as_str()),
+                        env.caller_id.as_deref(),
+                        key,
+                        content,
+                        tags,
+                        tier,
+                        learned_at_ms,
+                    );
+                    return match saved {
+                        Ok(rec) => {
+                            let prose = mem.render_deterministic_summary(agent_id).unwrap_or_default();
+                            let _ = mem.upsert_team_context_summary(agent_id, &prose, &env.provider.model);
+                            if let Some(notify) = &env.memory_change_notifier {
+                                notify(agent_id);
+                            }
+                            (format!("Saved authoritative Team Bot memory `{}`.", rec.key), false)
+                        }
+                        Err(e) => (format!("memory_save error: {e}"), false),
+                    };
+                }
+                MemoryWritePolicy::PersonalOwner => {}
+            }
             let scope = match args.get("scope").and_then(|v| v.as_str()) {
                 Some("global") => MemoryScope::Global,
                 Some("agent") => MemoryScope::Agent,
@@ -630,15 +716,32 @@ async fn execute_tool_dispatch(
                 return ("Memory store unavailable.".to_string(), false);
             };
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let target_agent = env.memory_agent_id.as_deref().or(env.agent_id.as_deref());
             match mem.search_for_context_scoped(
                 query,
                 Some(&env.memory_workspace_cwd),
-                env.agent_id.as_deref(),
+                target_agent,
                 env.caller_id.as_deref(),
-                15,
+                30,
             ) {
                 Ok(list) if list.is_empty() => ("No matching memories found.".to_string(), false),
                 Ok(list) => {
+                    let strict = !matches!(
+                        env.memory_write_policy,
+                        MemoryWritePolicy::PersonalOwner
+                    );
+                    let list: Vec<_> = list
+                        .into_iter()
+                        .filter(|m| {
+                            !strict
+                                || (m.scope == MemoryScope::Agent
+                                    && m.agent_id.as_deref() == target_agent)
+                        })
+                        .take(15)
+                        .collect();
+                    if list.is_empty() {
+                        return ("No matching memories found.".to_string(), false);
+                    }
                     let out = list
                         .into_iter()
                         .map(|m| format!("[{:?}] `{}`: {}", m.scope, m.key, m.content))
@@ -689,6 +792,12 @@ async fn execute_tool_dispatch(
             }
         }
         "update_bot_soul" => {
+            if !env.memory_write_policy.allows_soul_or_skill_write() {
+                return (
+                    "SOUL_LOCKED: Only System Administrators or designated Team Bot Managers may modify this bot's SOUL or skills in a 1:1 management session.".to_string(),
+                    false,
+                );
+            }
             let Some(updater) = &env.soul_updater else {
                 return ("SOUL update hook unavailable.".to_string(), false);
             };
@@ -716,6 +825,12 @@ async fn execute_tool_dispatch(
             }
         }
         "save_skill" => {
+            if !env.memory_write_policy.allows_soul_or_skill_write() {
+                return (
+                    "SOUL_LOCKED: Only System Administrators or designated Team Bot Managers may modify this bot's SOUL or skills in a 1:1 management session.".to_string(),
+                    false,
+                );
+            }
             let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let desc = args.get("description").and_then(|v| v.as_str()).unwrap_or("");
             let inst = args.get("instructions").and_then(|v| v.as_str()).unwrap_or("");
@@ -1712,6 +1827,9 @@ mod tests {
             soul_updater: None,
             notify_sink: None,
             explicit_notified: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            memory_agent_id: Some("agt_test".to_string()),
+            memory_write_policy: MemoryWritePolicy::PersonalOwner,
+            memory_change_notifier: None,
             hooks: None,
             scheduler: None,
             llm: Arc::new(DummyLlm),

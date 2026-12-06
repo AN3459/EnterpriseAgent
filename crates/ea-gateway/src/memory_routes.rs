@@ -43,10 +43,7 @@ fn writable_target(agent: &AgentProfile, caller: &ea_protocol::PrincipalRecord) 
     if agent.kind == AgentKind::Personal {
         return agent.owner_id == caller.id;
     }
-    !matches!(
-        agent.effective_role_for(caller),
-        Some(ea_protocol::BotAccessRole::Viewer) | None
-    )
+    agent.can_manage_by(caller)
 }
 
 pub fn resolve_memory_import_target(
@@ -427,15 +424,21 @@ pub async fn memory_summary(
     if !agent.is_visible_to_principal(&caller) {
         return Err((StatusCode::FORBIDDEN, "no access to target agent".to_string()));
     }
+    let memory_agent_id = if agent.kind == AgentKind::Group {
+        crate::group_room::group_boro_scope_id(&agent_id)
+    } else {
+        agent_id.clone()
+    };
     let pending = state
         .reviews
-        .list(&agent_id, Some("pending"))
+        .list(&memory_agent_id, Some("pending"))
         .map(|rows| rows.len())
         .unwrap_or(0);
-    let summary = state
+    let mut summary = state
         .memory_store
-        .get_team_context_summary(&agent_id, pending)
+        .get_team_context_summary(&memory_agent_id, pending)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    summary.agent_id = agent_id;
     Ok(Json(summary))
 }
 
@@ -456,10 +459,16 @@ pub async fn memory_folder(
     if !agent.is_visible_to_principal(&caller) {
         return Err((StatusCode::FORBIDDEN, "no access to target agent".to_string()));
     }
-    let folder = state
+    let memory_agent_id = if agent.kind == AgentKind::Group {
+        crate::group_room::group_boro_scope_id(&agent_id)
+    } else {
+        agent_id.clone()
+    };
+    let mut folder = state
         .memory_store
-        .get_memory_folder(&agent_id, Some(&caller.id))
+        .get_memory_folder(&memory_agent_id, Some(&caller.id))
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    folder.agent_id = agent_id;
     Ok(Json(folder))
 }
 

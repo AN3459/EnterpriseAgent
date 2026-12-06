@@ -317,3 +317,17 @@ pub fn approval_notifier(
         }
     })
 }
+
+/// Callback used by core memory mutations to invalidate docs and summaries in real time.
+pub fn memory_change_notifier(
+    state: std::sync::Weak<crate::GatewayState>,
+) -> std::sync::Arc<dyn Fn(&str) + Send + Sync> {
+    std::sync::Arc::new(move |agent_id: &str| {
+        if let Some(state) = state.upgrade() {
+            state.notify_agent_state_changed(
+                agent_id,
+                &["memoryFacts", "teamSummary", "memoryDoc"],
+            );
+        }
+    })
+}

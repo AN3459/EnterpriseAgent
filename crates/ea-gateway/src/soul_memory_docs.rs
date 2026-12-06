@@ -1,0 +1,425 @@
+//! Muse-style `SOUL.md` / `MEMORY.md` document endpoints.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{HeaderMap, StatusCode};
+use ea_extensions::memory::ParsedMemoryEntry;
+use ea_protocol::{
+    AgentKind, AgentProfile, BotMarkdownDocView, MemoryTier, PrincipalRecord, now_ms,
+};
+use serde::Deserialize;
+
+use crate::GatewayState;
+use crate::routes_ext::resolve_caller_principal;
+
+#[derive(Deserialize)]
+pub struct PutDocRequest {
+    pub markdown: String,
+}
+
+pub fn can_view_brain_doc(agent: &AgentProfile, caller: &PrincipalRecord) -> bool {
+    agent.is_visible_to_principal(caller)
+}
+
+pub fn can_edit_brain_doc(agent: &AgentProfile, caller: &PrincipalRecord) -> bool {
+    agent.can_manage_by(caller)
+}
+
+pub fn resolve_doc_memory_agent_id(agent: &AgentProfile) -> String {
+    if agent.kind == AgentKind::Group {
+        crate::group_room::group_boro_scope_id(&agent.id)
+    } else {
+        agent.id.clone()
+    }
+}
+
+fn subtitle_and_hint(agent: &AgentProfile) -> (&'static str, &'static str) {
+    match agent.kind {
+        AgentKind::Group => (
+            "群聊 Boro 专属人设与协作职责",
+            "全员可见 · 仅系统管理员与群管理员可编辑",
+        ),
+        AgentKind::TeamBot => (
+            "Team Bot 人设与职责规范",
+            "全员可见 · 仅系统管理员与 Team Bot 管理员可编辑",
+        ),
+        AgentKind::Personal => (
+            "私人助手人设配置",
+            "仅 Owner 可见 · 仅 Owner 可编辑",
+        ),
+    }
+}
+
+pub fn render_soul_markdown(agent: &AgentProfile) -> BotMarkdownDocView {
+    let (subtitle, governance_hint) = subtitle_and_hint(agent);
+    let identity_heading = if agent.kind == AgentKind::Group {
+        format!("# SOUL.md — Boro · {} (@boro)", agent.name)
+    } else {
+        format!("# SOUL.md — {} (@{})", agent.name, agent.handle)
+    };
+    let mut markdown = format!(
+        "{identity_heading}\n\n## Identity\n- **Name**: {}\n- **Title**: {}\n- **Role**: {}\n- **Description**: {}\n\n## Instructions\n{}\n",
+        agent.name,
+        agent.title.as_deref().unwrap_or(""),
+        agent.role.as_deref().unwrap_or(""),
+        agent.description,
+        agent.instructions.trim()
+    );
+    if let Some(creator) = agent.creator_context.as_deref().filter(|v| !v.trim().is_empty()) {
+        markdown.push_str(&format!("\n## Creator Context\n{}\n", creator.trim()));
+    }
+    let preview = agent
+        .instructions
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(90)
+        .collect();
+    BotMarkdownDocView {
+        agent_id: agent.id.clone(),
+        doc_kind: "soul".to_string(),
+        filename: "SOUL.md".to_string(),
+        subtitle: subtitle.to_string(),
+        markdown,
+        preview_excerpt: preview,
+        entry_count: 3,
+        memory_version: None,
+        can_edit: false,
+        governance_hint: governance_hint.to_string(),
+        updated_at_ms: agent.updated_at_ms,
+    }
+}
+
+pub fn render_memory_markdown(
+    state: &GatewayState,
+    agent: &AgentProfile,
+) -> BotMarkdownDocView {
+    let memory_agent_id = resolve_doc_memory_agent_id(agent);
+    let summary = state
+        .memory_store
+        .get_team_context_summary(&memory_agent_id, 0)
+        .unwrap_or_else(|_| ea_protocol::TeamContextSummaryView {
+            agent_id: memory_agent_id.clone(),
+            memory_version: 1,
+            generated_at_ms: now_ms(),
+            prose: String::new(),
+            summary_model: "deterministic-v1".to_string(),
+            approved_fact_count: 0,
+            pending_review_count: 0,
+        });
+    let records = state
+        .memory_store
+        .list_agent_scoped_only(&memory_agent_id, 300)
+        .unwrap_or_default();
+    let empty_hint = if agent.kind == AgentKind::Group {
+        "暂无沉淀记忆。群聊 Boro 会随群内讨论自动演进记忆。"
+    } else {
+        "暂无沉淀记忆。Team Bot 仅记录管理员指导内容。"
+    };
+    let prose = if summary.prose.trim().is_empty() {
+        empty_hint
+    } else {
+        summary.prose.trim()
+    };
+    let profile: Vec<_> = records
+        .iter()
+        .filter(|r| r.tier == MemoryTier::Profile)
+        .collect();
+    let rest: Vec<_> = records
+        .iter()
+        .filter(|r| r.tier != MemoryTier::Profile)
+        .collect();
+    let mut markdown = format!(
+        "# MEMORY.md — {}\n\n## Summary\n{}\n\n## Standing Directives\n",
+        if agent.kind == AgentKind::Group {
+            format!("Boro · {}", agent.name)
+        } else {
+            agent.name.clone()
+        },
+        prose
+    );
+    if profile.is_empty() {
+        markdown.push_str("- 暂无长期指令。\n");
+    } else {
+        for rec in &profile {
+            markdown.push_str(&format!("- [{}] {}\n", rec.key, rec.content));
+        }
+    }
+    markdown.push_str("\n## Learned Facts & Timeline\n");
+    if rest.is_empty() {
+        markdown.push_str("- 暂无学习事实。\n");
+    } else {
+        for rec in &rest {
+            markdown.push_str(&format!("- [{}] {}\n", rec.key, rec.content));
+        }
+    }
+    let subtitle = if agent.kind == AgentKind::Group {
+        "群聊 Boro 随群讨论自动演进的长期记忆"
+    } else if agent.kind == AgentKind::TeamBot {
+        "管理员受控的 Team Bot 长期记忆账本"
+    } else {
+        "私人助手长期记忆"
+    };
+    let hint = if agent.kind == AgentKind::Personal {
+        "仅 Owner 可见 · 仅 Owner 可编辑"
+    } else {
+        "全员可见 · 仅系统管理员与 Team Bot / 群管理员可编辑"
+    };
+    let preview_excerpt = if !summary.prose.trim().is_empty() {
+        summary.prose.trim().chars().take(90).collect()
+    } else {
+        records
+            .first()
+            .map(|r| r.content.chars().take(90).collect())
+            .unwrap_or_else(|| empty_hint.to_string())
+    };
+    BotMarkdownDocView {
+        agent_id: agent.id.clone(),
+        doc_kind: "memory".to_string(),
+        filename: "MEMORY.md".to_string(),
+        subtitle: subtitle.to_string(),
+        markdown,
+        preview_excerpt,
+        entry_count: records.len(),
+        memory_version: Some(summary.memory_version),
+        can_edit: false,
+        governance_hint: hint.to_string(),
+        updated_at_ms: records
+            .iter()
+            .map(|r| r.updated_at_ms)
+            .max()
+            .unwrap_or(agent.updated_at_ms),
+    }
+}
+
+fn section(markdown: &str, headings: &[&str]) -> Option<String> {
+    let mut collecting = false;
+    let mut out = Vec::new();
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            let title = trimmed.trim_start_matches('#').trim();
+            if headings.iter().any(|h| title.eq_ignore_ascii_case(h)) {
+                collecting = true;
+                continue;
+            }
+            if collecting {
+                break;
+            }
+        }
+        if collecting {
+            out.push(line);
+        }
+    }
+    let text = out.join("\n").trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn identity_field(markdown: &str, label: &str) -> Option<String> {
+    markdown.lines().find_map(|line| {
+        let trimmed = line.trim();
+        let rest = trimmed.strip_prefix("- **")?;
+        let (name, value) = rest.split_once("**:")?;
+        name.trim().eq_ignore_ascii_case(label).then(|| value.trim().to_string())
+    })
+}
+
+fn apply_soul_markdown(agent: &mut AgentProfile, markdown: &str) -> anyhow::Result<()> {
+    if let Some(name) = identity_field(markdown, "Name").filter(|v| !v.is_empty()) {
+        agent.name = name;
+    }
+    if let Some(title) = identity_field(markdown, "Title") {
+        agent.title = (!title.is_empty()).then_some(title);
+    }
+    if let Some(role) = identity_field(markdown, "Role") {
+        agent.role = (!role.is_empty()).then_some(role);
+    }
+    if let Some(description) = identity_field(markdown, "Description") {
+        agent.description = description;
+    }
+    let instructions = section(markdown, &["Instructions", "人设指令", "Core Persona"])
+        .or_else(|| {
+            let mut body = markdown.to_string();
+            if let Some(first) = body.lines().next()
+                && first.trim_start().starts_with("# SOUL.md")
+            {
+                body = body.lines().skip(1).collect::<Vec<_>>().join("\n");
+            }
+            Some(body.trim().to_string()).filter(|v| !v.is_empty())
+        })
+        .ok_or_else(|| anyhow::anyhow!("SOUL.md contains no instructions"))?;
+    agent.instructions = instructions;
+    agent.updated_at_ms = now_ms();
+    Ok(())
+}
+
+fn stable_key(content: &str) -> String {
+    let mut hash = 0u64;
+    for b in content.as_bytes() {
+        hash = hash.wrapping_mul(1099511628211).wrapping_add(u64::from(*b));
+    }
+    format!("mem_{hash:08x}")
+}
+
+fn parse_list_entries(section_text: &str, tier: MemoryTier) -> Vec<ParsedMemoryEntry> {
+    let mut seen = BTreeMap::new();
+    for line in section_text.lines() {
+        let trimmed = line.trim();
+        let Some(item) = trimmed.strip_prefix('-') else {
+            continue;
+        };
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let (key, content) = if let Some(rest) = item.strip_prefix('[')
+            && let Some((key, content)) = rest.split_once("] ")
+        {
+            (key.trim().to_string(), content.trim().to_string())
+        } else {
+            (stable_key(item), item.to_string())
+        };
+        seen.insert(
+            key.clone(),
+            ParsedMemoryEntry {
+                key,
+                content,
+                tier,
+                tags: vec!["markdown_sync".to_string()],
+            },
+        );
+    }
+    seen.into_values().collect()
+}
+
+fn parse_memory_markdown(markdown: &str) -> (String, Vec<ParsedMemoryEntry>) {
+    let summary = section(markdown, &["Summary", "摘要"]).unwrap_or_default();
+    let directives = section(markdown, &["Standing Directives", "长期指令"]).unwrap_or_default();
+    let facts = section(
+        markdown,
+        &["Learned Facts & Timeline", "Learned Facts", "学习事实与时间线"],
+    )
+    .unwrap_or_default();
+    let mut entries = parse_list_entries(&directives, MemoryTier::Profile);
+    entries.extend(parse_list_entries(&facts, MemoryTier::Log));
+    if entries.is_empty() {
+        let body = markdown.trim();
+        if body.is_empty() {
+            return (summary, entries);
+        }
+        return (
+            if summary.is_empty() { body.to_string() } else { summary },
+            entries,
+        );
+    }
+    (summary, entries)
+}
+
+async fn load_agent_for_doc(
+    state: &Arc<GatewayState>,
+    headers: &HeaderMap,
+    id: &str,
+) -> Result<(AgentProfile, PrincipalRecord), (StatusCode, String)> {
+    if !state.is_authorized(headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(state, headers)?;
+    let agent = state
+        .agent_store
+        .get(id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
+    if !can_view_brain_doc(&agent, &caller) {
+        return Err((StatusCode::FORBIDDEN, "agent is not visible to caller".to_string()));
+    }
+    Ok((agent, caller))
+}
+
+pub async fn get_soul_doc(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<BotMarkdownDocView>, (StatusCode, String)> {
+    let (agent, caller) = load_agent_for_doc(&state, &headers, &id).await?;
+    let mut view = render_soul_markdown(&agent);
+    view.can_edit = can_edit_brain_doc(&agent, &caller);
+    Ok(Json(view))
+}
+
+pub async fn get_memory_doc(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<BotMarkdownDocView>, (StatusCode, String)> {
+    let (agent, caller) = load_agent_for_doc(&state, &headers, &id).await?;
+    let mut view = render_memory_markdown(&state, &agent);
+    view.can_edit = can_edit_brain_doc(&agent, &caller);
+    Ok(Json(view))
+}
+
+pub async fn put_soul_doc(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<PutDocRequest>,
+) -> Result<Json<BotMarkdownDocView>, (StatusCode, String)> {
+    let (mut agent, caller) = load_agent_for_doc(&state, &headers, &id).await?;
+    if !can_edit_brain_doc(&agent, &caller) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Only System Administrators or designated Team Bot / Group Managers may edit SOUL.md or MEMORY.md".to_string(),
+        ));
+    }
+    apply_soul_markdown(&mut agent, &req.markdown)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    state
+        .agent_store
+        .upsert(&agent)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state.invalidate_brain_doc_sessions(&agent);
+    state.notify_agent_state_changed(&agent.id, &["soulProfile", "soulDoc"]);
+    let mut view = render_soul_markdown(&agent);
+    view.can_edit = true;
+    Ok(Json(view))
+}
+
+pub async fn put_memory_doc(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<PutDocRequest>,
+) -> Result<Json<BotMarkdownDocView>, (StatusCode, String)> {
+    let (agent, caller) = load_agent_for_doc(&state, &headers, &id).await?;
+    if !can_edit_brain_doc(&agent, &caller) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Only System Administrators or designated Team Bot / Group Managers may edit SOUL.md or MEMORY.md".to_string(),
+        ));
+    }
+    let memory_agent_id = resolve_doc_memory_agent_id(&agent);
+    let (summary, entries) = parse_memory_markdown(&req.markdown);
+    let model = state.config.read().provider.model.clone();
+    state
+        .memory_store
+        .sync_agent_memory_markdown(
+            &memory_agent_id,
+            &summary,
+            &entries,
+            Some(&caller.id),
+            &model,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.notify_agent_state_changed(
+        &agent.id,
+        &["memoryFacts", "teamSummary", "memoryDoc"],
+    );
+    let mut view = render_memory_markdown(&state, &agent);
+    view.can_edit = true;
+    Ok(Json(view))
+}
+

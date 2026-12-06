@@ -55,6 +55,12 @@ impl GatewayBotRouter {
         self.bot_sessions.insert(key, sid);
     }
 
+    /// Drops cached worker mappings for sessions that were invalidated by SOUL edits.
+    pub fn remove_worker_sessions(&self, session_ids: &std::collections::HashSet<String>) {
+        self.bot_sessions
+            .retain(|_, sid| !session_ids.contains(sid));
+    }
+
     /// Returns async/fire-and-forget deliveries where `agent_id` is sender or target.
     pub fn list_async_deliveries_for_agent(&self, agent_id: &str) -> Vec<AsyncBotTaskView> {
         let mut rows: Vec<_> = self
@@ -196,6 +202,9 @@ impl GatewayBotRouter {
                     notify_sink: Some(crate::notifications::notification_sink(Arc::downgrade(&state))),
                     approval_notify: Some(crate::notifications::approval_notifier(Arc::downgrade(&state))),
                     explicit_notified: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    memory_agent_id: Some(target.id.clone()),
+                    memory_write_policy: ea_protocol::MemoryWritePolicy::LockedReadOnly,
+                    memory_change_notifier: Some(crate::notifications::memory_change_notifier(Arc::downgrade(&state))),
                     hooks: Some(state.hooks.clone()),
                     scheduler: Some(state.scheduler.clone()),
                     notification_webhook_url: cfg.notification_webhook_url,

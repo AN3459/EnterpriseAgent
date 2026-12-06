@@ -6,6 +6,7 @@ import type {
   AgentTaskView,
   AgentWorkSnapshot,
   BotAccessGrant,
+  BotMarkdownDocView,
   BotSecretView,
   BotVisibility,
   ChannelIdentityLink,
@@ -283,6 +284,16 @@ export function createBotMethods() {
       sessionId: nonBlankString,
       agentId: agentIdField,
       reason: rpcOptional(rpcString()),
+    }),
+    getBotSoulDoc: rpcMethod<BotMarkdownDocView>().args({ agentId: agentIdField }),
+    putBotSoulDoc: rpcMethod<BotMarkdownDocView>().args({
+      agentId: agentIdField,
+      markdown: rpcString(),
+    }),
+    getBotMemoryDoc: rpcMethod<BotMarkdownDocView>().args({ agentId: agentIdField }),
+    putBotMemoryDoc: rpcMethod<BotMarkdownDocView>().args({
+      agentId: agentIdField,
+      markdown: rpcString(),
     }),
   };
 }
