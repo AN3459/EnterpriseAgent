@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::GatewayState;
+use crate::admin_routes::principal_profile_error;
+use crate::agents::PrincipalProfilePatch;
 
 pub fn session_read_allowed(
     state: &GatewayState,
@@ -299,6 +301,40 @@ pub async fn auth_me_handler(
         StatusCode::UNAUTHORIZED,
         "Authentication required".to_string(),
     ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchMyProfileRequest {
+    pub email: Option<String>,
+    pub display_name: Option<String>,
+    pub location: Option<String>,
+}
+
+pub async fn patch_my_profile(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Json(req): Json<PatchMyProfileRequest>,
+) -> Result<Json<PrincipalRecord>, (StatusCode, String)> {
+    // The legacy caller header cannot authorize a change to an employee's mailbox identity.
+    let signed_in = headers.get("x-ea-session-token")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|token| !token.trim().is_empty());
+    if !state.is_authorized(&headers, None) || !signed_in {
+        return Err((StatusCode::UNAUTHORIZED, "Employee sign-in is required".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let (updated, _) = state.agent_store.patch_principal(
+        &caller.id,
+        PrincipalProfilePatch {
+            email: req.email,
+            display_name: req.display_name,
+            location: req.location,
+            ..Default::default()
+        }
+    ).map_err(principal_profile_error)?;
+    state.notify_permissions_updated(&updated.id, "profile_updated");
+    Ok(Json(updated))
 }
 
 pub async fn logout_handler(
@@ -1303,7 +1339,7 @@ pub async fn upsert_principal(
     state
         .agent_store
         .upsert_principal_with_password(&rec, req.password.as_deref())
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(principal_profile_error)?;
     Ok(Json(rec))
 }
 

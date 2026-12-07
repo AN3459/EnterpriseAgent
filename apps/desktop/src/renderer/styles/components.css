@@ -2804,6 +2804,7 @@ code,
 
 /* Unified Grok Bot Composer Dock (`sand-chat-input-dock`) */
 .sand-chat-input-dock {
+  anchor-name: --chat-input-dock;
   flex-shrink: 0;
   padding: 8px 24px 18px;
 }
@@ -4017,7 +4018,8 @@ code,
 .sand-notification-toasts {
   position: fixed;
   left: calc(var(--sand-sidebar-width) + 18px);
-  bottom: 92px;
+  bottom: 120px;
+  bottom: max(120px, anchor(--chat-input-dock top, 120px));
   z-index: 51;
   display: flex;
   flex-direction: column;
@@ -4054,6 +4056,7 @@ code,
 .sand-notification-toast > div:first-child {
   min-width: 0;
   flex: 1;
+  overflow-wrap: anywhere;
 }
 .sand-notification-toast__actions {
   margin-left: auto;
@@ -4775,4 +4778,10 @@ code,
   font-size: 11px;
   color: var(--sand-text-secondary);
   max-width: 100%;
+}
+
+.sand-profile-hint {
+  margin: 0;
+  color: var(--sand-text-secondary);
+  font-size: var(--sand-font-size-xs);
 }

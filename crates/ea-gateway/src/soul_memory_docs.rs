@@ -6,7 +6,11 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
-use ea_extensions::memory::ParsedMemoryEntry;
+use ea_extensions::memory::{
+    EMPTY_DIRECTIVES_HINT, EMPTY_FACTS_HINT, EMPTY_MEMORY_SUMMARY_GROUP,
+    EMPTY_MEMORY_SUMMARY_PERSONAL, EMPTY_MEMORY_SUMMARY_TEAM, ParsedMemoryEntry,
+    is_placeholder_summary,
+};
 use ea_protocol::{
     AgentKind, AgentProfile, BotMarkdownDocView, MemoryTier, PrincipalRecord, now_ms,
 };
@@ -116,12 +120,12 @@ pub fn render_memory_markdown(
         .memory_store
         .list_agent_scoped_only(&memory_agent_id, 300)
         .unwrap_or_default();
-    let empty_hint = if agent.kind == AgentKind::Group {
-        "暂无沉淀记忆。群聊 Boro 会随群内讨论自动演进记忆。"
-    } else {
-        "暂无沉淀记忆。Team Bot 仅记录管理员指导内容。"
+    let empty_hint = match agent.kind {
+        AgentKind::Group => EMPTY_MEMORY_SUMMARY_GROUP,
+        AgentKind::TeamBot => EMPTY_MEMORY_SUMMARY_TEAM,
+        AgentKind::Personal => EMPTY_MEMORY_SUMMARY_PERSONAL,
     };
-    let prose = if summary.prose.trim().is_empty() {
+    let prose = if is_placeholder_summary(&summary.prose) {
         empty_hint
     } else {
         summary.prose.trim()
@@ -144,7 +148,8 @@ pub fn render_memory_markdown(
         prose
     );
     if profile.is_empty() {
-        markdown.push_str("暂无长期指令。\n");
+        markdown.push_str(EMPTY_DIRECTIVES_HINT);
+        markdown.push('\n');
     } else {
         for rec in &profile {
             markdown.push_str(&format!("- [{}] {}\n", rec.key, rec.content));
@@ -152,7 +157,8 @@ pub fn render_memory_markdown(
     }
     markdown.push_str("\n## Learned Facts & Timeline\n");
     if rest.is_empty() {
-        markdown.push_str("暂无学习事实。\n");
+        markdown.push_str(EMPTY_FACTS_HINT);
+        markdown.push('\n');
     } else {
         for rec in &rest {
             markdown.push_str(&format!("- [{}] {}\n", rec.key, rec.content));
@@ -297,37 +303,84 @@ fn parse_list_entries(section_text: &str, tier: MemoryTier) -> Vec<ParsedMemoryE
     seen.into_values().collect()
 }
 
+const SUMMARY_HEADINGS: &[&str] = &["Summary", "摘要"];
+const DIRECTIVE_HEADINGS: &[&str] = &["Standing Directives", "长期指令"];
+const FACT_HEADINGS: &[&str] = &["Learned Facts & Timeline", "Learned Facts", "学习事实与时间线"];
+
 fn parse_memory_markdown(markdown: &str) -> (String, Vec<ParsedMemoryEntry>) {
-    let summary = section(markdown, &["Summary", "摘要"]).unwrap_or_default();
-    let directives = section(markdown, &["Standing Directives", "长期指令"]).unwrap_or_default();
-    let facts = section(
-        markdown,
-        &["Learned Facts & Timeline", "Learned Facts", "学习事实与时间线"],
-    )
-    .unwrap_or_default();
+    let mut summary_lines = Vec::new();
+    let mut entry_lines = Vec::new();
+    let mut in_summary = false;
+    let mut structured = false;
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if let Some(heading) = trimmed.strip_prefix('#') {
+            let heading = heading.trim_start_matches('#').trim();
+            let matches = |headings: &[&str]| headings.iter().any(|h| heading.eq_ignore_ascii_case(h));
+            if matches(SUMMARY_HEADINGS) {
+                structured = true;
+                in_summary = true;
+                continue;
+            }
+            if matches(DIRECTIVE_HEADINGS) || matches(FACT_HEADINGS) {
+                structured = true;
+                in_summary = false;
+            } else if trimmed == "# MEMORY.md" || trimmed.starts_with("# MEMORY.md — ") {
+                structured = true;
+            }
+        }
+        if in_summary {
+            summary_lines.push(line);
+        } else {
+            entry_lines.push(line);
+        }
+    }
+    let mut summary = summary_lines.join("\n").trim().to_string();
+    if is_placeholder_summary(&summary) {
+        summary.clear();
+    }
+    let entry_markdown = entry_lines.join("\n");
+    let directives = section(&entry_markdown, DIRECTIVE_HEADINGS).unwrap_or_default();
+    let facts = section(&entry_markdown, FACT_HEADINGS).unwrap_or_default();
     let mut entries = parse_list_entries(&directives, MemoryTier::Profile);
     let profile_keys: std::collections::HashSet<String> =
         entries.iter().map(|e| e.key.clone()).collect();
-    // Facts may live in the canonical section or any additional free-form section.
     entries.extend(
         parse_list_entries(&facts, MemoryTier::Log)
             .into_iter()
             .filter(|e| !profile_keys.contains(&e.key)),
     );
-    for entry in parse_list_entries(markdown, MemoryTier::Log) {
+    for entry in parse_list_entries(&entry_markdown, MemoryTier::Log) {
         if !entries.iter().any(|existing| existing.key == entry.key) {
             entries.push(entry);
         }
     }
-    if entries.is_empty() {
-        let body = markdown.trim();
-        if body.is_empty() {
-            return (summary, entries);
+    if entries.is_empty() && summary.is_empty() && !is_placeholder_summary(markdown) {
+        if structured {
+            summary = entry_markdown
+                .lines()
+                .filter(|line| {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        return true;
+                    }
+                    if let Some(heading) = trimmed.strip_prefix('#') {
+                        let heading = heading.trim_start_matches('#').trim();
+                        if DIRECTIVE_HEADINGS.iter().chain(FACT_HEADINGS)
+                            .any(|name| heading.eq_ignore_ascii_case(name))
+                        {
+                            return false;
+                        }
+                    }
+                    !is_placeholder_summary(trimmed)
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_string();
+        } else {
+            summary = markdown.trim().to_string();
         }
-        return (
-            if summary.is_empty() { body.to_string() } else { summary },
-            entries,
-        );
     }
     (summary, entries)
 }

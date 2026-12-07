@@ -15,6 +15,7 @@ use ea_protocol::{
 use serde::Deserialize;
 
 use crate::GatewayState;
+use crate::agents::{PrincipalProfileError, PrincipalProfilePatch};
 use crate::routes_ext::{project_agent_for_viewer, resolve_caller_principal};
 
 fn require_sys_admin(state: &GatewayState, headers: &HeaderMap) -> Result<PrincipalRecord, (StatusCode, String)> {
@@ -165,15 +166,14 @@ pub async fn get_admin_overview(
     Ok(Json(build_overview(&state, &caller)))
 }
 
-#[derive(Deserialize)]
-pub struct PatchUserRoleRequest {
-    pub system_role: Option<SystemRole>,
-    pub display_name: Option<String>,
-    pub role_title: Option<String>,
-    pub department: Option<String>,
-    pub email: Option<String>,
-    pub location: Option<String>,
-    pub reset_password: Option<String>,
+pub(crate) fn principal_profile_error(error: anyhow::Error) -> (StatusCode, String) {
+    let status = match error.downcast_ref::<PrincipalProfileError>() {
+        Some(PrincipalProfileError::EmailConflict) => StatusCode::CONFLICT,
+        Some(PrincipalProfileError::NotFound) => StatusCode::NOT_FOUND,
+        Some(_) => StatusCode::BAD_REQUEST,
+        None => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, error.to_string())
 }
 
 fn role_label(role: SystemRole) -> &'static str {
@@ -188,44 +188,20 @@ pub async fn patch_user_role(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
-    Json(req): Json<PatchUserRoleRequest>,
+    Json(req): Json<PrincipalProfilePatch>,
 ) -> Result<Json<PrincipalRecord>, (StatusCode, String)> {
-    let caller = require_sys_admin(&state, &headers)?;
-    let principals = state
+    require_sys_admin(&state, &headers)?;
+    let profile_edit = req.display_name.is_some()
+        || req.email.is_some()
+        || req.department.is_some()
+        || req.role_title.is_some()
+        || req.location.is_some();
+    let (target, role_changed) = state
         .agent_store
-        .list_principals()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let mut target = principals
-        .iter()
-        .find(|p| p.id == id || p.employee_id.eq_ignore_ascii_case(&id))
-        .cloned()
-        .ok_or((StatusCode::NOT_FOUND, "principal not found".to_string()))?;
-    let next_role = req.system_role.unwrap_or(target.system_role);
-    if target.system_role == SystemRole::SystemAdmin
-        && next_role != SystemRole::SystemAdmin
-        && principals
-            .iter()
-            .filter(|p| p.system_role == SystemRole::SystemAdmin)
-            .count()
-            <= 1
-    {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Cannot demote the last System Administrator".to_string(),
-        ));
-    }
-    let role_changed = next_role != target.system_role;
-    target.system_role = next_role;
-    if let Some(v) = req.display_name { target.display_name = v; }
-    if let Some(v) = req.role_title { target.role_title = v; }
-    if let Some(v) = req.department { target.department = v; }
-    if let Some(v) = req.email { target.email = v; }
-    if let Some(v) = req.location { target.location = v; }
-    state
-        .agent_store
-        .upsert_principal_with_password(&target, req.reset_password.as_deref())
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    state.notify_permissions_updated(&target.id, "system_role_changed");
+        .patch_principal(id.trim(), req)
+        .map_err(principal_profile_error)?;
+    let reason = if role_changed && !profile_edit { "system_role_changed" } else { "profile_updated" };
+    state.notify_permissions_updated(&target.id, reason);
     if role_changed {
         state.create_user_notification(
             &target.id,
@@ -240,7 +216,6 @@ pub async fn patch_user_role(
             None,
         );
     }
-    let _ = caller;
     Ok(Json(target))
 }
 

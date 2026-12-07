@@ -9,6 +9,7 @@
  * - Floating Scroll-to-Bottom CTA (`sand-scroll-bottom-btn`)
  * - Unified Grok Bot `<ChatComposer />` with `+` picker, paste capture, staged tray, `@mention` popover
  */
+import { formatRoutineFinishedBody } from '../../shared/i18n/notification-copy.js';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { localizeApproval } from '../transcript-store/index.js';
 import type {
@@ -938,7 +939,9 @@ export const TranscriptStage: React.FC = () => {
                         else rowRefs.current.delete(item.id);
                       }}
                     >
-                      {t('notifications.proactiveDelivery', { title: item.title })}
+                      {item.title
+                        ? t('notifications.proactiveDelivery', { title: item.title })
+                        : t('notifications.proactiveUpdate')}
                     </div>
                   );
                   break;
@@ -1082,7 +1085,9 @@ export const TranscriptStage: React.FC = () => {
 
                         {item.text && !isPassAcknowledgement && (
                           <div className="sand-agent-bubble">
-                            <MarkdownContent content={item.text} />
+                            <MarkdownContent
+                              content={item.proactiveRoutine ? formatRoutineFinishedBody(item.text, t) : item.text}
+                            />
                           </div>
                         )}
 

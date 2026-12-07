@@ -15,8 +15,23 @@ import {
   SearchField,
   SegmentedControl,
 } from '../../components/index.js';
+import { profileSaveError } from './profile-save-error.js';
 
 type Tab = 'users' | 'bots' | 'groups';
+
+const PROFILE_FIELDS = [
+  ['display_name', 'adminConsole.adminDisplayName'],
+  ['email', 'adminConsole.adminEmail'],
+  ['department', 'adminConsole.adminDepartment'],
+  ['role_title', 'adminConsole.adminRoleTitle'],
+  ['location', 'adminConsole.adminLocation'],
+] as const;
+
+type ProfileEditor = {
+  userId: string;
+  values: Pick<PrincipalRecord, (typeof PROFILE_FIELDS)[number][0]>;
+  error?: string;
+};
 
 const EMPTY_NEW_USER = {
   id: '',
@@ -51,6 +66,7 @@ export const AdminConsolePanel: React.FC = () => {
   const { t } = useI18n();
   const [overview, setOverview] = React.useState<AdminSystemOverview | null>(null);
   const [tab, setTab] = React.useState<Tab>('users');
+  const [profileEditor, setProfileEditor] = React.useState<ProfileEditor | null>(null);
   const [query, setQuery] = React.useState('');
   const [roleFilter, setRoleFilter] = React.useState<'all' | SystemRole>('all');
   const [editingUserId, setEditingUserId] = React.useState<string | null>(null);
@@ -63,7 +79,9 @@ export const AdminConsolePanel: React.FC = () => {
   } | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
-  const [saved, setSaved] = React.useState(false);
+  const [saved, setSaved] = React.useState<
+    { kind: 'profile'; userId: string } | { kind: 'assignments' } | null
+  >(null);
   const [newUser, setNewUser] = React.useState(EMPTY_NEW_USER);
   const [showNewUser, setShowNewUser] = React.useState(false);
   const [groupPick, setGroupPick] = React.useState<Record<string, string>>({});
@@ -82,6 +100,10 @@ export const AdminConsolePanel: React.FC = () => {
     void load();
   }, [load]);
 
+  const scrollProfileIntoView = React.useCallback((form: HTMLFormElement | null) => {
+    form?.scrollIntoView?.({ block: 'nearest' });
+  }, []);
+
   const principalsById = React.useMemo(() => {
     const map = new Map<string, PrincipalRecord>();
     for (const p of state.principals) map.set(p.id, p);
@@ -89,8 +111,9 @@ export const AdminConsolePanel: React.FC = () => {
   }, [state.principals]);
 
   const openAssignments = (user: AdminUserSummary) => {
+    setProfileEditor(null);
     setEditingUserId(user.principal.id);
-    setSaved(false);
+    setSaved(null);
     setError(null);
     setDraft({
       managedBots: new Set(user.managed_bot_ids),
@@ -99,6 +122,43 @@ export const AdminConsolePanel: React.FC = () => {
       approvers: new Set(user.approver_agent_ids),
       password: '',
     });
+  };
+
+  const toggleProfile = (principal: PrincipalRecord) => {
+    setEditingUserId(null);
+    setDraft(null);
+    setSaved(null);
+    setError(null);
+    setProfileEditor((current) => current?.userId === principal.id ? null : {
+      userId: principal.id,
+      values: {
+        display_name: principal.display_name,
+        email: principal.email,
+        department: principal.department,
+        role_title: principal.role_title,
+        location: principal.location,
+      },
+    });
+  };
+
+  const saveProfile = async () => {
+    if (!profileEditor || saving) return;
+    setSaving(true);
+    setProfileEditor({ ...profileEditor, error: undefined });
+    try {
+      await runtime.mainRpc.patchUserRoleAndProfile({
+        userId: profileEditor.userId,
+        ...profileEditor.values,
+      });
+      await load();
+      await runtime.refreshAuthAndCatalog();
+      setProfileEditor(null);
+      setSaved({ kind: 'profile', userId: profileEditor.userId });
+    } catch (err) {
+      setProfileEditor({ ...profileEditor, error: profileSaveError(err, t) });
+    } finally {
+      setSaving(false);
+    }
   };
 
   const toggleDraft = (key: keyof Omit<NonNullable<typeof draft>, 'password'>, id: string) => {
@@ -130,7 +190,7 @@ export const AdminConsolePanel: React.FC = () => {
         });
       }
       setOverview(next);
-      setSaved(true);
+      setSaved({ kind: 'assignments' });
       setEditingUserId(null);
       setDraft(null);
     } catch (err) {
@@ -281,7 +341,11 @@ export const AdminConsolePanel: React.FC = () => {
           {error}
         </div>
       )}
-      {saved && <div className="sand-admin-saved">{t('adminConsole.adminAssignmentsSaved')}</div>}
+      {saved?.kind === 'assignments' && (
+        <div className="sand-admin-saved" role="status">
+          {t('adminConsole.adminAssignmentsSaved')}
+        </div>
+      )}
 
       <SegmentedControl<Tab>
         ariaLabel={t('adminConsole.adminTitle')}
@@ -431,16 +495,10 @@ export const AdminConsolePanel: React.FC = () => {
                       type="button"
                       className="sand-btn"
                       data-size="sm"
-                      onClick={() =>
-                        void runtime.mainRpc
-                          .patchUserRoleAndProfile({
-                            userId: user.principal.id,
-                            display_name: user.principal.display_name,
-                            department: user.principal.department,
-                            role_title: user.principal.role_title,
-                          })
-                          .then(load)
-                      }
+                      data-testid={`admin-profile-${user.principal.id}`}
+                      aria-expanded={profileEditor?.userId === user.principal.id}
+                      disabled={saving}
+                      onClick={() => toggleProfile(user.principal)}
                     >
                       {t('adminConsole.adminProfile')}
                     </button>
@@ -450,6 +508,7 @@ export const AdminConsolePanel: React.FC = () => {
                       data-size="sm"
                       data-variant="primary"
                       data-testid={`admin-assign-${user.principal.id}`}
+                      disabled={saving}
                       onClick={() => openAssignments(user)}
                     >
                       {t('adminConsole.adminSavePermissions')}
@@ -464,6 +523,55 @@ export const AdminConsolePanel: React.FC = () => {
                       {t('adminConsole.adminDeleteUser')}
                     </button>
                   </div>
+
+                  {saved?.kind === 'profile' && saved.userId === user.principal.id && (
+                    <div className="sand-admin-saved" role="status">
+                      {t('adminConsole.adminProfileSaved')}
+                    </div>
+                  )}
+                  {profileEditor?.userId === user.principal.id && (
+                    <form
+                      ref={scrollProfileIntoView}
+                      className="sand-admin-assignments"
+                      data-testid="admin-profile-form"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        void saveProfile();
+                      }}
+                    >
+                      <div className="sand-row-2">
+                        {PROFILE_FIELDS.map(([field, label]) => (
+                          <CardField key={field} label={t(label)}>
+                            <input
+                              type={field === 'email' ? 'email' : 'text'}
+                              required={field === 'display_name'}
+                              autoFocus={field === 'display_name'}
+                              value={profileEditor.values[field]}
+                              disabled={saving}
+                              onChange={(event) => setProfileEditor({
+                                ...profileEditor,
+                                values: { ...profileEditor.values, [field]: event.target.value },
+                                error: undefined,
+                              })}
+                            />
+                          </CardField>
+                        ))}
+                      </div>
+                      {profileEditor.error && (
+                        <div className="sand-admin-error" role="alert">{profileEditor.error}</div>
+                      )}
+                      <div className="sand-admin-assignment-footer">
+                        <button type="button" className="sand-btn" data-size="sm"
+                          disabled={saving} onClick={() => setProfileEditor(null)}>
+                          {t('common.cancel')}
+                        </button>
+                        <button type="submit" className="sand-btn" data-size="sm" data-variant="primary"
+                          data-testid="admin-profile-save" disabled={saving}>
+                          {t(saving ? 'adminConsole.adminSaving' : 'adminConsole.adminSave')}
+                        </button>
+                      </div>
+                    </form>
+                  )}
 
                   {editingUserId === user.principal.id && draft && (
                     <div className="sand-admin-assignments" data-testid="admin-assignment-panel">
@@ -545,7 +653,7 @@ export const AdminConsolePanel: React.FC = () => {
                             setDraft(null);
                           }}
                         >
-                          {t('adminConsole.adminMember')}
+                          {t('common.cancel')}
                         </button>
                         <button
                           type="button"

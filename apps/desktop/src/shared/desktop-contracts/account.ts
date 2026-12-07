@@ -38,6 +38,11 @@ export function createAccountMethods() {
       remember_me: rpcOptional(rpcBoolean()),
     }),
     getCurrentAuthSession: rpcMethod<AuthSessionInfo | null>().noArgs,
+    updateMyProfile: rpcMethod<PrincipalRecord>().args({
+      email: rpcOptional(rpcString()),
+      display_name: rpcOptional(rpcString()),
+      location: rpcOptional(rpcString()),
+    }),
     logoutAuthSession: rpcMethod<{ ok: boolean }>().noArgs,
     getActivePrincipal: rpcMethod<string>().noArgs,
     setActivePrincipal: rpcMethod<string>().args({

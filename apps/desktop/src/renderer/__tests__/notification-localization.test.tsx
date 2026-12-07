@@ -1,0 +1,80 @@
+// @vitest-environment happy-dom
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, expect, it, vi } from 'vitest';
+import type { NotificationRecord } from '../../shared/ea-types.js';
+import { translate } from '../../shared/i18n/index.js';
+import { AppRuntime, AppRuntimeProvider } from '../app-runtime/index.js';
+import { NotificationCenter } from '../components/notification-center.js';
+import { setActiveLocale } from '../i18n/index.js';
+
+const notification: NotificationRecord = {
+  id: 'profile-notification',
+  recipient_principal_id: 'usr_bob',
+  kind: 'system',
+  priority: 'urgent',
+  title: '已将你加入群聊「Release Room」',
+  body: '系统管理员已将你加入该群聊，可进入群内查看历史并参与协作。',
+  target_session_id: 'group_chat',
+  created_at_ms: Date.now(),
+};
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+it.each([
+  ['zh-CN', 'foreground', true, true, 'other_chat', true],
+  ['en-US', 'target conversation', true, true, 'group_chat', false],
+  ['ja-JP', 'hidden window', false, false, 'other_chat', false],
+] as const)(
+  'uses one copy for inbox, toast and native delivery in %s (%s)',
+  async (locale, _mode, visible, focused, selectedSessionId, expectToast) => {
+    setActiveLocale(locale);
+    const showNativeNotification = vi.fn(async () => ({ delivered: true }));
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('grokDesktop', { isSmokeTest: false, mainRpc: { showNativeNotification } });
+    vi.spyOn(document, 'hasFocus').mockReturnValue(focused);
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue(visible ? 'visible' : 'hidden');
+
+    const runtime = new AppRuntime();
+    runtime.boot = async () => {};
+    runtime.appStore.update((state) => ({
+      ...state,
+      selectedSessionId,
+      notificationCenterOpen: true,
+      notifications: [notification],
+    }));
+    const container = document.createElement('div');
+    const view = createRoot(container);
+    try {
+      await act(async () => {
+        view.render(
+          <AppRuntimeProvider runtime={runtime}>
+            <NotificationCenter />
+          </AppRuntimeProvider>,
+        );
+        await runtime['deliverNotification'](notification, 1);
+      });
+      const title = translate(locale, 'notifications.adminAddedToGroupTitle', {
+        group: 'Release Room',
+      });
+      const body = translate(locale, 'notifications.adminAddedToGroupBody');
+      expect(showNativeNotification).toHaveBeenCalledWith(expect.objectContaining({ title, body }));
+      expect(container.querySelector('.sand-notification-card strong')?.textContent).toBe(title);
+      expect(container.querySelector('.sand-notification-card p')?.textContent).toBe(body);
+      const toast = container.querySelector('.sand-notification-toast');
+      if (expectToast) {
+        expect(toast?.querySelector('strong')?.textContent).toBe(title);
+        expect(toast?.querySelector('p')?.textContent).toBe(body);
+      } else {
+        expect(toast).toBeNull();
+      }
+    } finally {
+      await act(async () => {
+        view.unmount();
+      });
+    }
+  },
+);

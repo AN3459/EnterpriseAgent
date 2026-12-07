@@ -11,7 +11,7 @@ use ea_protocol::{
     PrincipalRecord, SecurityPreset, SystemRole, now_ms,
 };
 use parking_lot::Mutex;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -77,6 +77,50 @@ fn verify_password(stored_hash: &str, raw: &str) -> bool {
     let digest = Sha256::digest(format!("{salt}:{raw}").as_bytes());
     let actual_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     actual_hex.as_bytes().ct_eq(expected_hex.as_bytes()).into()
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PrincipalProfileError {
+    #[error("Email must contain @ and no whitespace")]
+    InvalidEmail,
+    #[error("Email is already bound to another employee")]
+    EmailConflict,
+    #[error("Display name cannot be blank")]
+    BlankDisplayName,
+    #[error("principal not found")]
+    NotFound,
+    #[error("Cannot demote the last System Administrator")]
+    LastAdministrator,
+}
+
+#[derive(Default, serde::Deserialize)]
+pub struct PrincipalProfilePatch {
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+    pub department: Option<String>,
+    pub role_title: Option<String>,
+    pub location: Option<String>,
+    pub system_role: Option<SystemRole>,
+    pub reset_password: Option<String>,
+}
+
+fn validate_and_check_unique_email(
+    principals: &[PrincipalRecord],
+    current_id: &str,
+    raw_email: &str,
+) -> Result<String, PrincipalProfileError> {
+    let email = raw_email.trim();
+    if !email.is_empty() {
+        if !email.contains('@') || email.chars().any(char::is_whitespace) {
+            return Err(PrincipalProfileError::InvalidEmail);
+        }
+        if principals.iter().any(|principal| {
+            principal.id != current_id && principal.email.trim().eq_ignore_ascii_case(email)
+        }) {
+            return Err(PrincipalProfileError::EmailConflict);
+        }
+    }
+    Ok(email.to_string())
 }
 
 pub struct AgentStore {
@@ -236,7 +280,10 @@ impl AgentStore {
     }
 
     pub fn list_principals(&self) -> anyhow::Result<Vec<PrincipalRecord>> {
-        let conn = self.conn.lock();
+        Self::list_principals_on(&self.conn.lock())
+    }
+
+    fn list_principals_on(conn: &Connection) -> anyhow::Result<Vec<PrincipalRecord>> {
         let mut stmt = conn.prepare(
             "SELECT id, employee_id, display_name, email, role_title, department, location, manager_name, system_role
              FROM principals ORDER BY created_at_ms ASC, id ASC",
@@ -281,7 +328,72 @@ impl AgentStore {
         principal: &PrincipalRecord,
         raw_password: Option<&str>,
     ) -> anyhow::Result<()> {
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let directory = Self::list_principals_on(&tx)?;
+        // A password reset or directory sync may carry a legacy email unchanged.
+        if !directory.iter().any(|record| {
+            record.id == principal.id.trim() && record.email.trim() == principal.email.trim()
+        }) {
+            validate_and_check_unique_email(&directory, principal.id.trim(), &principal.email)?;
+        }
+        Self::write_principal(&tx, principal, raw_password)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn patch_principal(
+        &self,
+        id: &str,
+        patch: PrincipalProfilePatch,
+    ) -> anyhow::Result<(PrincipalRecord, bool)> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let directory = Self::list_principals_on(&tx)?;
+        let mut principal = directory
+            .iter()
+            .find(|record| record.id == id)
+            .or_else(|| directory.iter().find(|record| record.employee_id.eq_ignore_ascii_case(id)))
+            .cloned()
+            .ok_or(PrincipalProfileError::NotFound)?;
+        let role_changed = patch.system_role.is_some_and(|role| role != principal.system_role);
+        if let Some(role) = patch.system_role {
+            if role_changed && principal.system_role == SystemRole::SystemAdmin
+                && directory.iter().filter(|p| p.system_role == SystemRole::SystemAdmin).count() <= 1
+            {
+                return Err(PrincipalProfileError::LastAdministrator.into());
+            }
+            principal.system_role = role;
+        }
+        if let Some(name) = patch.display_name {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(PrincipalProfileError::BlankDisplayName.into());
+            }
+            principal.display_name = name.to_string();
+        }
+        if let Some(email) = patch.email {
+            principal.email = validate_and_check_unique_email(&directory, &principal.id, &email)?;
+        }
+        if let Some(department) = patch.department {
+            principal.department = department.trim().to_string();
+        }
+        if let Some(role_title) = patch.role_title {
+            principal.role_title = role_title.trim().to_string();
+        }
+        if let Some(location) = patch.location {
+            principal.location = location.trim().to_string();
+        }
+        Self::write_principal(&tx, &principal, patch.reset_password.as_deref())?;
+        tx.commit()?;
+        Ok((principal, role_changed))
+    }
+
+    fn write_principal(
+        conn: &Connection,
+        principal: &PrincipalRecord,
+        raw_password: Option<&str>,
+    ) -> anyhow::Result<()> {
         let id = principal.id.trim();
         let employee_id = if principal.employee_id.trim().is_empty() {
             id

@@ -421,3 +421,65 @@ async fn team_bot_memory_is_locked_for_members_and_admin_coaching_is_captured_e2
         "admin coaching directives should be captured into the Team Bot memory scope"
     );
 }
+
+#[tokio::test]
+async fn empty_memory_placeholders_and_generated_headings_round_trip_without_pollution() {
+    let data = tempfile::tempdir().unwrap();
+    let state = mock_state(data.path());
+    let (client, base) = start_server(state.clone()).await;
+    let mut bot = state.agent_store.get("agt_team_sec_fixer").unwrap().unwrap();
+    bot.id = "agt_empty_memory".to_string();
+    bot.handle = "empty-memory".to_string();
+    state.agent_store.upsert(&bot).unwrap();
+
+    let url = format!("{base}/api/agents/{}/docs/memory", bot.id);
+    let empty: Value = client.get(&url).header(ALICE.0, ALICE.1)
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(empty["entry_count"], 0);
+    let initial_doc = empty["markdown"].as_str().unwrap();
+    assert!(initial_doc.contains("暂无沉淀记忆。Team Bot"));
+    // Known legacy placeholder-only summaries are excluded before any new edit.
+    state.memory_store.upsert_team_context_summary(&bot.id, initial_doc, "legacy").unwrap();
+    assert!(state.memory_store.format_bootstrap_block_for_agent_strict(&bot.id).is_none());
+
+    let directive = "- [code_style] 统一使用 Rust 2024";
+    let put = |markdown: String| client.put(&url).header(ALICE.0, ALICE.1)
+        .json(&json!({ "markdown": markdown }));
+    let saved: Value = put(initial_doc.replace("暂无长期指令。", directive))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(saved["entry_count"], 1);
+    let summary = state.memory_store.get_team_context_summary(&bot.id, 0).unwrap();
+    assert!(summary.prose.contains("code_style"));
+    assert!(!summary.prose.contains("暂无沉淀记忆"));
+    assert!(!state.memory_store.format_bootstrap_block_for_agent_strict(&bot.id)
+        .unwrap().contains("暂无沉淀记忆"));
+
+    let saved_doc = saved["markdown"].as_str().unwrap();
+    let round_trip: Value = put(saved_doc.to_string())
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(round_trip["entry_count"], 1);
+    assert_eq!(
+        state.memory_store.get_team_context_summary(&bot.id, 0).unwrap().prose,
+        summary.prose,
+    );
+    let cleared: Value = put(saved_doc.replace(directive, "暂无长期指令。"))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(cleared["entry_count"], 0);
+    let empty_round_trip: Value = put(cleared["markdown"].as_str().unwrap().to_string())
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(empty_round_trip["entry_count"], 0);
+    assert_eq!(state.memory_store.get_team_context_summary(&bot.id, 0).unwrap().prose, "");
+    assert!(state.memory_store.format_bootstrap_block_for_agent_strict(&bot.id).is_none());
+
+    put("# MEMORY.md\n\n## Standing Directives\nKeep archived release notes available.".to_string())
+        .send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(
+        state.memory_store.get_team_context_summary(&bot.id, 0).unwrap().prose,
+        "Keep archived release notes available.",
+    );
+
+    let personal: Value = client.get(format!("{base}/api/agents/agt_personal_muse/memory-doc"))
+        .header(ALICE.0, ALICE.1)
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert!(personal["markdown"].as_str().unwrap().contains("私人助手会在协作中记录"));
+}

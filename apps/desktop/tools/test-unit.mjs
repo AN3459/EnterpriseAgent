@@ -7,6 +7,7 @@ const domSuites = [
   'new-conversation-group-humans.test.tsx',
   'login-server-connection.test.tsx',
   'routine-main-chat-os-notification.test.tsx',
+  'notification-localization.test.tsx',
   'settings-and-permission-layout.test.tsx',
 ];
 const testFiles = [

@@ -1217,6 +1217,10 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         )
         .route("/api/auth/login", post(routes_ext::login_handler))
         .route("/api/auth/me", get(routes_ext::auth_me_handler))
+        .route(
+            "/api/auth/me/profile",
+            axum::routing::patch(routes_ext::patch_my_profile),
+        )
         .route("/api/auth/logout", post(routes_ext::logout_handler))
         .route("/api/config", get(get_config_handler).put(put_config_handler))
         .route("/api/workspaces", get(routes_ext::list_server_workspaces))
@@ -1432,6 +1436,10 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         )
         .route(
             "/api/agents/{id}/memory-doc",
+            get(soul_memory_docs::get_memory_doc).put(soul_memory_docs::put_memory_doc),
+        )
+        .route(
+            "/api/agents/{id}/docs/memory",
             get(soul_memory_docs::get_memory_doc).put(soul_memory_docs::put_memory_doc),
         )
         .route("/api/memories/{id}", delete(routes_ext::delete_memory))

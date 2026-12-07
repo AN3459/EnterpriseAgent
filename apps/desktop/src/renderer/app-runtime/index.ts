@@ -3,7 +3,7 @@
  * Coordinates `mainRpc` (`dune-rpc:main:*`), Coordinator `MessagePort` v3 (`WireFrame`),
  * `TranscriptStoreRegistry`, `SidebarUiState`, theme/shortcut handling, and smoke verification.
  */
-import { formatConnectorApproval } from '../../shared/i18n/connector-approval.js';
+import { formatLocalizedNotification } from '../../shared/i18n/notification-copy.js';
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import type {
   AgentKind,
@@ -1692,14 +1692,11 @@ export class AppRuntime {
       await this.markNotificationRead(notification.id);
     }
     if (plan.sendNativeOsNotification && !suppressNative) {
-      const connectorApproval = notification.kind === 'connector_approval_required'
-        ? formatConnectorApproval(notification.body, '', t)
-        : null;
+      const copy = formatLocalizedNotification(notification, t);
       await this.mainRpc
         .showNativeNotification({
           id: notification.id,
-          title: connectorApproval?.title ?? notification.title,
-          body: connectorApproval?.detail ?? notification.body,
+          ...copy,
           priority: notification.priority,
           targetSessionId: notification.target_session_id ?? undefined,
           unreadCount,
@@ -1787,8 +1784,7 @@ export class AppRuntime {
     const delivery = await this.mainRpc
       .showNativeNotification({
         id: result.notification.id,
-        title: result.notification.title,
-        body: result.notification.body,
+        ...formatLocalizedNotification(result.notification, t),
         priority: result.notification.priority,
         unreadCount: result.unread_count,
       })

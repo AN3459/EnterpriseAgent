@@ -12,12 +12,13 @@ import { SidebarPane } from '../views/sidebar-pane.js';
 import { AccessTab } from '../views/tabs/access-tab.js';
 
 const alice = {
-  id: 'alice',
+  id: 'usr_alice',
   display_name: 'Alice Chen',
   employee_id: 'E1001',
   email: 'alice@example.test',
   department: 'Platform',
   role_title: 'Administrator',
+  location: 'Shanghai',
   system_role: 'system_admin',
 } as PrincipalRecord;
 const bob = {
@@ -85,6 +86,8 @@ let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 let runtime: AppRuntime;
 const upsert = vi.fn(async () => bob);
+const patchProfile = vi.fn(async () => alice);
+const updateMyProfile = vi.fn(async ({ email }: { email: string }) => ({ ...bob, email }));
 const updateNotificationPreferences = vi.fn(async () => ({
   minimizeToTray: true,
   desktopNotifications: true,
@@ -101,6 +104,8 @@ beforeEach(() => {
         getAdminSystemOverview: async () => overview,
         getHostDaemonLogs: async () => [],
         upsertEnterprisePrincipal: upsert,
+        patchUserRoleAndProfile: patchProfile,
+        updateMyProfile,
       },
     },
   });
@@ -287,4 +292,79 @@ it('uses the dialog surface for file previews and keeps the backdrop dismissible
   expect(close).not.toHaveBeenCalled();
   await act(async () => scrim.click());
   expect(close).toHaveBeenCalledTimes(1);
+});
+
+it('opens and saves the inline administrator profile editor for Alice', async () => {
+  await render(<SettingsModal initialSection="principals" />);
+  await act(async () => get<HTMLButtonElement>('[data-testid="admin-assign-usr_alice"]').click());
+  await act(async () => get<HTMLButtonElement>('[data-testid="admin-profile-usr_alice"]').click());
+  expect(container.querySelector('[data-testid="admin-assignment-panel"]')).toBeNull();
+  expect(patchProfile).not.toHaveBeenCalled();
+  const form = get<HTMLFormElement>('[data-testid="admin-profile-form"]');
+  const field = get<HTMLInputElement>('input[type="email"]', form);
+  expect(field.value).toBe(alice.email);
+  await type(field, 'alice.real@company.com');
+  await act(async () => get<HTMLButtonElement>('[data-testid="admin-profile-save"]').click());
+  expect(patchProfile).toHaveBeenCalledWith({
+    userId: 'usr_alice',
+    display_name: alice.display_name,
+    email: 'alice.real@company.com',
+    department: alice.department,
+    role_title: alice.role_title,
+    location: alice.location,
+  });
+  expect(runtime.refreshAuthAndCatalog).toHaveBeenCalledOnce();
+  expect(container.querySelector('[data-testid="admin-profile-form"]')).toBeNull();
+  expect(container.textContent).toContain(translate('zh-CN', 'adminConsole.adminProfileSaved'));
+});
+
+it.each([
+  ['zh-CN', '取消'],
+  ['en-US', 'Cancel'],
+  ['ja-JP', 'キャンセル'],
+] as const)('uses the localized assignment cancel label in %s', async (locale, label) => {
+  setActiveLocale(locale);
+  await render(<SettingsModal initialSection="principals" />);
+  await act(async () => get<HTMLButtonElement>('[data-testid="admin-assign-usr_alice"]').click());
+  const cancel = get<HTMLButtonElement>(
+    '[data-testid="admin-assignment-panel"] .sand-admin-assignment-footer button',
+  );
+  expect(cancel.textContent).toBe(label);
+  await act(async () => cancel.click());
+  expect(container.querySelector('[data-testid="admin-assignment-panel"]')).toBeNull();
+});
+
+it('lets a member replace a demo email and explains a conflicting address', async () => {
+  const principal = { ...bob, email: 'bob@enterprise.local' };
+  runtime.appStore.update((state) => ({
+    ...state,
+    authSession: { ...state.authSession!, principal },
+  }));
+  vi.mocked(runtime.refreshAuthAndCatalog).mockImplementation(async () => {
+    runtime.appStore.update((state) => ({
+      ...state,
+      authSession: {
+        ...state.authSession!,
+        principal: { ...principal, email: 'bob.wu@company.com' },
+      },
+    }));
+  });
+  updateMyProfile.mockRejectedValueOnce(
+    new Error('HTTP 409: Email is already bound to another employee'),
+  );
+  await render(<SettingsModal initialSection="account" />);
+  expect(container.textContent).toContain(translate('zh-CN', 'settings.account.outlookEmailHint'));
+  const email = get<HTMLInputElement>('[data-testid="account-email-input"]');
+  const save = get<HTMLButtonElement>('[data-testid="account-email-save"]');
+  await type(email, 'alice@example.test');
+  await act(async () => save.click());
+  expect(get('[role="alert"]').textContent).toBe(translate('zh-CN', 'profileEdit.emailConflict'));
+  expect(runtime.refreshAuthAndCatalog).not.toHaveBeenCalled();
+
+  await type(email, 'bob.wu@company.com');
+  await act(async () => save.click());
+  expect(updateMyProfile).toHaveBeenLastCalledWith({ email: 'bob.wu@company.com' });
+  expect(runtime.refreshAuthAndCatalog).toHaveBeenCalledOnce();
+  expect(email.value).toBe('bob.wu@company.com');
+  expect(container.querySelector('.sand-profile-hint')).toBeNull();
 });

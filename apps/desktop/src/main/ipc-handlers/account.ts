@@ -68,6 +68,9 @@ export function createAccountHandlers(host: MainHandlerHost) {
       }
     },
 
+    updateMyProfile: async (body: MainArguments<'updateMyProfile'>) =>
+      http.patch<PrincipalRecord>('/api/auth/me/profile', body),
+
     logoutAuthSession: async () => {
       try {
         if (host.getSessionToken()) {

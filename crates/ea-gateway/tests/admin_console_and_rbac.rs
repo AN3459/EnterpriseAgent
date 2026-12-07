@@ -543,3 +543,105 @@ async fn create_group_with_humans_and_one_boro_notifies_invitees_and_restricts_o
         .unwrap();
     assert_eq!(room.agent_id.as_deref(), Some(group.id.as_str()));
 }
+
+#[tokio::test]
+async fn administrators_can_edit_employee_profiles_and_refresh_the_target_session() {
+    let data = tempfile::tempdir().unwrap();
+    let state = mock_state(data.path());
+    let session = state.agent_store.create_auth_session("usr_bob", false, "test").unwrap();
+    let (client, base) = start_server(state.clone()).await;
+    let mut events = state.user_push_tx.subscribe();
+    let updated: ea_protocol::PrincipalRecord = client
+        .patch(format!("{base}/api/admin/users/usr_bob/role"))
+        .header(ALICE.0, ALICE.1)
+        .json(&json!({
+            "display_name": "  Bob Wu  ",
+            "email": "  bob.wu@company.com  ",
+            "role_title": "  Engineer  ",
+            "department": "  Platform  ",
+            "location": "  Shanghai  "
+        }))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(updated.display_name, "Bob Wu");
+    assert_eq!(updated.email, "bob.wu@company.com");
+    assert_eq!(updated.role_title, "Engineer");
+    assert_eq!(updated.department, "Platform");
+    assert_eq!(updated.location, "Shanghai");
+    assert!(matches!(
+        events.try_recv(),
+        Ok((target, ea_protocol::UserPushEvent::PermissionsUpdated { reason, .. }))
+            if target == "usr_bob" && reason == "profile_updated"
+    ));
+    let refreshed = state.agent_store.resolve_auth_session(&session.session_token)
+        .unwrap().unwrap();
+    assert_eq!(refreshed.principal.email, updated.email);
+
+    let invalid = client
+        .patch(format!("{base}/api/admin/users/usr_bob/role"))
+        .header(ALICE.0, ALICE.1)
+        .json(&json!({ "display_name": "   " }))
+        .send().await.unwrap();
+    assert_eq!(invalid.status(), reqwest::StatusCode::BAD_REQUEST);
+    let duplicate = client
+        .patch(format!("{base}/api/admin/users/usr_bob/role"))
+        .header(ALICE.0, ALICE.1)
+        .json(&json!({ "email": " ALICE@ENTERPRISE.LOCAL " }))
+        .send().await.unwrap();
+    assert_eq!(duplicate.status(), reqwest::StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn employee_profile_updates_require_sign_in_and_keep_email_unique() {
+    let data = tempfile::tempdir().unwrap();
+    let state = mock_state(data.path());
+    let (client, base) = start_server(state.clone()).await;
+    let session: ea_protocol::AuthSessionInfo = client
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({"employee_id": "E1003", "password": "123456"}))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(session.principal.email, "bob@enterprise.local");
+    let url = format!("{base}/api/auth/me/profile");
+    let spoofed = client.patch(&url).header(BOB.0, BOB.1)
+        .json(&json!({"email": "spoof@company.com"}))
+        .send().await.unwrap();
+    assert_eq!(spoofed.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let patch = |body: Value| client.patch(&url)
+        .header("x-ea-session-token", &session.session_token)
+        .header(ALICE.0, ALICE.1)
+        .json(&body);
+    let mut events = state.user_push_tx.subscribe();
+    let updated: ea_protocol::PrincipalRecord = patch(json!({
+        "email": "  bob.wu@company.com ",
+        "location": " Office 2 ",
+    })).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(updated.id, "usr_bob");
+    assert_eq!(updated.email, "bob.wu@company.com");
+    assert_eq!(updated.location, "Office 2");
+    assert_eq!(updated.system_role, SystemRole::Member);
+    assert!(matches!(
+        events.try_recv(),
+        Ok((target, ea_protocol::UserPushEvent::PermissionsUpdated { reason, .. }))
+            if target == "usr_bob" && reason == "profile_updated"
+    ));
+
+    for (body, status) in [
+        (json!({"email": " ALICE@enterprise.local "}), reqwest::StatusCode::CONFLICT),
+        (json!({"email": "bob wu@company.com"}), reqwest::StatusCode::BAD_REQUEST),
+        (json!({"system_role": "system_admin"}), reqwest::StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        assert_eq!(patch(body).send().await.unwrap().status(), status);
+    }
+    assert_eq!(state.agent_store.resolve_principal("usr_alice").email, "alice@enterprise.local");
+    assert_eq!(state.agent_store.resolve_principal("usr_bob").email, updated.email);
+
+    let other = state.agent_store.create_auth_session("usr_carol", false, "test").unwrap();
+    let (a, b) = tokio::join!(
+        patch(json!({"email": "shared@company.com"})).send(),
+        client.patch(&url).header("x-ea-session-token", &other.session_token)
+            .json(&json!({"email": "Shared@company.com"})).send(),
+    );
+    let mut statuses = [a.unwrap().status(), b.unwrap().status()];
+    statuses.sort();
+    assert_eq!(statuses, [reqwest::StatusCode::OK, reqwest::StatusCode::CONFLICT]);
+}

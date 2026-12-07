@@ -70,6 +70,7 @@ export type TranscriptItem =
       id: string;
       kind: 'assistant-turn';
       turnId: string;
+      proactiveRoutine?: boolean;
       speaker?: MessageAuthor;
       reasoning: string;
       text: string;
@@ -270,7 +271,7 @@ export function reduceSessionEvent(
                 {
                   id: `p-${ev.seq}-${msg.turn_id}`,
                   kind: 'proactive' as const,
-                  title: (msg.display_text || 'Scheduled update').replace(/^Scheduled update:\s*/, ''),
+                  title: (msg.display_text ?? '').replace(/^Scheduled update:\s*/, ''),
                   timestampMs: ev.timestamp_ms,
                 },
               ]
@@ -290,6 +291,7 @@ export function reduceSessionEvent(
             id: `a-${ev.seq}-${msg.turn_id}`,
             kind: 'assistant-turn',
             turnId: msg.turn_id,
+            ...(msg.initiator === 'proactive_routine' && { proactiveRoutine: true }),
             speaker: msg.speaker ?? undefined,
             reasoning: '',
             text: '',

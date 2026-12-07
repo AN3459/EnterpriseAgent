@@ -78,6 +78,38 @@ pub struct ParsedMemoryEntry {
     pub tags: Vec<String>,
 }
 
+pub const EMPTY_MEMORY_SUMMARY_GROUP: &str = "暂无沉淀记忆。群聊 Boro 会随群内讨论自动演进记忆。";
+pub const EMPTY_MEMORY_SUMMARY_TEAM: &str = "暂无沉淀记忆。Team Bot 仅记录管理员指导内容。";
+pub const EMPTY_MEMORY_SUMMARY_PERSONAL: &str =
+    "暂无沉淀记忆。私人助手会在协作中记录你的长期偏好与事实。";
+pub const EMPTY_DIRECTIVES_HINT: &str = "暂无长期指令。";
+pub const EMPTY_FACTS_HINT: &str = "暂无学习事实。";
+const EMPTY_DETERMINISTIC_SUMMARY: &str =
+    "## Profile Directives\n- No standing directives recorded yet.\n\n## Recent Team Facts\n- No recent team facts recorded yet.";
+
+pub fn is_placeholder_summary(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || matches!(
+        trimmed,
+        EMPTY_MEMORY_SUMMARY_GROUP | EMPTY_MEMORY_SUMMARY_TEAM | EMPTY_MEMORY_SUMMARY_PERSONAL
+        | EMPTY_DIRECTIVES_HINT | EMPTY_FACTS_HINT | EMPTY_DETERMINISTIC_SUMMARY
+    ) {
+        return true;
+    }
+
+    // Older edits could persist the entire blank document, including its generated headings.
+    let mut lines = trimmed.lines();
+    lines.next().is_some_and(|title| title == "# MEMORY.md" || title.starts_with("# MEMORY.md — "))
+        && lines.all(|line| matches!(
+            line.trim(),
+            "" | "## Summary" | "## Standing Directives" | "## Learned Facts & Timeline"
+            | EMPTY_MEMORY_SUMMARY_GROUP | EMPTY_MEMORY_SUMMARY_TEAM | EMPTY_MEMORY_SUMMARY_PERSONAL
+            | EMPTY_DIRECTIVES_HINT | EMPTY_FACTS_HINT
+            | "## Profile Directives" | "- No standing directives recorded yet."
+            | "## Recent Team Facts" | "- No recent team facts recorded yet."
+        ))
+}
+
 pub struct MemoryStore {
     conn: Mutex<Connection>,
 }
@@ -309,6 +341,22 @@ impl MemoryStore {
         viewer_principal_id: Option<&str>,
         limit: usize,
     ) -> anyhow::Result<Vec<MemoryRecord>> {
+        Self::list_for_context_on(
+            &self.conn.lock(),
+            workspace_cwd,
+            agent_id,
+            viewer_principal_id,
+            limit,
+        )
+    }
+
+    fn list_for_context_on(
+        conn: &Connection,
+        workspace_cwd: Option<&Path>,
+        agent_id: Option<&str>,
+        viewer_principal_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<MemoryRecord>> {
         let ws_canon = workspace_cwd
             .map(|p| {
                 dunce::canonicalize(p)
@@ -322,7 +370,6 @@ impl MemoryStore {
         let user_agent = if aid.is_empty() { "*" } else { aid };
         let user_exact = format!("user:{viewer}:{user_agent}");
         let user_star = format!("user:{viewer}:*");
-        let conn = self.conn.lock();
         let limit_i64 = i64::try_from(limit.min(500)).unwrap_or(100);
         let mut stmt = conn.prepare(&format!(
             "SELECT {MEMORY_COLUMNS}
@@ -580,64 +627,68 @@ impl MemoryStore {
                 anyhow::bail!("credential-like memory cannot be stored");
             }
         }
+        let previous_summary = self.get_team_context_summary(agent_id, 0)?;
+        let regenerate_summary = is_placeholder_summary(summary_prose)
+            || (previous_summary.summary_model == "deterministic-v1"
+                && previous_summary.prose.trim() == summary_prose.trim());
         let now = now_ms();
         let author = author_id.unwrap_or("").trim().to_string();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut learned_by_key: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
         {
-            let mut conn = self.conn.lock();
-            let tx = conn.transaction()?;
-            let mut learned_by_key: std::collections::HashMap<String, i64> =
-                std::collections::HashMap::new();
-            {
-                let mut stmt = tx.prepare(
-                    "SELECT key, learned_at_ms FROM memories
-                     WHERE scope = 'agent' AND agent_id = ?1",
-                )?;
-                let rows = stmt.query_map(params![agent_id], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1).unwrap_or(0)))
-                })?;
-                for row in rows {
-                    let (key, learned) = row?;
-                    learned_by_key.insert(key, learned);
-                }
-            }
-            tx.execute(
-                "DELETE FROM memories WHERE scope = 'agent' AND agent_id = ?1",
-                params![agent_id],
+            let mut stmt = tx.prepare(
+                "SELECT key, learned_at_ms FROM memories
+                 WHERE scope = 'agent' AND agent_id = ?1",
             )?;
-            for entry in entries {
-                let learned = learned_by_key
-                    .get(&entry.key)
-                    .copied()
-                    .filter(|v| *v > 0)
-                    .unwrap_or(now);
-                let tags_json = serde_json::to_string(&entry.tags)?;
-                tx.execute(
-                    "INSERT INTO memories
-                       (id, scope, workspace_cwd, agent_id, author_id, key, content,
-                        tags_json, updated_at_ms, tier, learned_at_ms)
-                     VALUES (?1, 'agent', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                    params![
-                        format!("mem_{}", &Uuid::new_v4().to_string()[..10]),
-                        format!("agent:{agent_id}"),
-                        agent_id,
-                        author,
-                        entry.key,
-                        entry.content,
-                        tags_json,
-                        now,
-                        tier_str(entry.tier),
-                        learned,
-                    ],
-                )?;
+            let rows = stmt.query_map(params![agent_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1).unwrap_or(0)))
+            })?;
+            for row in rows {
+                let (key, learned) = row?;
+                learned_by_key.insert(key, learned);
             }
-            tx.commit()?;
         }
-        let prose = if summary_prose.trim().is_empty() {
-            self.render_deterministic_summary(agent_id)?
+        tx.execute(
+            "DELETE FROM memories WHERE scope = 'agent' AND agent_id = ?1",
+            params![agent_id],
+        )?;
+        for entry in entries {
+            let learned = learned_by_key
+                .get(&entry.key)
+                .copied()
+                .filter(|v| *v > 0)
+                .unwrap_or(now);
+            let tags_json = serde_json::to_string(&entry.tags)?;
+            tx.execute(
+                "INSERT INTO memories
+                   (id, scope, workspace_cwd, agent_id, author_id, key, content,
+                    tags_json, updated_at_ms, tier, learned_at_ms)
+                 VALUES (?1, 'agent', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    format!("mem_{}", &Uuid::new_v4().to_string()[..10]),
+                    format!("agent:{agent_id}"),
+                    agent_id,
+                    author,
+                    entry.key,
+                    entry.content,
+                    tags_json,
+                    now,
+                    tier_str(entry.tier),
+                    learned,
+                ],
+            )?;
+        }
+        let (prose, model) = if regenerate_summary {
+            (Self::render_deterministic_summary_on(&tx, agent_id)?, "deterministic-v1")
         } else {
-            summary_prose.trim().to_string()
+            (summary_prose.trim().to_string(), model_label)
         };
-        self.upsert_team_context_summary(agent_id, &prose, model_label)
+        Self::write_team_context_summary(&tx, agent_id, &prose, model, now)?;
+        tx.commit()?;
+        drop(conn);
+        self.get_team_context_summary(agent_id, 0)
     }
 
     pub fn get_memory_folder(
@@ -692,7 +743,11 @@ impl MemoryStore {
         let approved_fact_count = self.approved_fact_count(agent_id)?;
         let had_existing = existing.is_some();
         let (version, generated_at_ms, prose, summary_model) = if let Some(row) = existing {
-            row
+            if !row.2.trim().is_empty() && is_placeholder_summary(&row.2) {
+                (row.0, row.1, self.render_deterministic_summary(agent_id)?, "deterministic-v1".to_string())
+            } else {
+                row
+            }
         } else {
             (
                 1,
@@ -727,30 +782,39 @@ impl MemoryStore {
         prose: &str,
         summary_model: &str,
     ) -> anyhow::Result<TeamContextSummaryView> {
-        let next_version: i64 = {
-            let conn = self.conn.lock();
-            let previous: i64 = conn
-                .query_row(
-                    "SELECT memory_version FROM agent_memory_summaries WHERE agent_id = ?1",
-                    params![agent_id],
-                    |row| row.get(0),
-                )
-                .unwrap_or(0);
-            conn.execute(
-                "INSERT INTO agent_memory_summaries (agent_id, memory_version, generated_at_ms, prose, summary_model)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(agent_id) DO UPDATE SET
-                   memory_version = excluded.memory_version,
-                   generated_at_ms = excluded.generated_at_ms,
-                   prose = excluded.prose,
-                   summary_model = excluded.summary_model",
-                params![agent_id, previous + 1, now_ms(), prose, summary_model],
-            )?;
-            previous + 1
-        };
+        let next_version = Self::write_team_context_summary(
+            &self.conn.lock(),
+            agent_id,
+            prose,
+            summary_model,
+            now_ms(),
+        )?;
         let mut view = self.get_team_context_summary(agent_id, 0)?;
         view.memory_version = u64::try_from(next_version).unwrap_or(view.memory_version);
         Ok(view)
+    }
+
+    fn write_team_context_summary(
+        conn: &Connection,
+        agent_id: &str,
+        prose: &str,
+        summary_model: &str,
+        now: i64,
+    ) -> anyhow::Result<i64> {
+        let version = conn.query_row(
+            "INSERT INTO agent_memory_summaries
+                (agent_id, memory_version, generated_at_ms, prose, summary_model)
+             VALUES (?1, 1, ?2, ?3, ?4)
+             ON CONFLICT(agent_id) DO UPDATE SET
+               memory_version = agent_memory_summaries.memory_version + 1,
+               generated_at_ms = excluded.generated_at_ms,
+               prose = excluded.prose,
+               summary_model = excluded.summary_model
+             RETURNING memory_version",
+            params![agent_id, now, prose, summary_model],
+            |row| row.get(0),
+        )?;
+        Ok(version)
     }
 
     /// Resets a freshly promoted Team Bot to the initial v1 summary.
@@ -782,13 +846,20 @@ impl MemoryStore {
     }
 
     pub fn render_deterministic_summary(&self, agent_id: &str) -> anyhow::Result<String> {
-        let records = self.list_for_context_scoped(None, Some(agent_id), None, 200)?;
+        Self::render_deterministic_summary_on(&self.conn.lock(), agent_id)
+    }
+
+    fn render_deterministic_summary_on(conn: &Connection, agent_id: &str) -> anyhow::Result<String> {
+        let records = Self::list_for_context_on(conn, None, Some(agent_id), None, 200)?;
         // Newest row wins per key, resolving stale contradictions before rendering the summary.
         let mut seen = std::collections::HashSet::new();
         let current: Vec<_> = records
             .into_iter()
             .filter(|r| r.scope == MemoryScope::Agent && seen.insert(r.key.clone()))
             .collect();
+        if current.is_empty() {
+            return Ok(String::new());
+        }
         let profile: Vec<_> = current
             .iter()
             .filter(|r| r.tier == MemoryTier::Profile)

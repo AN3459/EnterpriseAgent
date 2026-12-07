@@ -14,6 +14,7 @@ import { useAppRuntime, useAppState, useSidebarState } from '../../app-runtime/i
 import { LOCALE_META, SUPPORTED_LOCALES, useI18n } from '../../i18n/index.js';
 import type { MessageKey } from '../../i18n/index.js';
 import { canConfigureSystem, getSystemRoleLabel } from '../../bot-config-navigation/index.js';
+import { AccountEmailEditor } from './account-email-editor.js';
 import { AdminConsolePanel } from './admin-console-panel.js';
 import { MemoryImportPanel } from './memory-import-panel.js';
 import {
@@ -346,11 +347,8 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                       <span className="sand-lead-pill">{getSystemRoleLabel(currentPrincipal)}</span>
                     }
                   />
-                  {currentPrincipal?.email && (
-                    <CardItem
-                      title={t('settings.account.email')}
-                      description={currentPrincipal.email}
-                    />
+                  {currentPrincipal && (
+                    <AccountEmailEditor key={currentPrincipal.id} email={currentPrincipal.email} />
                   )}
                   {currentPrincipal?.location && (
                     <CardItem

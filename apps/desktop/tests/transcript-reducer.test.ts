@@ -141,7 +141,12 @@ test('getVisibleTranscriptItems hides resolved approval cards and empty settled 
 
   state = reduceSessionEvent(
     state,
-    ev(1, { type: 'turn_started', turn_id: 't1', user_prompt: 'Check remote API', mode: 'execute' }),
+    ev(1, {
+      type: 'turn_started',
+      turn_id: 't1',
+      user_prompt: 'Check remote API',
+      mode: 'execute',
+    }),
   );
   state = reduceSessionEvent(
     state,
@@ -242,4 +247,39 @@ test('reduceSessionEvent updates and clears repo_peer_activity', () => {
     }),
   );
   assert.equal(state.peerActivity, null);
+});
+
+test('only scheduled turns can localize the generated routine fallback', () => {
+  const raw = 'Routine **Release report** finished with status `completed`.';
+  const started = reduceSessionEvent(
+    createEmptyTranscriptState('ses_test'),
+    ev(1, {
+      type: 'turn_started',
+      turn_id: 'turn_1',
+      user_prompt: raw,
+      mode: 'execute',
+      initiator: 'proactive_routine',
+    }),
+  );
+  const proactive = started.items.find((item) => item.kind === 'proactive');
+  assert.equal(proactive?.title, '');
+  const assistant = reduceSessionEvent(
+    started,
+    ev(2, { type: 'text_delta', delta: raw }),
+  ).items.find((item) => item.kind === 'assistant-turn');
+  assert.equal(assistant?.proactiveRoutine, true);
+  assert.equal(assistant?.text, raw);
+  const userChat = reduceSessionEvent(
+    createEmptyTranscriptState('ses_test'),
+    ev(1, {
+      type: 'turn_started',
+      turn_id: 'turn_1',
+      user_prompt: raw,
+      mode: 'execute',
+    }),
+  );
+  assert.equal(
+    userChat.items.find((item) => item.kind === 'assistant-turn')?.proactiveRoutine,
+    undefined,
+  );
 });
