@@ -1,0 +1,17 @@
+# EnterpriseAgent 增量开发文档目录
+
+本目录集中存放 `EnterpriseAgent` 历次架构设计与增量功能开发指南，后续新增的所有开发文档统一存放于此：
+
+1. [GROK_BOT_DEV_GUIDE.md](GROK_BOT_DEV_GUIDE.md) — 基础 Grok Bot 架构、多 Bot 协同与群聊主责调度基线
+2. [MULTI_USER_CONCURRENCY_DEV_GUIDE.md](MULTI_USER_CONCURRENCY_DEV_GUIDE.md) — 多员工并发会话、Worktree 隔离、文件上传单点托管与服务端工作区发现
+3. [TEAM_BOT_COMPLETION_DEV_GUIDE.md](TEAM_BOT_COMPLETION_DEV_GUIDE.md) — Team Bot 完整能力（可见性分级、任务线程、后台工作胶囊、审批队列、外部渠道桥接）
+4. [SOUL_AND_MEMORY_DEV_GUIDE.md](SOUL_AND_MEMORY_DEV_GUIDE.md) — Bot SOUL 模板初始化、三层记忆（Profile / Log / Journal）、Dream 合并与压缩前 Flush
+5. [MULTI_USER_IDENTITY_FIX_DEV_GUIDE.md](MULTI_USER_IDENTITY_FIX_DEV_GUIDE.md) — 多员工登录身份强隔离、群聊发言人标签与左右气泡区分
+6. [NOTIFICATION_SYSTEM_DEV_GUIDE.md](NOTIFICATION_SYSTEM_DEV_GUIDE.md) — 跨平台系统托盘、实时用户推送流（`/ws/user`）与通知中心
+7. [GROUP_BORO_AND_SOUL_MEMORY_CARDS_DEV_GUIDE.md](GROUP_BORO_AND_SOUL_MEMORY_CARDS_DEV_GUIDE.md) — 群聊专属 Boro 演进记忆、Team Bot 管理员受控记忆锁与右侧 `SOUL.md` / `MEMORY.md` 档案卡片
+8. [SYSTEM_ADMIN_CONSOLE_AND_RBAC_DEV_GUIDE.md](SYSTEM_ADMIN_CONSOLE_AND_RBAC_DEV_GUIDE.md) — 系统管理员全局总览台（全员/全虚拟员工/全群组）、任意拉人进群与双层级赋予 Bot 管理员
+9. [REALTIME_BIDIRECTIONAL_STATE_SYNC_DEV_GUIDE.md](REALTIME_BIDIRECTIONAL_STATE_SYNC_DEV_GUIDE.md) — 对话侧与 UI 侧全状态实时双向同步及运行中会话尾部热感知
+10. [BOT_OUTLOOK_GITEA_AND_EASY_MCP_DEV_GUIDE.md](BOT_OUTLOOK_GITEA_AND_EASY_MCP_DEV_GUIDE.md) — 个人 Boro 专属 Outlook、Team Bot 独立员工 Outlook & Gitea 连接器与极简 MCP 配置中心
+11. [ROUTINE_MAIN_CHAT_AND_OS_NOTIFICATION_FIX_DEV_GUIDE.md](ROUTINE_MAIN_CHAT_AND_OS_NOTIFICATION_FIX_DEV_GUIDE.md) — 定时任务归并主会话（消除 `[Routine]` 会话堆积）与 macOS / Windows 系统级原生通知保障
+12. [GROUP_CREATION_HUMAN_MEMBERS_FIX_DEV_GUIDE.md](GROUP_CREATION_HUMAN_MEMBERS_FIX_DEV_GUIDE.md) — 新建对话/群聊主入口支持添加系统内人类同事
+13. [MAC_MINI_DAEMON_AND_CLIENT_INSTALLER_DEV_GUIDE.md](MAC_MINI_DAEMON_AND_CLIENT_INSTALLER_DEV_GUIDE.md) — Mac mini 独立守护进程部署与跨平台桌面客户端安装包（`.dmg` / `.exe`）一键构建

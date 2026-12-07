@@ -102,7 +102,7 @@ Attachments are stored only under `<data_dir>/sessions/<session_id>/attachments/
 
 ## Team Bot Completion
 
-Team Bot completion follows [`TEAM_BOT_COMPLETION_DEV_GUIDE.md`](TEAM_BOT_COMPLETION_DEV_GUIDE.md): per-viewer roster projection (`viewer_role` / `viewer_session_id`), private 1:1 transcript isolation, restricted visibility with Viewer/Department/Organization grants, credential-free Bot cloning, Task Threads from any message, the background-work capsule, shared-memory/skill review queues, group-room reply routing with incremental `<room_shared_context>`, `[PASS]` settlement, single-member cancellation, shared room workspaces/artifacts, routine completion sync/cooldown, and per-Bot Slack/Microsoft Teams channel installations with an inbound event bridge.
+Team Bot completion follows [`docs/dev-guides/TEAM_BOT_COMPLETION_DEV_GUIDE.md`](docs/dev-guides/TEAM_BOT_COMPLETION_DEV_GUIDE.md): per-viewer roster projection (`viewer_role` / `viewer_session_id`), private 1:1 transcript isolation, restricted visibility with Viewer/Department/Organization grants, credential-free Bot cloning, Task Threads from any message, the background-work capsule, shared-memory/skill review queues, group-room reply routing with incremental `<room_shared_context>`, `[PASS]` settlement, single-member cancellation, shared room workspaces/artifacts, routine completion sync/cooldown, and per-Bot Slack/Microsoft Teams channel installations with an inbound event bridge.
 
 The five Phase 7 acceptance tests live in [`crates/ea-gateway/tests/team_bot_completion.rs`](crates/ea-gateway/tests/team_bot_completion.rs).
 
