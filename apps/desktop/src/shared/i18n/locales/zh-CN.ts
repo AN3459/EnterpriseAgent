@@ -141,6 +141,7 @@ export const zhCN = {
     patTitle: '点击摸摸 Boro，移动鼠标触发视线跟随',
   },
   composer: {
+    attachmentUnavailable: '附件已不可用，请重新添加附件后发送。',
     mentionAria: '指派群成员',
     replyTo: '回复 {who}：',
     cancelQuote: '取消引用',
@@ -277,7 +278,7 @@ export const zhCN = {
     skills: '技能清单 ({count})',
     noSkills: '未绑定专属 Skill',
     tune: '参数微调 & MCP 策略',
-    tuneDesc: '编辑 Prompt SOP、安全预设、Worktree 隔离与 MCP 继承',
+    tuneDesc: '配置执行模式、安全预设、工作树隔离与协作',
     readonlyTitle: '只读协作权限',
     readonlyDesc: '仅 Team Bot 管理员与系统管理员可微调参数或更改 Skill',
     loading: '正在加载助手详情…',
@@ -357,6 +358,11 @@ export const zhCN = {
     pinned: '已置顶 · ',
   },
   brainDocs: {
+    brainDream: 'Dream 整理',
+    brainDreaming: '正在整理…',
+    brainImport: '导入外部记忆',
+    brainImporting: '正在导入…',
+    brainImportError: '无法导入记忆，请重试。',
     brainGovernanceGroup: '全员可见 · 仅系统管理员与群管理员可编辑',
     brainGovernanceTeam: '全员可见 · 仅系统管理员与 Team Bot 管理员可编辑',
     brainGovernancePersonal: '仅 Owner 可见 · 仅 Owner 可编辑',
@@ -655,6 +661,9 @@ export const zhCN = {
     },
   },
   connectors: {
+    sharedMcp: '工作区自动发现的共享 MCP',
+    sharedOnline: '在线',
+    sharedOffline: '离线',
     personalBanner: "绑定你的工作邮箱并添加工具。这些连接仅供你的个人 Boro 使用。",
     teamBanner: "此虚拟员工以独立员工身份工作。请绑定分配给它的 Outlook 邮箱和 Gitea 账号。",
     readOnlyBanner: "在对话中请虚拟员工使用这些连接。系统管理员和 Bot 管理员可以修改配置。",
@@ -771,14 +780,15 @@ export const zhCN = {
   },
   botConfig: {
     personalSuffix: '助手设置',
-    teamSuffix: 'Team Bot 参数与 Skill 工作台',
+    teamSuffix: '团队 Bot 设置',
     tabs: {
-      connectors: "应用连接与 MCP",
+      connectors: '连接器与 MCP',
       personalOverview: '性格设定',
       automations: '定时任务',
       memories: '长期记忆',
       skills: '技能手册',
       teamOverview: '参数微调',
+      teamRuntime: '运行策略',
       skillsConfig: '技能配置 (Skill)',
       sharedMemories: '共享记忆',
       secrets: '服务凭据',
@@ -817,6 +827,7 @@ export const zhCN = {
       },
     },
     overview: {
+      openSoul: '在 SOUL.md 中编辑人设与指令',
       readOnly: '权限受限：仅 Team Bot 管理员或系统管理员可微调参数，当前为只读视图。',
       boro3dTitle: 'Boro · 波拉桑 3D 形象已启用',
       boro3dDesc:
@@ -1182,6 +1193,10 @@ export const zhCN = {
     nameOverflow: '{names} 等 {more} 位（共 {count} 位）',
   },
   markdown: {
+    plainText: '纯文本',
+    taskCompleted: '已完成的任务',
+    taskIncomplete: '未完成的任务',
+    table: '表格',
     copyTitle: '复制代码',
     copy: '复制',
     copied: '已复制',

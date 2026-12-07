@@ -5,6 +5,7 @@ import type {
   AgentConnectorsResult,
   AgentProfile,
   DeviceCodeChallenge,
+  McpInheritance,
   McpPresetTemplate,
   McpRuntimeCheck,
   McpServerStatus,
@@ -15,6 +16,7 @@ import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import type { AppRuntime } from '../../app-runtime/index.js';
 import { Icon, type IconName } from '../../components/icons.js';
 import { useI18n, type MessageKey } from '../../i18n/index.js';
+import { canManageTeamBot } from '../../bot-config-navigation/index.js';
 
 type ConnectorApi = Pick<
   AppRuntime['mainRpc'],
@@ -102,7 +104,88 @@ export function ConnectorsTab({ agent }: { agent: AgentProfile }) {
       result={result}
       api={runtime.mainRpc}
       refresh={() => runtime.handleAgentStateChanged(agent.id, ['connectors'])}
+      shared={
+        state.mcpServers.length > 0 && (
+          <SharedMcpServers
+            agent={agent}
+            servers={state.mcpServers}
+            editable={agent.kind === 'team_bot'
+              && canManageTeamBot(agent, state.authSession?.principal)
+              && !!result && 'can_configure' in result && result.can_configure}
+          />
+        )
+      }
     />
+  );
+}
+
+function sharedMcpInheritance(agent: AgentProfile): McpInheritance {
+  const policy = agent.mcp_inheritance ?? { mode: 'all' };
+  return policy.mode === 'all' && agent.mcp_server_ids.length
+    ? { mode: 'named', servers: agent.mcp_server_ids }
+    : policy;
+}
+
+function matchesServer(entry: string, { id, name }: McpServerStatus['server']): boolean {
+  const key = entry.trim().toLowerCase();
+  return key === id.toLowerCase() || key === name.toLowerCase();
+}
+
+function inheritsServer(policy: McpInheritance, server: McpServerStatus['server']): boolean {
+  if (policy.mode === 'all') return true;
+  if (policy.mode === 'none') return false;
+  const matches = policy.servers.some((entry) => matchesServer(entry, server));
+  return policy.mode === 'named' ? matches : !matches;
+}
+
+function SharedMcpServers({
+  agent, servers, editable,
+}: { agent: AgentProfile; servers: McpServerStatus[]; editable: boolean }) {
+  const { t } = useI18n();
+  const runtime = useAppRuntime();
+  const policy = sharedMcpInheritance(agent);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+
+  async function setServer(server: McpServerStatus['server'], enabled: boolean) {
+    if (!editable || busy) return;
+    const mode = policy.mode === 'all' || policy.mode === 'except' ? 'except' : 'named';
+    const entries = 'servers' in policy
+      ? policy.servers.filter((entry) => !matchesServer(entry, server))
+      : [];
+    if (enabled === (mode === 'named')) entries.push(server.id);
+
+    setBusy(true);
+    setError(false);
+    try {
+      await runtime.updateAgent(agent.id, { mcp_inheritance: { mode, servers: entries } });
+    } catch {
+      setError(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="sand-connector-section" aria-label={t('connectors.sharedMcp')}>
+      <h3>{t('connectors.sharedMcp')}</h3>
+      {servers.map(({ server, connected }) => (
+        <div className="sand-connector-card sand-connector-row" key={server.id}>
+          <label className="sand-connector-check">
+            <input type="checkbox" checked={inheritsServer(policy, server)}
+              disabled={!editable || busy}
+              onChange={(event) => void setServer(server, event.target.checked)}
+            />
+            <span>{server.name}</span>
+          </label>
+          <span className="sand-connector-status" data-connected={connected}>
+            {t(!server.enabled ? 'connectors.disabled' : connected
+              ? 'connectors.sharedOnline' : 'connectors.sharedOffline')}
+          </span>
+        </div>
+      ))}
+      {error && <p role="alert" className="sand-connector-feedback">{t('connectors.actionError')}</p>}
+    </section>
   );
 }
 
@@ -176,12 +259,14 @@ export function ConnectorsPanel({
   result,
   api,
   refresh,
+  shared,
 }: {
   agentId: string;
   team: boolean;
   result: AgentConnectorsResult | undefined;
   api: ConnectorApi;
   refresh: () => void;
+  shared?: React.ReactNode;
 }) {
   const { t, formatNumber } = useI18n();
   const canConfigure = result != null && 'can_configure' in result && result.can_configure;
@@ -687,6 +772,7 @@ export function ConnectorsPanel({
           </>
         )}
       </section>
+      {shared}
     </div>
   );
 }

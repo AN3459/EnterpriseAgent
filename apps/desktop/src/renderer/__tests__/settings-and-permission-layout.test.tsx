@@ -2,11 +2,14 @@
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { AdminSystemOverview, AgentProfile, PrincipalRecord } from '../../shared/ea-types.js';
+import type { AdminSystemOverview, AgentProfile, BotMarkdownDocView, PrincipalRecord } from '../../shared/ea-types.js';
 import { translate } from '../../shared/i18n/index.js';
 import { AppRuntime, AppRuntimeProvider } from '../app-runtime/index.js';
-import { CardItem, FileStageModal } from '../components/index.js';
+import { AppShell } from '../app-shell.js';
+import { CardItem, FileStageModal, SoulMemoryDocModal } from '../components/index.js';
 import { setActiveLocale } from '../i18n/index.js';
+import { BotDetailsPane } from '../views/bot-details-pane.js';
+import { BotConfigureDialog } from '../views/modals/bot-configure-dialog.js';
 import { SettingsModal } from '../views/modals/settings-modal.js';
 import { SidebarPane } from '../views/sidebar-pane.js';
 import { AccessTab } from '../views/tabs/access-tab.js';
@@ -82,6 +85,28 @@ const team: AgentProfile = {
   updated_at_ms: 1,
 };
 
+const boro: AgentProfile = { ...team, id: 'boro', kind: 'personal', name: 'Boro', handle: 'boro' };
+const group: AgentProfile = { ...team, id: 'group', kind: 'group', name: 'Group room' };
+const memory: BotMarkdownDocView = {
+  agent_id: boro.id,
+  doc_kind: 'memory',
+  filename: 'MEMORY.md',
+  markdown: '# MEMORY.md',
+  can_edit: true,
+  memory_version: 1,
+  entry_count: 0,
+  preview_excerpt: '',
+  subtitle: '',
+  governance_hint: '',
+  updated_at_ms: 1,
+};
+const getBotMemoryDoc = vi.fn(async () => memory);
+const importPersonalMemoryDoc = vi.fn(async () => ({
+  doc: { ...memory, markdown: '# MEMORY.md\n\n- Uses Rust at work', memory_version: 2, entry_count: 1 },
+  imported_fact_count: 1,
+  skipped_credential_count: 0,
+}));
+
 let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 let runtime: AppRuntime;
@@ -106,6 +131,16 @@ beforeEach(() => {
         upsertEnterprisePrincipal: upsert,
         patchUserRoleAndProfile: patchProfile,
         updateMyProfile,
+        getBotMemoryDoc,
+        getBotSoulDoc: async () => ({ ...memory, doc_kind: 'soul', filename: 'SOUL.md' }),
+        importPersonalMemoryDoc,
+        listAgentConnectors: async () => ({ can_configure: true, connectors: [] }),
+        listMcpPresets: async () => [],
+        checkMcpRuntimes: async () => [],
+        listSentinelAudit: async () => [],
+        listAgentTasks: async () => [],
+        getAgentWork: async () => ({ subagents: [], async_tasks: [] }),
+        listAgentReviews: async () => [],
       },
     },
   });
@@ -134,6 +169,7 @@ beforeEach(() => {
       source: 'test',
     },
     activePrincipalId: alice.id,
+    agents: [boro, team, group],
     principals,
   }));
 });
@@ -198,14 +234,124 @@ it('renders a single organization console and keeps search and user creation in 
   );
 });
 
-it('renders one set of notification preferences and one memory import form', async () => {
+it('keeps notification preferences and admin lifecycle hooks without duplicate settings navigation', async () => {
   await render(<SettingsModal initialSection="notifications" />);
+  const navigation = get('nav.sand-settings-nav');
+  expect(navigation.textContent).not.toContain(translate('zh-CN', 'settings.sections.memory'));
+  expect(navigation.textContent).not.toContain(translate('zh-CN', 'settings.sections.mcp'));
   expect(container.querySelectorAll('input[type="checkbox"]')).toHaveLength(4);
   await act(async () => get<HTMLInputElement>('input[type="checkbox"]').click());
   expect(updateNotificationPreferences).toHaveBeenCalledTimes(1);
 
-  await render(<SettingsModal key="memory" initialSection="memory" />);
-  expect(container.querySelectorAll('textarea:not([readonly])')).toHaveLength(1);
+  await render(<SettingsModal key="security" initialSection="security" />);
+  expect(container.textContent).toContain(translate('zh-CN', 'settings.mcp.hooksTitle'));
+  expect([...container.querySelectorAll('option')].map((option) => option.value)).toEqual(
+    expect.arrayContaining(['PreToolUse', 'PostToolUse', 'SessionStart', 'Stop']),
+  );
+});
+
+it('keeps only the core docs and distinct configuration entries in personal Boro', async () => {
+  runtime.appStore.update((state) => ({ ...state, selectedAgentId: boro.id }));
+  runtime.sidebarStore.update((state) => ({ ...state, infoPaneOpen: true }));
+  await render(<BotDetailsPane />);
+  expect(get('[data-testid="brain-card-soul"]').textContent).toContain('SOUL.md');
+  expect(get('[data-testid="brain-card-memory"]').textContent).toContain('MEMORY.md');
+  expect(container.textContent).not.toContain(translate('zh-CN', 'details.persona'));
+  expect([...container.querySelectorAll('button')].map((button) => button.textContent)).not.toContain(
+    translate('zh-CN', 'botConfig.tabs.memories'),
+  );
+  await act(async () => get<HTMLButtonElement>('[data-testid="brain-card-memory"]').click());
+  expect(runtime.appStore.get().modal).toEqual({ kind: 'brain-doc', agentId: boro.id, docKind: 'memory' });
+
+  await render(<BotConfigureDialog agentId={boro.id} />);
+  expect([...container.querySelectorAll('[role="tab"]')].map((el) => el.textContent)).toEqual(
+    (['connectors', 'automations', 'skills'] as const).map((key) => translate('zh-CN', `botConfig.tabs.${key}` as const)),
+  );
+  await render(<BotConfigureDialog key="group" agentId={group.id} initialTab="automations" />);
+  expect([...container.querySelectorAll('[role="tab"]')].map((el) => el.textContent)).toEqual([
+    translate('zh-CN', 'botConfig.tabs.automations'),
+  ]);
+});
+
+it('keeps Team Bot runtime controls with a SOUL.md shortcut and moves shared MCP policy to connectors', async () => {
+  await render(<BotConfigureDialog agentId={team.id} />);
+  const text = container.textContent;
+  expect(text).toContain(translate('zh-CN', 'botConfig.tabs.teamRuntime'));
+  expect(text).toContain(translate('zh-CN', 'tabs.overview.defaultSecurity'));
+  expect(text).not.toContain(translate('zh-CN', 'botConfig.tabs.sharedMemories'));
+  expect(text).not.toContain(translate('zh-CN', 'tabs.overview.instructionsTeam'));
+  expect(text).not.toContain(translate('zh-CN', 'tabs.overview.mcpInheritance'));
+  const soulLink = [...container.querySelectorAll('button')].find(
+    (button) => button.textContent === translate('zh-CN', 'tabs.overview.openSoul'),
+  )!;
+  await act(async () => soulLink.click());
+  expect(runtime.appStore.get().modal).toEqual({ kind: 'brain-doc', agentId: team.id, docKind: 'soul' });
+
+  runtime.appStore.update((state) => ({ ...state, mcpServers: [{
+    server: { id: 'shared', name: 'Workspace Docs', enabled: true, created_at_ms: 1, spec: { transport: 'http', url: 'https://example.test', headers: {} } },
+    connected: true,
+    tools: [],
+  }] }));
+  const update = vi.spyOn(runtime, 'updateAgent').mockResolvedValue(team);
+  await render(<BotConfigureDialog key="connectors" agentId={team.id} initialTab="connectors" />);
+  const shared = get<HTMLInputElement>('section[aria-label="工作区自动发现的共享 MCP"] input[type="checkbox"]');
+  expect(shared.checked).toBe(true);
+  await act(async () => shared.click());
+  expect(update).toHaveBeenCalledWith(team.id, { mcp_inheritance: { mode: 'except', servers: ['shared'] } });
+
+  await act(async () => runtime.appStore.update((state) => ({
+    ...state, authSession: { ...state.authSession!, principal: bob },
+  })));
+  expect(get<HTMLInputElement>('section[aria-label="工作区自动发现的共享 MCP"] input[type="checkbox"]').disabled)
+    .toBe(true);
+});
+
+it.each([['overview', 'soul'], ['memories', 'memory']] as const)(
+  'redirects legacy %s links to %s even with the details pane closed',
+  async (initialTab, docKind) => {
+    runtime.sidebarStore.update((state) => ({ ...state, infoPaneOpen: false }));
+    runtime.appStore.update((state) => ({
+      ...state, authChecked: true, booting: false,
+      modal: { kind: 'bot-config', agentId: boro.id, initialTab },
+    }));
+    await render(<AppShell />);
+    expect(runtime.appStore.get().modal).toEqual({ kind: 'brain-doc', agentId: boro.id, docKind });
+    expect(get('[data-testid="brain-doc-modal"]').textContent).toContain(docKind.toUpperCase() + '.md');
+  },
+);
+
+it('imports memory within the personal document and refreshes the rendered version', async () => {
+  await render(<SoulMemoryDocModal agent={boro} kind="memory" initialDoc={memory} onClose={() => {}} />);
+  const openImport = [...container.querySelectorAll('button')].find(
+    (button) => button.textContent === translate('zh-CN', 'brainDocs.brainImport'),
+  )!;
+  await act(async () => openImport.click());
+  const textarea = get<HTMLTextAreaElement>('.sand-memory-inline-import textarea');
+  await act(async () => {
+    const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+    set?.call(textarea, 'Uses Rust at work');
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => get<HTMLButtonElement>('.sand-memory-inline-import button[type="submit"]').click());
+  expect(importPersonalMemoryDoc).toHaveBeenCalledWith({ agentId: boro.id, exportedText: 'Uses Rust at work' });
+  expect(get('[data-testid="brain-doc-preview"]').textContent).toContain('Uses Rust at work');
+  expect(get('.sand-brain-memory-actions').textContent).toContain('v2');
+});
+
+it('refreshes the Team Bot memory document after Dream', async () => {
+  const dream = vi.spyOn(runtime, 'dreamAgentMemory').mockImplementation(async () => {
+    getBotMemoryDoc.mockResolvedValueOnce({ ...memory, agent_id: team.id, markdown: 'Regenerated summary', memory_version: 3 });
+    return {} as Awaited<ReturnType<typeof runtime.dreamAgentMemory>>;
+  });
+  await render(<SoulMemoryDocModal agent={team} kind="memory" initialDoc={memory} onClose={() => {}} />);
+  const runDream = [...container.querySelectorAll('button')].find(
+    (button) => button.textContent === translate('zh-CN', 'brainDocs.brainDream'),
+  )!;
+  await act(async () => runDream.click());
+  expect(dream).toHaveBeenCalledWith(team.id);
+  expect(getBotMemoryDoc).toHaveBeenCalledWith({ agentId: team.id });
+  expect(get('[data-testid="brain-doc-preview"]').textContent).toBe('Regenerated summary');
+  expect(get('.sand-brain-memory-actions').textContent).toContain('v3');
 });
 
 it('uses the shared search for co-managers without filtering the approvers', async () => {

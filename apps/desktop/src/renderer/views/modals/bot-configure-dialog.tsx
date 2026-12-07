@@ -1,13 +1,7 @@
-/**
- * Unified Configuration Dialog (`BotConfigureDialog`):
- * - Personal Boro Assistant: Persona (`overview`), Routines (`automations`), Memories (`memories`), Skills (`skills`).
- * - Team Bot Digital Employee: Full Parameter Tuning (`overview`), Skill Configuration (`skills`),
- *   Automations, Shared Memories, and (for Admins/Managers) Service Secrets & Access Governance.
- */
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { BotConfigurationTab } from '../../../shared/link-registry/index.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
-import { canManageTeamBot } from '../../bot-config-navigation/index.js';
+import { BOT_CONFIG_TABS, canManageTeamBot } from '../../bot-config-navigation/index.js';
 import { AgentAvatar, CardDialog, SegmentedControl } from '../../components/index.js';
 import { useI18n } from '../../i18n/index.js';
 import type { MessageKey } from '../../i18n/index.js';
@@ -15,34 +9,24 @@ import { AccessTab } from '../tabs/access-tab.js';
 import { ConnectorsTab } from '../tabs/connectors-tab.js';
 import { ChannelsTab } from '../tabs/channels-tab.js';
 import { AutomationsTab } from '../tabs/automations-tab.js';
-import { MemoriesTab } from '../tabs/memories-tab.js';
 import { OverviewTab } from '../tabs/overview-tab.js';
 import { SecretsTab } from '../tabs/secrets-tab.js';
 import { SkillsTab } from '../tabs/skills-tab.js';
 
-const PERSONAL_TABS: readonly { id: BotConfigurationTab; labelKey: MessageKey }[] = [
-  { id: 'overview', labelKey: 'botConfig.tabs.personalOverview' },
+const GROUP_TABS = [
   { id: 'automations', labelKey: 'botConfig.tabs.automations' },
-  { id: 'memories', labelKey: 'botConfig.tabs.memories' },
-  { id: 'skills', labelKey: 'botConfig.tabs.skills' },
-  { id: 'connectors', labelKey: 'botConfig.tabs.connectors' },
-];
+] as const;
 
-const TEAM_BOT_TABS: readonly { id: BotConfigurationTab; labelKey: MessageKey }[] = [
-  { id: 'overview', labelKey: 'botConfig.tabs.teamOverview' },
-  { id: 'skills', labelKey: 'botConfig.tabs.skillsConfig' },
-  { id: 'automations', labelKey: 'botConfig.tabs.automations' },
-  { id: 'memories', labelKey: 'botConfig.tabs.sharedMemories' },
+const PERSONAL_TABS: readonly { id: BotConfigurationTab; labelKey: MessageKey }[] = [
   { id: 'connectors', labelKey: 'botConfig.tabs.connectors' },
-  { id: 'secrets', labelKey: 'botConfig.tabs.secrets' },
-  { id: 'access', labelKey: 'botConfig.tabs.access' },
-  { id: 'channels', labelKey: 'botConfig.tabs.channels' },
+  ...GROUP_TABS,
+  { id: 'skills', labelKey: 'botConfig.tabs.skills' },
 ];
 
 export const BotConfigureDialog: React.FC<{
   agentId: string;
   initialTab?: BotConfigurationTab;
-}> = ({ agentId, initialTab = 'overview' }) => {
+}> = ({ agentId, initialTab }) => {
   const runtime = useAppRuntime();
   const state = useAppState();
   const { t } = useI18n();
@@ -50,20 +34,25 @@ export const BotConfigureDialog: React.FC<{
 
   const agent = state.agents.find((a) => a.id === agentId);
   const isTeamBot = agent?.kind === 'team_bot';
+  const isGroup = agent?.kind === 'group';
   const isAdmin = canManageTeamBot(agent, currentPrincipal);
 
-  const tabsList = isTeamBot
+  const tabsList = isGroup ? GROUP_TABS : isTeamBot
     ? isAdmin
-      ? TEAM_BOT_TABS
-      : TEAM_BOT_TABS.filter((t) => t.id !== 'secrets' && t.id !== 'access' && t.id !== 'channels')
+      ? BOT_CONFIG_TABS
+      : BOT_CONFIG_TABS.filter((t) => t.id !== 'secrets' && t.id !== 'access' && t.id !== 'channels')
     : PERSONAL_TABS;
 
-  const resolvedInitial: BotConfigurationTab = tabsList.some((t) => t.id === initialTab)
-    ? initialTab
-    : 'overview';
-  const [tab, setTab] = useState<BotConfigurationTab>(resolvedInitial);
+  const [selectedTab, setTab] = useState(initialTab);
+  const tab = tabsList.find((item) => item.id === selectedTab)?.id ?? tabsList[0].id;
+  const legacyDoc = initialTab === 'memories' ? 'memory'
+    : initialTab === 'overview' && agent?.kind === 'personal' ? 'soul' : null;
 
-  if (!agent) {
+  useEffect(() => {
+    if (legacyDoc && agent) runtime.openModal({ kind: 'brain-doc', agentId, docKind: legacyDoc });
+  }, [agent, agentId, legacyDoc, runtime]);
+
+  if (!agent || legacyDoc) {
     return null;
   }
 
@@ -83,13 +72,13 @@ export const BotConfigureDialog: React.FC<{
             <AgentAvatar size="sm" name={agent.name} theme={state.theme} />
           )}
           <span>
-            {agent.name} · {isTeamBot ? t('botConfig.teamSuffix') : t('botConfig.personalSuffix')}
+            {isGroup ? agent.name : `${agent.name} · ${t(isTeamBot ? 'botConfig.teamSuffix' : 'botConfig.personalSuffix')}`}
           </span>
         </span>
       }
       tabs={
         <div className="sand-bot-config-tabs">
-          <SegmentedControl
+          <SegmentedControl<BotConfigurationTab>
             value={tab}
             onChange={setTab}
             options={tabsList.map((item) => ({ value: item.id, label: t(item.labelKey) }))}
@@ -101,7 +90,6 @@ export const BotConfigureDialog: React.FC<{
     >
       {tab === 'overview' && <OverviewTab agent={agent} />}
       {tab === 'automations' && <AutomationsTab agent={agent} />}
-      {tab === 'memories' && <MemoriesTab agent={agent} />}
       {tab === 'skills' && <SkillsTab agent={agent} />}
       {tab === 'connectors' && <ConnectorsTab key={agent.id} agent={agent} />}
       {tab === 'secrets' && isTeamBot && isAdmin && <SecretsTab agent={agent} />}

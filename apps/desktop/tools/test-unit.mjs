@@ -9,6 +9,7 @@ const domSuites = [
   'routine-main-chat-os-notification.test.tsx',
   'notification-localization.test.tsx',
   'settings-and-permission-layout.test.tsx',
+  'markdown-gfm-rendering.test.tsx',
 ];
 const testFiles = [
   ...readdirSync('tests')

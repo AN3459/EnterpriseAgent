@@ -938,7 +938,10 @@ code,
 
 .sand-prose h1,
 .sand-prose h2,
-.sand-prose h3 {
+.sand-prose h3,
+.sand-prose h4,
+.sand-prose h5,
+.sand-prose h6 {
   margin: 14px 0 8px;
   font-weight: var(--sand-font-weight-semibold);
   color: var(--sand-text-primary);
@@ -952,6 +955,94 @@ code,
 }
 .sand-prose h3 {
   font-size: var(--sand-font-size-base);
+}
+
+.sand-prose h4,
+.sand-prose h5 {
+  font-size: var(--sand-font-size-sm);
+}
+
+.sand-prose h6 {
+  color: var(--sand-text-secondary);
+  font-size: var(--sand-font-size-xs);
+}
+
+.sand-prose blockquote {
+  margin: 10px 0;
+  padding: 2px 0 2px 12px;
+  border-inline-start: 1px solid var(--sand-border-primary-translucent);
+  color: var(--sand-text-secondary);
+}
+
+.sand-prose hr {
+  margin: 14px 0;
+  border: 0;
+  border-block-start: 1px solid var(--sand-border-secondary-translucent);
+}
+
+.sand-prose del {
+  text-decoration-thickness: 1px;
+}
+
+.sand-table-wrap {
+  max-width: 100%;
+  margin: 10px 0;
+  overflow-x: auto;
+  border: 0.5px solid var(--sand-border-tertiary-translucent);
+  border-radius: var(--sand-radius-lg);
+  background: var(--sand-bg-elevated);
+}
+
+.sand-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--sand-font-size-sm);
+  line-height: var(--sand-line-height-base);
+  font-variant-numeric: tabular-nums;
+}
+
+.sand-table th,
+.sand-table td {
+  min-width: 72px;
+  padding: 8px 12px;
+  border-block-end: 0.5px solid var(--sand-border-tertiary-translucent);
+  text-align: start;
+  vertical-align: top;
+}
+
+.sand-table :is(th, td) + :is(th, td) {
+  border-inline-start: 0.5px solid var(--sand-border-tertiary-translucent);
+}
+
+.sand-table th {
+  font-weight: var(--sand-font-weight-semibold);
+}
+
+.sand-table code {
+  white-space: nowrap;
+}
+
+.sand-table th,
+.sand-table tbody tr:nth-child(even) {
+  background: var(--sand-bg-secondary);
+}
+
+.sand-table tr:last-child td {
+  border-block-end: 0;
+}
+
+.sand-task-list-item {
+  position: relative;
+  min-height: 1lh;
+  list-style: none;
+}
+
+.sand-task-checkbox {
+  position: absolute;
+  inset-inline-start: -18px;
+  inset-block-start: 0.35em;
+  margin: 0;
+  accent-color: var(--sand-accent-bright);
 }
 
 .sand-prose ul,
@@ -1611,14 +1702,63 @@ code,
   gap: 14px;
 }
 
-.sand-memory-import-prompt {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
+.sand-runtime-settings,
+.sand-memory-inline-import {
+  display: grid;
+  gap: 12px;
 }
 
-.sand-memory-import-prompt textarea {
+.sand-runtime-identity,
+.sand-runtime-duplicate,
+.sand-memory-import-footer,
+.sand-brain-toolbar,
+.sand-brain-memory-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.sand-runtime-identity {
+  align-items: end;
+}
+
+.sand-runtime-identity .sand-field-root {
+  flex: 1 1 180px;
   min-width: 0;
+}
+
+.sand-runtime-handle {
+  padding-block: 8px;
+  overflow-wrap: anywhere;
+  color: var(--sand-text-secondary);
+}
+
+.sand-runtime-duplicate,
+.sand-memory-import-footer,
+.sand-brain-toolbar {
+  justify-content: space-between;
+}
+
+.sand-runtime-duplicate,
+.sand-memory-inline-import {
+  padding-top: 12px;
+  border-top: 0.5px solid var(--sand-border-secondary-translucent);
+}
+
+.sand-runtime-duplicate span,
+.sand-memory-import-footer span {
+  color: var(--sand-text-secondary);
+  font-size: var(--sand-font-size-sm);
+}
+
+.sand-brain-memory-actions {
+  margin-inline-start: auto;
+}
+
+.sand-brain-memory-actions .sand-brain-doc-badge {
+  font-size: var(--sand-font-size-xs);
+  color: var(--sand-text-secondary);
 }
 
 .sand-dialog-footer {
@@ -2685,6 +2825,7 @@ code,
 .sand-author-run__column {
   flex: 1;
   min-width: 0;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -2698,6 +2839,7 @@ code,
 
 .sand-agent-bubble {
   align-self: flex-start;
+  min-width: 0;
   max-width: 100%;
   padding: 10px 14px;
   border-radius: var(--sand-transcript-bubble-radius);
@@ -4611,6 +4753,14 @@ code,
   flex-wrap: wrap;
   align-items: center;
   gap: 10px;
+}
+
+.sand-connector-row .sand-connector-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .sand-connector-identity {

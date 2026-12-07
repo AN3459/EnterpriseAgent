@@ -251,7 +251,7 @@ impl LlmClient for RecordingLlm {
             .iter()
             .map(|m| match m {
                 LlmMessage::System { content }
-                | LlmMessage::User { content }
+                | LlmMessage::User { content, .. }
                 | LlmMessage::Assistant { content, .. }
                 | LlmMessage::Tool { content, .. } => content.clone(),
             })

@@ -1204,7 +1204,13 @@ export const TranscriptStage: React.FC = () => {
                 }
 
                 case 'error':
-                  rowContent = <div className="sand-error-strip">{item.message}</div>;
+                  rowContent = (
+                    <div className="sand-error-strip">
+                      {item.message === 'An attachment was not uploaded to this session.'
+                        ? t('composer.attachmentUnavailable')
+                        : item.message}
+                    </div>
+                  );
                   break;
               }
 

@@ -23,7 +23,6 @@ import type {
   DecisionKind,
   HookRuleRecord,
   HostDaemonDiagnostics,
-  ImportMemoryResponse,
   McpDoctorReport,
   McpInheritance,
   McpServerStatus,
@@ -73,11 +72,12 @@ import type {
 import { TranscriptStoreRegistry } from '../transcript-store/index.js';
 
 export type SettingsSectionId =
-  'account' | 'models' | 'daemon' | 'appearance' | 'language' | 'security' | 'mcp' | 'principals' | 'memory' | 'notifications';
+  'account' | 'models' | 'daemon' | 'appearance' | 'language' | 'security' | 'principals' | 'notifications';
 
 export type ActiveModalState =
   | null
   | { kind: 'bot-config'; agentId: string; initialTab?: BotConfigurationTab }
+  | { kind: 'brain-doc'; agentId: string; docKind: 'soul' | 'memory' }
   | { kind: 'settings'; section?: SettingsSectionId }
   | { kind: 'infra'; section?: 'mcp' | 'hooks' | 'principals' | 'audit' }
   | { kind: 'command-palette' }
@@ -795,7 +795,10 @@ export class AppRuntime {
       return;
     }
     if (route.kind === 'infra') {
-      this.openModal({ kind: 'settings', section: 'mcp' });
+      const { agents, selectedAgentId } = this.appStore.get();
+      const agent = agents.find((item) => item.id === selectedAgentId && item.kind !== 'group')
+        ?? resolvePrimaryBoroAgent(agents);
+      if (agent) this.openModal({ kind: 'bot-config', agentId: agent.id, initialTab: 'connectors' });
       return;
     }
     await this.selectAgent(route.agentId, route.sessionId ?? null);
@@ -2027,18 +2030,6 @@ export class AppRuntime {
     const summary = await this.mainRpc.dreamGrokBotMemory({ agentId });
     this.handleAgentStateChanged(agentId, ['memoryFacts', 'teamSummary']);
     return summary;
-  }
-
-  async importMemory(input: {
-    exportedText: string;
-    targetAgentId?: string;
-  }): Promise<ImportMemoryResponse> {
-    const result = await this.mainRpc.importGrokBotMemory({
-      exportedText: input.exportedText,
-      targetAgentId: input.targetAgentId,
-    });
-    this.handleAgentStateChanged(result.target_agent_id, ['memoryFacts']);
-    return result;
   }
 
   async promoteMemoriesBatch(

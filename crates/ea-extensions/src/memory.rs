@@ -635,19 +635,23 @@ impl MemoryStore {
         let author = author_id.unwrap_or("").trim().to_string();
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let mut learned_by_key: std::collections::HashMap<String, i64> =
-            std::collections::HashMap::new();
+        let mut existing_by_key = std::collections::HashMap::new();
         {
             let mut stmt = tx.prepare(
-                "SELECT key, learned_at_ms FROM memories
+                "SELECT key, learned_at_ms, tags_json FROM memories
                  WHERE scope = 'agent' AND agent_id = ?1",
             )?;
             let rows = stmt.query_map(params![agent_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1).unwrap_or(0)))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1).unwrap_or(0),
+                    row.get::<_, String>(2)?,
+                ))
             })?;
             for row in rows {
-                let (key, learned) = row?;
-                learned_by_key.insert(key, learned);
+                let (key, learned, tags_json) = row?;
+                let tags = serde_json::from_str::<Vec<String>>(&tags_json).unwrap_or_default();
+                existing_by_key.insert(key, (learned, tags));
             }
         }
         tx.execute(
@@ -655,12 +659,21 @@ impl MemoryStore {
             params![agent_id],
         )?;
         for entry in entries {
-            let learned = learned_by_key
-                .get(&entry.key)
-                .copied()
+            let previous = existing_by_key.get(&entry.key);
+            let learned = previous
+                .map(|(learned, _)| *learned)
                 .filter(|v| *v > 0)
                 .unwrap_or(now);
-            let tags_json = serde_json::to_string(&entry.tags)?;
+            // Preserve existing governance labels, including private imports, across Markdown edits.
+            let mut tags = entry.tags.clone();
+            if let Some((_, previous_tags)) = previous {
+                for tag in previous_tags {
+                    if !tags.contains(tag) {
+                        tags.push(tag.clone());
+                    }
+                }
+            }
+            let tags_json = serde_json::to_string(&tags)?;
             tx.execute(
                 "INSERT INTO memories
                    (id, scope, workspace_cwd, agent_id, author_id, key, content,

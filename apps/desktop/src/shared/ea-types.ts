@@ -854,6 +854,12 @@ export interface MemoryFolderView {
   logs: Record<string, MemoryRecord[]>;
 }
 
+export interface ImportedPersonalMemoryDoc {
+  doc: BotMarkdownDocView;
+  imported_fact_count: number;
+  skipped_credential_count: number;
+}
+
 export interface ImportMemoryResponse {
   session_id: string;
   target_agent_id: string;

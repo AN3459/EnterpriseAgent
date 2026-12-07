@@ -1425,9 +1425,10 @@ async fn run_subagent(
         LlmMessage::System {
             content: format!("{STATIC_SYSTEM_PROMPT}\nYou are subagent `{role}`. Stay concise and return only verified findings."),
         },
-        LlmMessage::User {
-            content: format!("Subagent workspace: {}\nTask: {prompt}", sub_cwd.display()),
-        },
+        LlmMessage::user(format!(
+            "Subagent workspace: {}\nTask: {prompt}",
+            sub_cwd.display()
+        )),
     ];
 
     let mut final_text = String::new();
@@ -1855,10 +1856,28 @@ async fn execute_bot_tool(
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter()
-                        .filter_map(|x| x.as_str().map(ToString::to_string))
-                        .collect()
+                        .filter_map(|x| x.as_str())
+                        .map(|path| {
+                            ea_workspace::resolve_readable_path(
+                                &env.workspace_cwd,
+                                &env.extra_read_roots,
+                                path,
+                            )
+                            .map(|resolved| resolved.to_string_lossy().into_owned())
+                        })
+                        .collect::<Result<Vec<_>, _>>()
                 })
-                .unwrap_or_default();
+                .transpose();
+            let paths = match paths {
+                Ok(paths) => paths.unwrap_or_default(),
+                Err(error) => {
+                    return (
+                        crate::bot_router::BotRouterError::AttachmentError(error.to_string())
+                            .to_tool_error_json(),
+                        false,
+                    );
+                }
+            };
             let timeout_secs = args
                 .get("timeout_ms")
                 .and_then(|v| v.as_u64())

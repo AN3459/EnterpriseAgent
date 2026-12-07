@@ -377,20 +377,34 @@ impl BotRouter for GatewayBotRouter {
             .join(&target_sid)
             .join("attachments")
             .join(&delivery_id);
-        let copied_paths = validate_and_copy_attachments(
-            &req.paths,
-            &req.sender_workspace_cwd,
-            &attach_dir,
-        )?;
-        let mut delivered_prompt = req.prompt.clone();
-        if !copied_paths.is_empty() {
-            let listing = copied_paths
-                .iter()
-                .map(|p| format!("- {}", p.display()))
-                .collect::<Vec<_>>()
-                .join("\n");
-            delivered_prompt.push_str(&format!("\n\n<attachments>\n{listing}\n</attachments>"));
-        }
+        let copied_paths =
+            validate_and_copy_attachments(&req.paths, &req.sender_workspace_cwd, &attach_dir)?;
+        let attachments = copied_paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                let filename = path.file_name().unwrap_or_default().to_string_lossy();
+                let filename = filename
+                    .split_once('_')
+                    .map_or(filename.as_ref(), |(_, name)| name);
+                let (mime_type, kind) = crate::attachments::classify_mime_and_kind(filename, None);
+                let byte_size = path
+                    .metadata()
+                    .map_err(|error| BotRouterError::AttachmentError(error.to_string()))?
+                    .len();
+                Ok(ea_protocol::AttachmentRef {
+                    attachment_id: format!("{delivery_id}_{index}"),
+                    session_id: target_sid.clone(),
+                    filename: filename.to_string(),
+                    mime_type,
+                    byte_size,
+                    kind,
+                    storage_path: path.to_string_lossy().into_owned(),
+                    workspace_rel_path: None,
+                    created_at_ms: now_ms(),
+                })
+            })
+            .collect::<Result<Vec<_>, BotRouterError>>()?;
 
         if target_handle.is_turn_active() {
             match req.on_busy {
@@ -426,11 +440,11 @@ impl BotRouter for GatewayBotRouter {
                 id: format!("bot_sub_{delivery_id}"),
                 session_id: target_sid.clone(),
                 op: Op::UserTurn {
-                    prompt: delivered_prompt,
+                    prompt: req.prompt.clone(),
                     author: None,
                     mentioned_agent_ids: Vec::new(),
                     reply_to_seq: None,
-                    attachments: Vec::new(),
+                    attachments,
                     client_turn_id: Some(my_client_turn_id.clone()),
                     display_text: None,
                     initiator: None,

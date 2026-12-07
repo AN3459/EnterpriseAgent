@@ -394,7 +394,7 @@ fn spawn_group_llm_consolidation(
             .llm
             .complete_streaming(
                 &cfg,
-                &[LlmMessage::User { content: prompt }],
+                &[LlmMessage::user(prompt)],
                 &[],
                 chunk_tx,
                 tokio_util::sync::CancellationToken::new(),

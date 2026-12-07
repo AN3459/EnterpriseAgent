@@ -10,6 +10,7 @@ import { useI18n } from './i18n/index.js';
 import { NewConversationStage } from './views/new-conversation-stage.js';
 import { SidebarPane } from './views/sidebar-pane.js';
 import { NotificationCenter } from './components/notification-center.js';
+import { SoulMemoryDocModal } from './components/bot-brain-docs.js';
 import { TranscriptStage } from './views/transcript-stage.js';
 
 export const AppShell: React.FC = () => {
@@ -68,11 +69,12 @@ export const AppShell: React.FC = () => {
     if (state.modal?.kind === 'infra') {
       if (state.modal.section === 'principals')
         return canConfigureSystem ? 'principals' : 'account';
-      if (state.modal.section === 'audit') return canConfigureSystem ? 'security' : 'account';
-      return 'mcp';
+      return canConfigureSystem ? 'security' : 'account';
     }
     return canConfigureSystem ? 'models' : 'appearance';
   };
+  const brainModal = state.modal?.kind === 'brain-doc' ? state.modal : null;
+  const brainAgent = brainModal && state.agents.find((agent) => agent.id === brainModal.agentId);
 
   return (
     <div
@@ -88,7 +90,19 @@ export const AppShell: React.FC = () => {
       {state.modal?.kind === 'command-palette' && <CommandPaletteModal />}
       {state.modal?.kind === 'create-group' && <CreateGroupModal />}
       {state.modal?.kind === 'bot-config' && (
-        <BotConfigureDialog agentId={state.modal.agentId} initialTab={state.modal.initialTab} />
+        <BotConfigureDialog
+          key={`${state.modal.agentId}:${state.modal.initialTab ?? ''}`}
+          agentId={state.modal.agentId}
+          initialTab={state.modal.initialTab}
+        />
+      )}
+      {brainModal && brainAgent && (
+        <SoulMemoryDocModal
+          key={`${brainModal.agentId}:${brainModal.docKind}`}
+          agent={brainAgent}
+          kind={brainModal.docKind}
+          onClose={() => runtime.openModal(null)}
+        />
       )}
       {(state.modal?.kind === 'settings' || state.modal?.kind === 'infra') && (
         <SettingsModal initialSection={resolveSettingsSection()} />

@@ -144,6 +144,7 @@ export const jaJP = {
     patTitle: 'クリックで Boro をなでる、マウス移動で視線追従',
   },
   composer: {
+    attachmentUnavailable: '添付ファイルを利用できません。再度添付して送信してください。',
     mentionAria: 'グループメンバーを指名',
     replyTo: '{who} へ返信：',
     cancelQuote: '引用をキャンセル',
@@ -284,7 +285,7 @@ export const jaJP = {
     skills: 'スキル一覧 ({count})',
     noSkills: '専用 Skill は未設定です',
     tune: 'パラメータ調整と MCP ポリシー',
-    tuneDesc: 'プロンプト SOP、セキュリティプリセット、Worktree 分離、MCP 継承を編集',
+    tuneDesc: '実行モード、セキュリティ、Worktree の分離、Bot 間連携を設定',
     readonlyTitle: '読み取り専用の協働権限',
     readonlyDesc: 'パラメータの調整や Skill の変更は Team Bot 管理者とシステム管理者のみ可能です',
     loading: 'アシスタントの詳細を読み込んでいます…',
@@ -364,6 +365,11 @@ export const jaJP = {
     pinned: 'ピン留め · ',
   },
   brainDocs: {
+    brainDream: 'Dream で整理',
+    brainDreaming: '整理中…',
+    brainImport: '外部メモリをインポート',
+    brainImporting: 'インポート中…',
+    brainImportError: 'メモリをインポートできませんでした。もう一度お試しください。',
     brainGovernanceGroup: '全員閲覧可 · システム管理者とグループ管理者のみ編集可',
     brainGovernanceTeam: '全員閲覧可 · システム管理者と Team Bot 管理者のみ編集可',
     brainGovernancePersonal: 'Owner のみ閲覧可 · Owner のみ編集可',
@@ -663,6 +669,9 @@ export const jaJP = {
     },
   },
   connectors: {
+    sharedMcp: 'ワークスペースで検出された共有 MCP',
+    sharedOnline: 'オンライン',
+    sharedOffline: 'オフライン',
     personalBanner: "仕事用のメールボックスとツールを接続します。これらの接続はあなたの個人 Boro 専用です。",
     teamBanner: "この Team Bot は独立した従業員として動作します。専用の Outlook メールボックスと Gitea アカウントを連携してください。",
     readOnlyBanner: "これらの接続は会話で Team Bot に依頼して利用できます。変更できるのはシステム管理者と Bot 管理者です。",
@@ -779,14 +788,15 @@ export const jaJP = {
   },
   botConfig: {
     personalSuffix: 'アシスタント設定',
-    teamSuffix: 'Team Bot パラメータと Skill ワークベンチ',
+    teamSuffix: 'Team Bot 設定',
     tabs: {
-      connectors: "接続と MCP",
+      connectors: 'コネクタと MCP',
       personalOverview: 'ペルソナ',
       automations: '定期実行',
       memories: '長期記憶',
       skills: 'スキルマニュアル',
       teamOverview: 'パラメータ調整',
+      teamRuntime: '実行とセキュリティ',
       skillsConfig: 'スキル設定 (Skill)',
       sharedMemories: '共有記憶',
       secrets: 'サービス認証情報',
@@ -825,6 +835,7 @@ export const jaJP = {
       },
     },
     overview: {
+      openSoul: 'SOUL.md でペルソナと指示を編集',
       readOnly:
         '権限制限：パラメータを調整できるのは Team Bot 管理者またはシステム管理者のみです。現在は読み取り専用です。',
       boro3dTitle: 'Boro · 3D コンパニオンが有効です',
@@ -1196,6 +1207,10 @@ export const jaJP = {
     nameOverflow: '{names} ほか {more} 名（計 {count} 名）',
   },
   markdown: {
+    plainText: 'プレーンテキスト',
+    taskCompleted: '完了したタスク',
+    taskIncomplete: '未完了のタスク',
+    table: '表',
     copyTitle: 'コードをコピー',
     copy: 'コピー',
     copied: 'コピーしました',

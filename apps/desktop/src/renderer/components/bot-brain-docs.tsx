@@ -5,6 +5,7 @@ import { useI18n } from '../i18n/index.js';
 import { CardDialog } from './card-field.js';
 import { Icon } from './icons.js';
 import { MarkdownContent } from './markdown-content.js';
+import { MemoryImportPanel } from '../views/modals/memory-import-panel.js';
 
 type DocKind = 'soul' | 'memory';
 type DocMode = 'preview' | 'edit' | 'source';
@@ -61,9 +62,6 @@ export const BotBrainDocsCards: React.FC<{
   const [error, setError] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [nonce, setNonce] = React.useState(0);
-  const [openDoc, setOpenDoc] = React.useState<{ kind: DocKind; doc: BotMarkdownDocView } | null>(
-    null,
-  );
   const previousTurnActive = React.useRef(Boolean(transcript?.turnActive));
 
   React.useEffect(() => {
@@ -121,7 +119,7 @@ export const BotBrainDocsCards: React.FC<{
       type="button"
       className="sand-brain-card sand-brain-doc-card"
       data-testid={`brain-card-${kind}`}
-      onClick={() => doc && setOpenDoc({ kind, doc })}
+      onClick={() => runtime.openModal({ kind: 'brain-doc', agentId: agent.id, docKind: kind })}
       aria-label={`${docFilename(kind)} ${agent.handle}`}
     >
       <div className="sand-brain-card__head">
@@ -172,20 +170,6 @@ export const BotBrainDocsCards: React.FC<{
         {card('soul', soulDoc, 'file-code')}
         {card('memory', memoryDoc, 'brain')}
       </div>
-      {openDoc && (
-        <SoulMemoryDocModal
-          agent={agent}
-          kind={openDoc.kind}
-          initialDoc={openDoc.doc}
-          onClose={() => setOpenDoc(null)}
-          onSaved={(doc) => {
-            setOpenDoc({ kind: openDoc.kind, doc });
-            if (openDoc.kind === 'soul') setSoulDoc(doc);
-            else setMemoryDoc(doc);
-            void runtime.refreshRosterAndSessions().catch(() => {});
-          }}
-        />
-      )}
     </div>
   );
 };
@@ -193,23 +177,28 @@ export const BotBrainDocsCards: React.FC<{
 export const SoulMemoryDocModal: React.FC<{
   agent: AgentProfile;
   kind: DocKind;
-  initialDoc: BotMarkdownDocView;
+  initialDoc?: BotMarkdownDocView;
   onClose: () => void;
-  onSaved: (doc: BotMarkdownDocView) => void;
+  onSaved?: (doc: BotMarkdownDocView) => void;
 }> = ({ agent, kind, initialDoc, onClose, onSaved }) => {
   const runtime = useAppRuntime();
-  const { t, locale } = useI18n();
-  const [doc, setDoc] = React.useState(initialDoc);
-  const [draft, setDraft] = React.useState(initialDoc.markdown);
+  const { t, locale, formatNumber } = useI18n();
+  const [doc, setDoc] = React.useState(initialDoc ?? null);
+  const [draft, setDraft] = React.useState(initialDoc?.markdown ?? '');
   const [mode, setMode] = React.useState<DocMode>('preview');
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [saved, setSaved] = React.useState(false);
   const [copied, setCopied] = React.useState(false);
-  const dirty = draft !== doc.markdown;
-  const editable = doc.can_edit;
+  const [dreaming, setDreaming] = React.useState(false);
+  const [importOpen, setImportOpen] = React.useState(false);
+  const [importNotice, setImportNotice] = React.useState<{ facts: number; skipped: number }>();
+  const dirty = draft !== doc?.markdown;
+  const editable = doc?.can_edit === true;
+  const working = saving || dreaming;
 
   React.useEffect(() => {
+    if (initialDoc) return;
     let cancelled = false;
     const fetchDoc = kind === 'soul' ? runtime.mainRpc.getBotSoulDoc : runtime.mainRpc.getBotMemoryDoc;
     void fetchDoc({ agentId: agent.id })
@@ -218,14 +207,16 @@ export const SoulMemoryDocModal: React.FC<{
         setDoc(fresh);
         setDraft(fresh.markdown);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      });
     return () => {
       cancelled = true;
     };
-  }, [agent.id, kind, runtime]);
+  }, [agent.id, kind, initialDoc, runtime]);
 
   const save = React.useCallback(async () => {
-    if (!editable || saving) return;
+    if (!editable || working) return;
     setSaving(true);
     setError(null);
     setSaved(false);
@@ -237,17 +228,36 @@ export const SoulMemoryDocModal: React.FC<{
       setDoc(savedDoc);
       setDraft(savedDoc.markdown);
       setSaved(true);
-      onSaved(savedDoc);
+      onSaved?.(savedDoc);
       runtime.handleAgentStateChanged(
         agent.id,
         kind === 'soul' ? ['soulProfile', 'soulDoc'] : ['memoryFacts', 'teamSummary', 'memoryDoc'],
       );
+      if (kind === 'soul') void runtime.refreshRosterAndSessions().catch(() => {});
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
-  }, [agent.id, draft, editable, kind, onSaved, runtime, saving]);
+  }, [agent.id, draft, editable, kind, onSaved, runtime, working]);
+
+  async function dream() {
+    if (!editable || dirty || working) return;
+    setDreaming(true);
+    setError(null);
+    setSaved(false);
+    try {
+      await runtime.dreamAgentMemory(agent.id);
+      const fresh = await runtime.mainRpc.getBotMemoryDoc({ agentId: agent.id });
+      setDoc(fresh);
+      setDraft(fresh.markdown);
+      setMode('preview');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDreaming(false);
+    }
+  }
 
   const copySource = async () => {
     try {
@@ -258,6 +268,16 @@ export const SoulMemoryDocModal: React.FC<{
       setCopied(false);
     }
   };
+
+  if (!doc) {
+    return (
+      <CardDialog size="lg" onClose={onClose} title={docFilename(kind)}>
+        <p role={error ? 'alert' : 'status'}>
+          {error ? t('brainDocs.brainLoadError', { error }) : t('brainDocs.brainLoading')}
+        </p>
+      </CardDialog>
+    );
+  }
 
   return (
     <CardDialog
@@ -285,12 +305,12 @@ export const SoulMemoryDocModal: React.FC<{
             <button type="button" className="sand-btn" onClick={onClose}>
               {t('brainDocs.brainClose')}
             </button>
-            {editable && mode === 'edit' && (
+            {editable && mode === 'edit' && !importOpen && (
               <button
                 type="button"
                 className="sand-btn"
                 data-variant="primary"
-                disabled={saving || !dirty}
+                disabled={working || !dirty}
                 onClick={() => void save()}
               >
                 {saving ? t('brainDocs.brainSaving') : t('brainDocs.brainSave')}
@@ -301,12 +321,15 @@ export const SoulMemoryDocModal: React.FC<{
       }
     >
       <div className="sand-brain-modal-body">
-        <div className="sand-brain-mode-tabs" role="tablist">
-          <button type="button" data-active={mode === 'preview'} onClick={() => setMode('preview')}>
+        <div className="sand-brain-toolbar">
+          <div className="sand-brain-mode-tabs">
+          <button type="button" aria-pressed={mode === 'preview'} data-active={mode === 'preview'}
+            disabled={importOpen} onClick={() => setMode('preview')}>
             {t('brainDocs.brainPreview')}
           </button>
           {editable ? (
-            <button type="button" data-active={mode === 'edit'} onClick={() => setMode('edit')}>
+            <button type="button" aria-pressed={mode === 'edit'} data-active={mode === 'edit'}
+              disabled={working || importOpen} onClick={() => setMode('edit')}>
               {t('brainDocs.brainEdit')}
             </button>
           ) : (
@@ -320,7 +343,55 @@ export const SoulMemoryDocModal: React.FC<{
               {t('brainDocs.brainLocked')}
             </span>
           )}
+          </div>
+          {kind === 'memory' && (
+            <div className="sand-brain-memory-actions">
+              {doc.memory_version != null && (
+                <span className="sand-brain-doc-badge">
+                  {t('brainDocs.brainEntriesVersion', {
+                    count: formatNumber(doc.entry_count),
+                    version: formatNumber(doc.memory_version),
+                  })}
+                </span>
+              )}
+              {editable && agent.kind === 'team_bot' && (
+                <button type="button" className="sand-btn" data-size="sm" disabled={working || dirty}
+                  onClick={() => void dream()}>
+                  {t(dreaming ? 'brainDocs.brainDreaming' : 'brainDocs.brainDream')}
+                </button>
+              )}
+              {editable && agent.kind === 'personal' && (
+                <button type="button" className="sand-btn" data-size="sm" disabled={working || dirty || importOpen}
+                  onClick={() => {
+                    setImportNotice(undefined);
+                    setImportOpen(true);
+                    setMode('preview');
+                  }}>
+                  {t('brainDocs.brainImport')}
+                </button>
+              )}
+            </div>
+          )}
         </div>
+
+        {importOpen && (
+          <MemoryImportPanel agentId={agent.id} onCancel={() => setImportOpen(false)}
+            onImported={({ doc: updated, imported_fact_count, skipped_credential_count }) => {
+              setDoc(updated);
+              setDraft(updated.markdown);
+              setImportOpen(false);
+              setImportNotice({ facts: imported_fact_count, skipped: skipped_credential_count });
+            }}
+          />
+        )}
+        {importNotice && (
+          <div className="sand-brain-saved" role="status">
+            {t('tabs.memories.miSuccess', {
+              facts: formatNumber(importNotice.facts),
+              skipped: formatNumber(importNotice.skipped),
+            })}
+          </div>
+        )}
 
         {!editable && (
           <div className="sand-brain-readonly-hint">
@@ -343,6 +414,7 @@ export const SoulMemoryDocModal: React.FC<{
               data-testid="brain-doc-editor"
               value={draft}
               spellCheck={false}
+              disabled={working}
               onChange={(e) => {
                 setDraft(e.target.value);
                 setSaved(false);

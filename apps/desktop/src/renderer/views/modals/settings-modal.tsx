@@ -1,11 +1,10 @@
 /**
  * Authentic Grok Bot Two-Column Settings Window (`sand-settings-dialog`).
  * Left navigation rail switches cleanly between Models (full custom provider & model config),
- * Daemon Supervisor, Appearance (Sand Dark / Sand Light), Security & Audit, MCP & Hooks, and Principals.
+ * Daemon Supervisor, Appearance (Sand Dark / Sand Light), Security & Audit, and Principals.
  */
 import React, { useEffect, useId, useState } from 'react';
 import type {
-  McpDoctorReport,
   ProviderKind,
   SecurityPreset,
 } from '../../../shared/ea-types.js';
@@ -16,7 +15,6 @@ import type { MessageKey } from '../../i18n/index.js';
 import { canConfigureSystem, getSystemRoleLabel } from '../../bot-config-navigation/index.js';
 import { AccountEmailEditor } from './account-email-editor.js';
 import { AdminConsolePanel } from './admin-console-panel.js';
-import { MemoryImportPanel } from './memory-import-panel.js';
 import {
   CardField,
   CardItem,
@@ -35,9 +33,7 @@ const NAV_ITEMS: readonly { id: SettingsSectionId; labelKey: MessageKey; icon: I
   { id: 'appearance', labelKey: 'settings.sections.appearance', icon: 'sun' },
   { id: 'language', labelKey: 'settings.sections.language', icon: 'globe' },
   { id: 'security', labelKey: 'settings.sections.security', icon: 'shield' },
-  { id: 'mcp', labelKey: 'settings.sections.mcp', icon: 'sliders' },
   { id: 'principals', labelKey: 'settings.sections.principals', icon: 'users' },
-  { id: 'memory', labelKey: 'settings.sections.memory', icon: 'sparkles' },
   { id: 'notifications', labelKey: 'settings.sections.notifications', icon: 'bell' },
 ];
 
@@ -52,19 +48,16 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
 
   const currentPrincipal = state.authSession?.principal ?? null;
   const isSysAdmin = canConfigureSystem(currentPrincipal);
-  const isBotAdminOrAbove = isSysAdmin || currentPrincipal?.system_role === 'team_bot_admin';
 
   const visibleNavItems = NAV_ITEMS.filter((item) => {
     if (
       item.id === 'account' ||
       item.id === 'appearance' ||
       item.id === 'language' ||
-      item.id === 'memory' ||
       item.id === 'notifications'
     ) {
       return true;
     }
-    if (item.id === 'mcp') return isBotAdminOrAbove;
     return isSysAdmin;
   });
 
@@ -104,45 +97,11 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
   const [saving, setSaving] = useState(false);
   const [notificationTestFeedback, setNotificationTestFeedback] = useState<string | null>(null);
 
-  // MCP form
-  const [mcpName, setMcpName] = useState('');
-  const [mcpTransport, setMcpTransport] = useState<'stdio' | 'http'>('stdio');
-  const [mcpTarget, setMcpTarget] = useState('');
-  const [mcpArgs, setMcpArgs] = useState('');
-
   // Hook form
   const [hookName, setHookName] = useState('');
   const [hookEvent, setHookEvent] = useState('PreToolUse');
   const [hookMatcher, setHookMatcher] = useState('');
   const [hookCmd, setHookCmd] = useState('');
-
-  const [doctorBusyId, setDoctorBusyId] = useState<string | null>(null);
-  const [doctorReports, setDoctorReports] = useState<Record<string, McpDoctorReport>>({});
-
-  const runMcpDoctor = async (serverId: string) => {
-    setDoctorBusyId(serverId);
-    try {
-      const report = await runtime.doctorMcpServer(serverId);
-      setDoctorReports((prev) => ({ ...prev, [serverId]: report }));
-    } catch (err) {
-      setDoctorReports((prev) => ({
-        ...prev,
-        [serverId]: {
-          server_id: serverId,
-          server_name: serverId,
-          ok: false,
-          transport: 'unknown',
-          oauth_status: 'error',
-          tool_count: 0,
-          latency_ms: 0,
-          detail: err instanceof Error ? err.message : String(err),
-          checked_at_ms: Date.now(),
-        },
-      }));
-    } finally {
-      setDoctorBusyId(null);
-    }
-  };
 
   useEffect(() => {
     void runtime.mainRpc
@@ -243,32 +202,6 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
       const next = await runtime.mainRpc.restartHostDaemon();
       runtime.appStore.update((prev) => ({ ...prev, daemonStatus: next }));
       setLogs(next.logs);
-    } catch (err) {
-      runtime.setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleAddMcp = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!mcpName.trim() || !mcpTarget.trim()) return;
-    try {
-      await runtime.mainRpc.upsertMcpServer({
-        name: mcpName.trim(),
-        enabled: true,
-        spec:
-          mcpTransport === 'stdio'
-            ? {
-                transport: 'stdio',
-                command: mcpTarget.trim(),
-                args: mcpArgs.split(/\s+/).filter(Boolean),
-                env: {},
-              }
-            : { transport: 'http', url: mcpTarget.trim(), headers: {} },
-      });
-      setMcpName('');
-      setMcpTarget('');
-      setMcpArgs('');
-      await runtime.refreshGlobalIntegrations();
     } catch (err) {
       runtime.setError(err instanceof Error ? err.message : String(err));
     }
@@ -771,222 +704,76 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                       ))
                   )}
                 </CardItems>
-              </>
-            )}
-
-            {section === 'mcp' && isBotAdminOrAbove && (
-              <>
-                <CardItems title={t('settings.mcp.title')}>
-                  {state.mcpServers.length === 0 ? (
-                    <CardItem title={t('settings.mcp.empty')} />
+                <CardItems title={t('settings.mcp.hooksTitle')}>
+                  {state.hooks.length === 0 ? (
+                    <CardItem title={t('settings.mcp.noHooks')} />
                   ) : (
-                    state.mcpServers.map((status) => {
-                      const docReport = doctorReports[status.server.id];
-                      const sourceBadge = status.source ? ` [${status.source}]` : '';
-                      const descText = docReport
-                        ? docReport.ok
-                          ? `${t('settings.mcp.doctorOk', {
-                              latency: docReport.latency_ms,
-                              oauth: docReport.oauth_status,
-                            })} · ${t('settings.mcp.connectedTools', {
-                              count: docReport.tool_count,
-                            })}`
-                          : t('settings.mcp.doctorFail', {
-                              latency: docReport.latency_ms,
-                              detail: docReport.detail || t('common.unknownError'),
-                            })
-                        : status.connected
-                          ? `${t('settings.mcp.connectedTools', { count: status.tools.length })}${sourceBadge}`
-                          : `${status.error ?? t('settings.mcp.disconnected')}${sourceBadge}`;
-                      return (
-                        <CardItem
-                          key={status.server.id}
-                          title={status.server.name}
-                          description={descText}
-                          trailing={
-                            isSysAdmin ? (
-                              <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
-                                <button
-                                  type="button"
-                                  className="sand-btn"
-                                  data-size="sm"
-                                  disabled={doctorBusyId === status.server.id}
-                                  onClick={() => void runMcpDoctor(status.server.id)}
-                                >
-                                  {doctorBusyId === status.server.id
-                                    ? t('settings.mcp.diagnosing')
-                                    : t('settings.mcp.doctor')}
-                                </button>
-                                <IconButton
-                                  icon="refresh"
-                                  label={t('settings.mcp.reconnect')}
-                                  size="sm"
-                                  onClick={() =>
-                                    void runtime.mainRpc
-                                      .refreshMcpServer({ serverId: status.server.id })
-                                      .then(() => runtime.refreshGlobalIntegrations())
-                                  }
-                                />
-                                <IconButton
-                                  icon="trash"
-                                  label={t('settings.mcp.remove')}
-                                  size="sm"
-                                  onClick={() =>
-                                    void runtime.mainRpc
-                                      .deleteMcpServer({ serverId: status.server.id })
-                                      .then(() => runtime.refreshGlobalIntegrations())
-                                  }
-                                />
-                              </div>
-                            ) : (
-                              <span className="sand-nav-badge">
-                                {status.connected
-                                  ? t('settings.mcp.available')
-                                  : t('settings.mcp.offline')}
-                              </span>
-                            )
-                          }
-                        />
-                      );
-                    })
+                    state.hooks.map((hook) => (
+                      <CardItem
+                        key={hook.id}
+                        title={`${hook.name} · ${hook.event}`}
+                        description={hook.command ?? hook.webhook_url ?? ''}
+                        trailing={
+                          <IconButton
+                            icon="trash"
+                            label={t('settings.mcp.deleteHook', { name: hook.name })}
+                            size="sm"
+                            onClick={() =>
+                              void runtime.mainRpc
+                                .deleteLifecycleHook({ hookId: hook.id })
+                                .then(() => runtime.refreshGlobalIntegrations())
+                            }
+                          />
+                        }
+                      />
+                    ))
                   )}
                 </CardItems>
 
-                {isSysAdmin && (
-                  <>
-                    <form
-                      onSubmit={(e) => void handleAddMcp(e)}
-                      style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
-                    >
-                      <div className="sand-row-3">
-                        <CardField label={t('settings.mcp.connectorName')}>
-                          <input
-                            placeholder={t('settings.mcp.connectorNamePlaceholder')}
-                            value={mcpName}
-                            onChange={(e) => setMcpName(e.target.value)}
-                          />
-                        </CardField>
-                        <CardField label={t('settings.mcp.transport')}>
-                          <select
-                            value={mcpTransport}
-                            onChange={(e) => setMcpTransport(e.target.value as 'stdio' | 'http')}
-                          >
-                            <option value="stdio">stdio</option>
-                            <option value="http">http</option>
-                          </select>
-                        </CardField>
-                        <CardField
-                          label={
-                            mcpTransport === 'stdio'
-                              ? t('settings.mcp.command')
-                              : t('settings.mcp.url')
-                          }
-                        >
-                          <input
-                            placeholder={
-                              mcpTransport === 'stdio'
-                                ? t('settings.mcp.commandPlaceholder')
-                                : t('settings.mcp.urlPlaceholder')
-                            }
-                            value={mcpTarget}
-                            onChange={(e) => setMcpTarget(e.target.value)}
-                          />
-                        </CardField>
-                      </div>
-                      {mcpTransport === 'stdio' && (
-                        <CardField label={t('settings.mcp.arguments')}>
-                          <input
-                            placeholder={t('settings.mcp.argumentsPlaceholder')}
-                            value={mcpArgs}
-                            onChange={(e) => setMcpArgs(e.target.value)}
-                          />
-                        </CardField>
-                      )}
-                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                        <button
-                          type="submit"
-                          className="sand-btn"
-                          data-variant="primary"
-                          data-size="sm"
-                        >
-                          {t('settings.mcp.connect')}
-                        </button>
-                      </div>
-                    </form>
-
-                    <CardItems title={t('settings.mcp.hooksTitle')}>
-                      {state.hooks.length === 0 ? (
-                        <CardItem title={t('settings.mcp.noHooks')} />
-                      ) : (
-                        state.hooks.map((hook) => (
-                          <CardItem
-                            key={hook.id}
-                            title={`${hook.name} · ${hook.event}`}
-                            description={hook.command ?? hook.webhook_url ?? ''}
-                            trailing={
-                              <IconButton
-                                icon="trash"
-                                label={t('settings.mcp.deleteHook', { name: hook.name })}
-                                size="sm"
-                                onClick={() =>
-                                  void runtime.mainRpc
-                                    .deleteLifecycleHook({ hookId: hook.id })
-                                    .then(() => runtime.refreshGlobalIntegrations())
-                                }
-                              />
-                            }
-                          />
-                        ))
-                      )}
-                    </CardItems>
-
-                    <form
-                      onSubmit={(e) => void handleAddHook(e)}
-                      style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
-                    >
-                      <div className="sand-row-3">
-                        <CardField label={t('settings.mcp.hookName')}>
-                          <input
-                            placeholder={t('settings.mcp.hookNamePlaceholder')}
-                            value={hookName}
-                            onChange={(e) => setHookName(e.target.value)}
-                          />
-                        </CardField>
-                        <CardField label={t('settings.mcp.event')}>
-                          <select value={hookEvent} onChange={(e) => setHookEvent(e.target.value)}>
-                            <option value="PreToolUse">PreToolUse</option>
-                            <option value="PostToolUse">PostToolUse</option>
-                            <option value="SessionStart">SessionStart</option>
-                            <option value="Stop">Stop</option>
-                          </select>
-                        </CardField>
-                        <CardField label={t('settings.mcp.toolMatcher')}>
-                          <input
-                            placeholder={t('settings.mcp.toolMatcherPlaceholder')}
-                            value={hookMatcher}
-                            onChange={(e) => setHookMatcher(e.target.value)}
-                          />
-                        </CardField>
-                      </div>
-                      <CardField label={t('settings.mcp.shellCommand')}>
-                        <input
-                          placeholder={t('settings.mcp.shellCommandPlaceholder')}
-                          value={hookCmd}
-                          onChange={(e) => setHookCmd(e.target.value)}
-                        />
-                      </CardField>
-                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                        <button type="submit" className="sand-btn" data-size="sm">
-                          {t('settings.mcp.addHook')}
-                        </button>
-                      </div>
-                    </form>
-                  </>
-                )}
+                <form
+                  onSubmit={(e) => void handleAddHook(e)}
+                  style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
+                >
+                  <div className="sand-row-3">
+                    <CardField label={t('settings.mcp.hookName')}>
+                      <input
+                        placeholder={t('settings.mcp.hookNamePlaceholder')}
+                        value={hookName}
+                        onChange={(e) => setHookName(e.target.value)}
+                      />
+                    </CardField>
+                    <CardField label={t('settings.mcp.event')}>
+                      <select value={hookEvent} onChange={(e) => setHookEvent(e.target.value)}>
+                        <option value="PreToolUse">PreToolUse</option>
+                        <option value="PostToolUse">PostToolUse</option>
+                        <option value="SessionStart">SessionStart</option>
+                        <option value="Stop">Stop</option>
+                      </select>
+                    </CardField>
+                    <CardField label={t('settings.mcp.toolMatcher')}>
+                      <input
+                        placeholder={t('settings.mcp.toolMatcherPlaceholder')}
+                        value={hookMatcher}
+                        onChange={(e) => setHookMatcher(e.target.value)}
+                      />
+                    </CardField>
+                  </div>
+                  <CardField label={t('settings.mcp.shellCommand')}>
+                    <input
+                      placeholder={t('settings.mcp.shellCommandPlaceholder')}
+                      value={hookCmd}
+                      onChange={(e) => setHookCmd(e.target.value)}
+                    />
+                  </CardField>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                    <button type="submit" className="sand-btn" data-size="sm">
+                      {t('settings.mcp.addHook')}
+                    </button>
+                  </div>
+                </form>
               </>
             )}
 
-            {section === 'memory' && <MemoryImportPanel />}
             {section === 'notifications' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
                 {(

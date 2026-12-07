@@ -8,6 +8,7 @@ description = "Multi-provider streaming LLM client (DeepSeek reasoner, Mac Studi
 [dependencies]
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+base64 = { workspace = true }
 ea-protocol = { path = "../ea-protocol" }
 eventsource-stream = { workspace = true }
 futures = { workspace = true }
@@ -19,3 +20,6 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

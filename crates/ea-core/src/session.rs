@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dashmap::DashMap;
 use ea_extensions::{HookEvent, HookManager, MemoryStore, send_outbound_notification};
-use ea_llm::{LlmClient, LlmError, LlmMessage, StreamChunk};
+use ea_llm::{LlmClient, LlmError, LlmImageRef, LlmMessage, StreamChunk, raster_image_mime};
 use ea_mcp::McpHub;
 use ea_policy::{AuditStore, SentinelPolicy};
 use ea_protocol::{
@@ -586,7 +586,7 @@ fn append_live_state_reminder(messages: &mut Vec<LlmMessage>, parts: &[String]) 
         "<system-reminder>\n{}\n</system-reminder>",
         parts.join("\n\n")
     );
-    if let Some(LlmMessage::User { content }) = messages
+    if let Some(LlmMessage::User { content, .. }) = messages
         .iter_mut()
         .rev()
         .find(|m| matches!(m, LlmMessage::User { .. }))
@@ -594,7 +594,7 @@ fn append_live_state_reminder(messages: &mut Vec<LlmMessage>, parts: &[String]) 
         content.push_str("\n\n");
         content.push_str(&reminder);
     } else {
-        messages.push(LlmMessage::User { content: reminder });
+        messages.push(LlmMessage::user(reminder));
     }
 }
 
@@ -926,9 +926,8 @@ async fn run_session_actor(
                 });
 
                 let llm_user_content = format_user_turn_with_attachments(&prompt, &attachments);
-                history.push(LlmMessage::User {
-                    content: llm_user_content,
-                });
+                let images = extract_vision_images_from_attachments(&attachments);
+                history.push(LlmMessage::user_with_images(llm_user_content, images));
 
                 let mut total_usage = TurnUsage {
                     prompt_tokens: 0,
@@ -1012,7 +1011,7 @@ async fn run_session_actor(
                         (emit)(EventMsg::SteerApplied {
                             message: s.text.clone(),
                         });
-                        history.push(LlmMessage::User { content: s.text });
+                        history.push(LlmMessage::user(s.text));
                     }
 
                     // Silently auto-compact when crossing 72% context window and persist right away.
@@ -1410,6 +1409,54 @@ fn save_session_history(path: &Path, history: &[LlmMessage]) {
     }
 }
 
+fn attachment_extension(attachment: &AttachmentRef) -> Option<String> {
+    Path::new(&attachment.filename)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+}
+
+fn is_svg_attachment(attachment: &AttachmentRef) -> bool {
+    attachment.mime_type.eq_ignore_ascii_case("image/svg+xml")
+        || attachment_extension(attachment).as_deref() == Some("svg")
+}
+
+fn attachment_file(attachment: &AttachmentRef) -> Option<std::fs::File> {
+    std::fs::symlink_metadata(&attachment.storage_path)
+        .ok()?
+        .is_file()
+        .then(|| std::fs::File::open(&attachment.storage_path).ok())
+        .flatten()
+}
+
+fn extract_vision_images_from_attachments(attachments: &[AttachmentRef]) -> Vec<LlmImageRef> {
+    attachments
+        .iter()
+        .filter_map(|attachment| {
+            if is_svg_attachment(attachment)
+                || !(attachment.kind == "image"
+                    || matches!(
+                        attachment_extension(attachment).as_deref(),
+                        Some("png" | "jpg" | "jpeg" | "webp" | "gif")
+                    ))
+            {
+                return None;
+            }
+            let mut header = Vec::with_capacity(12);
+            attachment_file(attachment)?
+                .take(12)
+                .read_to_end(&mut header)
+                .ok()?;
+            Some(LlmImageRef {
+                attachment_id: attachment.attachment_id.clone(),
+                filename: attachment.filename.clone(),
+                mime_type: raster_image_mime(&header)?.into(),
+                storage_path: attachment.storage_path.clone(),
+            })
+        })
+        .collect()
+}
+
 /// Formats user prompt + uploaded session attachments for LLM consumption.
 /// Embeds small UTF-8 text/code files inline (up to 32 KB per file / 96 KB total) and exposes the
 /// daemon-side absolute storage path so `read_file` / `run_shell` can inspect larger files without
@@ -1424,7 +1471,7 @@ fn format_user_turn_with_attachments(prompt: &str, attachments: &[AttachmentRef]
     let mut lines = Vec::new();
     let trimmed = prompt.trim();
     if trimmed.is_empty() {
-        lines.push("Please inspect the attached file(s).".to_string());
+        lines.push("Please inspect the attached image(s)/file(s) and respond.".to_string());
     } else {
         lines.push(prompt.to_string());
     }
@@ -1442,10 +1489,12 @@ fn format_user_turn_with_attachments(prompt: &str, attachments: &[AttachmentRef]
             att.storage_path
         ));
 
-        if att.kind == "text"
+        let is_svg = is_svg_attachment(att);
+        if (att.kind == "text" || is_svg)
             && att.byte_size as usize <= MAX_INLINE_FILE_BYTES
             && embedded_bytes < MAX_TOTAL_INLINE_BYTES
-            && let Ok(bytes) = std::fs::read(&att.storage_path)
+            && let Some(file) = attachment_file(att)
+            && let Ok(bytes) = read_inline_attachment(file, MAX_INLINE_FILE_BYTES)
             && let Ok(text) = std::str::from_utf8(&bytes)
         {
             let take = bytes.len().min(MAX_TOTAL_INLINE_BYTES - embedded_bytes);
@@ -1463,6 +1512,12 @@ fn format_user_turn_with_attachments(prompt: &str, attachments: &[AttachmentRef]
     }
     lines.push("</attached_files>".to_string());
     lines.join("\n")
+}
+
+fn read_inline_attachment(file: std::fs::File, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(limit as u64).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 #[allow(dead_code)]

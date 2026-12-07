@@ -85,6 +85,7 @@ pub struct GatewayState {
     pub room_message_counter: std::sync::atomic::AtomicU64,
     pub group_create_nonces: DashMap<(String, String), String>,
     pub group_message_nonces: DashMap<(String, String, String), ()>,
+    attachment_index_lock: parking_lot::Mutex<()>,
     /// `(agent_or_global, routine_id) -> (last_manual_trigger_ms, active_session_id)`
     pub routine_manual_runs: DashMap<(String, String), (i64, Option<String>)>,
     /// Process-wide lightweight AgentStateChanged fan-out (no memory text allowed).
@@ -173,6 +174,7 @@ impl GatewayState {
             room_message_counter: std::sync::atomic::AtomicU64::new(0),
             group_create_nonces: DashMap::new(),
             group_message_nonces: DashMap::new(),
+            attachment_index_lock: parking_lot::Mutex::new(()),
             routine_manual_runs: DashMap::new(),
             global_events_tx: tokio::sync::broadcast::channel(256).0,
             global_event_seq: std::sync::atomic::AtomicU64::new(1),
@@ -881,6 +883,18 @@ impl GatewayState {
             }
         }
 
+        if let Op::UserTurn { attachments, .. } = &mut sub.op {
+            *attachments = attachments::resolve_turn_attachments(
+                &self.data_dir,
+                &meta.session_id,
+                attachments,
+            )
+            .map_err(|error| {
+                handle.emit_error(error.clone());
+                error
+            })?;
+        }
+
         if is_group
             && let Op::UserTurn {
                 ref prompt,
@@ -1441,6 +1455,10 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route(
             "/api/agents/{id}/docs/memory",
             get(soul_memory_docs::get_memory_doc).put(soul_memory_docs::put_memory_doc),
+        )
+        .route(
+            "/api/agents/{id}/docs/memory/import",
+            post(memory_routes::import_personal_memory_doc),
         )
         .route("/api/memories/{id}", delete(routes_ext::delete_memory))
         .route(
@@ -3609,6 +3627,25 @@ mod tests {
             .await
             .unwrap();
 
+        let group_attachment: ea_protocol::AttachmentRef = client
+            .post(format!(
+                "http://{addr}/api/sessions/{}/attachments",
+                grp_sess.session_id
+            ))
+            .header("X-EA-Session-Token", &alice_auth.session_token)
+            .json(&serde_json::json!({
+                "filename": "notes.md",
+                "data_base64": STANDARD.encode(b"# Release Notes\nAll checks green.\n")
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
         let grp_ws_url = format!(
             "ws://{addr}/ws?session_id={}&after_seq=0&principal_id=usr_alice",
             grp_sess.session_id
@@ -3624,7 +3661,7 @@ mod tests {
                         author: None,
                         mentioned_agent_ids: vec!["agt_team_release_steward".into()],
                         reply_to_seq: None,
-                        attachments: vec![txt_att],
+                        attachments: vec![group_attachment],
                         client_turn_id: None,
                         display_text: None,
                         initiator: None,
@@ -4088,7 +4125,7 @@ mod tests {
                     .iter()
                     .rev()
                     .find_map(|m| match m {
-                        LlmMessage::User { content } => Some(content.as_str()),
+                        LlmMessage::User { content, .. } => Some(content.as_str()),
                         _ => None,
                     })
                     .unwrap_or("");
@@ -4291,7 +4328,7 @@ mod tests {
                     .iter()
                     .skip(2)
                     .find_map(|m| match m {
-                        LlmMessage::User { content } => Some(content.as_str()),
+                        LlmMessage::User { content, .. } => Some(content.as_str()),
                         _ => None,
                     })
                     .unwrap_or("");
@@ -4573,7 +4610,10 @@ mod tests {
             let LlmMessage::System { content: block0 } = &bob_first[0] else {
                 panic!("Block 0 must be System");
             };
-            let LlmMessage::User { content: block1 } = &bob_first[1] else {
+            let LlmMessage::User {
+                content: block1, ..
+            } = &bob_first[1]
+            else {
                 panic!("Block 1 must be User bootstrap");
             };
             assert!(
@@ -4585,7 +4625,9 @@ mod tests {
                 "Block 1 must stay immutable"
             );
             let tail_content = match bob_first.last().unwrap() {
-                LlmMessage::User { content } | LlmMessage::Tool { content, .. } => content.as_str(),
+                LlmMessage::User { content, .. } | LlmMessage::Tool { content, .. } => {
+                    content.as_str()
+                }
                 _ => "",
             };
             assert!(

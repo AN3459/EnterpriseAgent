@@ -483,3 +483,127 @@ async fn empty_memory_placeholders_and_generated_headings_round_trip_without_pol
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert!(personal["markdown"].as_str().unwrap().contains("私人助手会在协作中记录"));
 }
+
+#[tokio::test]
+async fn personal_memory_import_updates_the_document_without_exposing_it_to_other_users() {
+    let data = tempfile::tempdir().unwrap();
+    let state = mock_state(data.path());
+    let (client, base) = start_server(state.clone()).await;
+    let boro = agents(&client, &base)
+        .await
+        .into_iter()
+        .find(|agent| agent.kind == AgentKind::Personal && agent.owner_id == ALICE.1)
+        .unwrap();
+    let doc_url = format!("{base}/api/agents/{}/docs/memory", boro.id);
+    let edited: Value = client
+        .put(&doc_url)
+        .header(ALICE.0, ALICE.1)
+        .json(&json!({"markdown": "# MEMORY.md\n\n## Summary\nKeep this hand-written summary."}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let export = json!({"exported_text":
+        "- Prefer Rust for backend work.\n- API key: sk-proj-SECRETVALUE1234567890"});
+    let result: Value = client
+        .post(format!("{doc_url}/import"))
+        .header(ALICE.0, ALICE.1)
+        .json(&export)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(result["imported_fact_count"], 1);
+    assert_eq!(result["skipped_credential_count"], 1);
+    assert!(result["doc"]["memory_version"].as_u64() > edited["memory_version"].as_u64());
+    let doc: Value = client
+        .get(&doc_url)
+        .header(ALICE.0, ALICE.1)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let markdown = doc["markdown"].as_str().unwrap();
+    assert!(markdown.contains("Prefer Rust for backend work."));
+    assert!(markdown.contains("Keep this hand-written summary."));
+    assert!(!markdown.contains("SECRETVALUE"));
+    let denied = client
+        .post(format!("{doc_url}/import"))
+        .header(BOB.0, BOB.1)
+        .json(&export)
+        .send()
+        .await
+        .unwrap();
+    assert!(matches!(
+        denied.status(),
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::FORBIDDEN
+    ));
+    let denied = client
+        .post(format!(
+            "{base}/api/agents/agt_team_sec_fixer/docs/memory/import"
+        ))
+        .header(ALICE.0, ALICE.1)
+        .json(&export)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+
+    client
+        .put(&doc_url)
+        .header(ALICE.0, ALICE.1)
+        .json(&json!({"markdown": markdown.replace("Prefer Rust", "Prefer stable Rust")}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let import = state
+        .memory_store
+        .list_agent_scoped_only(&boro.id, 20)
+        .unwrap();
+    assert!(
+        import
+            .iter()
+            .any(|fact| fact.content.contains("Prefer stable Rust")
+                && fact.tags.iter().any(|tag| tag == "private"))
+    );
+    client
+        .post(format!("{base}/api/agents/{}/publish", boro.id))
+        .header(ALICE.0, ALICE.1)
+        .json(&json!({"published": true, "promote_to_team": true}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let published: Value = client
+        .get(&doc_url)
+        .header(BOB.0, BOB.1)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !published["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Prefer stable Rust")
+    );
+}

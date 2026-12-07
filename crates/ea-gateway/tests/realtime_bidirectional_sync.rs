@@ -120,7 +120,7 @@ impl LlmClient for RoutineToolLlm {
             .iter()
             .rev()
             .find_map(|m| match m {
-                LlmMessage::User { content } => Some(content.clone()),
+                LlmMessage::User { content, .. } => Some(content.clone()),
                 _ => None,
             })
             .unwrap_or_default();
@@ -310,7 +310,7 @@ async fn manual_ui_memory_and_soul_edits_take_effect_in_existing_session_e2e() {
     let tail = second
         .iter()
         .filter_map(|m| match m {
-            LlmMessage::User { content } => Some(content.clone()),
+            LlmMessage::User { content, .. } => Some(content.clone()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -336,7 +336,7 @@ async fn manual_ui_memory_and_soul_edits_take_effect_in_existing_session_e2e() {
         .unwrap()
         .iter()
         .filter_map(|m| match m {
-            LlmMessage::User { content } => Some(content.clone()),
+            LlmMessage::User { content, .. } => Some(content.clone()),
             _ => None,
         })
         .collect::<Vec<_>>()

@@ -48,13 +48,6 @@ export const CommandPaletteModal: React.FC = () => {
         run: () => runtime.openModal({ kind: 'settings', section: 'models' }),
       },
       {
-        id: 'mcp',
-        label: t('palette.mcp'),
-        hint: t('palette.connectors', { count: state.mcpServers.length }),
-        icon: 'sliders',
-        run: () => runtime.openModal({ kind: 'settings', section: 'mcp' }),
-      },
-      {
         id: 'theme',
         label: state.theme === 'dark' ? t('palette.themeToLight') : t('palette.themeToDark'),
         hint: t('palette.appearance'),
@@ -66,6 +59,16 @@ export const CommandPaletteModal: React.FC = () => {
       },
     ];
 
+    const connectorAgent = boro?.kind === 'group' ? resolvePrimaryBoroAgent(state.agents) : boro;
+    if (connectorAgent) {
+      list.push({
+        id: 'mcp',
+        label: t('botConfig.tabs.connectors'),
+        hint: connectorAgent.name,
+        icon: 'sliders',
+        run: () => runtime.openModal({ kind: 'bot-config', agentId: connectorAgent.id, initialTab: 'connectors' }),
+      });
+    }
     if (boro) {
       list.push(
         {
@@ -87,9 +90,9 @@ export const CommandPaletteModal: React.FC = () => {
           icon: 'brain',
           run: () =>
             runtime.openModal({
-              kind: 'bot-config',
+              kind: 'brain-doc',
               agentId: boro.id,
-              initialTab: 'memories',
+              docKind: 'memory',
             }),
         },
         {
@@ -124,8 +127,8 @@ export const CommandPaletteModal: React.FC = () => {
   }, [
     boro,
     runtime,
+    state.agents,
     state.daemonConfig?.provider.model,
-    state.mcpServers.length,
     state.memories.length,
     state.routines,
     state.theme,

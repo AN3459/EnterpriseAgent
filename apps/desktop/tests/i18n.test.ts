@@ -27,6 +27,7 @@ test('all shipped locales expose exactly the same message keys and non-empty cop
       const value = translate(locale, key as MessageKey);
       assert.equal(typeof value, 'string');
       assert.ok(value.trim().length > 0, `${locale}:${key} is empty`);
+      assert.doesNotMatch(value, /\p{Extended_Pictographic}/u, `${locale}:${key} uses emoji`);
       assert.notEqual(value, key, `${locale}:${key} did not resolve`);
     }
     assert.equal(LOCALE_META[locale].code, locale);

@@ -35,12 +35,14 @@ impl LlmClient for MockLlmClient {
         // Count how many tool results belong to the latest user turn, tracking tool results as well.
         let mut tool_results_since_last_user: Vec<(&str, &str)> = Vec::new();
         let mut last_user_text = String::new();
+        let mut last_user_images = &[][..];
         for msg in messages {
             match msg {
-                LlmMessage::User { content } => {
+                LlmMessage::User { content, images } => {
                     if !content.contains("<interjection>") {
                         tool_results_since_last_user.clear();
                         last_user_text = content.clone();
+                        last_user_images = images;
                     }
                 }
                 LlmMessage::Tool { name, content, .. } => {
@@ -51,6 +53,24 @@ impl LlmClient for MockLlmClient {
         }
 
         let step_count = tool_results_since_last_user.len();
+        if !last_user_images.is_empty() {
+            let images = last_user_images
+                .iter()
+                .map(|image| format!("{} ({})", image.filename, image.mime_type))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let content = format!(
+                "[Vision: received {} image(s): {images}]",
+                last_user_images.len()
+            );
+            let _ = chunk_tx.send(StreamChunk::Text(content.clone()));
+            return Ok(LlmResponse {
+                content,
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: LlmUsage::default(),
+            });
+        }
         // Composite group rooms prepend settled `<room_shared_context>` to the user message and
         // append a tail `<system-reminder>` that may contain peer prompts. Intent detection must
         // inspect only the current human prompt, never historical/peer text.
@@ -233,7 +253,7 @@ impl LlmClient for MockLlmClient {
 
         let in_plan_mode = current_user_text.contains("Plan Mode")
             || messages.iter().rev().take(2).any(|m| match m {
-                LlmMessage::User { content } | LlmMessage::Tool { content, .. } => {
+                LlmMessage::User { content, .. } | LlmMessage::Tool { content, .. } => {
                     content.contains("current_mode=plan")
                 }
                 _ => false,

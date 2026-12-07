@@ -172,7 +172,7 @@ impl LlmClient for ConnectorLlm {
             .iter()
             .rposition(|m| matches!(m, LlmMessage::User { .. }))
         {
-            let LlmMessage::User { content } = &messages[i] else {
+            let LlmMessage::User { content, .. } = &messages[i] else {
                 unreachable!()
             };
             if content.contains("CONNECTOR_") {

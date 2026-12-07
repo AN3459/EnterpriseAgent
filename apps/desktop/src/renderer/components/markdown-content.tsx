@@ -2,10 +2,12 @@
  * Safe pure-React Markdown renderer formatted cleanly with Grok Bot `.sand-prose`
  * and `.sand-code-block` with a copy button (zero `dangerouslySetInnerHTML`).
  */
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { useAppRuntime } from '../app-runtime/index.js';
 import { useI18n } from '../i18n/index.js';
 import { Icon } from './icons.js';
+import { parseGfmBlocks, parseGfmInlines } from './gfm-parser.js';
+import type { GfmBlock, GfmInline } from './gfm-parser.js';
 
 const CodeBlock: React.FC<{ lang?: string; code: string }> = ({ lang, code }) => {
   const { t } = useI18n();
@@ -21,7 +23,7 @@ const CodeBlock: React.FC<{ lang?: string; code: string }> = ({ lang, code }) =>
   return (
     <div className="sand-code-block">
       <div className="sand-code-head">
-        <span>{lang || 'text'}</span>
+        <span>{lang || t('markdown.plainText')}</span>
         <button
           type="button"
           className="sand-icon-btn"
@@ -41,143 +43,128 @@ const CodeBlock: React.FC<{ lang?: string; code: string }> = ({ lang, code }) =>
   );
 };
 
-function renderInlineNodes(
-  line: string,
-  onOpenExternal: (url: string) => void,
-  keyPrefix: string,
-): React.ReactNode[] {
-  const nodes: React.ReactNode[] = [];
-  const tokenRegex = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\(https?:\/\/[^)]+\))/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  let idx = 0;
-
-  while ((match = tokenRegex.exec(line)) !== null) {
-    if (match.index > lastIndex) {
-      nodes.push(line.slice(lastIndex, match.index));
-    }
-    const token = match[0];
-    const key = `${keyPrefix}-${idx++}`;
-    if (token.startsWith('`') && token.endsWith('`')) {
-      nodes.push(<code key={key}>{token.slice(1, -1)}</code>);
-    } else if (token.startsWith('**') && token.endsWith('**')) {
-      nodes.push(<strong key={key}>{token.slice(2, -2)}</strong>);
-    } else if (token.startsWith('[')) {
-      const linkMatch = /^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/.exec(token);
-      if (linkMatch) {
-        const [, label, href] = linkMatch;
-        nodes.push(
+function renderInlines(inlines: GfmInline[], openExternal: (url: string) => void): React.ReactNode {
+  return inlines.map((node, key) => {
+    switch (node.kind) {
+      case 'text':
+        return node.text;
+      case 'break':
+        return <br key={key} />;
+      case 'code':
+        return <code key={key}>{node.text}</code>;
+      case 'strong':
+      case 'em':
+      case 'del':
+        return <node.kind key={key}>{renderInlines(node.children, openExternal)}</node.kind>;
+      case 'link':
+        return (
           <a
             key={key}
-            href={href}
-            onClick={(e) => {
-              e.preventDefault();
-              onOpenExternal(href);
+            href={node.href}
+            onClick={(event) => {
+              event.preventDefault();
+              openExternal(node.href);
             }}
           >
-            {label}
-          </a>,
+            {renderInlines(node.children, openExternal)}
+          </a>
         );
-      } else {
-        nodes.push(token);
-      }
     }
-    lastIndex = tokenRegex.lastIndex;
-  }
-
-  if (lastIndex < line.length) {
-    nodes.push(line.slice(lastIndex));
-  }
-  return nodes;
+  });
 }
 
 export const MarkdownContent: React.FC<{ content: string }> = ({ content }) => {
   const runtime = useAppRuntime();
-  const handleExternal = (url: string) => {
-    void runtime.mainRpc.openExternal({ url });
-  };
+  const { t } = useI18n();
+  const blocks = useMemo(() => parseGfmBlocks(content), [content]);
+  const inlines = (text: string) =>
+    renderInlines(parseGfmInlines(text), (url) => {
+      void runtime.mainRpc.openExternal({ url });
+    });
 
-  if (!content) return null;
-
-  const blocks: React.ReactNode[] = [];
-  const lines = content.split('\n');
-  let i = 0;
-  let keyCounter = 0;
-
-  while (i < lines.length) {
-    const line = lines[i];
-
-    if (line.startsWith('```')) {
-      const lang = line.slice(3).trim();
-      const codeLines: string[] = [];
-      i += 1;
-      while (i < lines.length && !lines[i].startsWith('```')) {
-        codeLines.push(lines[i]);
-        i += 1;
+  const renderBlocks = (items: GfmBlock[]): React.ReactNode =>
+    items.map((block, key) => {
+      switch (block.kind) {
+        case 'paragraph':
+          return <p key={key}>{inlines(block.text)}</p>;
+        case 'heading': {
+          const Heading = `h${block.level}` as const;
+          return <Heading key={key}>{inlines(block.text)}</Heading>;
+        }
+        case 'hr':
+          return <hr key={key} />;
+        case 'code':
+          return <CodeBlock key={key} lang={block.lang} code={block.text} />;
+        case 'blockquote':
+          return <blockquote key={key}>{renderBlocks(block.blocks)}</blockquote>;
+        case 'list': {
+          const List = block.ordered ? 'ol' : 'ul';
+          return (
+            <List key={key} start={block.ordered ? block.start : undefined}>
+              {block.items.map((item, index) => (
+                <li
+                  key={index}
+                  className={item.checked === undefined ? undefined : 'sand-task-list-item'}
+                >
+                  {item.checked !== undefined && (
+                    <input
+                      className="sand-task-checkbox"
+                      type="checkbox"
+                      checked={item.checked}
+                      disabled
+                      aria-label={t(
+                        item.checked ? 'markdown.taskCompleted' : 'markdown.taskIncomplete',
+                      )}
+                    />
+                  )}
+                  {renderBlocks(item.blocks)}
+                </li>
+              ))}
+            </List>
+          );
+        }
+        case 'table':
+          return (
+            <div
+              className="sand-table-wrap"
+              key={key}
+              tabIndex={0}
+              role="region"
+              aria-label={t('markdown.table')}
+            >
+              <table className="sand-table">
+                <thead>
+                  <tr>
+                    {block.headers.map((cell, index) => (
+                      <th
+                        key={index}
+                        scope="col"
+                        style={{ textAlign: block.alignments[index] ?? undefined }}
+                      >
+                        {inlines(cell)}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {block.rows.map((row, index) => (
+                    <tr key={index}>
+                      {row.map((cell, column) => (
+                        <td
+                          key={column}
+                          style={{ textAlign: block.alignments[column] ?? undefined }}
+                        >
+                          {inlines(cell)}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
       }
-      i += 1;
-      blocks.push(<CodeBlock key={`b-${keyCounter++}`} lang={lang} code={codeLines.join('\n')} />);
-      continue;
-    }
+    });
 
-    if (line.trim() === '') {
-      i += 1;
-      continue;
-    }
-
-    const heading = /^(#{1,3})\s+(.*)$/.exec(line);
-    if (heading) {
-      const level = heading[1].length;
-      const text = heading[2];
-      const key = `b-${keyCounter++}`;
-      const rendered = renderInlineNodes(text, handleExternal, key);
-      if (level === 1) blocks.push(<h1 key={key}>{rendered}</h1>);
-      else if (level === 2) blocks.push(<h2 key={key}>{rendered}</h2>);
-      else blocks.push(<h3 key={key}>{rendered}</h3>);
-      i += 1;
-      continue;
-    }
-
-    if (/^\s*[-*]\s+/.test(line)) {
-      const items: React.ReactNode[] = [];
-      const listKey = `b-${keyCounter++}`;
-      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
-        const text = lines[i].replace(/^\s*[-*]\s+/, '');
-        const itemKey = `${listKey}-${items.length}`;
-        items.push(<li key={itemKey}>{renderInlineNodes(text, handleExternal, itemKey)}</li>);
-        i += 1;
-      }
-      blocks.push(<ul key={listKey}>{items}</ul>);
-      continue;
-    }
-
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const items: React.ReactNode[] = [];
-      const listKey = `b-${keyCounter++}`;
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        const text = lines[i].replace(/^\s*\d+\.\s+/, '');
-        const itemKey = `${listKey}-${items.length}`;
-        items.push(<li key={itemKey}>{renderInlineNodes(text, handleExternal, itemKey)}</li>);
-        i += 1;
-      }
-      blocks.push(<ol key={listKey}>{items}</ol>);
-      continue;
-    }
-
-    const paraLines: string[] = [];
-    while (
-      i < lines.length &&
-      lines[i].trim() !== '' &&
-      !lines[i].startsWith('```') &&
-      !/^(#{1,3})\s+/.test(lines[i]) &&
-      !/^\s*([-*]|\d+\.)\s+/.test(lines[i])
-    ) {
-      paraLines.push(lines[i]);
-      i += 1;
-    }
-    const pKey = `b-${keyCounter++}`;
-    blocks.push(<p key={pKey}>{renderInlineNodes(paraLines.join(' '), handleExternal, pKey)}</p>);
-  }
-
-  return <div className="sand-prose">{blocks}</div>;
+  return blocks.length ? <div className="sand-prose">{renderBlocks(blocks)}</div> : null;
 };

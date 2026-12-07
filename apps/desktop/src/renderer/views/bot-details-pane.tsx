@@ -201,7 +201,7 @@ export const BotDetailsPane: React.FC = () => {
     overrideMood: null,
   });
 
-  const openTab = (tab: 'overview' | 'skills' | 'memories' | 'automations') => {
+  const openTab = (tab: 'skills' | 'automations') => {
     if (!boro) return;
     runtime.openModal({ kind: 'bot-config', agentId: boro.id, initialTab: tab });
   };
@@ -215,9 +215,6 @@ export const BotDetailsPane: React.FC = () => {
           ? !r.agent_id || r.agent_id === activeAgent.id
           : r.agent_id === activeAgent.id,
       )
-    : [];
-  const agentMemories = boro
-    ? state.memories.filter((m) => !m.agent_id || m.agent_id === boro.id)
     : [];
   const activeModelLabel =
     activeSession?.provider.model ?? state.daemonConfig?.provider.model ?? t('chat.configureModel');
@@ -915,7 +912,7 @@ export const BotDetailsPane: React.FC = () => {
             />
             {canTuneTeamBot ? (
               <CardItem
-                title={t('details.tune')}
+                title={t('botConfig.tabs.teamRuntime')}
                 description={t('details.tuneDesc')}
                 leading={<Icon name="sliders" size="md" />}
                 onClick={() =>
@@ -977,22 +974,10 @@ export const BotDetailsPane: React.FC = () => {
           <CardItems title={t('details.assistantSettings')}>
             {renderConnectors(boro.id)}
             <CardItem
-              title={t('details.persona')}
-              description={t('details.personaDesc')}
-              leading={<Icon name="sparkles" size="md" />}
-              onClick={() => openTab('overview')}
-            />
-            <CardItem
               title={t('botConfig.tabs.automations')}
               description={t('details.routines', { count: agentRoutines.length })}
               leading={<Icon name="clock" size="md" />}
               onClick={() => openTab('automations')}
-            />
-            <CardItem
-              title={t('botConfig.tabs.memories')}
-              description={t('details.memories', { count: agentMemories.length })}
-              leading={<Icon name="brain" size="md" />}
-              onClick={() => openTab('memories')}
             />
             <CardItem
               title={t('botConfig.tabs.skills')}
@@ -1001,7 +986,7 @@ export const BotDetailsPane: React.FC = () => {
               onClick={() => openTab('skills')}
             />
             <CardItem
-              title={isSysAdmin ? t('details.modelMcp') : t('details.accountAppearance')}
+              title={isSysAdmin ? t('settings.sections.models') : t('details.accountAppearance')}
               description={isSysAdmin ? activeModelLabel : t('details.accountAppearanceDesc')}
               leading={<Icon name="sliders" size="md" />}
               onClick={() =>

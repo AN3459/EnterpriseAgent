@@ -11,7 +11,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 pub use types::{
-    LlmError, LlmMessage, LlmResponse, LlmUsage, StreamChunk, ToolCallSpec, ToolDefinition,
+    LlmError, LlmImageRef, LlmMessage, LlmResponse, LlmUsage, StreamChunk, ToolCallSpec,
+    ToolDefinition, raster_image_mime,
 };
 
 /// Provider-agnostic streaming completion interface.

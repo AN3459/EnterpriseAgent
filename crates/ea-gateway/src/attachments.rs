@@ -150,6 +150,27 @@ fn read_index(data_dir: &Path, session_id: &str) -> Vec<AttachmentRef> {
         .unwrap_or_default()
 }
 
+pub(crate) fn resolve_turn_attachments(
+    data_dir: &Path,
+    session_id: &str,
+    requested: &[AttachmentRef],
+) -> Result<Vec<AttachmentRef>, String> {
+    if requested.is_empty() {
+        return Ok(Vec::new());
+    }
+    let uploaded = read_index(data_dir, session_id);
+    requested
+        .iter()
+        .map(|item| {
+            uploaded
+                .iter()
+                .find(|record| record.attachment_id == item.attachment_id)
+                .cloned()
+                .ok_or_else(|| "An attachment was not uploaded to this session.".to_string())
+        })
+        .collect()
+}
+
 fn write_index(data_dir: &Path, session_id: &str, items: &[AttachmentRef]) -> std::io::Result<()> {
     let dir = attachments_dir(data_dir, session_id);
     std::fs::create_dir_all(&dir)?;
@@ -249,10 +270,14 @@ pub async fn upload_session_attachment(
         created_at_ms: now_ms(),
     };
 
+    // Concurrent uploads from the composer must all remain in the authoritative index.
+    let _index_lock = state.attachment_index_lock.lock();
     let mut existing = read_index(&state.data_dir, &session_id);
     existing.push(record.clone());
-    write_index(&state.data_dir, &session_id, &existing)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    write_index(&state.data_dir, &session_id, &existing).map_err(|e| {
+        let _ = std::fs::remove_file(&record.storage_path);
+        (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    })?;
 
     Ok((StatusCode::CREATED, Json(record)))
 }
@@ -345,15 +370,16 @@ pub async fn delete_session_attachment(
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, String)> {
     resolve_authorized_session(&state, &headers, &session_id).await?;
+    let _index_lock = state.attachment_index_lock.lock();
     let mut items = read_index(&state.data_dir, &session_id);
     let idx = items
         .iter()
         .position(|a| a.attachment_id == attachment_id)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Attachment not found".to_string()))?;
     let removed = items.remove(idx);
-    let _ = std::fs::remove_file(&removed.storage_path);
     write_index(&state.data_dir, &session_id, &items)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = std::fs::remove_file(&removed.storage_path);
 
     Ok(Json(serde_json::json!({ "deleted": true })).into_response())
 }

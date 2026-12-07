@@ -147,6 +147,7 @@ export const enUS = {
     patTitle: 'Click to pat Boro; move the mouse to trigger gaze tracking',
   },
   composer: {
+    attachmentUnavailable: 'An attachment is unavailable. Attach it again and resend your message.',
     mentionAria: 'Assign a group member',
     replyTo: 'Reply to {who}:',
     cancelQuote: 'Cancel quote',
@@ -286,7 +287,7 @@ export const enUS = {
     skills: 'Skills ({count})',
     noSkills: 'No dedicated Skills bound',
     tune: 'Parameter tuning & MCP policy',
-    tuneDesc: 'Edit the prompt SOP, security preset, worktree isolation, and MCP inheritance',
+    tuneDesc: 'Set the execution mode, security preset, worktree isolation, and collaboration',
     readonlyTitle: 'Read-only collaboration access',
     readonlyDesc: 'Only Team Bot admins and system admins can tune parameters or change Skills',
     loading: 'Loading assistant details…',
@@ -366,6 +367,11 @@ export const enUS = {
     pinned: 'Pinned · ',
   },
   brainDocs: {
+    brainDream: 'Run Dream',
+    brainDreaming: 'Running Dream…',
+    brainImport: 'Import external memory',
+    brainImporting: 'Importing…',
+    brainImportError: 'Could not import memory. Try again.',
     brainGovernanceGroup: 'Visible to all · only System Admins and group managers can edit',
     brainGovernanceTeam: 'Visible to all · only System Admins and Team Bot managers can edit',
     brainGovernancePersonal: 'Owner only · only the Owner can edit',
@@ -666,6 +672,9 @@ export const enUS = {
     },
   },
   connectors: {
+    sharedMcp: 'Shared MCP discovered in the workspace',
+    sharedOnline: 'Online',
+    sharedOffline: 'Offline',
     personalBanner: "Connect your work mailbox and tools. Only your personal Boro can use these connections.",
     teamBanner: "This Team Bot acts as an independent employee. Bind its dedicated Outlook mailbox and Gitea account.",
     readOnlyBanner: "Use these connections by asking the Team Bot in a conversation. Only system administrators and Bot administrators can change them.",
@@ -782,14 +791,15 @@ export const enUS = {
   },
   botConfig: {
     personalSuffix: 'Assistant settings',
-    teamSuffix: 'Team Bot parameters & Skills',
+    teamSuffix: 'Team Bot settings',
     tabs: {
-      connectors: "Connections & MCP",
+      connectors: 'Connectors & MCP',
       personalOverview: 'Persona',
       automations: 'Routines',
       memories: 'Long-term memory',
       skills: 'Skill playbooks',
       teamOverview: 'Parameter tuning',
+      teamRuntime: 'Runtime & Security',
       skillsConfig: 'Skills',
       sharedMemories: 'Shared memory',
       secrets: 'Service credentials',
@@ -828,6 +838,7 @@ export const enUS = {
       },
     },
     overview: {
+      openSoul: 'Edit persona and instructions in SOUL.md',
       readOnly:
         'Limited access: only Team Bot admins or system admins can tune parameters. This view is read-only.',
       boro3dTitle: 'Boro · 3D companion enabled',
@@ -1202,6 +1213,10 @@ export const enUS = {
     nameOverflow: '{names} and {more} more ({count} total)',
   },
   markdown: {
+    plainText: 'Plain text',
+    taskCompleted: 'Completed task',
+    taskIncomplete: 'Incomplete task',
+    table: 'Table',
     copyTitle: 'Copy code',
     copy: 'Copy',
     copied: 'Copied',

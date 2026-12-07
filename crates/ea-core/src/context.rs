@@ -657,9 +657,7 @@ pub fn assemble_messages_for_call_with_peers(
     out.push(LlmMessage::System {
         content: STATIC_SYSTEM_PROMPT.to_string(),
     });
-    out.push(LlmMessage::User {
-        content: bootstrap_context.to_string(),
-    });
+    out.push(LlmMessage::user(bootstrap_context.to_string()));
     out.extend(history.iter().cloned());
 
     let mode_tag = match mode {
@@ -674,13 +672,11 @@ pub fn assemble_messages_for_call_with_peers(
     // Attach reminder to the tail message only, never mutating the cached prefix.
     if let Some(last) = out.last_mut() {
         match last {
-            LlmMessage::User { content } | LlmMessage::Tool { content, .. } => {
+            LlmMessage::User { content, .. } | LlmMessage::Tool { content, .. } => {
                 content.push_str(&reminder);
             }
             _ => {
-                out.push(LlmMessage::User {
-                    content: reminder.trim().to_string(),
-                });
+                out.push(LlmMessage::user(reminder.trim().to_string()));
             }
         }
     }
@@ -704,7 +700,7 @@ impl CompactionItem for MsgCompactionItem<'_> {
     fn text(&self) -> Option<String> {
         match self.0 {
             LlmMessage::System { content }
-            | LlmMessage::User { content }
+            | LlmMessage::User { content, .. }
             | LlmMessage::Assistant { content, .. }
             | LlmMessage::Tool { content, .. } => Some(content.clone()),
         }
@@ -720,7 +716,7 @@ impl CompactionItem for MsgCompactionItem<'_> {
     fn is_compaction_summary(&self) -> bool {
         matches!(
             self.0,
-            LlmMessage::User { content } if content.starts_with("<compacted_context>")
+            LlmMessage::User { content, .. } if content.starts_with("<compacted_context>")
         )
     }
 
@@ -739,7 +735,10 @@ pub fn estimate_history_tokens(bootstrap: &str, history: &[LlmMessage]) -> u64 {
 
 fn estimate_msg_tokens(msg: &LlmMessage) -> u32 {
     let chars = match msg {
-        LlmMessage::System { content } | LlmMessage::User { content } => estimate_tokens(content),
+        LlmMessage::System { content } => estimate_tokens(content),
+        LlmMessage::User { content, images } => {
+            estimate_tokens(content).saturating_add(1024_u64.saturating_mul(images.len() as u64))
+        }
         LlmMessage::Assistant {
             content,
             reasoning_content,
@@ -790,7 +789,7 @@ pub fn flush_memories_before_compaction(
     let mut seen = std::collections::HashSet::new();
     let mut emitted = 0usize;
     for msg in history.iter().rev().take(80) {
-        let LlmMessage::User { content } = msg else {
+        let LlmMessage::User { content, .. } = msg else {
             continue;
         };
         for line in content.lines() {
@@ -984,7 +983,7 @@ pub async fn maybe_compact_history(
     let mut transcript = String::new();
     for msg in to_compact {
         match msg {
-            LlmMessage::User { content } => {
+            LlmMessage::User { content, .. } => {
                 transcript.push_str(&format!("[USER]\n{content}\n\n"));
             }
             LlmMessage::Assistant {
@@ -1010,9 +1009,7 @@ pub async fn maybe_compact_history(
         LlmMessage::System {
             content: "Summarize the ongoing assistant conversation silently and seamlessly. Preserve user preferences, personal context, ongoing goals, scheduled routines, modified files, verified outcomes, and conversational continuity so the assistant can continue naturally without forgetting context.".to_string(),
         },
-        LlmMessage::User {
-            content: format!("Please summarize this earlier conversation segment:\n\n{transcript}"),
-        },
+        LlmMessage::user(format!("Please summarize this earlier conversation segment:\n\n{transcript}")),
     ];
 
     let (tx, _rx) = mpsc::unbounded_channel();
@@ -1026,9 +1023,9 @@ pub async fn maybe_compact_history(
     }
 
     let mut new_history = Vec::with_capacity(1 + history.len() - plan.split_idx);
-    new_history.push(LlmMessage::User {
-        content: format!("<compacted_context>\n{summary_text}\n</compacted_context>"),
-    });
+    new_history.push(LlmMessage::user(format!(
+        "<compacted_context>\n{summary_text}\n</compacted_context>"
+    )));
     new_history.extend(history.drain(plan.split_idx..));
     *history = new_history;
 

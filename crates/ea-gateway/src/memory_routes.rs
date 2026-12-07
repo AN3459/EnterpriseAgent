@@ -9,9 +9,8 @@ use ea_extensions::memory::contains_credential_pattern;
 use chrono::NaiveDate;
 use ea_llm::LlmMessage;
 use ea_protocol::{
-    AgentKind, AgentProfile, MessageAuthor, MemoryRecord, MemoryScope, MemoryTier, Op, ProviderKind,
-    SessionMeta,
-    Submission, TeamContextSummaryView, now_ms,
+    AgentKind, AgentProfile, BotMarkdownDocView, MemoryRecord, MemoryScope, MemoryTier,
+    MessageAuthor, Op, ProviderKind, SessionMeta, Submission, TeamContextSummaryView, now_ms,
 };
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +33,18 @@ pub struct ImportMemoryResponse {
     pub imported_char_count: usize,
     pub imported_fact_count: usize,
     pub skipped_credential_count: usize,
+}
+
+#[derive(Deserialize)]
+pub struct ImportPersonalMemoryDocRequest {
+    exported_text: String,
+}
+
+#[derive(Serialize)]
+pub struct ImportedPersonalMemoryDoc {
+    doc: BotMarkdownDocView,
+    imported_fact_count: usize,
+    skipped_credential_count: usize,
 }
 
 fn writable_target(agent: &AgentProfile, caller: &ea_protocol::PrincipalRecord) -> bool {
@@ -166,6 +177,82 @@ fn extract_candidates(text: &str) -> (Vec<(String, MemoryTier, i64)>, usize) {
     (out, skipped)
 }
 
+fn check_import_text(text: &str) -> Result<usize, (StatusCode, String)> {
+    if text.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "exported_text cannot be blank".to_string()));
+    }
+    let units = text.encode_utf16().count();
+    if units > MAX_MEMORY_IMPORT_UTF16_UNITS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "exported_text exceeds {MAX_MEMORY_IMPORT_UTF16_UNITS} UTF-16 units"
+            ),
+        ));
+    }
+    Ok(units)
+}
+
+pub async fn import_personal_memory_doc(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<ImportPersonalMemoryDocRequest>,
+) -> Result<Json<ImportedPersonalMemoryDoc>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let target = resolve_memory_import_target(&state, &caller, Some(&id))?;
+    if target.kind != AgentKind::Personal || target.owner_id != caller.id || target.id != id {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Only the owner can import personal memory".to_string(),
+        ));
+    }
+    check_import_text(&req.exported_text)?;
+    let (candidates, skipped_credential_count) = extract_candidates(req.exported_text.trim());
+    let store = &state.memory_store;
+    let db_error = |error: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+    if !candidates.is_empty() {
+        for (content, tier, learned_at_ms) in &candidates {
+            store
+                .upsert_detailed(
+                    MemoryScope::Agent,
+                    None,
+                    Some(&target.id),
+                    Some(&caller.id),
+                    &simple_key(content),
+                    content,
+                    vec!["imported".to_string(), "private".to_string()],
+                    *tier,
+                    *learned_at_ms,
+                )
+                .map_err(db_error)?;
+        }
+        let summary = store
+            .get_team_context_summary(&target.id, 0)
+            .map_err(db_error)?;
+        if summary.prose.trim().is_empty() || summary.summary_model == "deterministic-v1" {
+            store
+                .bump_team_context_summary(&target.id)
+                .map_err(db_error)?;
+        } else {
+            store
+                .upsert_team_context_summary(&target.id, &summary.prose, &summary.summary_model)
+                .map_err(db_error)?;
+        }
+        state.notify_agent_state_changed(&target.id, &["memoryFacts", "teamSummary", "memoryDoc"]);
+    }
+    let mut doc = crate::soul_memory_docs::render_memory_markdown(&state, &target);
+    doc.can_edit = true;
+    Ok(Json(ImportedPersonalMemoryDoc {
+        doc,
+        imported_fact_count: candidates.len(),
+        skipped_credential_count,
+    }))
+}
+
 pub async fn import_memory(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -175,19 +262,8 @@ pub async fn import_memory(
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
     let caller = resolve_caller_principal(&state, &headers)?;
+    let units = check_import_text(&req.exported_text)?;
     let exported = req.exported_text.trim();
-    if exported.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "exported_text cannot be blank".to_string()));
-    }
-    let units = req.exported_text.encode_utf16().count();
-    if units > MAX_MEMORY_IMPORT_UTF16_UNITS {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!(
-                "exported_text exceeds {MAX_MEMORY_IMPORT_UTF16_UNITS} UTF-16 units"
-            ),
-        ));
-    }
     let target = resolve_memory_import_target(&state, &caller, req.target_agent_id.as_deref())?;
     let (candidates, skipped_credentials) = extract_candidates(exported);
     let mut imported_fact_count = 0usize;
@@ -542,9 +618,7 @@ pub async fn dream(
             LlmMessage::System {
                 content: "You are the Dream memory consolidator. Merge duplicate facts, resolve contradictions in favor of the most recent truth, convert relative dates to absolute YYYY-MM-DD dates, remove greetings and temporary progress noise, and return a concise Markdown team context summary. Never invent facts.".to_string(),
             },
-            LlmMessage::User {
-                content: format!("Approved memory entries:\n{input}"),
-            },
+            LlmMessage::user(format!("Approved memory entries:\n{input}")),
         ];
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         match state

@@ -16,6 +16,7 @@ import type {
   BotTemplateRecipe,
   BatchPromoteMemoriesResponse,
   BotMarkdownDocView,
+  ImportedPersonalMemoryDoc,
   ImportMemoryResponse,
   MemoryFolderView,
   TeamContextSummaryView,
@@ -391,6 +392,11 @@ export function createBotHandlers(host: MainHandlerHost) {
       }),
     getBotMemoryDoc: async ({ agentId }: MainArguments<'getBotMemoryDoc'>) =>
       http.get<BotMarkdownDocView>(`/api/agents/${encodeURIComponent(agentId)}/memory-doc`),
+    importPersonalMemoryDoc: async ({ agentId, exportedText }: MainArguments<'importPersonalMemoryDoc'>) =>
+      http.post<ImportedPersonalMemoryDoc>(
+        `/api/agents/${encodeURIComponent(agentId)}/docs/memory/import`,
+        { exported_text: exportedText },
+      ),
     putBotMemoryDoc: async ({ agentId, markdown }: MainArguments<'putBotMemoryDoc'>) =>
       http.put<BotMarkdownDocView>(`/api/agents/${encodeURIComponent(agentId)}/memory-doc`, {
         markdown,

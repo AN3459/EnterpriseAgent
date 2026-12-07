@@ -17,6 +17,8 @@ pub enum LlmMessage {
     },
     User {
         content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<LlmImageRef>,
     },
     Assistant {
         content: String,
@@ -30,6 +32,42 @@ pub enum LlmMessage {
         name: String,
         content: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmImageRef {
+    pub attachment_id: String,
+    pub filename: String,
+    pub mime_type: String,
+    /// Daemon-managed original, encoded only when preparing a vision request.
+    pub storage_path: String,
+}
+
+impl LlmMessage {
+    pub fn user(content: impl Into<String>) -> Self {
+        Self::user_with_images(content, Vec::new())
+    }
+
+    pub fn user_with_images(content: impl Into<String>, images: Vec<LlmImageRef>) -> Self {
+        Self::User {
+            content: content.into(),
+            images,
+        }
+    }
+}
+
+pub fn raster_image_mime(header: &[u8]) -> Option<&'static str> {
+    if header.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if header.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if header.starts_with(b"RIFF") && header.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

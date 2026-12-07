@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use ea_protocol::{ProviderConfig, ProviderKind};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
@@ -11,7 +14,37 @@ use tokio_util::sync::CancellationToken;
 
 use crate::LlmClient;
 use crate::think_split::ThinkTagSplitter;
-use crate::types::{LlmError, LlmMessage, LlmResponse, LlmUsage, StreamChunk, ToolCallSpec, ToolDefinition};
+use crate::types::{
+    LlmError, LlmImageRef, LlmMessage, LlmResponse, LlmUsage, StreamChunk, ToolCallSpec,
+    ToolDefinition, raster_image_mime,
+};
+
+const MAX_VISION_IMAGES: usize = 6;
+const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+const TEXT_ONLY_NOTE: &str = "\n\n<image_notice>This model endpoint only accepts text. The image pixels were not sent; use any accompanying descriptions or file metadata and explain the limitation if relevant.</image_notice>";
+
+fn allows_vision(config: &ProviderConfig) -> bool {
+    let model = config.model.to_ascii_lowercase();
+    config.kind != ProviderKind::DeepSeek || model.contains("vl") || model.contains("vision")
+}
+
+fn encode_image(image: &LlmImageRef) -> Option<Value> {
+    let metadata = std::fs::symlink_metadata(&image.storage_path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let mut data = Vec::with_capacity(metadata.len() as usize);
+    File::open(&image.storage_path)
+        .ok()?
+        .take(MAX_IMAGE_BYTES + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    if data.len() as u64 > MAX_IMAGE_BYTES || raster_image_mime(&data)? != image.mime_type {
+        return None;
+    }
+    let url = format!("data:{};base64,{}", image.mime_type, STANDARD.encode(data));
+    Some(json!({ "type": "image_url", "image_url": { "url": url } }))
+}
 
 pub struct OpenAiCompatClient {
     client: reqwest::Client,
@@ -43,18 +76,73 @@ pub fn build_chat_completions_payload(
     tools: &[ToolDefinition],
     stream: bool,
 ) -> Value {
+    build_chat_completions_payload_with_options(config, messages, tools, stream, true)
+}
+
+pub fn build_chat_completions_payload_with_options(
+    config: &ProviderConfig,
+    messages: &[LlmMessage],
+    tools: &[ToolDefinition],
+    stream: bool,
+    include_vision: bool,
+) -> Value {
+    build_payload(
+        config,
+        messages,
+        tools,
+        stream,
+        include_vision && allows_vision(config),
+    )
+    .0
+}
+
+fn build_payload(
+    config: &ProviderConfig,
+    messages: &[LlmMessage],
+    tools: &[ToolDefinition],
+    stream: bool,
+    include_vision: bool,
+) -> (Value, bool) {
     let has_tools = !tools.is_empty();
-    let serialized_messages: Vec<Value> = messages
+    let image_note_at = (!include_vision)
+        .then(|| {
+            messages.iter().rposition(
+                |msg| matches!(msg, LlmMessage::User { images, .. } if !images.is_empty()),
+            )
+        })
+        .flatten();
+    let mut remaining_images = if include_vision { MAX_VISION_IMAGES } else { 0 };
+    let mut serialized_messages: Vec<Value> = messages
         .iter()
-        .map(|msg| match msg {
+        .enumerate()
+        .rev()
+        .map(|(index, msg)| match msg {
             LlmMessage::System { content } => json!({
                 "role": "system",
                 "content": content,
             }),
-            LlmMessage::User { content } => json!({
-                "role": "user",
-                "content": content,
-            }),
+            LlmMessage::User { content, images } => {
+                let mut parts = Vec::new();
+                for image in images.iter().rev() {
+                    if remaining_images == 0 {
+                        break;
+                    }
+                    if let Some(part) = encode_image(image) {
+                        parts.push(part);
+                        remaining_images -= 1;
+                    }
+                }
+                let content = if !parts.is_empty() {
+                    parts.push(json!({ "type": "text", "text": content }));
+                    parts.reverse();
+                    Value::Array(parts)
+                } else if image_note_at == Some(index) {
+                    Value::String(format!("{content}{TEXT_ONLY_NOTE}"))
+                } else {
+                    Value::String(content.clone())
+                };
+                json!({ "role": "user", "content": content })
+            }
             LlmMessage::Assistant {
                 content,
                 reasoning_content,
@@ -103,6 +191,7 @@ pub fn build_chat_completions_payload(
             }),
         })
         .collect();
+    serialized_messages.reverse();
 
     let mut body = serde_json::Map::new();
     body.insert("model".to_string(), Value::String(config.model.clone()));
@@ -141,7 +230,10 @@ pub fn build_chat_completions_payload(
         body.insert("tools".to_string(), Value::Array(serialized_tools));
     }
 
-    Value::Object(body)
+    (
+        Value::Object(body),
+        include_vision && remaining_images < MAX_VISION_IMAGES,
+    )
 }
 
 #[derive(Default)]
@@ -174,16 +266,27 @@ impl LlmClient for OpenAiCompatClient {
         }
 
         let endpoint = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
-        let payload = build_chat_completions_payload(config, messages, tools, true);
-
-        let mut req = self.client.post(&endpoint).json(&payload);
-        if let Some(key) = api_key {
-            req = req.bearer_auth(key);
-        }
-
-        let response = tokio::select! {
-            _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-            resp = req.send() => resp.map_err(|e| LlmError::Transport(e.to_string()))?,
+        let mut include_vision = allows_vision(config);
+        let response = loop {
+            let (payload, has_images) =
+                build_payload(config, messages, tools, true, include_vision);
+            let mut req = self.client.post(&endpoint).json(&payload);
+            drop(payload);
+            if let Some(key) = api_key {
+                req = req.bearer_auth(key);
+            }
+            let response = tokio::select! {
+                _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+                resp = req.send() => resp.map_err(|e| LlmError::Transport(e.to_string()))?,
+            };
+            if has_images
+                && config.kind == ProviderKind::OpenAiCompat
+                && matches!(response.status().as_u16(), 400 | 422)
+            {
+                include_vision = false;
+                continue;
+            }
+            break response;
         };
 
         let status = response.status();
@@ -340,6 +443,111 @@ impl LlmClient for OpenAiCompatClient {
 mod tests {
     use super::*;
 
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+    #[test]
+    fn vision_payload_preserves_text_requests_and_decodes_to_original_bytes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let image_path = workspace.path().join("pixel.png");
+        let image_bytes = STANDARD.decode(PNG).unwrap();
+        std::fs::write(&image_path, image_bytes).unwrap();
+        let image = LlmImageRef {
+            attachment_id: "att_pixel".into(),
+            filename: "pixel.png".into(),
+            mime_type: "image/png".into(),
+            storage_path: image_path.to_string_lossy().into_owned(),
+        };
+
+        let prior: LlmMessage =
+            serde_json::from_value(json!({"role": "user", "content": "old"})).unwrap();
+        assert_eq!(
+            serde_json::to_value(&prior).unwrap(),
+            json!({"role": "user", "content": "old"})
+        );
+        let vision = LlmMessage::user_with_images("inspect", vec![image.clone()]);
+        let persisted = serde_json::to_string(&vision).unwrap();
+        assert!(persisted.contains("att_pixel"));
+        assert!(!persisted.contains(PNG));
+
+        let messages = [prior, vision];
+        let mut provider = ProviderConfig::mock_default();
+        provider.kind = ProviderKind::OpenAiCompat;
+        let payload = build_chat_completions_payload(&provider, &messages, &[], true);
+        assert_eq!(payload["messages"][0]["content"], "old");
+        assert_eq!(
+            payload["messages"][1]["content"],
+            json!([
+                { "type": "text", "text": "inspect" },
+                { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{PNG}") } },
+            ])
+        );
+
+        provider.kind = ProviderKind::DeepSeek;
+        provider.model = "deepseek-reasoner".into();
+        let payload = build_chat_completions_payload(&provider, &messages, &[], true);
+        assert_eq!(payload["messages"][0]["content"], "old");
+        assert_eq!(
+            payload["messages"][1]["content"],
+            format!("inspect{TEXT_ONLY_NOTE}")
+        );
+        provider.model = "deepseek-VL".into();
+        let payload = build_chat_completions_payload(&provider, &messages, &[], true);
+        assert!(payload["messages"][1]["content"].is_array());
+    }
+
+    #[test]
+    fn keeps_only_the_six_latest_readable_images_in_order() {
+        let workspace = tempfile::tempdir().unwrap();
+        let image_path = workspace.path().join("pixel.png");
+        std::fs::write(&image_path, STANDARD.decode(PNG).unwrap()).unwrap();
+        let image = LlmImageRef {
+            attachment_id: "att_pixel".into(),
+            filename: "pixel.png".into(),
+            mime_type: "image/png".into(),
+            storage_path: image_path.to_string_lossy().into_owned(),
+        };
+        let unreadable = LlmImageRef {
+            storage_path: workspace
+                .path()
+                .join("missing.png")
+                .to_string_lossy()
+                .into_owned(),
+            ..image.clone()
+        };
+        let oversized_path = workspace.path().join("oversized.png");
+        File::create(&oversized_path)
+            .unwrap()
+            .set_len(MAX_IMAGE_BYTES + 1)
+            .unwrap();
+        let oversized = LlmImageRef {
+            storage_path: oversized_path.to_string_lossy().into_owned(),
+            ..image.clone()
+        };
+
+        let mut messages = (0..8)
+            .map(|index| LlmMessage::user_with_images(format!("turn {index}"), vec![image.clone()]))
+            .collect::<Vec<_>>();
+        messages.push(LlmMessage::user_with_images(
+            "missing",
+            vec![unreadable, oversized],
+        ));
+        let payload =
+            build_chat_completions_payload(&ProviderConfig::mock_default(), &messages, &[], true);
+        let messages = payload["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["content"], "turn 0");
+        assert_eq!(messages[1]["content"], "turn 1");
+        assert_eq!(messages[2]["content"][0]["text"], "turn 2");
+        assert_eq!(messages[7]["content"][0]["text"], "turn 7");
+        assert_eq!(messages[8]["content"], "missing");
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|item| item["content"].is_array())
+                .count(),
+            MAX_VISION_IMAGES
+        );
+    }
+
     #[test]
     fn preserves_reasoning_content_on_every_assistant_turn_when_tools_present() {
         let cfg = ProviderConfig::deepseek_default();
@@ -347,9 +555,7 @@ mod tests {
             LlmMessage::System {
                 content: "sys".into(),
             },
-            LlmMessage::User {
-                content: "hi".into(),
-            },
+            LlmMessage::user("hi"),
             LlmMessage::Assistant {
                 content: "first reply".into(),
                 reasoning_content: None,

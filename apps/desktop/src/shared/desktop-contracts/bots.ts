@@ -23,6 +23,7 @@ import type {
   GroupSharedArtifactContent,
   BatchPromoteMemoriesResponse,
   BotTemplateRecipe,
+  ImportedPersonalMemoryDoc,
   ImportMemoryResponse,
   MemoryFolderView,
   MemoryRecord,
@@ -374,6 +375,10 @@ export function createBotMethods() {
       markdown: rpcString(),
     }),
     getBotMemoryDoc: rpcMethod<BotMarkdownDocView>().args({ agentId: agentIdField }),
+    importPersonalMemoryDoc: rpcMethod<ImportedPersonalMemoryDoc>().args({
+      agentId: agentIdField,
+      exportedText: nonBlankString,
+    }),
     putBotMemoryDoc: rpcMethod<BotMarkdownDocView>().args({
       agentId: agentIdField,
       markdown: rpcString(),
