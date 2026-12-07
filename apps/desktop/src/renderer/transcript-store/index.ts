@@ -12,9 +12,11 @@ import type {
   GroupMemberActivity,
   MessageAuthor,
   RepoPeerActivityState,
+  TeamBotDuplicateTask,
   TurnUsage,
 } from '../../shared/ea-types.js';
 import { translate } from '../../shared/i18n/index.js';
+import { formatTeamBotDuplicateReply } from '../../shared/i18n/notification-copy.js';
 import { formatConnectorApproval } from '../../shared/i18n/connector-approval.js';
 import type { Locale, TranslateFn } from '../../shared/i18n/index.js';
 import { getActiveLocale } from '../i18n/index.js';
@@ -64,6 +66,7 @@ export type TranscriptItem =
       author?: MessageAuthor;
       mentionedAgentIds?: string[];
       attachments?: AttachmentRef[];
+      queue?: { id: string; position: number; cancelled?: boolean };
       timestampMs?: number;
     }
   | {
@@ -71,6 +74,7 @@ export type TranscriptItem =
       kind: 'assistant-turn';
       turnId: string;
       proactiveRoutine?: boolean;
+      duplicateTask?: TeamBotDuplicateTask;
       speaker?: MessageAuthor;
       reasoning: string;
       text: string;
@@ -250,6 +254,9 @@ export function reduceSessionEvent(
   }
   const maxSeq = Math.max(prev.maxSeq, ev.seq);
   const msg = ev.msg;
+  const scopedDuplicate = ev.turn_id && prev.items.some((item) =>
+    item.kind === 'assistant-turn' && item.turnId === ev.turn_id && item.duplicateTask,
+  );
 
   switch (msg.type) {
     case 'session_configured':
@@ -258,12 +265,40 @@ export function reduceSessionEvent(
     case 'agent_state_changed':
       return { ...prev, maxSeq };
 
+    case 'turn_queued': {
+      const items = prev.items.map((item) => item.kind === 'user' && item.queue?.id === msg.queue_id
+        ? { ...item, queue: { id: msg.queue_id, position: msg.position } }
+        : item);
+      if (msg.user_prompt != null && !items.some((item) => item.kind === 'user' && item.queue?.id === msg.queue_id)) {
+        items.push({
+          id: `pending-${msg.queue_id}`,
+          kind: 'user',
+          prompt: msg.user_prompt,
+          mode: 'execute',
+          queue: { id: msg.queue_id, position: msg.position },
+          attachments: msg.attachments,
+          author: msg.author ?? undefined,
+          timestampMs: ev.timestamp_ms,
+        });
+      }
+      return { ...prev, maxSeq, items };
+    }
+
+    case 'turn_dequeued':
+      return {
+        ...prev,
+        maxSeq,
+        items: prev.items.flatMap((item) => {
+          if (item.kind !== 'user' || item.queue?.id !== msg.queue_id) return [item];
+          return msg.reason === 'cancelled' ? [{ ...item, queue: { ...item.queue, cancelled: true } }] : [];
+        }),
+      };
+
     case 'turn_started':
       return {
         ...prev,
         maxSeq,
-        turnActive: true,
-        activeTurnId: msg.turn_id,
+        ...(!msg.duplicate_task && { turnActive: true, activeTurnId: msg.turn_id }),
         items: [
           ...prev.items,
           ...(msg.initiator === 'proactive_routine'
@@ -292,6 +327,7 @@ export function reduceSessionEvent(
             kind: 'assistant-turn',
             turnId: msg.turn_id,
             ...(msg.initiator === 'proactive_routine' && { proactiveRoutine: true }),
+            ...(msg.duplicate_task && { duplicateTask: msg.duplicate_task }),
             speaker: msg.speaker ?? undefined,
             reasoning: '',
             text: '',
@@ -317,7 +353,11 @@ export function reduceSessionEvent(
       return {
         ...prev,
         maxSeq,
-        items: withSpeakerAssistantTurn(prev, ev.seq, msg.speaker, (t) => ({
+        items: scopedDuplicate
+          ? prev.items.map((item) => item.kind === 'assistant-turn' && item.turnId === ev.turn_id
+            ? { ...item, text: item.text + msg.delta }
+            : item)
+          : withSpeakerAssistantTurn(prev, ev.seq, msg.speaker, (t) => ({
           ...t,
           text: t.text + msg.delta,
         })),
@@ -464,10 +504,12 @@ export function reduceSessionEvent(
       return {
         ...prev,
         maxSeq,
-        turnActive: false,
-        activeTurnId: null,
-        groupActiveMembers: [],
-        latestUsage: msg.usage,
+        ...(!scopedDuplicate && {
+          turnActive: false,
+          activeTurnId: null,
+          groupActiveMembers: [],
+          latestUsage: msg.usage,
+        }),
         items: finalizeTurnItems(prev.items, msg.turn_id, msg.status, msg.error, msg.usage),
       };
 
@@ -582,7 +624,9 @@ export function getConversationPreview(
   for (let i = state.items.length - 1; i >= 0; i -= 1) {
     const item = state.items[i];
     if (item.kind === 'assistant-turn') {
-      const text = item.text.replace(/\s+/g, ' ').trim();
+      const text = (item.duplicateTask
+        ? formatTeamBotDuplicateReply(item.duplicateTask, (key, values) => translate(locale, key, values))
+        : item.text).replace(/\s+/g, ' ').trim();
       if (text) {
         return { preview: text, timestampMs: item.timestampMs ?? null };
       }

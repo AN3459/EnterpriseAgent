@@ -303,7 +303,7 @@ fn escape_xml_attr(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn tokenize_for_overlap(text: &str) -> HashSet<String> {
+pub fn tokenize_for_overlap(text: &str) -> HashSet<String> {
     const STOPWORDS: &[&str] = &[
         "the", "and", "for", "with", "this", "that", "from", "into", "please", "check", "update",
         "repo", "repository", "code", "file", "files", "help", "need", "make", "work",

@@ -182,6 +182,7 @@ export interface AgentProfile {
   default_mode: AgentMode;
   default_security: SecurityPreset;
   isolate_worktree: boolean;
+  default_workspace_cwd?: string | null;
   service_account_label?: string | null;
   skill_names: string[];
   mcp_server_ids: string[];
@@ -277,6 +278,38 @@ export interface AsyncBotTaskView {
   updated_at_ms: number;
 }
 
+export type TeamBotQueueStatus = 'running' | 'waiting_approval' | 'queued';
+
+export interface TeamBotQueueItemView {
+  queue_id: string;
+  agent_id: string;
+  session_id: string;
+  caller_id: string;
+  caller_display_name: string;
+  caller_employee_id?: string | null;
+  prompt_summary: string;
+  status: TeamBotQueueStatus;
+  position: number;
+  current_step?: string | null;
+  enqueued_at_ms: number;
+  started_at_ms?: number | null;
+  can_cancel: boolean;
+}
+
+export interface TeamBotQueueSnapshot {
+  shared_workspace_cwd: string;
+  active?: TeamBotQueueItemView | null;
+  queued: TeamBotQueueItemView[];
+}
+
+export interface TeamBotDuplicateTask {
+  caller_name: string;
+  prompt_summary: string;
+  status: TeamBotQueueStatus;
+  position: number;
+  subscribed: boolean;
+}
+
 export interface AgentWorkSnapshot {
   agent_id: string;
   tasks: AgentTaskView[];
@@ -284,6 +317,7 @@ export interface AgentWorkSnapshot {
   async_tasks: AsyncBotTaskView[];
   routines: RoutineRecord[];
   generated_at_ms: number;
+  queue?: TeamBotQueueSnapshot | null;
 }
 
 export interface TeamReviewItem {
@@ -494,7 +528,20 @@ export type EventMsg =
       client_turn_id?: string | null;
       display_text?: string | null;
       initiator?: string | null;
+      duplicate_task?: TeamBotDuplicateTask | null;
     }
+  | {
+      type: 'turn_queued';
+      queue_id: string;
+      position: number;
+      active_caller_name: string;
+      active_prompt_summary: string;
+      user_prompt?: string | null;
+      attachments?: AttachmentRef[];
+      author?: MessageAuthor | null;
+      client_turn_id?: string | null;
+    }
+  | { type: 'turn_dequeued'; queue_id: string; reason: string; client_turn_id?: string | null }
   | { type: 'steer_applied'; message: string }
   | { type: 'reasoning_delta'; delta: string; speaker?: MessageAuthor | null }
   | { type: 'text_delta'; delta: string; speaker?: MessageAuthor | null }

@@ -210,8 +210,8 @@ async fn user_ws_connection(socket: WebSocket, state: Arc<GatewayState>, caller_
                 match push {
                     Ok((target, event)) if target == caller_id || target == "*" => {
                         if let UserPushEvent::AgentStateChanged { agent_id, families, .. } = &event
-                            && families.iter().any(|family| family == "connectors")
-                            && !state.can_receive_connector_change(&caller_id, agent_id)
+                            && families.iter().any(|family| matches!(family.as_str(), "connectors" | "work" | "queue"))
+                            && !state.can_receive_agent_work_change(&caller_id, agent_id)
                         {
                             continue;
                         }

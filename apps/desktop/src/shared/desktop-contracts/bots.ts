@@ -138,6 +138,7 @@ export function createBotMethods() {
       default_mode: rpcOptional(agentModeField),
       default_security: rpcOptional(securityPresetField),
       isolate_worktree: rpcOptional(rpcBoolean()),
+      default_workspace_cwd: rpcOptional(rpcNullable(rpcString())),
       service_account_label: rpcOptional(rpcNullable(rpcString())),
       skill_names: rpcOptional(rpcArray(nonBlankString)),
       mcp_server_ids: rpcOptional(rpcArray(nonBlankString)),
@@ -168,6 +169,7 @@ export function createBotMethods() {
       default_mode: rpcOptional(agentModeField),
       default_security: rpcOptional(securityPresetField),
       isolate_worktree: rpcOptional(rpcBoolean()),
+      default_workspace_cwd: rpcOptional(rpcNullable(rpcString())),
       service_account_label: rpcOptional(rpcString()),
       skill_names: rpcOptional(rpcArray(nonBlankString)),
       mcp_server_ids: rpcOptional(rpcArray(nonBlankString)),
@@ -325,6 +327,7 @@ export function createBotMethods() {
       title: rpcOptional(rpcString()),
     }),
     getAgentWork: rpcMethod<AgentWorkSnapshot>().args({ agentId: agentIdField }),
+    cancelAgentQueuedTask: rpcMethod<{ cancelled: boolean }>().args({ agentId: agentIdField, queueId: nonBlankString }),
     listAgentReviews: rpcMethod<TeamReviewItem[]>().args({
       agentId: agentIdField,
       status: rpcOptional(rpcString()),

@@ -25,12 +25,18 @@ afterEach(() => {
 });
 
 it.each([
-  ['zh-CN', 'foreground', true, true, 'other_chat', true],
-  ['en-US', 'target conversation', true, true, 'group_chat', false],
-  ['ja-JP', 'hidden window', false, false, 'other_chat', false],
+  ['zh-CN', 'foreground', true, true, 'other_chat', true, false],
+  ['zh-CN', 'followed task in foreground', true, true, 'other_chat', true, true],
+  ['en-US', 'target conversation', true, true, 'group_chat', false, false],
+  ['en-US', 'followed task in target conversation', true, true, 'group_chat', false, true],
+  ['ja-JP', 'hidden window', false, false, 'other_chat', false, false],
+  ['ja-JP', 'followed task in hidden window', false, false, 'other_chat', false, true],
 ] as const)(
   'uses one copy for inbox, toast and native delivery in %s (%s)',
-  async (locale, _mode, visible, focused, selectedSessionId, expectToast) => {
+  async (locale, _mode, visible, focused, selectedSessionId, expectToast, followedTask) => {
+    const record = followedTask
+      ? { ...notification, kind: 'team_bot_task_status', title: 'completed', body: 'Release audit' }
+      : notification;
     setActiveLocale(locale);
     const showNativeNotification = vi.fn(async () => ({ delivered: true }));
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -44,7 +50,7 @@ it.each([
       ...state,
       selectedSessionId,
       notificationCenterOpen: true,
-      notifications: [notification],
+      notifications: [record],
     }));
     const container = document.createElement('div');
     const view = createRoot(container);
@@ -55,12 +61,12 @@ it.each([
             <NotificationCenter />
           </AppRuntimeProvider>,
         );
-        await runtime['deliverNotification'](notification, 1);
+        await runtime['deliverNotification'](record, 1);
       });
-      const title = translate(locale, 'notifications.adminAddedToGroupTitle', {
-        group: 'Release Room',
-      });
-      const body = translate(locale, 'notifications.adminAddedToGroupBody');
+      const title = followedTask
+        ? translate(locale, 'teamBotQueue.watchedCompleted')
+        : translate(locale, 'notifications.adminAddedToGroupTitle', { group: 'Release Room' });
+      const body = followedTask ? record.body : translate(locale, 'notifications.adminAddedToGroupBody');
       expect(showNativeNotification).toHaveBeenCalledWith(expect.objectContaining({ title, body }));
       expect(container.querySelector('.sand-notification-card strong')?.textContent).toBe(title);
       expect(container.querySelector('.sand-notification-card p')?.textContent).toBe(body);

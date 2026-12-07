@@ -439,6 +439,28 @@ pub enum EventMsg {
         display_text: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         initiator: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duplicate_task: Option<TeamBotDuplicateTask>,
+    },
+    TurnQueued {
+        queue_id: String,
+        position: usize,
+        active_caller_name: String,
+        active_prompt_summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<AttachmentRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<MessageAuthor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_turn_id: Option<String>,
+    },
+    TurnDequeued {
+        queue_id: String,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_turn_id: Option<String>,
     },
     SteerApplied {
         message: String,
@@ -1229,6 +1251,48 @@ pub struct AsyncBotTaskView {
     pub updated_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamBotQueueStatus {
+    Running,
+    WaitingApproval,
+    Queued,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamBotQueueItemView {
+    pub queue_id: String,
+    pub agent_id: String,
+    pub session_id: String,
+    pub caller_id: String,
+    pub caller_display_name: String,
+    pub caller_employee_id: Option<String>,
+    pub prompt_summary: String,
+    pub status: TeamBotQueueStatus,
+    pub position: usize,
+    pub current_step: Option<String>,
+    pub enqueued_at_ms: i64,
+    pub started_at_ms: Option<i64>,
+    pub can_cancel: bool,
+}
+
+/// Safe cross-employee metadata for a duplicate reply in the submitter's own transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamBotDuplicateTask {
+    pub caller_name: String,
+    pub prompt_summary: String,
+    pub status: TeamBotQueueStatus,
+    pub position: usize,
+    pub subscribed: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamBotQueueSnapshot {
+    pub shared_workspace_cwd: String,
+    pub active: Option<TeamBotQueueItemView>,
+    pub queued: Vec<TeamBotQueueItemView>,
+}
+
 /// Aggregated background work snapshot for a Bot/Team Bot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentWorkSnapshot {
@@ -1238,6 +1302,8 @@ pub struct AgentWorkSnapshot {
     pub async_tasks: Vec<AsyncBotTaskView>,
     pub routines: Vec<RoutineRecord>,
     pub generated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<TeamBotQueueSnapshot>,
 }
 
 /// Pending/approved Team Bot shared-learning proposal.
@@ -1424,7 +1490,7 @@ pub enum NotificationPriority {
 pub struct NotificationRecord {
     pub id: String,
     pub recipient_principal_id: String,
-    /// `reminder` | `routine_report` | `approval_required` | `turn_completed` | `system`
+    /// `reminder` | `routine_report` | `approval_required` | `turn_completed` | `team_bot_task_status` | `system`
     pub kind: String,
     pub priority: NotificationPriority,
     pub title: String,
@@ -1593,6 +1659,9 @@ pub struct AgentProfile {
     /// employees never collide or mutate the shared main checkout directly.
     #[serde(default)]
     pub isolate_worktree: bool,
+    /// Team Bot workspace binding. Absence selects the daemon-managed per-bot directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_workspace_cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_account_label: Option<String>,
     #[serde(default)]

@@ -218,6 +218,7 @@ fn ensure_personal_assistant_for_principal(
         default_mode: AgentMode::Execute,
         default_security: SecurityPreset::AutoSafe,
         isolate_worktree: false,
+        default_workspace_cwd: None,
         service_account_label: None,
         skill_names: vec!["daily-workspace-briefing".to_string()],
         mcp_server_ids: vec![],
@@ -1522,6 +1523,7 @@ pub struct CreateAgentRequest {
     pub default_security: SecurityPreset,
     #[serde(default)]
     pub isolate_worktree: bool,
+    pub default_workspace_cwd: Option<String>,
     pub service_account_label: Option<String>,
     #[serde(default)]
     pub skill_names: Vec<String>,
@@ -1566,6 +1568,7 @@ pub async fn create_agent(
         .filter(|h| !h.trim().is_empty())
         .unwrap_or_else(|| sanitize_handle(&req.name));
 
+    let default_workspace_cwd = validated_team_bot_workspace(&state, req.kind, req.default_workspace_cwd)?;
     let mut managers = req.managers;
     if req.kind == AgentKind::TeamBot && !managers.contains(&caller.id) {
         managers.push(caller.id.clone());
@@ -1619,6 +1622,7 @@ pub async fn create_agent(
         default_mode: req.default_mode,
         default_security: req.default_security,
         isolate_worktree: req.isolate_worktree,
+        default_workspace_cwd,
         service_account_label: req.service_account_label,
         skill_names: req.skill_names,
         mcp_server_ids: req.mcp_server_ids,
@@ -1834,6 +1838,7 @@ pub async fn create_group(
         default_mode: req.default_mode,
         default_security: req.default_security,
         isolate_worktree: false,
+        default_workspace_cwd: None,
         service_account_label: None,
         skill_names: Vec::new(),
         mcp_server_ids: Vec::new(),
@@ -2140,6 +2145,8 @@ pub struct UpdateAgentRequest {
     pub default_mode: Option<AgentMode>,
     pub default_security: Option<SecurityPreset>,
     pub isolate_worktree: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_workspace_update")]
+    pub default_workspace_cwd: Option<Option<String>>,
     pub service_account_label: Option<String>,
     pub skill_names: Option<Vec<String>>,
     pub mcp_server_ids: Option<Vec<String>>,
@@ -2148,6 +2155,29 @@ pub struct UpdateAgentRequest {
     pub allow_collaborator_routines: Option<bool>,
     pub approver_ids: Option<Vec<String>>,
     pub suggested_prompts: Option<Vec<String>>,
+}
+
+fn deserialize_workspace_update<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+fn validated_team_bot_workspace(
+    state: &GatewayState,
+    kind: AgentKind,
+    value: Option<String>,
+) -> Result<Option<String>, (StatusCode, String)> {
+    let Some(value) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    if kind != AgentKind::TeamBot {
+        return Err((StatusCode::BAD_REQUEST, "Shared workspaces are only available for Team Bots".into()));
+    }
+    state.validate_team_bot_workspace(Path::new(value))
+        .map(|path| Some(path.to_string_lossy().into_owned()))
+        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))
 }
 
 pub async fn update_agent(
@@ -2218,6 +2248,10 @@ pub async fn update_agent(
     if let Some(v) = req.default_security {
         agent.default_security = v;
     }
+    let workspace_updated = req.default_workspace_cwd.is_some();
+    if let Some(value) = req.default_workspace_cwd {
+        agent.default_workspace_cwd = validated_team_bot_workspace(&state, agent.kind, value)?;
+    }
     if let Some(v) = req.isolate_worktree {
         agent.isolate_worktree = v;
     }
@@ -2251,6 +2285,9 @@ pub async fn update_agent(
         .upsert(&agent)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     state.sync_agent_profile_to_live_sessions(&agent);
+    if workspace_updated {
+        state.notify_agent_state_changed(&agent.id, &["work", "queue"]);
+    }
     state.notify_agent_state_changed(&agent.id, &["soulProfile", "soulDoc", "skills"]);
     Ok(Json(
         project_agent_for_viewer(&state, &caller, &agent).unwrap_or(agent),
@@ -2326,6 +2363,7 @@ pub async fn clone_agent(
         default_mode: source.default_mode,
         default_security: source.default_security,
         isolate_worktree: source.isolate_worktree,
+        default_workspace_cwd: None,
         service_account_label: None,
         skill_names: source.skill_names,
         mcp_server_ids: source.mcp_server_ids,

@@ -1,7 +1,22 @@
 import { formatConnectorApproval } from './connector-approval.js';
+import type { TeamBotDuplicateTask } from '../ea-types.js';
 import type { MessageKey, TranslateFn } from './index.js';
 
 type NotificationCopy = { kind: string; title: string; body: string };
+
+export function formatTeamBotDuplicateReply(task: TeamBotDuplicateTask, t: TranslateFn): string {
+  const status = task.status === 'queued'
+    ? t('teamBotQueue.duplicateQueued', { position: task.position })
+    : t(task.status === 'waiting_approval'
+      ? 'teamBotQueue.duplicateWaitingApproval'
+      : 'teamBotQueue.duplicateRunning');
+  const reply = t('teamBotQueue.duplicate', {
+    name: task.caller_name,
+    status,
+    summary: task.prompt_summary || t('teamBotQueue.attachmentTask'),
+  });
+  return task.subscribed ? `${reply}\n\n${t('teamBotQueue.watching')}` : reply;
+}
 
 const roleLabels: ReadonlyMap<string, MessageKey> = new Map([
   ['系统管理员', 'roles.system_admin'],
@@ -42,6 +57,15 @@ export function formatLocalizedNotification(
   t: TranslateFn,
 ): { title: string; body: string } {
   const { kind, title, body } = notification;
+
+  if (kind === 'team_bot_task_status') {
+    const titleKey = title === 'completed'
+      ? 'teamBotQueue.watchedCompleted'
+      : title === 'interrupted'
+        ? 'teamBotQueue.watchedInterrupted'
+        : 'teamBotQueue.watchedFailed';
+    return { title: t(titleKey), body: body || t('teamBotQueue.attachmentTask') };
+  }
 
   if (kind === 'system') {
     if (title === '账号权限已更新' || title === 'Account permissions updated') {

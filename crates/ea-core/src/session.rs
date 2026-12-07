@@ -87,11 +87,22 @@ pub struct SessionRuntimeConfig {
     pub state_change_notifier: Option<crate::tools::StateChangeNotifierFn>,
 }
 
+enum SessionCommand {
+    Submit(Submission, Option<oneshot::Sender<TurnEndStatus>>),
+    RecordDuplicateReply {
+        prompt: String,
+        attachments: Vec<ea_protocol::AttachmentRef>,
+        reply: String,
+    },
+}
+
+type ScopedEmit = Arc<dyn Fn(EventMsg, Option<String>) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct SessionHandle {
     pub meta: Arc<Mutex<SessionMeta>>,
     is_group_session: bool,
-    sq_tx: mpsc::UnboundedSender<Submission>,
+    sq_tx: mpsc::UnboundedSender<SessionCommand>,
     eq_tx: broadcast::Sender<Event>,
     pending_approvals: Arc<DashMap<String, oneshot::Sender<DecisionKind>>>,
     active_turn_cancel: Arc<Mutex<Option<CancellationToken>>>,
@@ -101,6 +112,7 @@ pub struct SessionHandle {
     checkpoints: Arc<Mutex<Vec<CheckpointRecord>>>,
     subagents: Arc<DashMap<String, SubagentRecord>>,
     emit: EmitFn,
+    emit_scoped: ScopedEmit,
     explicit_notified: Arc<std::sync::atomic::AtomicBool>,
     live_agent_profile: Arc<RwLock<Option<AgentProfile>>>,
 }
@@ -154,7 +166,7 @@ impl SessionHandle {
 
         let checkpoint_mgr = ShadowGitCheckpointManager::new(&runtime_cfg.data_dir, &meta.session_id)?;
 
-        let (sq_tx, sq_rx) = mpsc::unbounded_channel::<Submission>();
+        let (sq_tx, sq_rx) = mpsc::unbounded_channel::<SessionCommand>();
         let (eq_tx, _) = broadcast::channel::<Event>(512);
         let pending_approvals = Arc::new(DashMap::<String, oneshot::Sender<DecisionKind>>::new());
         let active_turn_cancel = Arc::new(Mutex::new(None));
@@ -171,7 +183,7 @@ impl SessionHandle {
         let seq_counter = Arc::new(AtomicU64::new(meta.last_seq));
         let rollout_file_lock = Arc::new(Mutex::new(()));
 
-        let emit_raw: EmitFn = {
+        let emit_scoped: ScopedEmit = {
             let eq_tx = eq_tx.clone();
             let rollout_path = rollout_path.clone();
             let rollout_file_lock = rollout_file_lock.clone();
@@ -182,7 +194,7 @@ impl SessionHandle {
             let notify_url = runtime_cfg.notification_webhook_url.clone();
             let subagents_ref = subagents.clone();
 
-            Arc::new(move |msg: EventMsg| {
+            Arc::new(move |msg: EventMsg, turn_id| {
                 if let EventMsg::SubagentUpdate {
                     subagent_id,
                     role,
@@ -222,16 +234,16 @@ impl SessionHandle {
                     });
                 }
 
+                let _emit_guard = rollout_file_lock.lock();
                 let seq = seq_counter.fetch_add(1, Ordering::SeqCst) + 1;
                 let ev = Event {
                     seq,
                     timestamp_ms: now_ms(),
                     session_id: session_id.clone(),
-                    turn_id: None,
+                    turn_id,
                     msg,
                 };
                 if let Ok(line) = serde_json::to_string(&ev) {
-                    let _g = rollout_file_lock.lock();
                     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&rollout_path) {
                         let _ = writeln!(f, "{line}");
                     }
@@ -244,6 +256,11 @@ impl SessionHandle {
                 }
                 let _ = eq_tx.send(ev);
             })
+        };
+
+        let emit_raw: EmitFn = {
+            let emit_scoped = emit_scoped.clone();
+            Arc::new(move |msg| emit_scoped(msg, None))
         };
 
         let is_group = runtime_cfg.is_group_session
@@ -339,6 +356,7 @@ impl SessionHandle {
             checkpoints: checkpoints.clone(),
             subagents: subagents.clone(),
             emit: emit_raw.clone(),
+            emit_scoped,
             explicit_notified: runtime_cfg.explicit_notified.clone(),
             live_agent_profile: live_agent_profile.clone(),
         };
@@ -398,7 +416,7 @@ impl SessionHandle {
     ) -> anyhow::Result<()> {
         let session_id = self.meta.lock().session_id.clone();
         self.sq_tx
-            .send(Submission {
+            .send(SessionCommand::Submit(Submission {
                 id: format!("proactive_{}", Uuid::new_v4()),
                 session_id,
                 op: Op::DeliverProactiveMessage {
@@ -407,8 +425,66 @@ impl SessionHandle {
                     speaker,
                     report_session_id,
                 },
-            })
+            }, None))
             .map_err(|e| anyhow::anyhow!("session actor stopped: {e}"))
+    }
+
+    /// Acknowledges the actual end of this actor operation, even if its event ring overflows.
+    pub fn submit_tracked_turn(&self, sub: Submission) -> anyhow::Result<oneshot::Receiver<TurnEndStatus>> {
+        anyhow::ensure!(matches!(sub.op, Op::UserTurn { .. }), "Expected a user turn");
+        let (tx, rx) = oneshot::channel();
+        self.sq_tx.send(SessionCommand::Submit(sub, Some(tx)))
+            .map_err(|_| anyhow::anyhow!("session actor stopped"))?;
+        Ok(rx)
+    }
+
+    /// Publishes a self-contained turn immediately, including while a prior turn waits for approval.
+    /// The actor incorporates the reply into model history before accepting its next user turn.
+    pub fn deliver_duplicate_task_reply(
+        &self,
+        sub: Submission,
+        duplicate_task: ea_protocol::TeamBotDuplicateTask,
+        reply: String,
+        speaker: Option<MessageAuthor>,
+    ) -> anyhow::Result<()> {
+        let Op::UserTurn {
+            prompt, author, mentioned_agent_ids, attachments, client_turn_id, display_text, ..
+        } = sub.op else {
+            anyhow::bail!("Expected a user turn");
+        };
+        self.sq_tx.send(SessionCommand::RecordDuplicateReply {
+            prompt: prompt.clone(),
+            attachments: attachments.clone(),
+            reply: reply.clone(),
+        }).map_err(|_| anyhow::anyhow!("session actor stopped"))?;
+        let turn_id = format!("dup_{}", Uuid::new_v4());
+        let mode = self.meta.lock().mode;
+        (self.emit_scoped)(EventMsg::TurnStarted {
+            turn_id: turn_id.clone(),
+            user_prompt: prompt,
+            mode,
+            author,
+            speaker: speaker.clone(),
+            mentioned_agent_ids,
+            attachments,
+            client_turn_id,
+            display_text,
+            initiator: Some("team_bot_duplicate".into()),
+            duplicate_task: Some(duplicate_task),
+        }, Some(turn_id.clone()));
+        (self.emit_scoped)(EventMsg::TextDelta { delta: reply, speaker: speaker.clone() }, Some(turn_id.clone()));
+        (self.emit_scoped)(EventMsg::TurnCompleted {
+            turn_id: turn_id.clone(),
+            usage: TurnUsage {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                cached_tokens: 0,
+                estimated_context_pct: 0,
+            },
+            end: TurnEndStatus::Completed,
+            speaker,
+        }, Some(turn_id));
+        Ok(())
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
@@ -505,7 +581,7 @@ impl SessionHandle {
             }
             _ => {
                 self.sq_tx
-                    .send(sub)
+                    .send(SessionCommand::Submit(sub, None))
                     .map_err(|e| anyhow::anyhow!("session actor stopped: {e}"))?;
                 Ok(())
             }
@@ -600,7 +676,7 @@ fn append_live_state_reminder(messages: &mut Vec<LlmMessage>, parts: &[String]) 
 
 #[allow(clippy::too_many_arguments)]
 async fn run_session_actor(
-    mut sq_rx: mpsc::UnboundedReceiver<Submission>,
+    mut sq_rx: mpsc::UnboundedReceiver<SessionCommand>,
     meta: Arc<Mutex<SessionMeta>>,
     is_group_session: bool,
     default_speaker: Option<MessageAuthor>,
@@ -710,7 +786,23 @@ async fn run_session_actor(
         }
     }
 
-    while let Some(sub) = sq_rx.recv().await {
+    while let Some(command) = sq_rx.recv().await {
+        let (sub, completion) = match command {
+            SessionCommand::Submit(sub, completion) => (sub, completion),
+            SessionCommand::RecordDuplicateReply { prompt, attachments, reply } => {
+                history.push(LlmMessage::user_with_images(
+                    format_user_turn_with_attachments(&prompt, &attachments),
+                    extract_vision_images_from_attachments(&attachments),
+                ));
+                history.push(LlmMessage::Assistant {
+                    content: reply,
+                    reasoning_content: None,
+                    tool_calls: vec![],
+                });
+                save_session_history(&history_path, &history);
+                continue;
+            }
+        };
         match sub.op {
             Op::ApprovalDecision {
                 approval_id,
@@ -822,6 +914,7 @@ async fn run_session_actor(
                     client_turn_id: None,
                     display_text: Some(format!("Scheduled update: {title}")),
                     initiator: Some("proactive_routine".to_string()),
+                    duplicate_task: None,
                 });
                 (emit)(EventMsg::TextDelta {
                     delta: markdown_body.clone(),
@@ -923,6 +1016,7 @@ async fn run_session_actor(
                     client_turn_id,
                     display_text,
                     initiator,
+                    duplicate_task: None,
                 });
 
                 let llm_user_content = format_user_turn_with_attachments(&prompt, &attachments);
@@ -1340,9 +1434,12 @@ async fn run_session_actor(
                 (emit)(EventMsg::TurnCompleted {
                     turn_id,
                     usage: total_usage,
-                    end: end_status,
+                    end: end_status.clone(),
                     speaker: default_speaker.clone(),
                 });
+                if let Some(completion) = completion {
+                    let _ = completion.send(end_status);
+                }
             }
             Op::CreateSession { .. } | Op::Steer { .. } | Op::Interrupt => {}
         }

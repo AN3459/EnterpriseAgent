@@ -10,6 +10,7 @@ import type {
   AgentMode,
   AgentProfile,
   AgentTaskView,
+  AgentWorkSnapshot,
   AttachmentPreviewPayload,
   AttachmentRef,
   AuditRecord,
@@ -106,6 +107,7 @@ export interface StateRevisions {
   artifacts: number;
   integrations: number;
   connectors: number;
+  work: number;
   byAgent: Record<string, number>;
 }
 
@@ -147,6 +149,7 @@ export interface AppStateSnapshot {
   composingGroupMode: boolean;
   modal: ActiveModalState;
   stateRevisions: StateRevisions;
+  agentWork: { agentId: string; principalId: string; data: AgentWorkSnapshot | null } | null;
 }
 
 function getDesktopBridge(): GrokDesktopGlobal {
@@ -175,6 +178,7 @@ export class AppRuntime {
     string,
     { memories: MemoryRecord[]; summary: TeamContextSummaryView }
   >();
+  private agentWorkRequest: { key: string; request: Promise<void> } | null = null;
   private readonly memoryRefreshInFlight = new Set<string>();
   private readonly memoryRefreshPending = new Set<string>();
   private readonly userStream = new UserNotificationStream(
@@ -221,6 +225,7 @@ export class AppRuntime {
       notificationToasts: [],
       composingNewChat: false,
       composingGroupMode: false,
+      agentWork: null,
       stateRevisions: {
         routines: 0,
         memories: 0,
@@ -232,6 +237,7 @@ export class AppRuntime {
         artifacts: 0,
         integrations: 0,
         connectors: 0,
+        work: 0,
         byAgent: {},
       },
       modal: null,
@@ -430,6 +436,7 @@ export class AppRuntime {
       composingNewChat: false,
       composingGroupMode: false,
       modal: null,
+      agentWork: null,
       stateRevisions: {
         routines: 0,
         memories: 0,
@@ -441,6 +448,7 @@ export class AppRuntime {
         artifacts: 0,
         integrations: 0,
         connectors: 0,
+        work: 0,
         byAgent: {},
       },
       errorBanner: null,
@@ -1252,9 +1260,14 @@ export class AppRuntime {
     // Natural human-like follow-up in 1:1 chats: steer mid-turn. Group rooms must always send a
     // full authoritative UserTurn so every human message carries its own sender identity.
     const targetSession = freshState.sessions.find((s) => s.session_id === sessionId);
+    const targetAgent = freshState.agents.find((a) =>
+      a.id === (targetSession?.agent_id ?? options?.targetAgentId ?? freshState.selectedAgentId),
+    );
     if (
       shouldSendAsSteer({
         isGroupChat: sessionIsGroup(targetSession),
+        isTeamBot: !targetSession?.source_repo_cwd &&
+          (targetSession?.agent_kind === 'team_bot' || targetAgent?.kind === 'team_bot'),
         hasNewAttachments: uploadedRefs.length > 0,
         turnActive: this.transcripts.getOrCreate(sessionId!).get().turnActive,
       })
@@ -1509,6 +1522,7 @@ export class AppRuntime {
       default_mode?: AgentMode;
       default_security?: SecurityPreset;
       isolate_worktree?: boolean;
+      default_workspace_cwd?: string | null;
       service_account_label?: string;
       skill_names?: string[];
       mcp_server_ids?: string[];
@@ -1744,6 +1758,8 @@ export class AppRuntime {
     this.appStore.update((prev) => ({ ...prev, notificationCenterOpen: false }));
     if (notification.target_session_id) {
       await this.selectSession(notification.target_session_id).catch(() => {});
+    } else if (notification.kind === 'team_bot_task_status' && notification.agent_id) {
+      await this.selectAgent(notification.agent_id).catch(() => {});
     }
   }
 
@@ -1812,11 +1828,42 @@ export class AppRuntime {
     }));
   }
 
+  loadAgentWork(agentId: string): Promise<void> {
+    const state = this.appStore.get();
+    const auth = state.authSession;
+    const principalId = auth?.principal.id ?? state.activePrincipalId;
+    const key = JSON.stringify([principalId, agentId, state.stateRevisions.byAgent[agentId],
+      state.stateRevisions.byAgent['*']]);
+    if (this.agentWorkRequest?.key === key) return this.agentWorkRequest.request;
+
+    const request = Promise.resolve()
+      .then(() => this.mainRpc.getAgentWork({ agentId }))
+      .catch(() => null)
+      .then((data) => {
+        if (this.agentWorkRequest?.request === request && this.appStore.get().authSession === auth) {
+          this.appStore.update((prev) => ({ ...prev, agentWork: { agentId, principalId, data } }));
+        }
+      })
+      .finally(() => {
+        if (this.agentWorkRequest?.request === request) this.agentWorkRequest = null;
+      });
+    this.agentWorkRequest = { key, request };
+    return request;
+  }
+
+  async cancelAgentQueuedTask(agentId: string, queueId: string): Promise<void> {
+    try {
+      await this.mainRpc.cancelAgentQueuedTask({ agentId, queueId });
+    } finally {
+      this.handleAgentStateChanged(agentId, ['work', 'queue']);
+    }
+  }
+
   /** Public cache-invalidation entry point used by WS `AgentStateChanged` frames and tests. */
   handleAgentStateChanged(agentId: string, families: string[]): void {
     const known = new Set([
       'routines', 'memoryFacts', 'teamSummary', 'memoryDoc', 'soulProfile', 'soulDoc',
-      'skills', 'secrets', 'reviews', 'tasks', 'artifacts', 'sessions', 'integrations', 'connectors',
+      'skills', 'secrets', 'reviews', 'tasks', 'artifacts', 'sessions', 'integrations', 'connectors', 'work', 'queue',
     ]);
     const supported = [...new Set(families.filter((family) => known.has(family)))];
     if (supported.length === 0) return;
@@ -1862,6 +1909,7 @@ export class AppRuntime {
     };
 
     if (supported.includes('connectors')) bump({ connectors: 1 });
+    if (supported.includes('work') || supported.includes('queue')) bump({ work: 1 });
 
     if (supported.some((f) => ['routines'].includes(f)) && targetAgentId) {
       bump({ routines: 1 });
@@ -2261,6 +2309,24 @@ export function useAppState(): AppStateSnapshot {
 
 export function useSidebarState(): SidebarUiState {
   return useStore(useAppRuntime().sidebarStore);
+}
+
+export function useAgentWork(agentId: string | undefined, poll = false): AgentWorkSnapshot | null {
+  const runtime = useAppRuntime();
+  const state = useAppState();
+  const principalId = state.authSession?.principal.id ?? state.activePrincipalId;
+  const revision = state.stateRevisions.byAgent[agentId ?? ''];
+  const globalRevision = state.stateRevisions.byAgent['*'];
+  const transport = state.transportState;
+  useEffect(() => {
+    if (!agentId) return;
+    void runtime.loadAgentWork(agentId);
+    if (!poll) return;
+    const timer = window.setInterval(() => void runtime.loadAgentWork(agentId), 10_000);
+    return () => window.clearInterval(timer);
+  }, [runtime, agentId, principalId, revision, globalRevision, transport, poll]);
+  const work = state.agentWork;
+  return work && work.agentId === agentId && work.principalId === principalId ? work.data : null;
 }
 
 export function useSessionTranscript(sessionId: string | null) {

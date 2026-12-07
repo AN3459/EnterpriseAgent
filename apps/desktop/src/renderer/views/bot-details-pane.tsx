@@ -9,7 +9,6 @@ import React, { useEffect, useState } from 'react';
 import type {
   AgentProfile,
   AgentTaskView,
-  AgentWorkSnapshot,
   AttachmentPreviewPayload,
   AttachmentRef,
   GroupSharedArtifact,
@@ -20,6 +19,7 @@ import { BoroCompanion3D, resolveBoroMoodFromActivity } from '../boro-3d/index.j
 import {
   resolvePrimaryBoroAgent,
   useAppRuntime,
+  useAgentWork,
   useAppState,
   useSessionTranscript,
   useSidebarState,
@@ -46,6 +46,7 @@ import {
 } from '../components/index.js';
 import { connectorLoadErrorLabel, useAgentConnectors } from './tabs/connectors-tab.js';
 import { useI18n } from '../i18n/index.js';
+import { TeamBotQueueDetails } from '../components/team-bot-live-queue.js';
 
 export const BotDetailsPane: React.FC = () => {
   const runtime = useAppRuntime();
@@ -65,7 +66,7 @@ export const BotDetailsPane: React.FC = () => {
     attachment: AttachmentRef;
   } | null>(null);
   const [taskThreads, setTaskThreads] = useState<AgentTaskView[]>([]);
-  const [agentWork, setAgentWork] = useState<AgentWorkSnapshot | null>(null);
+  const agentWork = useAgentWork(sidebar.infoPaneOpen ? state.selectedAgentId ?? undefined : undefined, true);
   const [pendingReviews, setPendingReviews] = useState<TeamReviewItem[]>([]);
   const [humanQuery, setHumanQuery] = useState('');
   const [sharedArtifacts, setSharedArtifacts] = useState<GroupSharedArtifact[]>([]);
@@ -76,7 +77,6 @@ export const BotDetailsPane: React.FC = () => {
     const sessionId = state.selectedSessionId;
     if (!agentId) {
       setTaskThreads([]);
-      setAgentWork(null);
       setPendingReviews([]);
       setSharedArtifacts([]);
       return;
@@ -84,9 +84,8 @@ export const BotDetailsPane: React.FC = () => {
     const agent = state.agents.find((a) => a.id === agentId);
     const principal = state.authSession?.principal ?? null;
     const canReview = agent?.kind === 'team_bot' && canManageTeamBot(agent, principal);
-    const [tasks, work, reviews, artifacts] = await Promise.all([
+    const [tasks, reviews, artifacts] = await Promise.all([
       runtime.mainRpc.listAgentTasks({ agentId }).catch(() => []),
-      runtime.mainRpc.getAgentWork({ agentId }).catch(() => null),
       canReview
         ? runtime.mainRpc
             .listAgentReviews({ agentId, status: 'pending' })
@@ -97,7 +96,6 @@ export const BotDetailsPane: React.FC = () => {
         : Promise.resolve([]),
     ]);
     setTaskThreads(tasks);
-    setAgentWork(work);
     setPendingReviews(reviews);
     setSharedArtifacts(artifacts);
   };
@@ -853,6 +851,13 @@ export const BotDetailsPane: React.FC = () => {
           </div>
 
           <BotBrainDocsCards agent={activeAgent} refreshTrigger={brainRefreshTrigger} />
+          {agentWork?.queue && (
+            <TeamBotQueueDetails
+              key={activeAgent.id}
+              queue={agentWork.queue}
+              principalId={currentPrincipal?.id ?? state.activePrincipalId}
+            />
+          )}
 
           {renderSharedFilesSection()}
           {renderTaskSection()}

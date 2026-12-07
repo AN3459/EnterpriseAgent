@@ -243,6 +243,7 @@ pub async fn create_from_template(
         default_mode: AgentMode::Execute,
         default_security: SecurityPreset::AutoSafe,
         isolate_worktree: false,
+        default_workspace_cwd: None,
         service_account_label: None,
         skill_names: recipe.skill_names.clone(),
         mcp_server_ids: recipe.mcp_server_ids.clone(),

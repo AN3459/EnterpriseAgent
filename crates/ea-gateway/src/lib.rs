@@ -2,6 +2,7 @@ pub mod agents;
 pub mod attachments;
 pub mod tasks;
 pub mod task_routes;
+mod team_bot_queue;
 pub mod review_routes;
 pub mod group_routes;
 pub mod channels;
@@ -73,6 +74,7 @@ pub struct GatewayState {
     pub reviews: Arc<ea_extensions::TeamReviewStore>,
     pub channels: Arc<channels::ChannelStore>,
     pub tasks: Arc<tasks::AgentTaskStore>,
+    pub team_bot_queues: Arc<team_bot_queue::TeamBotWorkCoordinator>,
     pub llm: Arc<dyn LlmClient>,
     pub bot_router: Arc<GatewayBotRouter>,
     /// Tracks active and unmerged sessions per Git repo + per-repo `RawDirWriteLock` mutexes.
@@ -109,6 +111,40 @@ impl GatewayState {
                 let _ = std::fs::remove_dir_all(data_dir.join("sessions").join(&meta.session_id));
             }
         }
+    }
+
+    pub(crate) fn validate_team_bot_workspace(&self, path: &Path) -> anyhow::Result<PathBuf> {
+        let workspace = dunce::canonicalize(path)?;
+        anyhow::ensure!(workspace.is_dir(), "Workspace is not a directory");
+        let data = dunce::canonicalize(&self.data_dir)?;
+        anyhow::ensure!(
+            !workspace.starts_with(&data) && !data.starts_with(&workspace),
+            "Workspace overlaps daemon-private storage"
+        );
+        Ok(workspace)
+    }
+
+    pub fn resolve_team_bot_shared_workspace(
+        &self,
+        agent: &AgentProfile,
+    ) -> anyhow::Result<(PathBuf, bool)> {
+        if let Some(path) = agent.default_workspace_cwd.as_deref().filter(|path| !path.is_empty()) {
+            return Ok((self.validate_team_bot_workspace(Path::new(path))?, false));
+        }
+        let mut managed = dunce::canonicalize(&self.data_dir)?;
+        for component in ["workspaces", "team_bots", &sanitize_workspace_component(&agent.id)] {
+            managed.push(component);
+            if let Err(error) = std::fs::create_dir(&managed)
+                && error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(error.into());
+            }
+            anyhow::ensure!(
+                managed.is_dir() && dunce::canonicalize(&managed)? == managed,
+                "Managed Team Bot workspace must be a directory without symlink components"
+            );
+        }
+        Ok((managed, true))
     }
 
     pub fn initialize(data_dir: PathBuf, auth_token: Option<String>) -> anyhow::Result<Arc<Self>> {
@@ -164,6 +200,7 @@ impl GatewayState {
             user_push_tx: tokio::sync::broadcast::channel(512).0,
             channels,
             tasks,
+            team_bot_queues: Arc::default(),
             llm,
             bot_router: Arc::new(GatewayBotRouter::new(weak.clone())),
             repo_ledger: Arc::new(RepoTaskLedger::new()),
@@ -309,62 +346,64 @@ impl GatewayState {
         );
         let now = now_ms();
 
-        // `None` or an empty path means the remote/headless daemon owns the workspace location:
-        // allocate `<data_dir>/workspaces/<caller>/<session_id>` instead of trusting a client path.
+        let team_bot = agent_profile.as_ref().filter(|agent| agent.kind == AgentKind::TeamBot);
         let explicit_cwd = cwd
-            .as_ref()
-            .map(|p| p.to_string_lossy().trim().to_string())
-            .filter(|p| !p.is_empty());
-        let (base_cwd, managed_sandbox) = if let Some(raw) = explicit_cwd {
-            let canonical_cwd = dunce::canonicalize(Path::new(&raw))?;
-            if !canonical_cwd.is_dir() {
-                anyhow::bail!(
-                    "workspace cwd is not a directory: {}",
-                    canonical_cwd.display()
-                );
-            }
-            if self.mcp_hub.has_private_history() {
-                let data = dunce::canonicalize(&self.data_dir)?;
-                let managed_root = data.join("workspaces").join(sanitize_workspace_component(&caller.id));
+            .as_deref()
+            .filter(|path| !path.to_string_lossy().trim().is_empty());
+        let (base_cwd, managed_sandbox) = if let Some(agent) = team_bot
+            && (explicit_cwd.is_none() || explicit_cwd == agent.default_workspace_cwd.as_deref().map(Path::new))
+        {
+            self.resolve_team_bot_shared_workspace(agent)?
+        } else if let Some(raw) = explicit_cwd {
+            let canonical_cwd = dunce::canonicalize(raw)?;
+            anyhow::ensure!(canonical_cwd.is_dir(), "Workspace is not a directory");
+            let data = dunce::canonicalize(&self.data_dir)?;
+            let workspaces = data.join("workspaces");
+            let caller_root = workspaces.join(sanitize_workspace_component(&caller.id));
+            let team_root = team_bot.map(|agent| {
+                workspaces.join("team_bots").join(sanitize_workspace_component(&agent.id))
+            });
+            let rooms_root = workspaces.join("rooms");
+            let room_workspace = canonical_cwd.strip_prefix(&rooms_root).ok()
+                .and_then(|path| path.components().next())
+                .is_some_and(|component| {
+                    let room_id = component.as_os_str().to_string_lossy();
+                    self.agent_store.get(&room_id).ok().flatten().is_some_and(|room| {
+                        room.kind == AgentKind::Group
+                            && room.is_visible_to_principal(&caller)
+                            && agent_profile.as_ref().is_some_and(|agent| {
+                                agent.id == room.id || room.member_agent_ids.contains(&agent.id)
+                            })
+                    })
+                });
+            let team_workspace = team_root.as_ref().is_some_and(|root| canonical_cwd.starts_with(root));
+            if canonical_cwd.starts_with(&workspaces) || team_bot.is_some() || self.mcp_hub.has_private_history() {
                 anyhow::ensure!(
                     !(data.starts_with(&canonical_cwd) || canonical_cwd.starts_with(&data))
-                        || canonical_cwd.starts_with(managed_root),
-                    "Workspace overlaps daemon-private storage",
+                        || (caller_root != rooms_root && caller_root != workspaces.join("team_bots")
+                            && canonical_cwd.starts_with(caller_root))
+                        || team_workspace || room_workspace,
+                    "Workspace overlaps daemon-private storage"
                 );
             }
-            (canonical_cwd, false)
+            (canonical_cwd, team_workspace)
         } else {
-            // Group rooms share one persistent per-room workspace; personal/Team Bot 1:1 chats
-            // remain isolated per caller + session.
-            let managed = if agent_profile
-                .as_ref()
-                .is_some_and(|a| a.kind == AgentKind::Group)
-            {
-                self.data_dir
-                    .join("workspaces")
-                    .join("rooms")
-                    .join(sanitize_workspace_component(
-                        agent_profile
-                            .as_ref()
-                            .map(|a| a.id.as_str())
-                            .unwrap_or("group"),
-                    ))
+            let managed = if let Some(agent) = agent_profile.as_ref().filter(|a| a.kind == AgentKind::Group) {
+                self.data_dir.join("workspaces").join("rooms").join(sanitize_workspace_component(&agent.id))
             } else {
-                self.data_dir
-                    .join("workspaces")
-                    .join(sanitize_workspace_component(&caller.id))
-                    .join(&session_id)
+                self.data_dir.join("workspaces").join(sanitize_workspace_component(&caller.id)).join(&session_id)
             };
             std::fs::create_dir_all(&managed)?;
-            let managed = dunce::canonicalize(&managed).unwrap_or(managed);
-            (managed, true)
+            (dunce::canonicalize(&managed)?, true)
         };
 
-        // A daemon-managed sandbox is already isolated per session and must never be wrapped
-        // in another Git worktree (it is intentionally not a user repository).
-        let isolate_wt = !managed_sandbox
-            && use_worktree_override
-                .unwrap_or_else(|| agent_profile.as_ref().is_some_and(|a| a.isolate_worktree));
+        // Legacy worktree settings do not split a managed workspace. An explicit request can
+        // still opt in once the Team Bot's managed directory actually contains a Git checkout.
+        let isolate_wt = if managed_sandbox {
+            team_bot.is_some() && use_worktree_override == Some(true) && base_cwd.join(".git").exists()
+        } else {
+            use_worktree_override.unwrap_or_else(|| agent_profile.as_ref().is_some_and(|a| a.isolate_worktree))
+        };
         let (effective_cwd, source_repo_cwd) = if isolate_wt {
             let wt = ea_workspace::checkpoint::create_persistent_session_worktree(
                 &base_cwd,
@@ -652,7 +691,7 @@ impl GatewayState {
         ));
     }
 
-    pub(crate) fn can_receive_connector_change(&self, caller_id: &str, agent_id: &str) -> bool {
+    pub(crate) fn can_receive_agent_work_change(&self, caller_id: &str, agent_id: &str) -> bool {
         agent_id == "*" || self.agent_store.get(agent_id).ok().flatten().is_some_and(|agent| {
             agent.is_visible_to_principal(&self.agent_store.resolve_principal(caller_id))
         })
@@ -754,8 +793,11 @@ impl GatewayState {
         }
 
         // Zero-trust client author: every human turn is stamped from the authenticated token.
-        if let Op::UserTurn { author, .. } = &mut sub.op {
+        if let Op::UserTurn { author, initiator, .. } = &mut sub.op {
             *author = Some(authoritative_author.clone());
+            if initiator.as_deref() == Some("bot_callback") {
+                *initiator = None;
+            }
         }
 
         // 1:1 private chats and task threads are owned by exactly one employee. Approval decisions
@@ -790,8 +832,11 @@ impl GatewayState {
         if let Some(aid) = meta.agent_id.as_deref()
             && let Ok(Some(agent)) = self.agent_store.get(aid)
         {
-            let viewer_read_only = agent.effective_role_for(&caller)
-                == Some(ea_protocol::BotAccessRole::Viewer);
+            let role = agent.effective_role_for(&caller);
+            if agent.kind == AgentKind::TeamBot && role.is_none() && matches!(sub.op, Op::UserTurn { .. }) {
+                return Err("Team Bot is not visible to this employee".into());
+            }
+            let viewer_read_only = role == Some(ea_protocol::BotAccessRole::Viewer);
             let mutating_control = matches!(
                 &sub.op,
                 Op::ConfigureSession { .. } | Op::UndoToCheckpoint { .. } | Op::CompactNow
@@ -928,6 +973,19 @@ impl GatewayState {
             return Ok(());
         }
 
+        if let Some(agent) = meta.agent_id.as_deref().and_then(|id| self.agent_store.get(id).ok().flatten())
+            && agent.kind == AgentKind::TeamBot && meta.source_repo_cwd.is_none()
+        {
+            if matches!(sub.op, Op::Steer { .. })
+                && (!handle.is_turn_active() || !self.team_bot_queues.active_in_session(&agent.id, &meta.session_id))
+            {
+                return Err("A Team Bot turn must be active in this session before it can be steered".into());
+            }
+            if matches!(sub.op, Op::UserTurn { .. }) {
+                return self.team_bot_queues.submit(self, &agent, handle, &caller, sub, None)
+                    .map_err(|error| error.to_string());
+            }
+        }
         handle.submit(sub).map_err(|e| e.to_string())
     }
 }
@@ -959,7 +1017,7 @@ impl RoutineExecutor for GatewayState {
         if let Some(handle) = self.sessions.get(&meta.session_id).map(|h| h.clone()) {
             // Subscribe before submitting so a fast mock/real turn cannot finish before we watch.
             let mut rx = handle.subscribe();
-            handle.submit(Submission {
+            let submission = Submission {
                 id: format!("rtn_sub_{}", Uuid::new_v4()),
                 session_id: meta.session_id.clone(),
                 op: Op::UserTurn {
@@ -972,7 +1030,17 @@ impl RoutineExecutor for GatewayState {
                     display_text: None,
                     initiator: None,
                 },
-            })?;
+            };
+
+            let state = self.self_weak.upgrade().ok_or_else(|| anyhow::anyhow!("Gateway stopped"))?;
+            let coordinated = if let Some(agent) = meta.agent_id.as_deref().and_then(|id| self.agent_store.get(id).ok().flatten()) {
+                let caller = self.agent_store.resolve_principal(meta.caller_id.as_deref().unwrap_or(&agent.owner_id));
+                self.team_bot_queues.submit(&state, &agent, &handle, &caller, submission, None)?;
+                agent.kind == AgentKind::TeamBot && meta.source_repo_cwd.is_none()
+            } else {
+                handle.submit(submission)?;
+                false
+            };
 
             let scheduler = self.scheduler.clone();
             let routine_id = routine.id.clone();
@@ -982,11 +1050,14 @@ impl RoutineExecutor for GatewayState {
             let explicit_notified = handle.explicit_notified_flag();
             tokio::spawn(async move {
                 let mut assistant_reply = String::new();
-                let status = tokio::time::timeout(std::time::Duration::from_secs(600), async {
+                let watch = async {
                     loop {
                         match rx.recv().await {
                             Ok(ev) => {
                                 match &ev.msg {
+                                    EventMsg::TurnDequeued { reason, .. } if reason == "cancelled" => {
+                                        return "interrupted".to_string();
+                                    }
                                     EventMsg::TextDelta { delta, .. } => {
                                         assistant_reply.push_str(delta);
                                     }
@@ -1010,9 +1081,13 @@ impl RoutineExecutor for GatewayState {
                             }
                         }
                     }
-                })
-                .await
-                .unwrap_or_else(|_| "failed: routine turn timed out".to_string());
+                };
+                let status = if coordinated {
+                    watch.await
+                } else {
+                    tokio::time::timeout(std::time::Duration::from_secs(600), watch)
+                        .await.unwrap_or_else(|_| "failed: routine turn timed out".to_string())
+                };
                 scheduler.update_run_result(&routine_id, Some(&sid), &status);
                 if let Some(state) = state_weak.upgrade() {
                     state.notify_agent_state_changed(
@@ -1278,6 +1353,8 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             patch(task_routes::patch_task_thread),
         )
         .route("/api/agents/{id}/work", get(task_routes::get_agent_work))
+        .route("/api/agents/{id}/queue", get(task_routes::get_team_bot_queue))
+        .route("/api/agents/{id}/queue/{queue_id}", delete(task_routes::cancel_team_bot_queue_item))
         .route(
             "/api/agents/{id}/channels",
             get(channel_routes::list_channels),
@@ -1805,8 +1882,8 @@ async fn handle_ws_connection(
                     match global {
                         Ok(ev) => {
                             if let EventMsg::AgentStateChanged { agent_id, families, .. } = &ev.msg
-                                && families.iter().any(|family| family == "connectors")
-                                && !event_state.can_receive_connector_change(&event_caller, agent_id)
+                                && families.iter().any(|family| matches!(family.as_str(), "connectors" | "work" | "queue"))
+                                && !event_state.can_receive_agent_work_change(&event_caller, agent_id)
                             {
                                 continue;
                             }
@@ -2337,7 +2414,7 @@ mod tests {
         let sess_alice: SessionMeta = client
             .post(format!("http://{addr}/api/agents/agt_team_sec_fixer/sessions"))
             .header("X-EA-Principal", "usr_alice")
-            .json(&serde_json::json!({ "cwd": repo.path() }))
+            .json(&serde_json::json!({ "cwd": repo.path(), "use_worktree": true }))
             .send()
             .await
             .unwrap()
@@ -2347,7 +2424,7 @@ mod tests {
         let sess_bob: SessionMeta = client
             .post(format!("http://{addr}/api/agents/agt_team_sec_fixer/sessions"))
             .header("X-EA-Principal", "usr_bob")
-            .json(&serde_json::json!({ "cwd": repo.path() }))
+            .json(&serde_json::json!({ "cwd": repo.path(), "use_worktree": true }))
             .send()
             .await
             .unwrap()
@@ -2619,7 +2696,7 @@ mod tests {
         let sess: SessionMeta = client
             .post(format!("http://{addr}/api/agents/agt_team_sec_fixer/sessions"))
             .header("X-EA-Principal", "usr_dave")
-            .json(&serde_json::json!({ "cwd": repo.path() }))
+            .json(&serde_json::json!({ "cwd": repo.path(), "use_worktree": true }))
             .send()
             .await
             .unwrap()

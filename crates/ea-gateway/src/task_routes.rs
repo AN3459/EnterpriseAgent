@@ -399,6 +399,10 @@ pub async fn get_agent_work(
         })
         .collect();
 
+    let queue = (agent.kind == ea_protocol::AgentKind::TeamBot)
+        .then(|| state.team_bot_queues.snapshot(&state, &agent, &caller))
+        .transpose()
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     Ok(Json(AgentWorkSnapshot {
         agent_id,
         tasks,
@@ -406,6 +410,49 @@ pub async fn get_agent_work(
         async_tasks,
         routines,
         generated_at_ms: now_ms(),
+        queue,
     }))
 }
 
+
+
+fn visible_team_bot(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    agent_id: &str,
+) -> Result<(ea_protocol::AgentProfile, ea_protocol::PrincipalRecord), (StatusCode, String)> {
+    if !state.is_authorized(headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".into()));
+    }
+    let caller = resolve_caller_principal(state, headers)?;
+    let agent = state.agent_store.get(agent_id)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+        .filter(|agent| agent.kind == ea_protocol::AgentKind::TeamBot)
+        .ok_or((StatusCode::NOT_FOUND, "Team Bot not found".into()))?;
+    if !agent.is_visible_to_principal(&caller) {
+        return Err((StatusCode::FORBIDDEN, "agent is not visible".into()));
+    }
+    Ok((agent, caller))
+}
+
+pub async fn get_team_bot_queue(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(agent_id): AxumPath<String>,
+) -> Result<Json<ea_protocol::TeamBotQueueSnapshot>, (StatusCode, String)> {
+    let (agent, caller) = visible_team_bot(&state, &headers, &agent_id)?;
+    state.team_bot_queues.snapshot(&state, &agent, &caller)
+        .map(Json)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+}
+
+pub async fn cancel_team_bot_queue_item(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath((agent_id, queue_id)): AxumPath<(String, String)>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let (agent, caller) = visible_team_bot(&state, &headers, &agent_id)?;
+    state.team_bot_queues.cancel(&state, &agent, &caller, &queue_id)
+        .map(|()| Json(serde_json::json!({ "cancelled": true })))
+        .map_err(|status| (status, "Queued task could not be cancelled".into()))
+}

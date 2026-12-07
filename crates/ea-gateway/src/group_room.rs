@@ -868,6 +868,7 @@ pub fn spawn_group_user_turn(
             client_turn_id: None,
             display_text: None,
             initiator: Some("group_message".to_string()),
+            duplicate_task: None,
         });
         let human_event_seq = room_handle.meta.lock().last_seq;
         let (human_id, human_name) = match &resolved_author {
@@ -1005,6 +1006,7 @@ pub fn spawn_group_user_turn(
             } else {
                 format!("{speaker_block}\n{shared_context}\n{living_memory}\n{author_tag}{room_note}\n{prompt}")
             };
+            let summary_prompt = prompt.clone();
             futs.push((
                 target.id.clone(),
                 tokio::spawn(async move {
@@ -1016,6 +1018,7 @@ pub fn spawn_group_user_turn(
                         ms,
                         cid,
                         p_str,
+                        summary_prompt,
                         atts_c,
                         context_cursor,
                     )
@@ -1103,6 +1106,7 @@ async fn run_single_group_member_turn(
     all_members: Vec<AgentProfile>,
     caller_id: String,
     prompt: String,
+    summary_prompt: String,
     attachments: Vec<AttachmentRef>,
     context_cursor: u64,
 ) -> anyhow::Result<(TurnUsage, String)> {
@@ -1121,14 +1125,13 @@ async fn run_single_group_member_turn(
     let mut rx = worker_h.subscribe();
     let my_client_turn_id = format!("gct_{}", Uuid::new_v4());
 
-    worker_h.submit(Submission {
+    let principal = state.agent_store.resolve_principal(&caller_id);
+    let submission = Submission {
         id: format!("grp_sub_{}", Uuid::new_v4()),
         session_id: worker_sid.clone(),
         op: Op::UserTurn {
             prompt,
-            author: Some(MessageAuthor::from_principal(
-                &state.agent_store.resolve_principal(&caller_id),
-            )),
+            author: Some(MessageAuthor::from_principal(&principal)),
             mentioned_agent_ids: Vec::new(),
             reply_to_seq: None,
             attachments,
@@ -1136,7 +1139,8 @@ async fn run_single_group_member_turn(
             display_text: None,
             initiator: None,
         },
-    })?;
+    };
+    state.team_bot_queues.submit(&state, &member, &worker_h, &principal, submission, Some(&summary_prompt))?;
 
     let mut active_turn_id: Option<String> = None;
     let mut final_usage = TurnUsage {
@@ -1147,7 +1151,7 @@ async fn run_single_group_member_turn(
     };
     let mut text_acc = String::new();
 
-    let _ = tokio::time::timeout(Duration::from_secs(300), async {
+    let watch = async {
         loop {
             match rx.recv().await {
                 Ok(ev) => {
@@ -1172,8 +1176,13 @@ async fn run_single_group_member_turn(
                                 break;
                             }
                         }
+                        EventMsg::TurnDequeued { reason, client_turn_id, .. }
+                            if reason == "cancelled" && client_turn_id.as_deref() == Some(&my_client_turn_id) =>
+                        {
+                            anyhow::bail!("Group member task was cancelled");
+                        }
                         other => {
-                            if active_turn_id.is_some() {
+                            if active_turn_id.is_some() && ev.turn_id.as_ref().is_none_or(|id| active_turn_id.as_ref() == Some(id)) {
                                 if let EventMsg::TextDelta { ref delta, .. } = other {
                                     text_acc.push_str(delta);
                                 }
@@ -1193,8 +1202,13 @@ async fn run_single_group_member_turn(
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
-    })
-    .await;
+        Ok::<_, anyhow::Error>(())
+    };
+    if member.kind == AgentKind::TeamBot && worker_h.meta.lock().source_repo_cwd.is_none() {
+        watch.await?;
+    } else {
+        tokio::time::timeout(Duration::from_secs(300), watch).await??;
+    }
 
     let room_sid = room_handle.meta.lock().session_id.clone();
     let trimmed = text_acc.trim();

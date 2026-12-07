@@ -11,6 +11,7 @@ const domSuites = [
   'settings-and-permission-layout.test.tsx',
   'markdown-gfm-rendering.test.tsx',
   'media-lightbox.test.tsx',
+  'team-bot-queue-visibility.test.tsx',
 ];
 const testFiles = [
   ...readdirSync('tests')

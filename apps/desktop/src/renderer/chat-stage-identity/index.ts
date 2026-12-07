@@ -62,10 +62,11 @@ export function humanIdentityBadge(author: MessageAuthor | null | undefined): st
 /** Group rooms must never downgrade a second human's message into an author-less Steer. */
 export function shouldSendAsSteer(input: {
   isGroupChat: boolean;
+  isTeamBot?: boolean;
   hasNewAttachments: boolean;
   turnActive: boolean;
 }): boolean {
-  return !input.isGroupChat && !input.hasNewAttachments && input.turnActive;
+  return !input.isGroupChat && !input.isTeamBot && !input.hasNewAttachments && input.turnActive;
 }
 
 export function sessionIsGroup(session: SessionMeta | null | undefined): boolean {

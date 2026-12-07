@@ -232,7 +232,7 @@ impl GatewayBotRouter {
         let meta = state
             .create_session_for_agent(
                 Some(format!("@{} · Bot Session", target.handle)),
-                Some(fallback_cwd.clone()),
+                (target.kind != AgentKind::TeamBot).then(|| fallback_cwd.clone()),
                 Some(target.default_mode),
                 None,
                 None,
@@ -324,6 +324,14 @@ impl BotRouter for GatewayBotRouter {
             .as_deref()
             .unwrap_or(&req.sender_session_id);
 
+        if target.kind == AgentKind::TeamBot
+            && sender_key == target.id
+            && req.mode == BotPromptMode::Blocking
+            && state.team_bot_queues.active_in_session(&target.id, &req.sender_session_id)
+        {
+            return Err(BotRouterError::TargetBusy("A Team Bot cannot wait on its own queue".into()));
+        }
+
         // Enforce 4 per-(sender, target) in-flight & 32 outbound per-attempt circuit-breaker.
         let mut lease = self
             .quota
@@ -344,7 +352,10 @@ impl BotRouter for GatewayBotRouter {
             )
             .await?;
 
-        let target_sid = target_handle.meta.lock().session_id.clone();
+        let (target_sid, coordinated) = {
+            let meta = target_handle.meta.lock();
+            (meta.session_id.clone(), target.kind == AgentKind::TeamBot && meta.source_repo_cwd.is_none())
+        };
         let delivery_id = format!("dlv_{}", &Uuid::new_v4().to_string()[..10]);
         let mode_label = match req.mode {
             BotPromptMode::Blocking => "blocking",
@@ -435,22 +446,21 @@ impl BotRouter for GatewayBotRouter {
 
         let my_client_turn_id = format!("bot_ct_{delivery_id}");
 
-        target_handle
-            .submit(Submission {
-                id: format!("bot_sub_{delivery_id}"),
-                session_id: target_sid.clone(),
-                op: Op::UserTurn {
-                    prompt: req.prompt.clone(),
-                    author: None,
-                    mentioned_agent_ids: Vec::new(),
-                    reply_to_seq: None,
-                    attachments,
-                    client_turn_id: Some(my_client_turn_id.clone()),
-                    display_text: None,
-                    initiator: None,
-                },
-            })
-            .map_err(|e| BotRouterError::Internal(e.to_string()))?;
+        let caller = state.agent_store.resolve_principal(&req.caller_principal_id);
+        state.team_bot_queues.submit(&state, &target, &target_handle, &caller, Submission {
+            id: format!("bot_sub_{delivery_id}"),
+            session_id: target_sid.clone(),
+            op: Op::UserTurn {
+                prompt: req.prompt.clone(),
+                author: None,
+                mentioned_agent_ids: Vec::new(),
+                reply_to_seq: None,
+                attachments,
+                client_turn_id: Some(my_client_turn_id.clone()),
+                display_text: None,
+                initiator: None,
+            },
+        }, None).map_err(|error| BotRouterError::Internal(error.to_string()))?;
 
         let mode = req.mode;
         let target_id_c = target.id.clone();
@@ -489,7 +499,7 @@ impl BotRouter for GatewayBotRouter {
             let mut final_status = "completed".to_string();
             let mut final_err: Option<String> = None;
 
-            let _ = tokio::time::timeout(Duration::from_secs(600), async {
+            let watch = async {
                 loop {
                     match rx.recv().await {
                         Ok(ev) => {
@@ -526,8 +536,14 @@ impl BotRouter for GatewayBotRouter {
                                         break;
                                     }
                                 }
+                                EventMsg::TurnDequeued { reason, client_turn_id, .. }
+                                    if reason == "cancelled" && client_turn_id.as_deref() == Some(&my_client_turn_id) =>
+                                {
+                                    final_status = "interrupted".into();
+                                    break;
+                                }
                                 other => {
-                                    if active_turn_id.is_some() {
+                                    if active_turn_id.is_some() && ev.turn_id.as_ref().is_none_or(|id| active_turn_id.as_ref() == Some(id)) {
                                         if let EventMsg::TextDelta { ref delta, .. } = other {
                                             text_acc.push_str(delta);
                                         }
@@ -566,8 +582,13 @@ impl BotRouter for GatewayBotRouter {
                         }
                     }
                 }
-            })
-            .await;
+            };
+            if coordinated {
+                watch.await;
+            } else if tokio::time::timeout(Duration::from_secs(600), watch).await.is_err() {
+                final_status = "failed".into();
+                final_err = Some("target session timed out".into());
+            }
 
             if let Some(rh) = &room_handle_opt {
                 rh.emit_event_msg(EventMsg::GroupTurnStateChanged {
@@ -613,7 +634,7 @@ impl BotRouter for GatewayBotRouter {
                         op: Op::Steer { message: callback },
                     });
                 } else {
-                    let _ = sender_h.submit(Submission {
+                    let submission = Submission {
                         id: format!("cb_turn_{delivery_id_c}"),
                         session_id: sender_session_id,
                         op: Op::UserTurn {
@@ -626,7 +647,20 @@ impl BotRouter for GatewayBotRouter {
                             display_text: None,
                             initiator: Some("bot_callback".to_string()),
                         },
-                    });
+                    };
+                    let meta = sender_h.meta.lock().clone();
+                    if let Some(agent) = meta.agent_id.as_deref().and_then(|id| st.agent_store.get(id).ok().flatten()) {
+                        let mut caller = st.agent_store.resolve_principal(
+                            meta.caller_id.as_deref().unwrap_or(&requested_by_c),
+                        );
+                        caller.display_name = target_handle_name.clone();
+                        caller.employee_id.clear();
+                        let _ = st.team_bot_queues.submit(
+                            &st, &agent, &sender_h, &caller, submission, None,
+                        );
+                    } else {
+                        let _ = sender_h.submit(submission);
+                    }
                 }
             }
         });

@@ -9,7 +9,7 @@
  * - Floating Scroll-to-Bottom CTA (`sand-scroll-bottom-btn`)
  * - Unified Grok Bot `<ChatComposer />` with `+` picker, paste capture, staged tray, `@mention` popover
  */
-import { formatRoutineFinishedBody } from '../../shared/i18n/notification-copy.js';
+import { formatRoutineFinishedBody, formatTeamBotDuplicateReply } from '../../shared/i18n/notification-copy.js';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { localizeApproval } from '../transcript-store/index.js';
 import type {
@@ -23,6 +23,7 @@ import { resolveBoroMoodFromActivity } from '../boro-3d/index.js';
 import {
   resolvePrimaryBoroAgent,
   useAppRuntime,
+  useAgentWork,
   useAppState,
   useSessionTranscript,
   useSidebarState,
@@ -63,6 +64,7 @@ import {
   isSelfHumanMessage,
 } from '../chat-stage-identity/index.js';
 import { useI18n } from '../i18n/index.js';
+import { TeamBotLiveQueueBanner } from '../components/team-bot-live-queue.js';
 import type { Locale } from '../i18n/index.js';
 import { translate } from '../../shared/i18n/index.js';
 
@@ -144,6 +146,7 @@ export const TranscriptStage: React.FC = () => {
   const currentPrincipal = state.authSession?.principal ?? null;
   const isSysAdmin = canConfigureSystem(currentPrincipal);
   const isTeamBot = activeAgent?.kind === 'team_bot';
+  const teamBotQueue = useAgentWork(isTeamBot ? activeAgent.id : undefined)?.queue;
   const canTuneActiveBot = canManageTeamBot(activeAgent, currentPrincipal);
 
   const isGroupRoom = activeAgent?.kind === 'group';
@@ -646,6 +649,14 @@ export const TranscriptStage: React.FC = () => {
         </div>
       )}
 
+      {teamBotQueue && activeAgent && (
+        <TeamBotLiveQueueBanner
+          key={activeAgent.id}
+          queue={teamBotQueue}
+          principalId={currentPrincipal?.id ?? state.activePrincipalId}
+        />
+      )}
+
       {visiblePeers.length > 0 && dismissedPeerSig !== peerSignature && (
         <RepoPeerActivityBanner
           peers={visiblePeers}
@@ -920,10 +931,17 @@ export const TranscriptStage: React.FC = () => {
                       {hasText && (
                         <div className="sand-user-bubble-wrap">
                           <div className="sand-message-hover-actions" data-align="right">
-                            {messageActions}
+                            {!item.queue && messageActions}
                           </div>
                           <div className="sand-user-bubble">{item.prompt}</div>
                         </div>
+                      )}
+                      {item.queue && (
+                        <span className="sand-team-queue__message-state">
+                          {item.queue.cancelled
+                            ? t('teamBotQueue.cancelled')
+                            : t('teamBotQueue.messagePosition', { position: item.queue.position })}
+                        </span>
                       )}
                     </div>
                   );
@@ -1083,7 +1101,11 @@ export const TranscriptStage: React.FC = () => {
                           </div>
                         )}
 
-                        {item.text && !isPassAcknowledgement && (
+                        {item.duplicateTask ? (
+                          <div className="sand-agent-bubble sand-team-queue__reply">
+                            {formatTeamBotDuplicateReply(item.duplicateTask, t)}
+                          </div>
+                        ) : item.text && !isPassAcknowledgement && (
                           <div className="sand-agent-bubble">
                             <MarkdownContent
                               content={item.proactiveRoutine ? formatRoutineFinishedBody(item.text, t) : item.text}

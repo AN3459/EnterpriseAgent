@@ -301,6 +301,9 @@ export function createBotHandlers(host: MainHandlerHost) {
     getAgentWork: async ({ agentId }: MainArguments<'getAgentWork'>) =>
       http.get<AgentWorkSnapshot>(`/api/agents/${encodeURIComponent(agentId)}/work`),
 
+    cancelAgentQueuedTask: async ({ agentId, queueId }: MainArguments<'cancelAgentQueuedTask'>) =>
+      http.delete<{ cancelled: boolean }>(`/api/agents/${encodeURIComponent(agentId)}/queue/${encodeURIComponent(queueId)}`),
+
     listAgentReviews: async ({ agentId, status }: MainArguments<'listAgentReviews'>) => {
       const q = status ? `?status=${encodeURIComponent(status)}` : '';
       return http.get<TeamReviewItem[]>(

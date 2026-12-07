@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import type { AgentMode, AgentProfile, SecurityPreset } from '../../../shared/ea-types.js';
+import type { AgentMode, AgentProfile, SecurityPreset, ServerWorkspaceEntry } from '../../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import { canManageTeamBot } from '../../bot-config-navigation/index.js';
 import { CardField } from '../../components/index.js';
@@ -11,6 +11,7 @@ function runtimeFields(agent: AgentProfile) {
     default_mode: agent.default_mode,
     default_security: agent.default_security,
     isolate_worktree: agent.isolate_worktree,
+    default_workspace_cwd: agent.default_workspace_cwd ?? '',
     allow_bot_collaboration: agent.allow_bot_collaboration ?? true,
     prompts: agent.suggested_prompts.join('\n'),
   };
@@ -23,6 +24,19 @@ export function OverviewTab({ agent }: { agent: AgentProfile }) {
   const editable = canManageTeamBot(agent, state.authSession?.principal);
   const [draft, setDraft] = useState(() => runtimeFields(agent));
   const [saving, setSaving] = useState(false);
+  const [workspaces, setWorkspaces] = useState<ServerWorkspaceEntry[]>([]);
+  const [workspaceListError, setWorkspaceListError] = useState(false);
+
+  useEffect(() => {
+    if (!editable) return;
+    let disposed = false;
+    void runtime.listServerWorkspaces().then((entries) => {
+      if (!disposed) setWorkspaces(entries.filter((entry) => entry.path));
+    }).catch(() => {
+      if (!disposed) setWorkspaceListError(true);
+    });
+    return () => { disposed = true; };
+  }, [runtime, editable]);
 
   useEffect(() => setDraft(runtimeFields(agent)), [agent]);
 
@@ -38,6 +52,7 @@ export function OverviewTab({ agent }: { agent: AgentProfile }) {
       const { prompts, name, ...policy } = draft;
       await runtime.updateAgent(agent.id, {
         ...policy,
+        default_workspace_cwd: policy.default_workspace_cwd || null,
         name: name.trim(),
         suggested_prompts: prompts
           .split('\n')
@@ -99,6 +114,26 @@ export function OverviewTab({ agent }: { agent: AgentProfile }) {
           </select>
         </CardField>
       </div>
+
+      <CardField label={t('teamBotQueue.workspace')}>
+        <select
+          value={draft.default_workspace_cwd}
+          title={draft.default_workspace_cwd || undefined}
+          disabled={!editable}
+          onChange={(e) => update('default_workspace_cwd', e.target.value)}
+        >
+          <option value="">{t('teamBotQueue.managedWorkspace', { id: agent.id })}</option>
+          {draft.default_workspace_cwd && !workspaces.some((entry) => entry.path === draft.default_workspace_cwd) && (
+            <option value={draft.default_workspace_cwd}>{draft.default_workspace_cwd}</option>
+          )}
+          {workspaces.map((entry) => (
+            <option key={entry.path} value={entry.path}>{entry.path}</option>
+          ))}
+        </select>
+        {editable && workspaceListError && (
+          <small role="status" className="sand-team-queue__muted">{t('teamBotQueue.workspaceListError')}</small>
+        )}
+      </CardField>
 
       <label className="sand-checkbox-row">
         <input

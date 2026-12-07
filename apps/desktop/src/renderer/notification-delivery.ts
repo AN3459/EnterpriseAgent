@@ -34,6 +34,7 @@ export function planNotificationDelivery(input: {
   const alwaysSystemLevel =
     input.kind === 'reminder' ||
     input.kind === 'routine_report' ||
+    input.kind === 'team_bot_task_status' ||
     input.kind === 'approval_required' ||
     input.kind === 'system' ||
     input.kind === 'connector_approval_required';
