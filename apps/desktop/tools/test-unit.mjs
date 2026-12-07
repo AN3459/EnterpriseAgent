@@ -10,6 +10,7 @@ const domSuites = [
   'notification-localization.test.tsx',
   'settings-and-permission-layout.test.tsx',
   'markdown-gfm-rendering.test.tsx',
+  'media-lightbox.test.tsx',
 ];
 const testFiles = [
   ...readdirSync('tests')

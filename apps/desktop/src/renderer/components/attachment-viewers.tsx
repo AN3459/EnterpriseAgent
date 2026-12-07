@@ -2,7 +2,7 @@
  * Full-screen Media Lightbox (`sand-media-viewer`) and File Stage Viewer (`sand-file-stage`)
  * modeled directly on `grok-bot-client-source/src/renderer/file-stage/` and `sand-media-viewer`.
  */
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { AttachmentPreviewPayload, AttachmentRef } from '../../shared/ea-types.js';
 import {
   formatAttachmentBytes,
@@ -34,12 +34,21 @@ export const MediaLightboxModal: React.FC<MediaLightboxProps> = ({
   const [currentId, setCurrentId] = useState(activeId);
   const [preview, setPreview] = useState<AttachmentPreviewPayload | null>(initialPreview ?? null);
   const [loading, setLoading] = useState(!initialPreview?.data_url);
+  const dialogRef = useRef<HTMLDialogElement>(null);
 
   const currentIdx = Math.max(
     0,
     images.findIndex((img) => img.attachment_id === currentId),
   );
   const current = images[currentIdx] ?? images[0];
+  const hasImage = current !== undefined;
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!hasImage || !dialog) return;
+    dialog.showModal();
+    return () => dialog.close();
+  }, [hasImage]);
 
   useEffect(() => {
     setCurrentId(activeId);
@@ -73,42 +82,44 @@ export const MediaLightboxModal: React.FC<MediaLightboxProps> = ({
     };
   }, [sessionId, current, initialPreview, loadPreview]);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      } else if (e.key === 'ArrowLeft' && images.length > 1) {
-        const prev = images[(currentIdx - 1 + images.length) % images.length];
-        if (prev) setCurrentId(prev.attachment_id);
-      } else if (e.key === 'ArrowRight' && images.length > 1) {
-        const next = images[(currentIdx + 1) % images.length];
-        if (next) setCurrentId(next.attachment_id);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [currentIdx, images, onClose]);
-
   if (!current) return null;
 
+  const move = (offset: number) => {
+    setCurrentId(images[(currentIdx + offset + images.length) % images.length].attachment_id);
+  };
+
   return (
-    <div
+    <dialog
+      ref={dialogRef}
       className="sand-media-viewer"
-      role="dialog"
-      aria-modal="true"
       aria-label={current.filename}
-      onClick={onClose}
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+      onClick={(event) => {
+        event.stopPropagation();
+        if (event.target instanceof Element && !event.target.closest('button')) onClose();
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          // Keep the native cancel action while leaving any underlying app dialog alone.
+          event.stopPropagation();
+        } else if (images.length > 1 && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+          event.preventDefault();
+          move(event.key === 'ArrowLeft' ? -1 : 1);
+        }
+      }}
     >
-      <div className="sand-media-viewer__top-bar" onClick={(e) => e.stopPropagation()}>
+      <div className="sand-media-viewer__top-bar">
         <div className="sand-media-viewer__caption">
-          <strong>{current.filename}</strong>
+          <strong title={current.filename}>{current.filename}</strong>
           <span>
             {formatAttachmentExtension(current.filename)} ·{' '}
             {formatAttachmentBytes(current.byte_size)}
           </span>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+        <div className="sand-media-viewer__actions">
           <IconButton
             icon="download"
             label={t('attachments.downloadImage')}
@@ -124,17 +135,14 @@ export const MediaLightboxModal: React.FC<MediaLightboxProps> = ({
         </div>
       </div>
 
-      <div className="sand-media-viewer__stage" onClick={(e) => e.stopPropagation()}>
+      <div className="sand-media-viewer__stage">
         {images.length > 1 && (
           <IconButton
             icon="chevron-left"
             label={t('attachments.previous')}
             shape="circle"
             className="sand-media-viewer__nav"
-            onClick={() => {
-              const prev = images[(currentIdx - 1 + images.length) % images.length];
-              if (prev) setCurrentId(prev.attachment_id);
-            }}
+            onClick={() => move(-1)}
           />
         )}
         {loading ? (
@@ -150,14 +158,11 @@ export const MediaLightboxModal: React.FC<MediaLightboxProps> = ({
             label={t('attachments.next')}
             shape="circle"
             className="sand-media-viewer__nav"
-            onClick={() => {
-              const next = images[(currentIdx + 1) % images.length];
-              if (next) setCurrentId(next.attachment_id);
-            }}
+            onClick={() => move(1)}
           />
         )}
       </div>
-    </div>
+    </dialog>
   );
 };
 
