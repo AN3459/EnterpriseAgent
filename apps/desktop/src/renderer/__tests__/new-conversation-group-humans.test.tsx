@@ -3,7 +3,9 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { AgentProfile, AuthSessionInfo, PrincipalRecord } from '../../shared/ea-types.js';
+import { translate } from '../../shared/i18n/index.js';
 import { AppRuntime, AppRuntimeProvider } from '../app-runtime/index.js';
+import { t } from '../i18n/index.js';
 import { NewConversationStage } from '../views/new-conversation-stage.js';
 
 const alice = {
@@ -204,6 +206,9 @@ it('auto-adds Boro when only human colleagues are selected', async () => {
   await mount();
   await click('new-chat-human-usr_bob');
   expect(container.textContent).toContain('auto-added group assistant');
+  expect(
+    container.querySelector('.sand-new-group-lead-strip [aria-pressed="true"]')?.textContent,
+  ).toBe('@boro');
   await click('new-chat-create-group');
   expect(createGroup).toHaveBeenCalled();
   const input = createGroup.mock.calls.at(-1)?.[0];
@@ -211,4 +216,67 @@ it('auto-adds Boro when only human colleagues are selected', async () => {
   if (!input) return;
   expect(input.member_agent_ids).toEqual(['agt_boro']);
   expect(input.human_member_ids).toEqual(['usr_alice', 'usr_bob']);
+});
+
+it('sets the group name, lead and visibility using the labeled creation controls', async () => {
+  const teamBot: AgentProfile = {
+    ...boro,
+    id: 'release-bot',
+    kind: 'team_bot',
+    name: 'Release Coordinator',
+    handle: 'release',
+  };
+  runtime.appStore.update((state) => ({
+    ...state,
+    composingGroupMode: true,
+    agents: [boro, teamBot],
+  }));
+  const createGroup = vi
+    .spyOn(runtime, 'createGroup')
+    .mockResolvedValue({ ...boro, id: 'group_3', kind: 'group' });
+  await mount();
+  expect(container.querySelector('.sand-new-chat-header-identity h1')).toBeTruthy();
+  expect(
+    container.querySelector('.sand-new-chat-to-input')?.closest('.sand-field-control'),
+  ).toBeTruthy();
+  await click('new-chat-bot-release-bot');
+
+  const nameInput = Array.from(container.querySelectorAll<HTMLInputElement>('input')).find(
+    (input) => input.labels?.[0]?.textContent === t('groupModal.name'),
+  );
+  const visibility = Array.from(container.querySelectorAll('select')).find(
+    (select) => select.labels?.[0]?.textContent === t('newChat.visibility'),
+  );
+  const lead = Array.from(
+    container.querySelectorAll<HTMLButtonElement>('.sand-lead-choice-pill'),
+  ).find((button) => button.textContent === '@release');
+  if (!nameInput || !visibility || !lead) throw new Error('Missing group settings controls');
+
+  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+  await act(async () => {
+    setValue?.call(nameInput, 'Release review');
+    nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    visibility.value = 'restricted';
+    visibility.dispatchEvent(new Event('change', { bubbles: true }));
+    lead.click();
+  });
+  expect(container.querySelector('h1')?.textContent).toBe('Release review');
+  expect(lead.getAttribute('aria-pressed')).toBe('true');
+  await click('new-chat-create-group');
+  expect(createGroup).toHaveBeenCalledWith(
+    expect.objectContaining({
+      name: 'Release review',
+      primary_agent_id: teamBot.id,
+      visibility: 'restricted',
+      member_agent_ids: [boro.id, teamBot.id],
+    }),
+  );
+});
+
+it('localizes the creation fields and interpolates the suggested group name', () => {
+  for (const locale of ['zh-CN', 'en-US', 'ja-JP'] as const) {
+    expect(translate(locale, 'newChat.groupNamePlaceholder', { name: 'Boro' })).toContain('Boro');
+    expect(translate(locale, 'newChat.noMatchingBots')).not.toBe('newChat.noMatchingBots');
+    expect(translate(locale, 'workspace.customPath')).not.toBe('workspace.customPath');
+  }
 });
