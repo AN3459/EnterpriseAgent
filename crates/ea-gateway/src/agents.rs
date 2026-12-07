@@ -1,17 +1,18 @@
 //! Persistent store for EnterpriseAgent archetypes (`Personal` Assistants & `TeamBot` Digital Employees),
 //! enterprise employee principals, and host-side Service Account / Bot Secrets injected by EgressProxyBridge.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use ea_extensions::SkillRegistry;
 use ea_protocol::{
     BotVisibility,
     AgentKind, AgentMode, AgentProfile, AuthCapabilities, AuthSessionInfo, BotSecretView,
-    PrincipalRecord, SecurityPreset, SystemRole, now_ms,
+    BulkImportRowFailure, BulkImportUserRow, BulkImportUsersRequest, BulkImportUsersResult,
+    BulkUserConflictMode, PrincipalRecord, SecurityPreset, SystemRole, now_ms,
 };
 use parking_lot::Mutex;
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -123,6 +124,185 @@ fn validate_and_check_unique_email(
     Ok(email.to_string())
 }
 
+pub(crate) struct BulkImportOutcome {
+    pub result: BulkImportUsersResult,
+    pub created: Vec<PrincipalRecord>,
+    pub updated: Vec<PrincipalRecord>,
+}
+
+struct ImportDirectory {
+    records: HashMap<String, PrincipalRecord>,
+    by_employee: HashMap<String, String>,
+    by_email: HashMap<String, String>,
+    system_admins: usize,
+}
+
+impl ImportDirectory {
+    fn new(records: Vec<PrincipalRecord>) -> Self {
+        let mut directory = Self {
+            records: HashMap::new(),
+            by_employee: HashMap::new(),
+            by_email: HashMap::new(),
+            system_admins: 0,
+        };
+        for principal in records {
+            directory.record(principal);
+        }
+        directory
+    }
+
+    fn record(&mut self, principal: PrincipalRecord) {
+        if let Some(old) = self.records.insert(principal.id.clone(), principal.clone()) {
+            self.by_employee.remove(&old.employee_id.to_lowercase());
+            self.by_email.remove(&old.email.to_lowercase());
+            self.system_admins -= usize::from(old.system_role == SystemRole::SystemAdmin);
+        }
+        self.by_employee.insert(principal.employee_id.to_lowercase(), principal.id.clone());
+        if !principal.email.is_empty() {
+            self.by_email.insert(principal.email.to_lowercase(), principal.id.clone());
+        }
+        self.system_admins += usize::from(principal.system_role == SystemRole::SystemAdmin);
+    }
+
+    fn existing(&self, id: Option<&str>, employee_id: &str) -> Result<Option<&PrincipalRecord>, &'static str> {
+        let by_id = id.and_then(|id| self.records.get(id));
+        let by_employee = self.by_employee.get(&employee_id.to_lowercase()).and_then(|id| self.records.get(id));
+        if let (Some(by_id), Some(by_employee)) = (by_id, by_employee)
+            && by_id.id != by_employee.id
+        {
+            return Err("identity_conflict");
+        }
+        Ok(by_employee.or(by_id))
+    }
+
+    fn next_id(&self, employee_id: &str) -> String {
+        let base = format!("usr_{}", employee_slug(employee_id));
+        if !self.records.contains_key(&base) {
+            return base;
+        }
+        (2..).map(|suffix| format!("{base}_{suffix}")).find(|id| !self.records.contains_key(id)).unwrap()
+    }
+}
+
+fn employee_slug(employee_id: &str) -> String {
+    let slug: String = employee_id.chars().take(64).map(|ch| {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+            ch.to_ascii_lowercase()
+        } else {
+            '_'
+        }
+    }).collect();
+    if slug.trim_matches('_').is_empty() {
+        let digest = Sha256::digest(employee_id.as_bytes());
+        return digest[..6].iter().map(|byte| format!("{byte:02x}")).collect();
+    }
+    slug
+}
+
+fn valid_password_length(password: &str) -> bool {
+    !password.trim().is_empty() && (6..=128).contains(&password.chars().count())
+}
+
+fn validate_import_email(email: &str) -> bool {
+    email.split_once('@').is_some_and(|(local, domain)| {
+        !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+            && !email.chars().any(|c| c.is_whitespace() || c.is_control())
+    })
+}
+
+enum ImportAction {
+    Skip,
+    Save { principal: PrincipalRecord, password: Option<String>, is_new: bool },
+}
+
+fn prepare_import(
+    directory: &ImportDirectory,
+    row: BulkImportUserRow,
+    seen_employees: &mut HashSet<String>,
+    seen_emails: &mut HashSet<String>,
+    seen_ids: &mut HashSet<String>,
+    on_conflict: BulkUserConflictMode,
+    default_password: Option<&str>,
+) -> Result<ImportAction, &'static str> {
+    let employee_id = row.employee_id.trim();
+    let name = row.display_name.trim();
+    if employee_id.is_empty() { return Err("missing_employee_id"); }
+    if name.is_empty() { return Err("missing_display_name"); }
+    let email = row.email.trim();
+    if !seen_employees.insert(employee_id.to_lowercase()) { return Err("duplicate_employee_id"); }
+    if !email.is_empty() && !seen_emails.insert(email.to_lowercase()) { return Err("duplicate_email"); }
+    let id = row.id.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    if let Some(id) = id {
+        if id.len() > 128 || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')) {
+            return Err("invalid_id");
+        }
+    }
+    let existing = directory.existing(id, employee_id)?;
+    if existing.is_some() && on_conflict == BulkUserConflictMode::Skip {
+        return Ok(ImportAction::Skip);
+    }
+    let role = row.system_role.or_else(|| existing.map(|record| record.system_role)).unwrap_or_default();
+    if existing.is_some_and(|record| record.system_role == SystemRole::SystemAdmin)
+        && role != SystemRole::SystemAdmin && directory.system_admins == 1
+    {
+        return Err("last_system_admin");
+    }
+    let is_new = existing.is_none();
+    let password = row.password.as_deref().map(str::trim).filter(|value| !value.is_empty())
+        .or_else(|| if is_new { default_password } else { None });
+    if (is_new && password.is_none()) || password.is_some_and(|value| !valid_password_length(value)) {
+        return Err("invalid_password");
+    }
+    let effective_id = existing.map(|record| record.id.clone())
+        .or_else(|| id.map(str::to_string)).unwrap_or_else(|| directory.next_id(employee_id));
+    if !seen_ids.insert(effective_id.clone()) { return Err("duplicate_id"); }
+    let email = if !email.is_empty() {
+        email.to_string()
+    } else if let Some(record) = existing {
+        record.email.clone()
+    } else {
+        let fallback = format!("{}@enterprise.local", employee_id.to_lowercase());
+        if validate_import_email(&fallback) { fallback }
+        else { format!("{}@enterprise.local", employee_slug(employee_id)) }
+    };
+    if !email.is_empty() && !validate_import_email(&email) { return Err("invalid_email"); }
+    if directory.by_email.get(&email.to_lowercase()).is_some_and(|owner| *owner != effective_id) {
+        return Err("email_in_use");
+    }
+    Ok(ImportAction::Save {
+        principal: PrincipalRecord {
+            id: effective_id,
+            employee_id: employee_id.to_string(),
+            display_name: name.to_string(),
+            email,
+            department: row.department.trim().to_string(),
+            role_title: row.role_title.trim().to_string(),
+            location: row.location.trim().to_string(),
+            manager_name: row.manager_name.trim().to_string(),
+            system_role: role,
+        },
+        password: password.map(str::to_string),
+        is_new,
+    })
+}
+
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ChangePasswordError {
+    #[error("principal not found")]
+    NotFound,
+    #[error("invalid_current_password")]
+    InvalidCurrentPassword,
+    #[error("invalid_new_password_length")]
+    TooShort,
+    #[error("same_as_current_password")]
+    SameAsCurrent,
+    #[error("Invalid or expired session token")]
+    InvalidSession,
+    #[error(transparent)]
+    Storage(#[from] rusqlite::Error),
+}
+
 pub struct AgentStore {
     conn: Mutex<Connection>,
 }
@@ -152,7 +332,8 @@ impl AgentStore {
                  principal_id TEXT NOT NULL,
                  remember_me INTEGER NOT NULL DEFAULT 1,
                  issued_at_ms INTEGER NOT NULL,
-                 expires_at_ms INTEGER NOT NULL
+                 expires_at_ms INTEGER NOT NULL,
+                 source TEXT NOT NULL DEFAULT 'session_token'
              );
              CREATE INDEX IF NOT EXISTS idx_auth_sessions_principal ON auth_sessions(principal_id);
              CREATE TABLE IF NOT EXISTS agents (
@@ -178,6 +359,13 @@ impl AgentStore {
              CREATE INDEX IF NOT EXISTS idx_bot_secrets_agent ON bot_secrets(agent_id, updated_at_ms DESC);",
         )?;
         Self::migrate_principals_schema(&conn)?;
+        let has_auth_source: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('auth_sessions') WHERE name = 'source')",
+            [], |row| row.get(0),
+        )?;
+        if !has_auth_source {
+            conn.execute("ALTER TABLE auth_sessions ADD COLUMN source TEXT NOT NULL DEFAULT 'session_token'", [])?;
+        }
         let store = Self {
             conn: Mutex::new(conn),
         };
@@ -406,12 +594,10 @@ impl AgentStore {
                 params![id],
                 |r| r.get(0),
             )
-            .ok();
+            .optional()?;
         let resolved_hash = match raw_password.map(str::trim).filter(|s| !s.is_empty()) {
             Some(pw) => hash_password(pw),
-            None => existing_hash
-                .filter(|h| !h.trim().is_empty())
-                .unwrap_or_else(|| hash_password(DEFAULT_DEMO_PASSWORD)),
+            None => existing_hash.unwrap_or_else(|| hash_password(DEFAULT_DEMO_PASSWORD)),
         };
 
         conn.execute(
@@ -444,6 +630,78 @@ impl AgentStore {
             ],
         )?;
         Ok(())
+    }
+
+    pub(crate) fn bulk_import_principals(
+        &self,
+        request: BulkImportUsersRequest,
+    ) -> anyhow::Result<BulkImportOutcome> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut directory = ImportDirectory::new(Self::list_principals_on(&tx)?);
+        let mut result = BulkImportUsersResult::default();
+        let (mut created, mut updated) = (Vec::new(), Vec::new());
+        let (mut seen_employees, mut seen_emails, mut seen_ids) = (HashSet::new(), HashSet::new(), HashSet::new());
+        let default_password = request.default_password.as_deref().map(str::trim).filter(|value| !value.is_empty());
+        for row in request.rows {
+            let row_number = row.row_number;
+            let employee_id = row.employee_id.trim().to_string();
+            match prepare_import(&directory, row, &mut seen_employees, &mut seen_emails, &mut seen_ids,
+                request.on_conflict, default_password)
+            {
+                Ok(ImportAction::Skip) => result.skipped_count += 1,
+                Ok(ImportAction::Save { principal, password, is_new }) => {
+                    Self::write_principal(&tx, &principal, password.as_deref())?;
+                    directory.record(principal.clone());
+                    if is_new {
+                        result.created_count += 1;
+                        created.push(principal);
+                    } else {
+                        result.updated_count += 1;
+                        updated.push(principal);
+                    }
+                }
+                Err(reason) => result.failures.push(BulkImportRowFailure {
+                    row_number, employee_id, reason: reason.to_string(),
+                }),
+            }
+        }
+        tx.commit()?;
+        Ok(BulkImportOutcome { result, created, updated })
+    }
+
+    pub(crate) fn change_own_password(
+        &self,
+        principal_id: &str,
+        session_token: &str,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<usize, ChangePasswordError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored: String = tx.query_row(
+            "SELECT password_hash FROM principals WHERE id = ?1", [principal_id], |row| row.get(0),
+        ).optional()?.ok_or(ChangePasswordError::NotFound)?;
+        let signed_in: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM auth_sessions WHERE token = ?1 AND principal_id = ?2 AND expires_at_ms >= ?3)",
+            params![session_token, principal_id, now_ms()], |row| row.get(0),
+        )?;
+        if !signed_in { return Err(ChangePasswordError::InvalidSession); }
+        if !verify_password(&stored, current_password) {
+            return Err(ChangePasswordError::InvalidCurrentPassword);
+        }
+        if !valid_password_length(new_password) { return Err(ChangePasswordError::TooShort); }
+        if verify_password(&stored, new_password) {
+            return Err(ChangePasswordError::SameAsCurrent);
+        }
+        tx.execute("UPDATE principals SET password_hash = ?2 WHERE id = ?1",
+                   params![principal_id, hash_password(new_password)])?;
+        let revoked = tx.execute(
+            "DELETE FROM auth_sessions WHERE principal_id = ?1 AND token <> ?2",
+            params![principal_id, session_token],
+        )?;
+        tx.commit()?;
+        Ok(revoked)
     }
 
     /// Authenticates an employee by `employee_id`, `id`, or `email` against the salted SHA-256 hash.
@@ -483,6 +741,26 @@ impl AgentStore {
         remember_me: bool,
         source: &str,
     ) -> anyhow::Result<AuthSessionInfo> {
+        self.issue_auth_session(principal_id, remember_me, source, None)?
+            .ok_or_else(|| anyhow::anyhow!("Could not issue auth session"))
+    }
+
+    pub(crate) fn create_local_auth_session(
+        &self,
+        principal_id: &str,
+        remember_me: bool,
+        password: &str,
+    ) -> anyhow::Result<Option<AuthSessionInfo>> {
+        self.issue_auth_session(principal_id, remember_me, "local_sqlite", Some(password))
+    }
+
+    fn issue_auth_session(
+        &self,
+        principal_id: &str,
+        remember_me: bool,
+        source: &str,
+        local_password: Option<&str>,
+    ) -> anyhow::Result<Option<AuthSessionInfo>> {
         let principal = self.resolve_principal(principal_id);
         let capabilities = self.compute_capabilities(&principal);
         let token = format!("eas_{}", Uuid::new_v4().simple());
@@ -495,19 +773,28 @@ impl AgentStore {
         let expires_at_ms = issued_at_ms + ttl;
 
         let conn = self.conn.lock();
+        if let Some(password) = local_password {
+            let hash: Option<String> = conn.query_row(
+                "SELECT password_hash FROM principals WHERE id = ?1", [principal_id], |row| row.get(0),
+            ).optional()?;
+            if !hash.is_some_and(|hash| verify_password(&hash, password)) {
+                return Ok(None);
+            }
+        }
         conn.execute(
-            "INSERT INTO auth_sessions (token, principal_id, remember_me, issued_at_ms, expires_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO auth_sessions (token, principal_id, remember_me, issued_at_ms, expires_at_ms, source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 token,
                 principal.id,
                 if remember_me { 1i64 } else { 0i64 },
                 issued_at_ms,
                 expires_at_ms,
+                source,
             ],
         )?;
 
-        Ok(AuthSessionInfo {
+        Ok(Some(AuthSessionInfo {
             session_token: token,
             principal,
             capabilities,
@@ -515,7 +802,7 @@ impl AgentStore {
             issued_at_ms,
             expires_at_ms,
             source: source.to_string(),
-        })
+        }))
     }
 
     pub fn resolve_auth_session(&self, token: &str) -> anyhow::Result<Option<AuthSessionInfo>> {
@@ -523,17 +810,17 @@ impl AgentStore {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let row_opt: Option<(String, i64, i64, i64)> = {
+        let row_opt: Option<(String, i64, i64, i64, String)> = {
             let conn = self.conn.lock();
             conn.query_row(
-                "SELECT principal_id, remember_me, issued_at_ms, expires_at_ms
+                "SELECT principal_id, remember_me, issued_at_ms, expires_at_ms, source
                  FROM auth_sessions WHERE token = ?1",
                 params![trimmed],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
             .ok()
         };
-        let Some((principal_id, remember_flag, issued_at_ms, expires_at_ms)) = row_opt else {
+        let Some((principal_id, remember_flag, issued_at_ms, expires_at_ms, source)) = row_opt else {
             return Ok(None);
         };
         if now_ms() > expires_at_ms {
@@ -549,8 +836,15 @@ impl AgentStore {
             remember_me: remember_flag != 0,
             issued_at_ms,
             expires_at_ms,
-            source: "session_token".to_string(),
+            source,
         }))
+    }
+
+    pub(crate) fn is_auth_session_active(&self, token: &str, principal_id: &str) -> bool {
+        self.conn.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM auth_sessions WHERE token = ?1 AND principal_id = ?2 AND expires_at_ms >= ?3)",
+            params![token, principal_id, now_ms()], |row| row.get(0),
+        ).unwrap_or(false)
     }
 
     pub fn revoke_auth_session(&self, token: &str) -> anyhow::Result<bool> {

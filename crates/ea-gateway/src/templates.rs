@@ -13,7 +13,7 @@ use ea_protocol::{
 use serde::Deserialize;
 
 use crate::GatewayState;
-use crate::routes_ext::{project_agent_for_viewer, resolve_caller_principal};
+use crate::routes_ext::{project_agent_for_viewer, provision_team_bot, resolve_caller_principal};
 
 /// Builds a literal-preserving creator context. `$`, `$&`, `$100` and `$PATH` are never expanded.
 pub fn build_creator_context(role: &str, tools: &[String]) -> String {
@@ -118,6 +118,10 @@ pub fn builtin_templates() -> Vec<BotTemplateRecipe> {
 pub struct CreateFromTemplateRequest {
     pub template_id: String,
     #[serde(default)]
+    pub target_kind: Option<AgentKind>,
+    #[serde(default)]
+    pub visibility: Option<BotVisibility>,
+    #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub handle: Option<String>,
@@ -175,6 +179,14 @@ pub async fn create_from_template(
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
     let caller = resolve_caller_principal(&state, &headers)?;
+    let kind = req.target_kind.unwrap_or(AgentKind::Personal);
+    let team = kind == AgentKind::TeamBot;
+    if kind == AgentKind::Group {
+        return Err((StatusCode::BAD_REQUEST, "Templates create personal assistants or Team Bots".into()));
+    }
+    if team && !caller.system_role.can_manage_team_bots() {
+        return Err((StatusCode::FORBIDDEN, "Team Bot Admin or System Admin privileges required to create a Team Bot".into()));
+    }
     let mut recipe = req
         .custom_recipe
         .clone()
@@ -188,7 +200,7 @@ pub async fn create_from_template(
     if req.initiator.as_deref() == Some("template_import")
         && let Ok(existing) = state.agent_store.list_all()
         && let Some(found) = existing.into_iter().find(|agent| {
-            agent.owner_id == caller.id
+            agent.kind == kind && agent.owner_id == caller.id
                 && agent.template_id.as_deref() == Some(recipe.id.as_str())
                 && req
                     .name
@@ -220,6 +232,7 @@ pub async fn create_from_template(
         .filter(|v| !v.is_empty())
         .map(ToString::to_string)
         .unwrap_or_else(|| sanitize_handle(&name));
+    let handle = if team { crate::routes_ext::sanitize_handle(&handle) } else { handle };
     let role = req.role.clone().or_else(|| recipe.role.clone());
     let creator_context = req
         .creator_context
@@ -227,8 +240,8 @@ pub async fn create_from_template(
         .unwrap_or_else(|| build_creator_context(role.as_deref().unwrap_or(""), &req.tools));
     let now = now_ms();
     let profile = AgentProfile {
-        id: format!("agt_personal_{}", &uuid::Uuid::new_v4().to_string()[..8]),
-        kind: AgentKind::Personal,
+        id: format!("agt_{}_{}", if team { "team" } else { "personal" }, &uuid::Uuid::new_v4().to_string()[..8]),
+        kind,
         name,
         handle,
         description: recipe.description.clone(),
@@ -238,8 +251,8 @@ pub async fn create_from_template(
         owner_id: caller.id.clone(),
         owner_display_name: caller.display_name.clone(),
         owner_department: caller.department.clone(),
-        managers: vec![],
-        published: false,
+        managers: if team { vec![caller.id.clone()] } else { vec![] },
+        published: team,
         default_mode: AgentMode::Execute,
         default_security: SecurityPreset::AutoSafe,
         isolate_worktree: false,
@@ -256,7 +269,7 @@ pub async fn create_from_template(
         member_agent_ids: vec![],
         primary_agent_id: None,
         human_member_ids: vec![],
-        visibility: BotVisibility::Private,
+        visibility: if team { req.visibility.unwrap_or(BotVisibility::Organization) } else { BotVisibility::Private },
         access_grants: vec![],
         allow_member_add_bot: true,
         title: recipe.title.clone(),
@@ -277,24 +290,29 @@ pub async fn create_from_template(
         created_at_ms: now,
         updated_at_ms: now,
     };
-    state
-        .agent_store
-        .upsert(&profile)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let workspace = if team {
+        provision_team_bot(&state, &profile, &caller, recipe.memories.iter().map(|memory| memory.content.clone()))?
+    } else {
+        state
+            .agent_store
+            .upsert(&profile)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    for memory in &recipe.memories {
-        let _ = state.memory_store.upsert_detailed(
-            MemoryScope::Agent,
-            None,
-            Some(&profile.id),
-            Some(&caller.id),
-            &memory.key,
-            &memory.content,
-            vec!["template".to_string()],
-            memory.tier,
-            now,
-        );
-    }
+        for memory in &recipe.memories {
+            let _ = state.memory_store.upsert_detailed(
+                MemoryScope::Agent,
+                None,
+                Some(&profile.id),
+                Some(&caller.id),
+                &memory.key,
+                &memory.content,
+                vec!["template".to_string()],
+                memory.tier,
+                now,
+            );
+        }
+        state.data_dir.clone()
+    };
     for routine in &recipe.routines {
         let trigger = if let Some(cron) = &routine.cron {
             RoutineTrigger::Cron { expr: cron.clone() }
@@ -305,7 +323,7 @@ pub async fn create_from_template(
         };
         let _ = state.scheduler.create_with_agent(
             routine.name.clone(),
-            state.data_dir.clone(),
+            workspace.clone(),
             routine.prompt.clone(),
             AgentMode::Execute,
             trigger,

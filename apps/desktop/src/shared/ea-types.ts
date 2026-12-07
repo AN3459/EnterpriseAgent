@@ -49,6 +49,62 @@ export interface PrincipalRecord {
   system_role?: SystemRole;
 }
 
+export type BulkUserConflictMode = 'skip' | 'update';
+
+export interface BulkImportUserRow {
+  row_number: number;
+  id?: string;
+  employee_id: string;
+  display_name: string;
+  email?: string;
+  department?: string;
+  role_title?: string;
+  location?: string;
+  manager_name?: string;
+  system_role?: SystemRole;
+  password?: string;
+}
+
+export interface BulkImportUsersRequest {
+  rows: BulkImportUserRow[];
+  on_conflict: BulkUserConflictMode;
+  default_password?: string;
+}
+
+export interface BulkImportRowFailure {
+  row_number: number;
+  employee_id: string;
+  reason: string;
+}
+
+export interface BulkImportUsersResult {
+  created_count: number;
+  updated_count: number;
+  skipped_count: number;
+  failures: BulkImportRowFailure[];
+}
+
+export type EmployeeSheetError =
+  | 'legacy_xls'
+  | 'unsupported_file'
+  | 'file_too_large'
+  | 'malformed_sheet'
+  | 'missing_headers'
+  | 'duplicate_headers'
+  | 'too_many_rows'
+  | 'no_rows'
+  | 'file_io';
+
+export interface ParsedEmployeeSheet {
+  filename: string;
+  rows: BulkImportUserRow[];
+  failures: BulkImportRowFailure[];
+}
+
+export type EmployeeSheetResult =
+  | { ok: true; sheet: ParsedEmployeeSheet }
+  | { ok: false; error: EmployeeSheetError };
+
 export interface AuthCapabilities {
   can_configure_system: boolean;
   can_manage_team_bots: boolean;

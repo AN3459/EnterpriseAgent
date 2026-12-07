@@ -15,6 +15,8 @@ import {
   SearchField,
   SegmentedControl,
 } from '../../components/index.js';
+import { canConfigureSystem, canCreateTeamBot } from '../../bot-config-navigation/index.js';
+import { BulkUserImportDialog } from './bulk-user-import-dialog.js';
 import { profileSaveError } from './profile-save-error.js';
 
 type Tab = 'users' | 'bots' | 'groups';
@@ -65,7 +67,13 @@ export const AdminConsolePanel: React.FC = () => {
   const state = useAppState();
   const { t } = useI18n();
   const [overview, setOverview] = React.useState<AdminSystemOverview | null>(null);
-  const [tab, setTab] = React.useState<Tab>('users');
+  const principal = state.authSession?.principal;
+  const systemAdmin = canConfigureSystem(principal);
+  const canCreate = canCreateTeamBot(principal);
+  const [selectedTab, setTab] = React.useState<Tab>('users');
+  const tab = systemAdmin ? selectedTab : 'bots';
+  const [showImport, setShowImport] = React.useState(false);
+  const [botQuery, setBotQuery] = React.useState('');
   const [profileEditor, setProfileEditor] = React.useState<ProfileEditor | null>(null);
   const [query, setQuery] = React.useState('');
   const [roleFilter, setRoleFilter] = React.useState<'all' | SystemRole>('all');
@@ -87,6 +95,7 @@ export const AdminConsolePanel: React.FC = () => {
   const [groupPick, setGroupPick] = React.useState<Record<string, string>>({});
 
   const load = React.useCallback(async () => {
+    if (!systemAdmin) return;
     try {
       const next = await runtime.mainRpc.getAdminSystemOverview();
       setOverview(next);
@@ -94,7 +103,7 @@ export const AdminConsolePanel: React.FC = () => {
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
-  }, [runtime]);
+  }, [runtime, systemAdmin]);
 
   React.useEffect(() => {
     void load();
@@ -311,30 +320,32 @@ export const AdminConsolePanel: React.FC = () => {
         <IconButton icon="refresh" label={t('adminConsole.adminRefresh')} onClick={() => void load()} />
       </div>
 
-      <div className="sand-admin-stats">
-        <div className="sand-admin-stat" data-testid="admin-stat-users">
-          <strong>{overview?.stats.total_users ?? 0}</strong>
-          <span>{t('adminConsole.adminTotalUsers')}</span>
-          <small>{t('adminConsole.adminStatsUsersHint')}</small>
+      {systemAdmin && (
+        <div className="sand-admin-stats">
+          <div className="sand-admin-stat" data-testid="admin-stat-users">
+            <strong>{overview?.stats.total_users ?? 0}</strong>
+            <span>{t('adminConsole.adminTotalUsers')}</span>
+            <small>{t('adminConsole.adminStatsUsersHint')}</small>
+          </div>
+          <div className="sand-admin-stat">
+            <strong>
+              {(overview?.stats.system_admin_count ?? 0) + (overview?.stats.team_bot_admin_count ?? 0)}
+            </strong>
+            <span>{t('adminConsole.adminAdmins')}</span>
+            <small>{t('adminConsole.adminStatsAdminsHint')}</small>
+          </div>
+          <div className="sand-admin-stat">
+            <strong>{overview?.stats.total_team_bots ?? 0}</strong>
+            <span>{t('adminConsole.adminTotalBots')}</span>
+            <small>{t('adminConsole.adminBotsHint')}</small>
+          </div>
+          <div className="sand-admin-stat">
+            <strong>{overview?.stats.total_groups ?? 0}</strong>
+            <span>{t('adminConsole.adminTotalGroups')}</span>
+            <small>{t('adminConsole.adminGroupsHint')}</small>
+          </div>
         </div>
-        <div className="sand-admin-stat">
-          <strong>
-            {(overview?.stats.system_admin_count ?? 0) + (overview?.stats.team_bot_admin_count ?? 0)}
-          </strong>
-          <span>{t('adminConsole.adminAdmins')}</span>
-          <small>{t('adminConsole.adminStatsAdminsHint')}</small>
-        </div>
-        <div className="sand-admin-stat">
-          <strong>{overview?.stats.total_team_bots ?? 0}</strong>
-          <span>{t('adminConsole.adminTotalBots')}</span>
-          <small>{t('adminConsole.adminBotsHint')}</small>
-        </div>
-        <div className="sand-admin-stat">
-          <strong>{overview?.stats.total_groups ?? 0}</strong>
-          <span>{t('adminConsole.adminTotalGroups')}</span>
-          <small>{t('adminConsole.adminGroupsHint')}</small>
-        </div>
-      </div>
+      )}
 
       {error && (
         <div className="sand-admin-error" role="alert">
@@ -347,16 +358,18 @@ export const AdminConsolePanel: React.FC = () => {
         </div>
       )}
 
-      <SegmentedControl<Tab>
-        ariaLabel={t('adminConsole.adminTitle')}
-        value={tab}
-        onChange={setTab}
-        options={[
-          { value: 'users', label: t('adminConsole.adminUsers') },
-          { value: 'bots', label: t('adminConsole.adminBots') },
-          { value: 'groups', label: t('adminConsole.adminGroups') },
-        ]}
-      />
+      {systemAdmin && (
+        <SegmentedControl<Tab>
+          ariaLabel={t('adminConsole.adminTitle')}
+          value={tab}
+          onChange={setTab}
+          options={[
+            { value: 'users', label: t('adminConsole.adminUsers') },
+            { value: 'bots', label: t('adminConsole.adminBots') },
+            { value: 'groups', label: t('adminConsole.adminGroups') },
+          ]}
+        />
+      )}
 
       {tab === 'users' && (
         <div className="sand-admin-users">
@@ -382,6 +395,10 @@ export const AdminConsolePanel: React.FC = () => {
               onClick={() => setShowNewUser((v) => !v)}
             >
               {t('adminConsole.adminAddUser')}
+            </button>
+            <button type="button" className="sand-btn" data-testid="admin-bulk-import-btn"
+              onClick={() => setShowImport(true)}>
+              {t('employeeImport.button')}
             </button>
           </div>
 
@@ -678,7 +695,19 @@ export const AdminConsolePanel: React.FC = () => {
 
       {tab === 'bots' && (
         <div className="sand-admin-list" data-testid="admin-bots-list">
-          {(overview?.virtual_employees ?? []).map((bot) => (
+          <div className="sand-admin-toolbar">
+            <SearchField label={t('teamBotCreation.searchBots')} value={botQuery} onChange={setBotQuery} />
+            {canCreate && (
+              <button type="button" className="sand-btn" data-variant="primary" data-testid="admin-create-team-bot"
+                onClick={() => runtime.openModal({ kind: 'create-team-bot' })}>
+                {t('teamBotCreation.title')}
+              </button>
+            )}
+          </div>
+          {(systemAdmin ? overview?.virtual_employees ?? [] : state.agents.filter((agent) => agent.kind === 'team_bot'))
+            .filter((bot) => [bot.name, bot.handle, bot.owner_display_name].some((value) =>
+              value.toLowerCase().includes(botQuery.trim().toLowerCase().replace(/^@/, ''))))
+            .map((bot) => (
             <div className="sand-admin-card" key={bot.id}>
               <div className="sand-admin-card__head">
                 <div>
@@ -776,6 +805,15 @@ export const AdminConsolePanel: React.FC = () => {
           <span>{t('adminConsole.adminPersonalBots')}</span>
           <span>{overview.personal_bots.length}</span>
         </div>
+      )}
+      {systemAdmin && showImport && tab === 'users' && (
+        <BulkUserImportDialog
+          principals={overview?.users.map((user) => user.principal) ?? state.principals}
+          onClose={() => setShowImport(false)}
+          onImported={async () => {
+            await Promise.all([load(), runtime.refreshAuthAndCatalog()]);
+          }}
+        />
       )}
     </div>
   );

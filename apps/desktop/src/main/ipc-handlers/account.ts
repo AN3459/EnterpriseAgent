@@ -3,6 +3,7 @@ import type { MainArguments } from '../../shared/desktop-contracts/edges.js';
 import type {
   AdminSystemOverview,
   AuthSessionInfo,
+  BulkImportUsersResult,
   DaemonConfig,
   PrincipalRecord,
 } from '../../shared/ea-types.js';
@@ -16,6 +17,12 @@ export function createAccountHandlers(host: MainHandlerHost) {
   const requireSystemAdmin = () => {
     const role = host.getCachedRole();
     if (role && role !== 'system_admin') {
+      throw new Error(translate(host.settings.get().locale, 'dialogs.adminConfigOnly'));
+    }
+  };
+
+  const requireImportAdmin = () => {
+    if (host.getCachedRole() !== 'system_admin' || !host.getSessionToken()) {
       throw new Error(translate(host.settings.get().locale, 'dialogs.adminConfigOnly'));
     }
   };
@@ -70,6 +77,14 @@ export function createAccountHandlers(host: MainHandlerHost) {
 
     updateMyProfile: async (body: MainArguments<'updateMyProfile'>) =>
       http.patch<PrincipalRecord>('/api/auth/me/profile', body),
+
+    changeMyPassword: async (body: MainArguments<'changeMyPassword'>) =>
+      http.post<{ ok: boolean; revoked_other_sessions: number }>('/api/auth/me/password', body),
+
+    bulkImportEnterprisePrincipals: async (body: MainArguments<'bulkImportEnterprisePrincipals'>) => {
+      requireImportAdmin();
+      return http.post<BulkImportUsersResult>('/api/admin/users/bulk-import', body);
+    },
 
     logoutAuthSession: async () => {
       try {

@@ -231,6 +231,9 @@ export function createBotHandlers(host: MainHandlerHost) {
 
     createBotFromTemplate: async ({
       templateId,
+      targetKind,
+      visibility,
+      handle,
       name,
       role,
       tools,
@@ -239,6 +242,9 @@ export function createBotHandlers(host: MainHandlerHost) {
     }: MainArguments<'createBotFromTemplate'>) =>
       http.post<AgentProfile>('/api/agents/from-template', {
         template_id: templateId,
+        target_kind: targetKind,
+        visibility,
+        handle,
         name: name ?? null,
         role: role ?? null,
         tools: tools ?? [],

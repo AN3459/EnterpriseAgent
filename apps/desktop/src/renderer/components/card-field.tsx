@@ -127,13 +127,15 @@ export const SearchField: React.FC<{
 
 export const PasswordField: React.FC<{
   id?: string;
+  testId?: string;
+  autoComplete?: string;
   label: string;
   hint?: string;
   placeholder?: string;
   value: string;
   disabled?: boolean;
   onChange: (value: string) => void;
-}> = ({ id, label, hint, placeholder, value, disabled, onChange }) => {
+}> = ({ id, testId, autoComplete, label, hint, placeholder, value, disabled, onChange }) => {
   const { t } = useI18n();
   const generatedId = useId();
   const inputId = id ?? generatedId;
@@ -142,6 +144,8 @@ export const PasswordField: React.FC<{
     <CardField label={label} hint={hint} htmlFor={inputId}>
       <input
         id={inputId}
+        data-testid={testId}
+        autoComplete={autoComplete}
         type={revealed ? 'text' : 'password'}
         placeholder={placeholder}
         value={value}

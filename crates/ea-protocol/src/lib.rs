@@ -1088,6 +1088,56 @@ pub struct PrincipalRecord {
     pub system_role: SystemRole,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BulkUserConflictMode {
+    Skip,
+    Update,
+}
+
+// Request types intentionally omit Debug because a sheet can contain cleartext passwords.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct BulkImportUserRow {
+    pub row_number: usize,
+    pub id: Option<String>,
+    pub employee_id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub department: String,
+    #[serde(default)]
+    pub role_title: String,
+    #[serde(default)]
+    pub location: String,
+    #[serde(default)]
+    pub manager_name: String,
+    pub system_role: Option<SystemRole>,
+    pub password: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct BulkImportUsersRequest {
+    pub rows: Vec<BulkImportUserRow>,
+    pub on_conflict: BulkUserConflictMode,
+    pub default_password: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkImportRowFailure {
+    pub row_number: usize,
+    pub employee_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BulkImportUsersResult {
+    pub created_count: usize,
+    pub updated_count: usize,
+    pub skipped_count: usize,
+    pub failures: Vec<BulkImportRowFailure>,
+}
+
 /// Effective RBAC capabilities computed authoritatively for a logged-in principal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AuthCapabilities {

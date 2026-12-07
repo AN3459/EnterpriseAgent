@@ -88,6 +88,7 @@ pub struct GatewayState {
     pub group_create_nonces: DashMap<(String, String), String>,
     pub group_message_nonces: DashMap<(String, String, String), ()>,
     attachment_index_lock: parking_lot::Mutex<()>,
+    pub(crate) team_bot_profile_write: parking_lot::Mutex<()>,
     /// `(agent_or_global, routine_id) -> (last_manual_trigger_ms, active_session_id)`
     pub routine_manual_runs: DashMap<(String, String), (i64, Option<String>)>,
     /// Process-wide lightweight AgentStateChanged fan-out (no memory text allowed).
@@ -212,6 +213,7 @@ impl GatewayState {
             group_create_nonces: DashMap::new(),
             group_message_nonces: DashMap::new(),
             attachment_index_lock: parking_lot::Mutex::new(()),
+            team_bot_profile_write: parking_lot::Mutex::new(()),
             routine_manual_runs: DashMap::new(),
             global_events_tx: tokio::sync::broadcast::channel(256).0,
             global_event_seq: std::sync::atomic::AtomicU64::new(1),
@@ -1310,6 +1312,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/auth/me/profile",
             axum::routing::patch(routes_ext::patch_my_profile),
         )
+        .route("/api/auth/me/password", post(routes_ext::change_my_password))
         .route("/api/auth/logout", post(routes_ext::logout_handler))
         .route("/api/config", get(get_config_handler).put(put_config_handler))
         .route("/api/workspaces", get(routes_ext::list_server_workspaces))
@@ -1508,6 +1511,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             get(memory_routes::memory_folder),
         )
         .route("/api/agents/{id}/dream", post(memory_routes::dream))
+        .route("/api/admin/users/bulk-import", post(admin_routes::bulk_import_users))
         .route("/api/admin/overview", get(admin_routes::get_admin_overview))
         .route(
             "/api/admin/users/{id}/role",
@@ -1774,8 +1778,9 @@ async fn ws_handler(
     let Some(handle) = state.ensure_session_loaded(&q.session_id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let has_login = q.session_token.as_deref().is_some_and(|value| !value.trim().is_empty())
-        || headers.get("x-ea-session-token").and_then(|h| h.to_str().ok()).is_some_and(|value| !value.trim().is_empty());
+    let session_token = q.session_token.as_deref().map(str::trim).filter(|token| !token.is_empty())
+        .or_else(|| routes_ext::signed_in_token(&headers)).map(str::to_string);
+    let has_login = session_token.is_some();
     if !has_login && state.mcp_hub.has_private_history() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -1806,7 +1811,7 @@ async fn ws_handler(
         return StatusCode::FORBIDDEN.into_response();
     }
     let after_seq = q.after_seq;
-    ws.on_upgrade(move |socket| handle_ws_connection(socket, state, handle, after_seq, caller_id, has_login))
+    ws.on_upgrade(move |socket| handle_ws_connection(socket, state, handle, after_seq, caller_id, session_token))
 }
 
 async fn handle_ws_connection(
@@ -1815,9 +1820,14 @@ async fn handle_ws_connection(
     handle: SessionHandle,
     after_seq: u64,
     caller_id: String,
-    has_login: bool,
+    session_token: Option<String>,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
+    let has_login = session_token.is_some();
+    let mut auth_rx = state.user_push_tx.subscribe();
+    if session_token.as_deref().is_some_and(|token| !state.agent_store.is_auth_session_active(token, &caller_id)) {
+        return;
+    }
 
     // Subscribe BEFORE reading rollout.jsonl so no event falls in the gap.
     let mut live_rx = handle.subscribe();
@@ -1856,9 +1866,22 @@ async fn handle_ws_connection(
     let hub = state.mcp_hub.clone();
     let event_state = state.clone();
     let event_caller = caller_id.clone();
-    let send_task = tokio::spawn(async move {
+    let event_token = session_token.clone();
+    let mut send_task = tokio::spawn(async move {
         loop {
             tokio::select! {
+                auth = auth_rx.recv(), if has_login => {
+                    let check = matches!(&auth,
+                        Ok((target, UserPushEvent::PermissionsUpdated { reason, .. }))
+                            if target == &event_caller && reason == "password_changed");
+                    if (check || matches!(auth, Err(tokio::sync::broadcast::error::RecvError::Lagged(_))))
+                        && event_token.as_deref().is_some_and(|token|
+                            !event_state.agent_store.is_auth_session_active(token, &event_caller))
+                    {
+                        let _ = ws_tx.send(Message::Close(None)).await;
+                        break;
+                    }
+                }
                 live = live_rx.recv() => {
                     match live {
                         Ok(ev) => {
@@ -1882,7 +1905,7 @@ async fn handle_ws_connection(
                     match global {
                         Ok(ev) => {
                             if let EventMsg::AgentStateChanged { agent_id, families, .. } = &ev.msg
-                                && families.iter().any(|family| matches!(family.as_str(), "connectors" | "work" | "queue"))
+                                && families.iter().any(|family| matches!(family.as_str(), "connectors" | "work" | "queue" | "agentCatalog"))
                                 && !event_state.can_receive_agent_work_change(&event_caller, agent_id)
                             {
                                 continue;
@@ -1901,8 +1924,17 @@ async fn handle_ws_connection(
         }
     });
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
-        if !has_login && state.mcp_hub.has_private_history() { break; }
+    loop {
+        let incoming = tokio::select! {
+            msg = ws_rx.next() => msg,
+            _ = &mut send_task => return,
+        };
+        let Some(Ok(msg)) = incoming else { break };
+        if (!has_login && state.mcp_hub.has_private_history())
+            || session_token.as_deref().is_some_and(|token| !state.agent_store.is_auth_session_active(token, &caller_id))
+        {
+            break;
+        }
         match msg {
             Message::Text(text) => {
                 if let Ok(mut sub) = serde_json::from_str::<Submission>(&text) {

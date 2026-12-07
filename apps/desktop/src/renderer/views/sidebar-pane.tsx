@@ -16,6 +16,7 @@ import {
 } from '../app-runtime/index.js';
 import {
   canConfigureSystem,
+  canCreateTeamBot,
   canManageTeamBot,
   getSystemRoleLabel,
 } from '../bot-config-navigation/index.js';
@@ -66,7 +67,7 @@ export const SidebarPane: React.FC = () => {
 
   const currentPrincipal = state.authSession?.principal ?? null;
   const isSysAdmin = canConfigureSystem(currentPrincipal);
-  const isBotAdminOrAbove = isSysAdmin || currentPrincipal?.system_role === 'team_bot_admin';
+  const isBotAdminOrAbove = canCreateTeamBot(currentPrincipal);
 
   const boro = resolvePrimaryBoroAgent(state.agents);
   const activeAgent = state.agents.find((a) => a.id === state.selectedAgentId) ?? boro;
@@ -396,14 +397,36 @@ export const SidebarPane: React.FC = () => {
         </div>
 
         {/* Enterprise Team Bots */}
-        {teamBots.length > 0 && (
+        {(teamBots.length > 0 || isBotAdminOrAbove) && (
           <div className="sand-agents-section">
             <div className="sand-section-head">
               <span className="sand-section-label">
                 <span>{t('sidebar.teamBots')}</span>
                 <span className="sand-section-count">{teamBots.length}</span>
               </span>
+              {isBotAdminOrAbove && (
+                <IconButton
+                  icon="plus"
+                  label={t('sidebar.newTeamBotAria')}
+                  size="sm"
+                  data-testid="sidebar-create-team-bot"
+                  onClick={() => runtime.openModal({ kind: 'create-team-bot' })}
+                />
+              )}
             </div>
+
+            {teamBots.length === 0 && isBotAdminOrAbove && (
+              <button
+                type="button"
+                className="sand-agent-item sand-agent-item--empty-cta"
+                onClick={() => runtime.openModal({ kind: 'create-team-bot' })}
+              >
+                <span className="sand-group-header-icon"><Icon name="plus" size="sm" /></span>
+                <span className="sand-agent-item__body">
+                  <span className="sand-agent-item__name">{t('teamBotCreation.first')}</span>
+                </span>
+              </button>
+            )}
 
             {teamBots.map((bot) => {
               const selected = !state.composingNewChat && activeAgent?.id === bot.id;

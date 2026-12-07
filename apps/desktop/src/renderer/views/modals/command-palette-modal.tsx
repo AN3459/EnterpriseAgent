@@ -4,6 +4,7 @@
  */
 import React, { useMemo, useState } from 'react';
 import { resolvePrimaryBoroAgent, useAppRuntime, useAppState } from '../../app-runtime/index.js';
+import { canCreateTeamBot } from '../../bot-config-navigation/index.js';
 import { Icon, IconButton } from '../../components/index.js';
 import type { IconName } from '../../components/index.js';
 import { useI18n } from '../../i18n/index.js';
@@ -21,6 +22,7 @@ export const CommandPaletteModal: React.FC = () => {
   const runtime = useAppRuntime();
   const state = useAppState();
   const { t } = useI18n();
+  const canCreate = canCreateTeamBot(state.authSession?.principal);
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
 
@@ -58,6 +60,16 @@ export const CommandPaletteModal: React.FC = () => {
         },
       },
     ];
+
+    if (canCreate) {
+      list.push({
+        id: 'create-team-bot',
+        label: t('teamBotCreation.title'),
+        hint: t('teamBotCreation.paletteHint'),
+        icon: 'plus',
+        run: () => runtime.openModal({ kind: 'create-team-bot' }),
+      });
+    }
 
     const connectorAgent = boro?.kind === 'group' ? resolvePrimaryBoroAgent(state.agents) : boro;
     if (connectorAgent) {
@@ -126,6 +138,7 @@ export const CommandPaletteModal: React.FC = () => {
     return list;
   }, [
     boro,
+    canCreate,
     runtime,
     state.agents,
     state.daemonConfig?.provider.model,

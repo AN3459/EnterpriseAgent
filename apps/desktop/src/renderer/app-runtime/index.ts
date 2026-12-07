@@ -55,6 +55,7 @@ import type { AppRoute, BotConfigurationTab } from '../../shared/link-registry/i
 import { translate } from '../../shared/i18n/index.js';
 import type { Locale } from '../../shared/i18n/index.js';
 import type { DaemonEndpointSettings } from '../../shared/daemon-endpoint.js';
+import type { MainArguments } from '../../shared/desktop-contracts/edges.js';
 import type { GrokDesktopGlobal } from '../../preload/index.js';
 import { getActiveLocale, setActiveLocale, t } from '../i18n/index.js';
 import { createNamedStore, useStore } from '../reactive-store/index.js';
@@ -82,7 +83,8 @@ export type ActiveModalState =
   | { kind: 'settings'; section?: SettingsSectionId }
   | { kind: 'infra'; section?: 'mcp' | 'hooks' | 'principals' | 'audit' }
   | { kind: 'command-palette' }
-  | { kind: 'create-group' };
+  | { kind: 'create-group' }
+  | { kind: 'create-team-bot' };
 
 /**
  * Picks Boro (`kind === 'personal'` / `@boro`) as the logged-in employee's primary personal companion.
@@ -816,11 +818,18 @@ export class AppRuntime {
   }
 
   /** Rehydrates auth capabilities, principals and visible catalog after a permission push. */
-  async refreshAuthAndCatalog(): Promise<void> {
+  async refreshAuthAndCatalog(checkRevocation = false): Promise<void> {
+    const token = this.appStore.get().authSession?.session_token;
     const [session, principals] = await Promise.all([
       this.mainRpc.getCurrentAuthSession().catch(() => null),
       this.mainRpc.listEnterprisePrincipals().catch(() => []),
     ]);
+    if (this.appStore.get().authSession?.session_token !== token) return;
+    if (checkRevocation && token && !session) {
+      await this.resetWorkspaceForIdentitySwitch();
+      this.appStore.update((prev) => ({ ...prev, authSession: null, authChecked: true, modal: null }));
+      return;
+    }
     if (session) {
       this.appStore.update((prev) => ({
         ...prev,
@@ -1503,6 +1512,20 @@ export class AppRuntime {
     return created;
   }
 
+  async createTeamBot(input: Omit<MainArguments<'createGrokBotAgent'>, 'kind'>): Promise<AgentProfile> {
+    const token = this.appStore.get().authSession?.session_token;
+    const created = await this.mainRpc.createGrokBotAgent({ ...input, kind: 'team_bot' });
+    if (this.appStore.get().authSession?.session_token !== token) return created;
+    this.appStore.update((prev) => ({
+      ...prev,
+      agents: [...prev.agents.filter((agent) => agent.id !== created.id), created],
+      modal: null,
+    }));
+    this.sidebarStore.update((prev) => ({ ...prev, infoPaneOpen: true }));
+    await this.selectAgent(created.id).catch(() => {});
+    return created;
+  }
+
   async updateAgent(
     agentId: string,
     patch: {
@@ -1667,7 +1690,7 @@ export class AppRuntime {
       return;
     }
     if (event.type === 'permissions_updated') {
-      void this.refreshAuthAndCatalog();
+      void this.refreshAuthAndCatalog(event.reason === 'password_changed').catch(() => {});
       return;
     }
     if (event.type !== 'notification_created') return;
@@ -1863,7 +1886,7 @@ export class AppRuntime {
   handleAgentStateChanged(agentId: string, families: string[]): void {
     const known = new Set([
       'routines', 'memoryFacts', 'teamSummary', 'memoryDoc', 'soulProfile', 'soulDoc',
-      'skills', 'secrets', 'reviews', 'tasks', 'artifacts', 'sessions', 'integrations', 'connectors', 'work', 'queue',
+      'skills', 'secrets', 'reviews', 'tasks', 'artifacts', 'sessions', 'integrations', 'connectors', 'work', 'queue', 'agentCatalog',
     ]);
     const supported = [...new Set(families.filter((family) => known.has(family)))];
     if (supported.length === 0) return;

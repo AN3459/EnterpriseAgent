@@ -32,6 +32,11 @@ export function canConfigureSystem(
   return resolveSystemRole(principal) === 'system_admin';
 }
 
+export function canCreateTeamBot(principal?: Pick<PrincipalRecord, 'system_role'> | null): boolean {
+  const role = resolveSystemRole(principal);
+  return role === 'system_admin' || role === 'team_bot_admin';
+}
+
 export function canManageTeamBot(
   agent: Pick<AgentProfile, 'kind' | 'owner_id' | 'managers'> | null | undefined,
   principal: Pick<PrincipalRecord, 'id' | 'system_role'> | null | undefined,

@@ -2,9 +2,10 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { dialog, shell } from 'electron';
 import type { MainArguments } from '../../shared/desktop-contracts/edges.js';
-import type { AttachmentKind, PickedAttachmentPayload } from '../../shared/ea-types.js';
+import type { AttachmentKind, EmployeeSheetResult, PickedAttachmentPayload } from '../../shared/ea-types.js';
 import { translate } from '../../shared/i18n/index.js';
 import type { Locale } from '../../shared/i18n/index.js';
+import { EmployeeSheetParseError, MAX_EMPLOYEE_SHEET_BYTES, parseEmployeeSpreadsheet } from '../employee-spreadsheet-parser.js';
 import { defaultWorkspaceForEndpoint } from '../settings/daemon-probe.js';
 import type { MainHandlerHost } from './types.js';
 
@@ -102,6 +103,20 @@ export function createShellHandlers(host: MainHandlerHost) {
   const tr = (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) =>
     translate(host.settings.get().locale, key, params);
 
+  const requireImportAdmin = () => {
+    if (host.getCachedRole() !== 'system_admin' || !host.getSessionToken()) {
+      throw new Error(tr('dialogs.adminConfigOnly'));
+    }
+  };
+
+  const parseSheet = (filename: string, data: Uint8Array): EmployeeSheetResult => {
+    try {
+      return { ok: true, sheet: parseEmployeeSpreadsheet(path.basename(filename), data) };
+    } catch (error) {
+      return { ok: false, error: error instanceof EmployeeSheetParseError ? error.code : 'malformed_sheet' };
+    }
+  };
+
   return {
     openExternal: async ({ url }: MainArguments<'openExternal'>) => {
       const parsed = new URL(url);
@@ -110,6 +125,57 @@ export function createShellHandlers(host: MainHandlerHost) {
       }
       await shell.openExternal(url);
       return true;
+    },
+
+    pickAndParseEmployeeSheet: async (): Promise<EmployeeSheetResult | null> => {
+      requireImportAdmin();
+      const options: Electron.OpenDialogOptions = {
+        title: translate(host.settings.get().locale, 'employeeImport.pick'),
+        properties: ['openFile'],
+        filters: [{ name: 'Excel / CSV / TSV', extensions: ['xlsx', 'csv', 'tsv', 'xls'] }],
+      };
+      const window = host.getWindow();
+      const selected = window ? await dialog.showOpenDialog(window, options) : await dialog.showOpenDialog(options);
+      const file = selected.filePaths[0];
+      if (selected.canceled || !file) return null;
+      requireImportAdmin();
+      try {
+        const stat = await fs.stat(file);
+        if (!stat.isFile()) return { ok: false, error: 'file_io' };
+        if (stat.size > MAX_EMPLOYEE_SHEET_BYTES) return { ok: false, error: 'file_too_large' };
+        return parseSheet(file, await fs.readFile(file));
+      } catch {
+        return { ok: false, error: 'file_io' };
+      }
+    },
+
+    parseDroppedEmployeeSheet: async ({ filename, base64 }: MainArguments<'parseDroppedEmployeeSheet'>): Promise<EmployeeSheetResult> => {
+      requireImportAdmin();
+      if (base64.length > Math.ceil(MAX_EMPLOYEE_SHEET_BYTES / 3) * 4) {
+        return { ok: false, error: 'file_too_large' };
+      }
+      return parseSheet(filename, Buffer.from(base64, 'base64'));
+    },
+
+    saveEmployeeImportTemplate: async () => {
+      requireImportAdmin();
+      const options: Electron.SaveDialogOptions = {
+        title: translate(host.settings.get().locale, 'employeeImport.downloadTemplate'),
+        defaultPath: 'employee-import-template.csv',
+        filters: [{ name: 'CSV', extensions: ['csv'] }],
+      };
+      const window = host.getWindow();
+      const selected = window ? await dialog.showSaveDialog(window, options) : await dialog.showSaveDialog(options);
+      if (selected.canceled || !selected.filePath) return { saved: false };
+      requireImportAdmin();
+      const template = [
+        'employee_id,display_name,email,department,role_title,location,manager_name,system_role,password,id',
+        'E2001,Sample Employee A,employee-a@example.com,Engineering,Engineer,Shanghai,,member,,',
+        'E2002,Sample Employee B,employee-b@example.com,Operations,Analyst,Tokyo,,member,,',
+        '',
+      ].join('\r\n');
+      await fs.writeFile(selected.filePath, `\uFEFF${template}`, 'utf8');
+      return { saved: true };
     },
 
     pickWorkspaceDirectory: async () => {

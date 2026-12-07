@@ -9,7 +9,7 @@ use axum::http::{HeaderMap, StatusCode};
 use ea_protocol::{
     AdminPersonalBotSummary, AdminSystemOverview, AdminSystemStats, AdminUserSummary, AgentKind,
     AgentProfile, BotAccessRole, GrantSubjectKind, NotificationPriority, PrincipalRecord,
-    SystemRole,
+    BulkImportUsersRequest, BulkImportUsersResult, SystemRole,
     now_ms,
 };
 use serde::Deserialize;
@@ -182,6 +182,44 @@ fn role_label(role: SystemRole) -> &'static str {
         SystemRole::TeamBotAdmin => "虚拟员工管理员",
         SystemRole::Member => "普通成员",
     }
+}
+
+pub async fn bulk_import_users(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Json(request): Json<BulkImportUsersRequest>,
+) -> Result<Json<BulkImportUsersResult>, (StatusCode, String)> {
+    if crate::routes_ext::signed_in_token(&headers).is_none() {
+        return Err((StatusCode::UNAUTHORIZED, "Employee sign-in is required".into()));
+    }
+    let caller = require_sys_admin(&state, &headers)?;
+    if request.rows.is_empty() || request.rows.len() > 2000 {
+        return Err((StatusCode::BAD_REQUEST, "import_row_limit".into()));
+    }
+
+    let outcome = state.agent_store.bulk_import_principals(request)
+        .map_err(|error| {
+            tracing::error!(%error, "Employee import transaction failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Could not import employees".into())
+        })?;
+    for principal in &outcome.created {
+        // Account creation is committed. The same idempotent provisioning runs on login.
+        if let Err(error) = crate::routes_ext::ensure_personal_assistant_for_principal(&state, principal) {
+            tracing::error!(%error, principal_id = %principal.id, "Could not provision imported personal assistant");
+        }
+    }
+    if !outcome.created.is_empty() || !outcome.updated.is_empty() {
+        if let Err(error) = state.audit_store.record(
+            "directory", &caller.id, "directory", "principals", "bulk_import_users",
+            &format!("created={}, updated={}, skipped={}, failed={}",
+                outcome.result.created_count, outcome.result.updated_count,
+                outcome.result.skipped_count, outcome.result.failures.len()),
+        ) {
+            tracing::error!(%error, "Could not record employee import audit event");
+        }
+        state.notify_permissions_updated("*", "directory_changed");
+    }
+    Ok(Json(outcome.result))
 }
 
 pub async fn patch_user_role(

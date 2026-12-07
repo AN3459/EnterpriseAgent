@@ -166,8 +166,9 @@ pub async fn user_ws_handler(
     if !state.is_authorized(&headers, q.token.as_deref()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let has_login = q.session_token.as_deref().is_some_and(|value| !value.trim().is_empty())
-        || headers.get("x-ea-session-token").and_then(|h| h.to_str().ok()).is_some_and(|value| !value.trim().is_empty());
+    let session_token = q.session_token.as_deref().map(str::trim).filter(|token| !token.is_empty())
+        .or_else(|| crate::routes_ext::signed_in_token(&headers)).map(str::to_string);
+    let has_login = session_token.is_some();
     if !has_login && state.mcp_hub.has_private_history() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -190,10 +191,15 @@ pub async fn user_ws_handler(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| crate::routes_ext::extract_caller_id(&headers))
     };
-    ws.on_upgrade(move |socket| user_ws_connection(socket, state, caller_id, has_login))
+    ws.on_upgrade(move |socket| user_ws_connection(socket, state, caller_id, session_token))
 }
 
-async fn user_ws_connection(socket: WebSocket, state: Arc<GatewayState>, caller_id: String, has_login: bool) {
+async fn user_ws_connection(socket: WebSocket, state: Arc<GatewayState>, caller_id: String, session_token: Option<String>) {
+    let has_login = session_token.is_some();
+    let mut push_rx = state.user_push_tx.subscribe();
+    if session_token.as_deref().is_some_and(|token| !state.agent_store.is_auth_session_active(token, &caller_id)) {
+        return;
+    }
     let (mut tx, mut rx) = socket.split();
     let unread_count = state.notifications.count_unread(&caller_id);
     if let Ok(text) = serde_json::to_string(&UserPushEvent::Connected {
@@ -202,15 +208,20 @@ async fn user_ws_connection(socket: WebSocket, state: Arc<GatewayState>, caller_
     }) {
         let _ = tx.send(Message::Text(text.into())).await;
     }
-    let mut push_rx = state.user_push_tx.subscribe();
     loop {
         tokio::select! {
             push = push_rx.recv() => {
                 if !has_login && state.mcp_hub.has_private_history() { break; }
                 match push {
                     Ok((target, event)) if target == caller_id || target == "*" => {
+                        let revoked = session_token.as_deref().is_some_and(|token|
+                            !state.agent_store.is_auth_session_active(token, &caller_id));
+                        if revoked && !matches!(&event, UserPushEvent::PermissionsUpdated { reason, .. } if reason == "password_changed") {
+                            let _ = tx.send(Message::Close(None)).await;
+                            break;
+                        }
                         if let UserPushEvent::AgentStateChanged { agent_id, families, .. } = &event
-                            && families.iter().any(|family| matches!(family.as_str(), "connectors" | "work" | "queue"))
+                            && families.iter().any(|family| matches!(family.as_str(), "connectors" | "work" | "queue" | "agentCatalog"))
                             && !state.can_receive_agent_work_change(&caller_id, agent_id)
                         {
                             continue;
@@ -218,6 +229,10 @@ async fn user_ws_connection(socket: WebSocket, state: Arc<GatewayState>, caller_
                         if let Ok(text) = serde_json::to_string(&event)
                             && tx.send(Message::Text(text.into())).await.is_err()
                         {
+                            break;
+                        }
+                        if revoked {
+                            let _ = tx.send(Message::Close(None)).await;
                             break;
                         }
                     }

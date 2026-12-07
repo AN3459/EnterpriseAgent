@@ -12,8 +12,9 @@ import type { SettingsSectionId } from '../../app-runtime/index.js';
 import { useAppRuntime, useAppState, useSidebarState } from '../../app-runtime/index.js';
 import { LOCALE_META, SUPPORTED_LOCALES, useI18n } from '../../i18n/index.js';
 import type { MessageKey } from '../../i18n/index.js';
-import { canConfigureSystem, getSystemRoleLabel } from '../../bot-config-navigation/index.js';
+import { canConfigureSystem, canCreateTeamBot, getSystemRoleLabel } from '../../bot-config-navigation/index.js';
 import { AccountEmailEditor } from './account-email-editor.js';
+import { AccountPasswordEditor } from './account-password-editor.js';
 import { AdminConsolePanel } from './admin-console-panel.js';
 import {
   CardField,
@@ -48,6 +49,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
 
   const currentPrincipal = state.authSession?.principal ?? null;
   const isSysAdmin = canConfigureSystem(currentPrincipal);
+  const canCreate = canCreateTeamBot(currentPrincipal);
 
   const visibleNavItems = NAV_ITEMS.filter((item) => {
     if (
@@ -58,7 +60,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
     ) {
       return true;
     }
-    return isSysAdmin;
+    return item.id === 'principals' ? canCreate : isSysAdmin;
   });
 
   const resolvedSection: SettingsSectionId = visibleNavItems.some((n) => n.id === initialSection)
@@ -290,6 +292,8 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                     />
                   )}
                 </CardItems>
+
+                {currentPrincipal && <AccountPasswordEditor key={currentPrincipal.id} />}
 
                 <CardItems title={t('settings.account.permissionsTitle')}>
                   <CardItem
@@ -833,7 +837,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                 </div>
               </div>
             )}
-            {section === 'principals' && isSysAdmin && <AdminConsolePanel />}
+            {section === 'principals' && canCreate && <AdminConsolePanel />}
           </div>
         </section>
       </div>

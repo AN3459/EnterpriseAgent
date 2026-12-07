@@ -14,7 +14,6 @@ import { getSystemRoleLabel } from '../../bot-config-navigation/index.js';
 import { useI18n } from '../../i18n/index.js';
 import { BoroPeekHead } from './boro-peek-head.js';
 import {
-  DEMO_EMPLOYEE_ACCOUNTS,
   MICROSOFT_SSO_ACCOUNTS,
   computeBoroPeekState,
   validateEmployeeLogin,
@@ -242,27 +241,6 @@ function EyeGlyph({ off }: { off: boolean }) {
   );
 }
 
-function InfoGlyph() {
-  return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.9"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      style={{ flexShrink: 0, marginTop: '1px' }}
-    >
-      <circle cx="12" cy="12" r="10" />
-      <line x1="12" y1="16" x2="12" y2="12" />
-      <line x1="12" y1="8" x2="12.01" y2="8" />
-    </svg>
-  );
-}
-
 function CloseGlyph() {
   return (
     <svg
@@ -299,7 +277,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   const [focusedField, setFocusedField] = useState<LoginFocusedField>('none');
   const [errors, setErrors] = useState<LoginValidationErrors>({});
   const [authError, setAuthError] = useState<string | null>(null);
-  const [showResetHelp, setShowResetHelp] = useState(false);
   const [authPhase, setAuthPhase] = useState<LoginAuthPhase>('idle');
   const [submittingMethod, setSubmittingMethod] = useState<'password' | 'microsoft' | null>(null);
   const [submitHovered, setSubmitHovered] = useState(false);
@@ -332,7 +309,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   useEffect(() => {
     setPassword('');
     setAuthError(null);
-    setShowResetHelp(false);
   }, [endpoint?.daemonUrl]);
   const isTearingOrDetached = authPhase === 'tearing' || authPhase === 'detached';
   const isVerifiedVisual =
@@ -645,15 +621,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                           <label htmlFor="login-password" className="boro-field-label">
                             {t('login.passwordLabel')}
                           </label>
-                          {showDemoAccounts && (
-                            <button
-                              type="button"
-                              onClick={() => setShowResetHelp((prev) => !prev)}
-                              className="boro-help-toggle"
-                            >
-                              {t('login.exampleToggle')}
-                            </button>
-                          )}
                         </div>
                         <div className="boro-password-wrap">
                           <input
@@ -695,32 +662,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                             {errors.password}
                           </p>
                         )}
-                        {showDemoAccounts && showResetHelp && (
-                          <div className="boro-help-box">
-                            <InfoGlyph />
-                            <div className="boro-help-content">
-                              <p>{t('login.demoHelp')}</p>
-                              <div className="boro-demo-chips">
-                                {DEMO_EMPLOYEE_ACCOUNTS.map((emp) => (
-                                  <button
-                                    key={emp.employeeId}
-                                    type="button"
-                                    className="boro-demo-chip"
-                                    onClick={() => {
-                                      setAccount(emp.employeeId);
-                                      setPassword('123456');
-                                      setErrors({});
-                                      setAuthError(null);
-                                    }}
-                                  >
-                                    <strong>{emp.employeeId}</strong> · {emp.displayName} (
-                                    {getSystemRoleLabel(emp.systemRole)})
-                                  </button>
-                                ))}
-                              </div>
-                            </div>
-                          </div>
-                        )}
+
                       </div>
 
                       {authError && (

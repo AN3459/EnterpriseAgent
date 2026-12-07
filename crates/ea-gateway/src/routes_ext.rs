@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::GatewayState;
 use crate::admin_routes::principal_profile_error;
-use crate::agents::PrincipalProfilePatch;
+use crate::agents::{ChangePasswordError, PrincipalProfilePatch};
 
 pub fn session_read_allowed(
     state: &GatewayState,
@@ -95,6 +95,11 @@ struct ExternalDirectoryAuthResponse {
     pub system_role: Option<SystemRole>,
 }
 
+fn external_directory_auth_url() -> Option<String> {
+    std::env::var("EA_DIRECTORY_AUTH_URL").ok()
+        .map(|url| url.trim().to_string()).filter(|url| !url.is_empty())
+}
+
 /// Authenticates an employee by Employee ID + password against `EA_DIRECTORY_AUTH_URL`
 /// (if configured) or the local SQLite employee directory, provisions their personal Boro
 /// assistant profile if missing, and returns an `AuthSessionInfo` with authoritative RBAC capabilities.
@@ -110,11 +115,7 @@ pub async fn login_handler(
         ));
     }
 
-    let (principal, source) = if let Some(ext_url) = std::env::var("EA_DIRECTORY_AUTH_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
+    let (principal, source) = if let Some(ext_url) = external_directory_auth_url() {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(5))
             .build()
@@ -180,14 +181,17 @@ pub async fn login_handler(
     ensure_personal_assistant_for_principal(&state, &principal)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let session = state
-        .agent_store
-        .create_auth_session(&principal.id, req.remember_me, source)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let session = if source == "external_directory" {
+        state.agent_store.create_auth_session(&principal.id, req.remember_me, source)
+            .map(Some)
+    } else {
+        state.agent_store.create_local_auth_session(&principal.id, req.remember_me, &req.password)
+    }.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::UNAUTHORIZED, "工号或密码不正确".into()))?;
     Ok(Json(session))
 }
 
-fn ensure_personal_assistant_for_principal(
+pub(crate) fn ensure_personal_assistant_for_principal(
     state: &GatewayState,
     principal: &PrincipalRecord,
 ) -> anyhow::Result<()> {
@@ -270,11 +274,14 @@ pub async fn auth_me_handler(
         .filter(|s| !s.is_empty());
 
     if let Some(tok) = token {
-        let info = state
+        let mut info = state
             .agent_store
             .resolve_auth_session(tok)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
             .ok_or_else(|| (StatusCode::UNAUTHORIZED, "Session expired".to_string()))?;
+        if info.source == "session_token" && external_directory_auth_url().is_some() {
+            info.source = "external_directory".into();
+        }
         return Ok(Json(info));
     }
 
@@ -336,6 +343,53 @@ pub async fn patch_my_profile(
     ).map_err(principal_profile_error)?;
     state.notify_permissions_updated(&updated.id, "profile_updated");
     Ok(Json(updated))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeMyPasswordRequest {
+    current_password: String,
+    new_password: String,
+}
+
+pub(crate) fn signed_in_token(headers: &HeaderMap) -> Option<&str> {
+    headers.get("x-ea-session-token").and_then(|value| value.to_str().ok())
+        .map(str::trim).filter(|token| !token.is_empty())
+}
+
+pub async fn change_my_password(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Json(req): Json<ChangeMyPasswordRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let token = signed_in_token(&headers).filter(|_| state.is_authorized(&headers, None))
+        .ok_or((StatusCode::UNAUTHORIZED, "Employee sign-in is required".into()))?;
+    let session = state.agent_store.resolve_auth_session(token)
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Could not verify sign-in".into()))?
+        .ok_or((StatusCode::UNAUTHORIZED, "Invalid or expired session token".into()))?;
+    if session.source == "external_directory"
+        || external_directory_auth_url().is_some()
+    {
+        return Err((StatusCode::CONFLICT, "Password is managed by external enterprise directory".into()));
+    }
+    let revoked = state.agent_store.change_own_password(
+        &session.principal.id, token, &req.current_password, &req.new_password,
+    ).map_err(|error| {
+        let status = match error {
+            ChangePasswordError::NotFound => StatusCode::NOT_FOUND,
+            ChangePasswordError::InvalidSession => StatusCode::UNAUTHORIZED,
+            ChangePasswordError::Storage(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Could not update password".into()),
+            _ => StatusCode::BAD_REQUEST,
+        };
+        (status, error.to_string())
+    })?;
+    if let Err(error) = state.audit_store.record(
+        "auth", &session.principal.id, "auth", &session.principal.id, "change_own_password", "self-service credential update",
+    ) {
+        tracing::error!(%error, "Could not record password change audit event");
+    }
+    state.notify_permissions_updated(&session.principal.id, "password_changed");
+    Ok(Json(json!({ "ok": true, "revoked_other_sessions": revoked })))
 }
 
 pub async fn logout_handler(
@@ -1493,6 +1547,8 @@ pub async fn list_agents(
 #[derive(Deserialize)]
 pub struct CreateAgentRequest {
     #[serde(default)]
+    pub initial_directives: Vec<String>,
+    #[serde(default)]
     pub kind: AgentKind,
     pub name: String,
     pub handle: Option<String>,
@@ -1541,6 +1597,51 @@ pub struct CreateAgentRequest {
     pub suggested_prompts: Vec<String>,
 }
 
+pub(crate) fn validate_team_bot_handle(
+    state: &GatewayState,
+    profile: &AgentProfile,
+) -> Result<(), (StatusCode, String)> {
+    let in_use = state.agent_store.list_all()
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+        .iter().any(|agent| agent.kind == AgentKind::TeamBot && agent.id != profile.id
+            && agent.handle.eq_ignore_ascii_case(&profile.handle));
+    if profile.handle.eq_ignore_ascii_case("boro") || in_use {
+        return Err((StatusCode::CONFLICT, format!("Team Bot handle @{} is already in use", profile.handle)));
+    }
+    Ok(())
+}
+
+pub(crate) fn provision_team_bot(
+    state: &GatewayState,
+    profile: &AgentProfile,
+    caller: &PrincipalRecord,
+    directives: impl IntoIterator<Item = String>,
+) -> Result<PathBuf, (StatusCode, String)> {
+    let _guard = state.team_bot_profile_write.lock();
+    validate_team_bot_handle(state, profile)?;
+    let directives: Vec<_> = directives.into_iter().map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty()).collect();
+    if directives.iter().any(|line| ea_extensions::memory::contains_credential_pattern(line)) {
+        return Err((StatusCode::BAD_REQUEST, "credential_like_directive".into()));
+    }
+    let internal = |error: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+    let (workspace, _) = state.resolve_team_bot_shared_workspace(profile).map_err(internal)?;
+    for (index, line) in directives.iter().enumerate() {
+        state.memory_store.upsert_detailed(
+            MemoryScope::Agent, None, Some(&profile.id), Some(&caller.id),
+            &format!("initial_directive_{}", index + 1), line, vec!["directive".into()],
+            MemoryTier::Profile, profile.created_at_ms,
+        ).map_err(internal)?;
+    }
+    let summary = state.memory_store.render_deterministic_summary(&profile.id).map_err(internal)?;
+    let model = if directives.is_empty() { state.config.read().provider.model.clone() }
+        else { "deterministic-v1".into() };
+    state.memory_store.reset_team_context_summary(&profile.id, &summary, &model).map_err(internal)?;
+    state.agent_store.upsert(profile).map_err(internal)?;
+    state.notify_agent_state_changed(&profile.id, &["agentCatalog", "soulProfile", "soulDoc", "memoryDoc"]);
+    Ok(workspace)
+}
+
 pub async fn create_agent(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -1556,6 +1657,9 @@ pub async fn create_agent(
             "Team Bot Admin or System Admin privileges required to create a Team Bot".to_string(),
         ));
     }
+    if req.name.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Agent name is required".into()));
+    }
     let now = now_ms();
     let prefix = match req.kind {
         AgentKind::Personal => "agt_personal",
@@ -1567,6 +1671,7 @@ pub async fn create_agent(
         .handle
         .filter(|h| !h.trim().is_empty())
         .unwrap_or_else(|| sanitize_handle(&req.name));
+    let handle = if req.kind == AgentKind::TeamBot { sanitize_handle(&handle) } else { handle };
 
     let default_workspace_cwd = validated_team_bot_workspace(&state, req.kind, req.default_workspace_cwd)?;
     let mut managers = req.managers;
@@ -1646,15 +1751,15 @@ pub async fn create_agent(
         created_at_ms: now,
         updated_at_ms: now,
     };
-    state
-        .agent_store
-        .upsert(&profile)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let _ = state.memory_store.reset_team_context_summary(
-        &format!("group_boro:{}", profile.id),
-        "",
-        &state.config.read().provider.model,
-    );
+    if profile.kind == AgentKind::TeamBot {
+        provision_team_bot(&state, &profile, &caller, req.initial_directives)?;
+    } else {
+        state.agent_store.upsert(&profile)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let _ = state.memory_store.reset_team_context_summary(
+            &format!("group_boro:{}", profile.id), "", &state.config.read().provider.model,
+        );
+    }
     Ok(Json(
         project_agent_for_viewer(&state, &caller, &profile).unwrap_or(profile),
     ))
@@ -2190,6 +2295,7 @@ pub async fn update_agent(
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
     let caller = resolve_caller_principal(&state, &headers)?;
+    let _guard = state.team_bot_profile_write.lock();
     let mut agent = state
         .agent_store
         .get(&id)
@@ -2206,7 +2312,11 @@ pub async fn update_agent(
         agent.name = v;
     }
     if let Some(v) = req.handle {
-        agent.handle = sanitize_handle(&v);
+        let handle = sanitize_handle(&v);
+        if handle != agent.handle {
+            agent.handle = handle;
+            if agent.kind == AgentKind::TeamBot { validate_team_bot_handle(&state, &agent)?; }
+        }
     }
     if let Some(v) = req.description {
         agent.description = v;
@@ -3147,7 +3257,7 @@ pub async fn pty_ws_handler(
     }))
 }
 
-fn sanitize_handle(name: &str) -> String {
+pub(crate) fn sanitize_handle(name: &str) -> String {
     let s: String = name
         .trim()
         .to_ascii_lowercase()

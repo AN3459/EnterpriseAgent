@@ -24,6 +24,7 @@
     "dist:all": "npm run icon:gen && npm run build && electron-builder --mac --win"
   },
   "dependencies": {
+    "pinyin-pro": "3.29.5",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "three": "^0.187.0"

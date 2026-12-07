@@ -4,6 +4,8 @@ import { BotDetailsPane } from './views/bot-details-pane.js';
 import { LoginPage } from './views/login/login-page.js';
 import { BotConfigureDialog } from './views/modals/bot-configure-dialog.js';
 import { CommandPaletteModal } from './views/modals/command-palette-modal.js';
+import { canCreateTeamBot } from './bot-config-navigation/index.js';
+import { CreateTeamBotModal } from './views/modals/create-team-bot-modal.js';
 import { CreateGroupModal } from './views/modals/create-group-modal.js';
 import { SettingsModal } from './views/modals/settings-modal.js';
 import { useI18n } from './i18n/index.js';
@@ -28,6 +30,7 @@ export const AppShell: React.FC = () => {
   );
 
   const canConfigureSystem = Boolean(state.authSession?.capabilities.can_configure_system);
+  const canCreate = canCreateTeamBot(state.authSession?.principal);
 
   if (!state.authChecked) {
     return (
@@ -60,7 +63,7 @@ export const AppShell: React.FC = () => {
         (requested === 'models' ||
           requested === 'daemon' ||
           requested === 'security' ||
-          requested === 'principals')
+          (requested === 'principals' && !canCreate))
       ) {
         return 'appearance';
       }
@@ -68,11 +71,12 @@ export const AppShell: React.FC = () => {
     }
     if (state.modal?.kind === 'infra') {
       if (state.modal.section === 'principals')
-        return canConfigureSystem ? 'principals' : 'account';
+        return canCreate ? 'principals' : 'account';
       return canConfigureSystem ? 'security' : 'account';
     }
     return canConfigureSystem ? 'models' : 'appearance';
   };
+  const identityKey = JSON.stringify([state.authSession.principal.id, state.endpointSettings?.daemonUrl]);
   const brainModal = state.modal?.kind === 'brain-doc' ? state.modal : null;
   const brainAgent = brainModal && state.agents.find((agent) => agent.id === brainModal.agentId);
 
@@ -89,6 +93,7 @@ export const AppShell: React.FC = () => {
 
       {state.modal?.kind === 'command-palette' && <CommandPaletteModal />}
       {state.modal?.kind === 'create-group' && <CreateGroupModal />}
+      {state.modal?.kind === 'create-team-bot' && canCreate && <CreateTeamBotModal key={identityKey} />}
       {state.modal?.kind === 'bot-config' && (
         <BotConfigureDialog
           key={`${state.modal.agentId}:${state.modal.initialTab ?? ''}`}
@@ -105,7 +110,7 @@ export const AppShell: React.FC = () => {
         />
       )}
       {(state.modal?.kind === 'settings' || state.modal?.kind === 'infra') && (
-        <SettingsModal initialSection={resolveSettingsSection()} />
+        <SettingsModal key={identityKey} initialSection={resolveSettingsSection()} />
       )}
     </div>
   );
