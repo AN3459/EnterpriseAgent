@@ -187,10 +187,11 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
     if (saving) return;
     setSaving(true);
     try {
-      await runtime.mainRpc.setEndpointSettings({
+      const { serverChanged } = await runtime.saveDaemonEndpoint({
         daemonUrl: daemonUrl.trim(),
         authToken: authToken.trim(),
       });
+      if (serverChanged) return;
       await runtime.mainRpc.updateDaemonConfig({
         provider: {
           kind: providerKind,

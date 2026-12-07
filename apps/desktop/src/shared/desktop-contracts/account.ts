@@ -1,4 +1,5 @@
 /** Enterprise Principal directory & Daemon provider configuration contracts. */
+import type { DaemonEndpointProbe, DaemonEndpointSettings } from '../daemon-endpoint.js';
 import { rpcMethod } from '../ipc/declaration.js';
 import {
   rpcArray,
@@ -81,8 +82,12 @@ export function createAccountMethods() {
       newOwnerId: nonBlankString,
       keepPreviousAsManager: rpcOptional(rpcBoolean()),
     }),
-    getEndpointSettings: rpcMethod<{ daemonUrl: string; authToken: string }>().noArgs,
-    setEndpointSettings: rpcMethod<{ daemonUrl: string; authToken: string }>().args({
+    getEndpointSettings: rpcMethod<DaemonEndpointSettings>().noArgs,
+    testDaemonEndpoint: rpcMethod<DaemonEndpointProbe>().args({
+      daemonUrl: nonBlankString,
+      authToken: rpcOptional(rpcString()),
+    }),
+    setEndpointSettings: rpcMethod<DaemonEndpointSettings & { serverChanged: boolean }>().args({
       daemonUrl: nonBlankString,
       authToken: rpcString(),
     }),

@@ -4,6 +4,10 @@
  * real Employee ID + Password directory authentication (`/api/auth/login`).
  */
 import React, { type FormEvent, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  DaemonEndpointSettings,
+  DaemonEndpointProbe,
+} from '../../../shared/daemon-endpoint.js';
 import type { AuthSessionInfo } from '../../../shared/ea-types.js';
 import { BoroFallbackSvg } from '../../boro-3d/boroAvatarSprites.js';
 import { getSystemRoleLabel } from '../../bot-config-navigation/index.js';
@@ -20,7 +24,12 @@ import {
   type MicrosoftSsoAccount,
 } from './login-auth.js';
 
+import { ServerConnection, type EndpointInput } from './server-connection.js';
+
 export interface LoginPageProps {
+  endpoint: DaemonEndpointSettings | null;
+  onProbeEndpoint: (input: EndpointInput) => Promise<DaemonEndpointProbe>;
+  onSaveEndpoint: (input: EndpointInput) => Promise<unknown>;
   onAuthenticate: (input: {
     employee_id: string;
     password: string;
@@ -273,8 +282,16 @@ function CloseGlyph() {
   );
 }
 
-export const LoginPage: React.FC<LoginPageProps> = ({ onAuthenticate, onLoginComplete }) => {
+export const LoginPage: React.FC<LoginPageProps> = ({
+  endpoint,
+  onProbeEndpoint,
+  onSaveEndpoint,
+  onAuthenticate,
+  onLoginComplete,
+}) => {
   const { t } = useI18n();
+  const [serverReady, setServerReady] = useState(false);
+  const showDemoAccounts = endpoint?.allowDemoAccounts ?? false;
   const [account, setAccount] = useState('');
   const [password, setPassword] = useState('');
   const [rememberMe, setRememberMe] = useState(true);
@@ -311,6 +328,12 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthenticate, onLoginCom
   );
 
   const isBusy = authPhase !== 'idle';
+
+  useEffect(() => {
+    setPassword('');
+    setAuthError(null);
+    setShowResetHelp(false);
+  }, [endpoint?.daemonUrl]);
   const isTearingOrDetached = authPhase === 'tearing' || authPhase === 'detached';
   const isVerifiedVisual =
     authPhase === 'stamped' || authPhase === 'tearing' || authPhase === 'detached';
@@ -440,7 +463,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthenticate, onLoginCom
 
   const handlePasswordSubmit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (isBusy) return;
+    if (isBusy || !serverReady) return;
 
     const result = validateEmployeeLogin(account, password);
     if (!result.valid) {
@@ -453,7 +476,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthenticate, onLoginCom
   };
 
   const handleMicrosoftAuthorize = (targetAccount: MicrosoftSsoAccount) => {
-    if (isBusy) return;
+    if (isBusy || !serverReady || !showDemoAccounts) return;
     setSelectedMsAccount(targetAccount);
     void performAuthentication('microsoft', targetAccount.employeeId, '123456');
   };
@@ -622,13 +645,15 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthenticate, onLoginCom
                           <label htmlFor="login-password" className="boro-field-label">
                             {t('login.passwordLabel')}
                           </label>
-                          <button
-                            type="button"
-                            onClick={() => setShowResetHelp((prev) => !prev)}
-                            className="boro-help-toggle"
-                          >
-                            {t('login.exampleToggle')}
-                          </button>
+                          {showDemoAccounts && (
+                            <button
+                              type="button"
+                              onClick={() => setShowResetHelp((prev) => !prev)}
+                              className="boro-help-toggle"
+                            >
+                              {t('login.exampleToggle')}
+                            </button>
+                          )}
                         </div>
                         <div className="boro-password-wrap">
                           <input
@@ -670,7 +695,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthenticate, onLoginCom
                             {errors.password}
                           </p>
                         )}
-                        {showResetHelp && (
+                        {showDemoAccounts && showResetHelp && (
                           <div className="boro-help-box">
                             <InfoGlyph />
                             <div className="boro-help-content">
@@ -720,7 +745,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthenticate, onLoginCom
 
                       <button
                         type="submit"
-                        disabled={isBusy}
+                        disabled={isBusy || !serverReady}
                         onMouseEnter={() => setSubmitHovered(true)}
                         onMouseLeave={() => setSubmitHovered(false)}
                         className="boro-submit-btn"
@@ -744,25 +769,29 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthenticate, onLoginCom
                     </form>
                   </div>
 
-                  {/* Perforated Tear-Notch Divider */}
-                  <div className="boro-notch-divider">
-                    <span aria-hidden="true" className="boro-notch-left" />
-                    <span aria-hidden="true" className="boro-notch-line" />
-                    <span aria-hidden="true" className="boro-notch-right" />
-                  </div>
+                  {showDemoAccounts && (
+                    <>
+                      {/* Perforated Tear-Notch Divider */}
+                      <div className="boro-notch-divider">
+                        <span aria-hidden="true" className="boro-notch-left" />
+                        <span aria-hidden="true" className="boro-notch-line" />
+                        <span aria-hidden="true" className="boro-notch-right" />
+                      </div>
 
-                  {/* Method 2: Microsoft SSO */}
-                  <div className="boro-sso-wrap">
-                    <button
-                      type="button"
-                      onClick={() => setMsModalOpen(true)}
-                      disabled={isBusy}
-                      className="boro-ms-btn"
-                    >
-                      <MicrosoftMark />
-                      <span>{t('login.sso')}</span>
-                    </button>
-                  </div>
+                      {/* Method 2: Microsoft SSO */}
+                      <div className="boro-sso-wrap">
+                        <button
+                          type="button"
+                          onClick={() => setMsModalOpen(true)}
+                          disabled={isBusy || !serverReady}
+                          className="boro-ms-btn"
+                        >
+                          <MicrosoftMark />
+                          <span>{t('login.sso')}</span>
+                        </button>
+                      </div>
+                    </>
+                  )}
                 </div>
 
                 {/* Micro-Serrated Thermal Receipt Bottom Edge */}
@@ -771,6 +800,13 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthenticate, onLoginCom
             </div>
           </div>
         </div>
+        <ServerConnection
+          endpoint={endpoint}
+          disabled={isBusy}
+          onProbe={onProbeEndpoint}
+          onSave={onSaveEndpoint}
+          onReady={setServerReady}
+        />
       </main>
 
       {/* Bottom Minimalist Copyright */}
@@ -779,7 +815,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onAuthenticate, onLoginCom
       </footer>
 
       {/* Interactive Microsoft Entra / Account Selection Modal */}
-      {msModalOpen && (
+      {showDemoAccounts && msModalOpen && (
         <div
           role="dialog"
           aria-modal="true"

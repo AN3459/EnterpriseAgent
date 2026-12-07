@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isLoopbackDaemonUrl, normalizeDaemonUrl } from '../../shared/daemon-endpoint.js';
 import type { HealthStatus, HostDaemonDiagnostics } from '../../shared/ea-types.js';
 import { FALLBACK_LOCALE, translate } from '../../shared/i18n/index.js';
 import type { Locale } from '../../shared/i18n/index.js';
@@ -52,6 +53,7 @@ export class LocalDaemonSupervisor {
   }
 
   setEndpoint(daemonUrl: string, authToken: string): void {
+    if (this.#daemonUrl !== daemonUrl || this.#authToken !== authToken) this.stop();
     this.#daemonUrl = daemonUrl;
     this.#authToken = authToken;
   }
@@ -60,6 +62,7 @@ export class LocalDaemonSupervisor {
     // Cargo emits `ea-daemon.exe` on Windows; keep the platform-neutral name for Unix hosts.
     const binaryName = process.platform === 'win32' ? 'ea-daemon.exe' : 'ea-daemon';
     const candidates = [
+      ...(process.resourcesPath ? [path.join(process.resourcesPath, 'bin', binaryName)] : []),
       path.join(this.#repoRoot, 'target', 'release', binaryName),
       path.join(this.#repoRoot, 'target', 'debug', binaryName),
     ];
@@ -73,13 +76,15 @@ export class LocalDaemonSupervisor {
 
   async checkHealth(): Promise<HealthStatus | null> {
     try {
-      const base = this.#daemonUrl.replace(/\/+$/, '');
+      const base = normalizeDaemonUrl(this.#daemonUrl);
+      if (!base) return null;
       const headers: Record<string, string> = {};
       if (this.#authToken.trim()) {
         headers['Authorization'] = `Bearer ${this.#authToken.trim()}`;
       }
       const res = await fetch(`${base}/api/health`, {
         headers,
+        redirect: 'error',
         signal: AbortSignal.timeout(1500),
       });
       if (!res.ok) return null;
@@ -95,17 +100,7 @@ export class LocalDaemonSupervisor {
    * prevents the renderer from running new code against an old daemon schema for hours.
    */
   async #restartIfNewerBinary(health: HealthStatus): Promise<boolean> {
-    let parsed: URL;
-    try {
-      parsed = new URL(this.#daemonUrl);
-    } catch {
-      return false;
-    }
-    const isLoopback =
-      parsed.hostname === '127.0.0.1' ||
-      parsed.hostname === 'localhost' ||
-      parsed.hostname === '::1';
-    if (!isLoopback || !health.binary_mtime_ms) return false;
+    if (!isLoopbackDaemonUrl(this.#daemonUrl) || !health.binary_mtime_ms) return false;
     const bin = this.findBinary();
     if (!bin) return false;
     let binMtimeMs = 0;
@@ -155,12 +150,7 @@ export class LocalDaemonSupervisor {
       return this.getDiagnostics(null);
     }
 
-    const isLoopback =
-      parsed.hostname === '127.0.0.1' ||
-      parsed.hostname === 'localhost' ||
-      parsed.hostname === '::1';
-
-    if (!isLoopback) {
+    if (!isLoopbackDaemonUrl(this.#daemonUrl)) {
       this.#setError('daemon.errors.remoteUnreachable', { url: this.#daemonUrl });
       return this.getDiagnostics(null);
     }
@@ -173,19 +163,16 @@ export class LocalDaemonSupervisor {
     }
 
     const port = parsed.port || '9800';
-    const args = ['serve', '--host', parsed.hostname, '--port', port];
+    const args = ['serve', '--host', parsed.hostname.replace(/^\[|\]$/g, ''), '--port', port];
     if (this.#dataDirOverride) {
       args.push('--data-dir', this.#dataDirOverride);
-    }
-    if (this.#authToken.trim()) {
-      args.push('--auth-token', this.#authToken.trim());
     }
 
     this.#appendLog(`spawning ${bin} ${args.join(' ')}`);
     const proc = spawn(bin, args, {
       cwd: this.#repoRoot,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env },
+      env: { ...process.env, EA_AUTH_TOKEN: this.#authToken.trim() },
     });
     this.#proc = proc;
     this.#managedByApp = true;

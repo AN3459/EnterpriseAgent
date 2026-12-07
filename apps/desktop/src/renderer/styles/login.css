@@ -12,6 +12,7 @@
 
 .boro-login-root {
   min-height: 100vh;
+  height: 100%;
   width: 100%;
   color: #171c28;
   position: relative;
@@ -19,6 +20,7 @@
   flex-direction: column;
   justify-content: space-between;
   overflow-x: hidden;
+  overflow-y: auto;
   font-family: "Noto Sans SC", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   -webkit-app-region: no-drag;
 }
@@ -975,5 +977,125 @@
   .boro-verified-badge {
     animation: none !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+/* Connection controls sit below the thermal pass and scroll with the login page. */
+.boro-server-connection {
+  box-sizing: border-box;
+  width: min(352px, 88vw);
+  margin-top: 16px;
+  padding: 10px 12px;
+  border: 1px solid #c7cfdd;
+  border-radius: 12px;
+  background: #f9fafc;
+  color: #303c52;
+  font-size: 12px;
+}
+
+.boro-server-summary,
+.boro-server-status,
+.boro-server-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.boro-server-summary {
+  justify-content: space-between;
+}
+
+.boro-server-status {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.boro-server-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 7px;
+  border-radius: 50%;
+  background: #65748b;
+}
+
+.boro-server-dot[data-tone='connected'] {
+  background: #087947;
+}
+
+.boro-server-dot[data-tone='failed'] {
+  background: #b52a3b;
+}
+
+.boro-server-toggle {
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 6px;
+  padding: 5px 4px;
+  background: transparent;
+  color: #0d2ea0;
+  cursor: pointer;
+}
+
+.boro-server-toggle[aria-expanded='true'] svg {
+  transform: rotate(180deg);
+}
+
+.boro-server-form {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1px solid #d9dfeb;
+}
+
+.boro-server-form .boro-login-input {
+  box-sizing: border-box;
+  min-width: 0;
+  margin-bottom: 4px;
+  padding: 8px 10px;
+  height: 36px;
+  color-scheme: light;
+}
+
+.boro-server-version {
+  margin: 0;
+  font-size: 11px;
+  color: #465269;
+}
+
+.boro-server-version--saved {
+  display: block;
+  margin-left: 15px;
+}
+
+.boro-server-submit {
+  justify-self: end;
+  padding: 7px 12px;
+  border: 1px solid #0d2ea0;
+  border-radius: 8px;
+  background: #0d2ea0;
+  color: #fff;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.boro-server-toggle:disabled,
+.boro-server-submit:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+@media (max-height: 760px) {
+  .boro-printer-bezel {
+    height: 74px;
+    padding-block: 16px 12px;
+  }
+
+  .boro-login-main {
+    padding-bottom: 20px;
+  }
+
+  .boro-server-connection {
+    margin-top: 4px;
   }
 }

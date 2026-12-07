@@ -68,7 +68,7 @@ cd apps/desktop && npm install && npm test && npm run smoke
 
 ### Windows Development
 
-Requirements: Windows 10/11, Node.js >=22, PowerShell 5.1+, and the Rust toolchain (unless you use a remote daemon).
+Requirements: Windows 10/11, Node.js >=22.12, PowerShell 5.1+, and the Rust toolchain (unless you use a remote daemon).
 
 ```powershell
 # Recommended: works from Explorer or cmd.exe even when PowerShell script execution is restricted
@@ -126,5 +126,6 @@ Authenticated `Op::UserTurn` submissions are stamped server-side from the sessio
 ## Connecting Mac Studio (`Qwen 3.8 Next`) + Migrating Daemon to Mac mini
 
 1. **On Mac Studio (Mother-ship Inference)**: Start your OpenAI-compatible server (MLX / vLLM / SGLang) listening on LAN, e.g. `http://mac-studio.local:8000/v1`.
-2. **On Mac mini (24/7 Daemon Host)**: Run `./deploy/install-mac-mini.sh` or `ea-daemon serve --host 0.0.0.0 --port 9800 --auth-token "<secret>"`.
-3. **In Desktop GUI (`Settings`)**: Point **Daemon URL** to `http://<mac-mini-ip>:9800`, enter the Bearer token, select the **Mac Studio Qwen** preset, and save.
+2. **On Mac mini**: Run `./deploy/mac-mini-daemon.sh install` and set the E1001 password. The user-level LaunchAgent starts at login and runs the daemon under `caffeinate`. Use `status`, `logs`, `backup`, and `update` to manage it. To deploy without Rust on the server, run `./deploy/pack-daemon-bundle.sh` on a Mac with the target architecture, extract the resulting archive on Mac mini, and run `./mac-mini-daemon.sh install`.
+3. **On employee desktops**: Enter the Mac mini address and gateway token in **Server connection** on the login page. To distribute a preconfigured installer, run `./deploy/build-client-installer.sh --server http://mac-mini.local:9800 --token-file /path/to/daemon.env --platform all` on a build Mac. On Windows, use `deploy/build-client-installer.ps1` with the same options and `--platform win`. The installers are written to `apps/desktop/release/`. The gateway token is embedded in the installers, so distribute them through an internal channel.
+4. **In Desktop Settings (system administrators)**: Select the **Mac Studio Qwen** model preset and set its server URL.

@@ -84,7 +84,8 @@ async function bootstrap(): Promise<void> {
     app.getPath('userData'),
     isSmokeTest ? smokePort : FIXED_DAEMON_PORT,
     {
-      lockFixedPort: !isSmokeTest,
+      forceUrl: isSmokeTest ? `http://127.0.0.1:${smokePort}` : undefined,
+      bundledConfigPath: path.join(appBuildRoot, 'bundled-server-config.json'),
       systemLanguages: app.getPreferredSystemLanguages(),
     },
   );
@@ -103,7 +104,7 @@ async function bootstrap(): Promise<void> {
   let cachedRole: SystemRole | null = null;
 
   const supervisor = new LocalDaemonSupervisor({
-    repoRoot,
+    repoRoot: app.isPackaged ? app.getPath('userData') : repoRoot,
     dataDirOverride: process.env.EA_DATA_DIR || undefined,
     daemonUrl: settings.get().daemonUrl,
     authToken: settings.get().authToken,
@@ -143,6 +144,7 @@ async function bootstrap(): Promise<void> {
     },
     buildMainEdgeHandlers({
       repoRoot,
+      isPackaged: app.isPackaged,
       settings,
       supervisor,
       coordinator,

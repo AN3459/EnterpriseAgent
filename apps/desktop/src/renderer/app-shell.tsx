@@ -17,6 +17,14 @@ export const AppShell: React.FC = () => {
   const state = useAppState();
   const sidebar = useSidebarState();
   const { t } = useI18n();
+  const probeEndpoint = React.useCallback(
+    (input: NonNullable<typeof state.endpointSettings>) => runtime.mainRpc.testDaemonEndpoint(input),
+    [runtime],
+  );
+  const saveEndpoint = React.useCallback(
+    (input: NonNullable<typeof state.endpointSettings>) => runtime.saveDaemonEndpoint(input),
+    [runtime],
+  );
 
   const canConfigureSystem = Boolean(state.authSession?.capabilities.can_configure_system);
 
@@ -34,6 +42,9 @@ export const AppShell: React.FC = () => {
   if (!state.authSession) {
     return (
       <LoginPage
+        endpoint={state.endpointSettings}
+        onProbeEndpoint={probeEndpoint}
+        onSaveEndpoint={saveEndpoint}
         onAuthenticate={(req) => runtime.authenticateEmployee(req)}
         onLoginComplete={(session) => void runtime.completeLogin(session)}
       />

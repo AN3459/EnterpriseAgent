@@ -1,0 +1,36 @@
+appId: com.enterprise.agent.desktop
+productName: EnterpriseAgent
+copyright: Copyright © 2026 EnterpriseAgent
+asar: true
+directories:
+  output: release
+  buildResources: build-resources
+files:
+  - build/app/**/*
+  - package.json
+mac:
+  category: public.app-category.productivity
+  icon: build-resources/icon.png
+  identity: "-"
+  hardenedRuntime: false
+  extendInfo:
+    NSUserNotificationAlertStyle: alert
+  target:
+    - target: dmg
+      arch: [arm64, x64]
+    - target: zip
+      arch: [arm64]
+dmg:
+  artifactName: "${productName}-${version}-${arch}.${ext}"
+win:
+  icon: build-resources/icon.png
+  target:
+    - target: nsis
+      arch: [x64]
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: EnterpriseAgent
+  artifactName: "${productName}-Setup-${version}-${arch}.${ext}"

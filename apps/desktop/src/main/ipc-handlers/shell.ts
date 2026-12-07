@@ -5,6 +5,7 @@ import type { MainArguments } from '../../shared/desktop-contracts/edges.js';
 import type { AttachmentKind, PickedAttachmentPayload } from '../../shared/ea-types.js';
 import { translate } from '../../shared/i18n/index.js';
 import type { Locale } from '../../shared/i18n/index.js';
+import { defaultWorkspaceForEndpoint } from '../settings/daemon-probe.js';
 import type { MainHandlerHost } from './types.js';
 
 const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
@@ -186,7 +187,8 @@ export function createShellHandlers(host: MainHandlerHost) {
       return { saved: true, savedPath: res.filePath };
     },
 
-    getDefaultWorkspace: async () => host.repoRoot,
+    getDefaultWorkspace: async () =>
+      defaultWorkspaceForEndpoint(host.isPackaged ?? false, host.settings.get().daemonUrl, host.repoRoot),
 
     getWindowState: async () => {
       const win = host.getWindow();

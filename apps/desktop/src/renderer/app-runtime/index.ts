@@ -54,6 +54,7 @@ import { buildDefaultGroupName } from '../chat-composer-draft-flow/attachments.j
 import type { AppRoute, BotConfigurationTab } from '../../shared/link-registry/index.js';
 import { translate } from '../../shared/i18n/index.js';
 import type { Locale } from '../../shared/i18n/index.js';
+import type { DaemonEndpointSettings } from '../../shared/daemon-endpoint.js';
 import type { GrokDesktopGlobal } from '../../preload/index.js';
 import { getActiveLocale, setActiveLocale, t } from '../i18n/index.js';
 import { createNamedStore, useStore } from '../reactive-store/index.js';
@@ -121,7 +122,7 @@ export interface AppStateSnapshot {
   principals: PrincipalRecord[];
   daemonStatus: HostDaemonDiagnostics | null;
   daemonConfig: DaemonConfig | null;
-  endpointSettings: { daemonUrl: string; authToken: string } | null;
+  endpointSettings: DaemonEndpointSettings | null;
   agents: AgentProfile[];
   sessions: SessionMeta[];
   selectedAgentId: string | null;
@@ -324,6 +325,27 @@ export class AppRuntime {
     } finally {
       this.appStore.update((prev) => ({ ...prev, booting: false }));
     }
+  }
+
+  async saveDaemonEndpoint(input: { daemonUrl: string; authToken: string }) {
+    const { serverChanged, ...endpointSettings } = await this.mainRpc.setEndpointSettings(input);
+    if (serverChanged && this.appStore.get().authSession) {
+      await this.resetWorkspaceForIdentitySwitch();
+      this.appStore.update((state) => ({
+        ...state,
+        activePrincipalId: 'usr_alice',
+        principals: [],
+        authSession: null,
+        modal: null,
+        errorBanner: null,
+      }));
+    }
+    const [defaultWorkspace, daemonStatus] = await Promise.all([
+      this.mainRpc.getDefaultWorkspace(),
+      this.mainRpc.getHostDaemonStatus(),
+    ]);
+    this.appStore.update((state) => ({ ...state, endpointSettings, defaultWorkspace, daemonStatus }));
+    return { ...endpointSettings, serverChanged };
   }
 
   /** Verifies employee credentials via IPC without leaving `<LoginPage />` before tear-off completes. */

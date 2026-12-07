@@ -9,6 +9,7 @@ import type { Locale } from '../../shared/i18n/index.js';
 
 export interface MainHandlerHost {
   repoRoot: string;
+  isPackaged?: boolean;
   settings: HostSettingsStore;
   supervisor: LocalDaemonSupervisor;
   coordinator: CoordinatorRuntime;

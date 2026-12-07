@@ -5,6 +5,7 @@ const domSuites = [
   'chat-composer-ime.test.tsx',
   'connectors-and-easy-mcp.test.tsx',
   'new-conversation-group-humans.test.tsx',
+  'login-server-connection.test.tsx',
   'routine-main-chat-os-notification.test.tsx',
   'settings-and-permission-layout.test.tsx',
 ];

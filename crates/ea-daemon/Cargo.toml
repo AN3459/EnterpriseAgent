@@ -14,11 +14,12 @@ anyhow = { workspace = true }
 axum = { workspace = true }
 clap = { workspace = true }
 ea-gateway = { path = "../ea-gateway" }
+reqwest = { workspace = true }
+serde = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
-reqwest = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

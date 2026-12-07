@@ -1,5 +1,7 @@
 /** Persistent host settings store backed by atomic JSON storage under `app.getPath('userData')`. */
 import path from 'node:path';
+import { normalizeDaemonUrl } from '../../shared/daemon-endpoint.js';
+import type { DaemonEndpointSettings } from '../../shared/daemon-endpoint.js';
 import type { SidebarSectionConfig } from '../../shared/ea-types.js';
 import { FALLBACK_LOCALE, isLocale, resolveLocaleFromLanguages } from '../../shared/i18n/index.js';
 import type { Locale } from '../../shared/i18n/index.js';
@@ -19,6 +21,7 @@ export const FIXED_DAEMON_URL = `http://127.0.0.1:${FIXED_DAEMON_PORT}`;
 export interface HostSettings {
   daemonUrl: string;
   authToken: string;
+  serverLabel?: string;
   authSessionToken: string;
   activePrincipalId: string;
   theme: 'dark' | 'light';
@@ -61,6 +64,7 @@ export function defaultHostSettings(
 export class HostSettingsStore {
   readonly #filePath: string;
   #current: HostSettings;
+  #writeQueue = Promise.resolve();
 
   private constructor(filePath: string, initial: HostSettings) {
     this.#filePath = filePath;
@@ -70,23 +74,49 @@ export class HostSettingsStore {
   static async load(
     userDataDir: string,
     defaultPort = FIXED_DAEMON_PORT,
-    options?: { lockFixedPort?: boolean; systemLanguages?: readonly string[] },
+    options?: {
+      forceUrl?: string;
+      bundledConfigPath?: string;
+      systemLanguages?: readonly string[];
+    },
   ): Promise<HostSettingsStore> {
     const filePath = path.join(userDataDir, 'enterprise-agent-settings.json');
     const defaults = defaultHostSettings(
       defaultPort,
       resolveLocaleFromLanguages(options?.systemLanguages),
     );
-    const loaded = await readDurableJson<Partial<HostSettings>>(filePath, {});
-    const lockedDaemonUrl = options?.lockFixedPort
-      ? process.env.EA_DAEMON_URL?.trim() || `http://127.0.0.1:${defaultPort}`
-      : (loaded.daemonUrl ?? defaults.daemonUrl);
+    const loaded = (await readDurableJson<Partial<HostSettings>>(filePath, {})) ?? {};
+    const bundled = options?.bundledConfigPath
+      ? ((await readDurableJson<Partial<DaemonEndpointSettings>>(options.bundledConfigPath, {})) ??
+        {})
+      : {};
+    const savedUrl = typeof loaded.daemonUrl === 'string' ? loaded.daemonUrl.trim() : '';
+    const bundledUrl =
+      typeof bundled.daemonUrl === 'string' ? normalizeDaemonUrl(bundled.daemonUrl) : null;
+    const overrideUrl = options?.forceUrl ?? process.env.EA_DAEMON_URL?.trim();
+    const preferredUrl = savedUrl || bundledUrl || defaults.daemonUrl;
+    const daemonUrl = overrideUrl || preferredUrl;
+    const sameServer = normalizeDaemonUrl(daemonUrl) === normalizeDaemonUrl(preferredUrl);
+    const preferences = savedUrl ? loaded : bundledUrl ? bundled : defaults;
+    const overrideToken = overrideUrl && process.env.EA_AUTH_TOKEN;
+    const authToken = options?.forceUrl
+      ? ''
+      : overrideToken ||
+        (sameServer && typeof preferences.authToken === 'string' ? preferences.authToken : '');
     const merged: HostSettings = {
       ...defaults,
       ...loaded,
-      daemonUrl: lockedDaemonUrl,
+      daemonUrl,
+      authToken,
+      serverLabel:
+        sameServer && typeof preferences.serverLabel === 'string'
+          ? preferences.serverLabel
+          : undefined,
       locale: isLocale(loaded.locale) ? loaded.locale : defaults.locale,
-      authSessionToken: typeof loaded.authSessionToken === 'string' ? loaded.authSessionToken : '',
+      authSessionToken:
+        sameServer && !options?.forceUrl && typeof loaded.authSessionToken === 'string'
+          ? loaded.authSessionToken
+          : '',
       windowBounds: {
         ...defaults.windowBounds,
         ...(loaded.windowBounds ?? {}),
@@ -113,7 +143,10 @@ export class HostSettingsStore {
         ? { ...this.#current.windowBounds, ...patch.windowBounds }
         : this.#current.windowBounds,
     };
-    await writeDurableJson(this.#filePath, this.#current);
-    return this.#current;
+    const snapshot = this.#current;
+    const write = this.#writeQueue.then(() => writeDurableJson(this.#filePath, snapshot));
+    this.#writeQueue = write.catch(() => {});
+    await write;
+    return snapshot;
   }
 }

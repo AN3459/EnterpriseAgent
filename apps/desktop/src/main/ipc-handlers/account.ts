@@ -1,3 +1,4 @@
+import { isLoopbackDaemonUrl, normalizeDaemonUrl } from '../../shared/daemon-endpoint.js';
 import type { MainArguments } from '../../shared/desktop-contracts/edges.js';
 import type {
   AdminSystemOverview,
@@ -6,6 +7,7 @@ import type {
   PrincipalRecord,
 } from '../../shared/ea-types.js';
 import { translate } from '../../shared/i18n/index.js';
+import { probeDaemonEndpoint } from '../settings/daemon-probe.js';
 import type { MainHandlerHost } from './types.js';
 
 export function createAccountHandlers(host: MainHandlerHost) {
@@ -16,6 +18,16 @@ export function createAccountHandlers(host: MainHandlerHost) {
     if (role && role !== 'system_admin') {
       throw new Error(translate(host.settings.get().locale, 'dialogs.adminConfigOnly'));
     }
+  };
+
+  const endpointSettings = () => {
+    const { daemonUrl, authToken, serverLabel } = host.settings.get();
+    return {
+      daemonUrl,
+      authToken,
+      serverLabel,
+      allowDemoAccounts: !host.isPackaged && isLoopbackDaemonUrl(daemonUrl),
+    };
   };
 
   return {
@@ -97,8 +109,7 @@ export function createAccountHandlers(host: MainHandlerHost) {
     }: MainArguments<'deleteEnterprisePrincipal'>) =>
       http.delete<{ deleted: boolean }>(`/api/principals/${encodeURIComponent(principalId)}`),
 
-    getAdminSystemOverview: async () =>
-      http.get<AdminSystemOverview>('/api/admin/overview'),
+    getAdminSystemOverview: async () => http.get<AdminSystemOverview>('/api/admin/overview'),
 
     patchUserRoleAndProfile: async ({
       userId,
@@ -106,38 +117,49 @@ export function createAccountHandlers(host: MainHandlerHost) {
     }: MainArguments<'patchUserRoleAndProfile'>) =>
       http.patch<PrincipalRecord>(`/api/admin/users/${encodeURIComponent(userId)}/role`, body),
 
-    putUserAssignments: async ({
-      userId,
-      ...body
-    }: MainArguments<'putUserAssignments'>) =>
+    putUserAssignments: async ({ userId, ...body }: MainArguments<'putUserAssignments'>) =>
       http.put<AdminSystemOverview>(
         `/api/admin/users/${encodeURIComponent(userId)}/assignments`,
         body,
       ),
 
-    transferAgentOwner: async ({
-      agentId,
-      ...body
-    }: MainArguments<'transferAgentOwner'>) =>
+    transferAgentOwner: async ({ agentId, ...body }: MainArguments<'transferAgentOwner'>) =>
       http.post(`/api/agents/${encodeURIComponent(agentId)}/owner`, body),
 
-    getEndpointSettings: async () => {
-      const s = host.settings.get();
-      return { daemonUrl: s.daemonUrl, authToken: s.authToken };
-    },
+    getEndpointSettings: async () => endpointSettings(),
+
+    testDaemonEndpoint: ({ daemonUrl, authToken }: MainArguments<'testDaemonEndpoint'>) =>
+      probeDaemonEndpoint(daemonUrl, authToken),
 
     setEndpointSettings: async ({ daemonUrl, authToken }: MainArguments<'setEndpointSettings'>) => {
-      requireSystemAdmin();
-      await host.settings.update({ daemonUrl, authToken });
-      host.supervisor.setEndpoint(daemonUrl, authToken);
+      const normalized = normalizeDaemonUrl(daemonUrl);
+      if (!normalized)
+        throw new Error(translate(host.settings.get().locale, 'login.server.invalidUrl'));
+      const previous = host.settings.get();
+      const serverChanged = normalizeDaemonUrl(previous.daemonUrl) !== normalized;
+      if (serverChanged) {
+        host.coordinator.resetSessionStreams();
+        await host.setSessionToken('', true, 'usr_alice');
+        host.setCachedRole(null);
+      }
+      await host.settings.update({
+        daemonUrl: normalized,
+        authToken: authToken.trim(),
+        serverLabel: serverChanged ? undefined : previous.serverLabel,
+      });
+      host.supervisor.setEndpoint(normalized, authToken.trim());
       await host.supervisor.ensureStarted();
       host.coordinator.notifyEndpointChanged();
-      return { daemonUrl, authToken };
+      return { ...endpointSettings(), serverChanged };
     },
 
     getDaemonConfig: async () => http.get<DaemonConfig>('/api/config'),
 
-    updateDaemonConfig: async (args: MainArguments<'updateDaemonConfig'>) =>
-      http.put<DaemonConfig>('/api/config', args),
+    updateDaemonConfig: async (args: MainArguments<'updateDaemonConfig'>) => {
+      if (host.getCachedRole() !== 'system_admin') {
+        throw new Error(translate(host.settings.get().locale, 'dialogs.adminConfigOnly'));
+      }
+      return http.put<DaemonConfig>('/api/config', args);
+    },
   };
 }

@@ -6,7 +6,7 @@
   "description": "EnterpriseAgent Desktop Client (TypeScript + React 19 + Dune IPC + Coordinator Port architecture modeled on grok-bot-client-source)",
   "main": "./build/app/main/index.cjs",
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.12.0"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
@@ -17,7 +17,11 @@
     "test": "npm run typecheck && npm run test:unit && npm run build",
     "smoke": "npm run build && node tools/smoke.mjs",
     "format": "prettier --write src tools tests package.json tsconfig.json",
-    "format:check": "prettier --check src tools tests package.json tsconfig.json"
+    "format:check": "prettier --check src tools tests package.json tsconfig.json",
+    "icon:gen": "node tools/generate-icons.mjs",
+    "dist:mac": "npm run icon:gen && npm run build && electron-builder --mac",
+    "dist:win": "npm run icon:gen && npm run build && electron-builder --win",
+    "dist:all": "npm run icon:gen && npm run build && electron-builder --mac --win"
   },
   "dependencies": {
     "react": "^19.1.0",
@@ -30,6 +34,7 @@
     "@types/react-dom": "^19.1.0",
     "@types/three": "^0.187.0",
     "electron": "^35.1.5",
+    "electron-builder": "^26.18.0",
     "esbuild": "^0.25.0",
     "happy-dom": "^21.0.4",
     "prettier": "^3.5.3",

@@ -5,3 +5,8 @@ apps/desktop/build/*
 .DS_Store
 .env
 .env.local
+bundled-server-config.json
+daemon.env
+apps/desktop/build-resources/icon.png
+apps/desktop/release/
+release/

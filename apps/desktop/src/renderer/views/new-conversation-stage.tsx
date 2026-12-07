@@ -5,6 +5,7 @@
  * using the `To:` recipient token bar + unified bottom composer with attachment upload!
  */
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { isLoopbackDaemonUrl } from '../../shared/daemon-endpoint.js';
 import type {
   AgentProfile,
   BotTemplateRecipe,
@@ -30,16 +31,6 @@ import {
   RepoPeerActivityBanner,
 } from '../components/index.js';
 import { useI18n } from '../i18n/index.js';
-
-function isLoopbackDaemonUrl(raw: string | null | undefined): boolean {
-  if (!raw) return true;
-  try {
-    const host = new URL(raw).hostname.replace(/^\[|\]$/g, '').toLowerCase();
-    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
-  } catch {
-    return true;
-  }
-}
 
 export const NewConversationStage: React.FC = () => {
   const runtime = useAppRuntime();
@@ -72,7 +63,7 @@ export const NewConversationStage: React.FC = () => {
 
   const dragDepthRef = useRef(0);
   const isSysAdmin = canConfigureSystem(state.authSession?.principal ?? null);
-  const isLocalDaemon = isLoopbackDaemonUrl(state.endpointSettings?.daemonUrl);
+  const isLocalDaemon = isLoopbackDaemonUrl(state.endpointSettings?.daemonUrl ?? 'http://127.0.0.1:9800');
 
   useEffect(() => {
     let cancelled = false;
@@ -135,7 +126,7 @@ export const NewConversationStage: React.FC = () => {
       kind: 'managed_sandbox',
       is_git_repo: false,
     };
-    const base = serverWorkspaces.length > 0 ? serverWorkspaces : [managed];
+    const base = [managed, ...serverWorkspaces.filter((entry) => entry.path)];
     if (workspacePath && !base.some((entry) => entry.path === workspacePath)) {
       return [
         ...base,
