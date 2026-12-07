@@ -21,29 +21,54 @@ use crate::types::{
 
 const MAX_VISION_IMAGES: usize = 6;
 const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+// DeepSeek caps the JSON body at 48 MiB. Leave room for the base64 expansion and the text context.
+const DEEPSEEK_IMAGE_BUDGET: u64 = 32 * 1024 * 1024;
+const DEEPSEEK_FLASH: &str = "deepseek-flash";
 const TEXT_ONLY_NOTE: &str = "\n\n<image_notice>This model endpoint only accepts text. The image pixels were not sent; use any accompanying descriptions or file metadata and explain the limitation if relevant.</image_notice>";
 
-fn allows_vision(config: &ProviderConfig) -> bool {
-    let model = config.model.to_ascii_lowercase();
-    config.kind != ProviderKind::DeepSeek || model.contains("vl") || model.contains("vision")
+fn is_official_deepseek(config: &ProviderConfig) -> bool {
+    config.kind == ProviderKind::DeepSeek
+        && reqwest::Url::parse(&config.base_url).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host_str() == Some("api.deepseek.com")
+                && url.port().is_none()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && matches!(url.path().trim_end_matches('/'), "" | "/v1" | "/beta")
+        })
 }
 
-fn encode_image(image: &LlmImageRef) -> Option<Value> {
+fn allows_vision(kind: ProviderKind, model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    kind != ProviderKind::DeepSeek
+        || matches!(model.as_str(), DEEPSEEK_FLASH | "deepseek-v4-flash")
+        || model.contains("vl")
+        || model.contains("vision")
+}
+
+fn encode_image(image: &LlmImageRef, remaining_bytes: u64) -> Option<(Value, u64)> {
+    let limit = MAX_IMAGE_BYTES.min(remaining_bytes);
     let metadata = std::fs::symlink_metadata(&image.storage_path).ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_IMAGE_BYTES {
+    if !metadata.is_file() || metadata.len() > limit {
         return None;
     }
     let mut data = Vec::with_capacity(metadata.len() as usize);
     File::open(&image.storage_path)
         .ok()?
-        .take(MAX_IMAGE_BYTES + 1)
+        .take(limit + 1)
         .read_to_end(&mut data)
         .ok()?;
-    if data.len() as u64 > MAX_IMAGE_BYTES || raster_image_mime(&data)? != image.mime_type {
+    let bytes = data.len() as u64;
+    if bytes > limit || raster_image_mime(&data)? != image.mime_type {
         return None;
     }
     let url = format!("data:{};base64,{}", image.mime_type, STANDARD.encode(data));
-    Some(json!({ "type": "image_url", "image_url": { "url": url } }))
+    Some((
+        json!({ "type": "image_url", "image_url": { "url": url } }),
+        bytes,
+    ))
 }
 
 pub struct OpenAiCompatClient {
@@ -86,14 +111,7 @@ pub fn build_chat_completions_payload_with_options(
     stream: bool,
     include_vision: bool,
 ) -> Value {
-    build_payload(
-        config,
-        messages,
-        tools,
-        stream,
-        include_vision && allows_vision(config),
-    )
-    .0
+    build_payload(config, messages, tools, stream, include_vision).0
 }
 
 fn build_payload(
@@ -103,6 +121,23 @@ fn build_payload(
     stream: bool,
     include_vision: bool,
 ) -> (Value, bool) {
+    let official_deepseek = is_official_deepseek(config);
+    // Normalize retired names only for DeepSeek Cloud. Private gateways may still serve them.
+    let thinking = if official_deepseek {
+        match config.model.as_str() {
+            "deepseek-chat" => Some("disabled"),
+            "deepseek-reasoner" => Some("enabled"),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let model = if thinking.is_some() {
+        DEEPSEEK_FLASH
+    } else {
+        &config.model
+    };
+    let include_vision = include_vision && allows_vision(config.kind, model);
     let has_tools = !tools.is_empty();
     let image_note_at = (!include_vision)
         .then(|| {
@@ -112,6 +147,11 @@ fn build_payload(
         })
         .flatten();
     let mut remaining_images = if include_vision { MAX_VISION_IMAGES } else { 0 };
+    let mut remaining_bytes = if official_deepseek {
+        DEEPSEEK_IMAGE_BUDGET
+    } else {
+        u64::MAX
+    };
     let mut serialized_messages: Vec<Value> = messages
         .iter()
         .enumerate()
@@ -127,9 +167,10 @@ fn build_payload(
                     if remaining_images == 0 {
                         break;
                     }
-                    if let Some(part) = encode_image(image) {
+                    if let Some((part, bytes)) = encode_image(image, remaining_bytes) {
                         parts.push(part);
                         remaining_images -= 1;
+                        remaining_bytes -= bytes;
                     }
                 }
                 let content = if !parts.is_empty() {
@@ -194,7 +235,10 @@ fn build_payload(
     serialized_messages.reverse();
 
     let mut body = serde_json::Map::new();
-    body.insert("model".to_string(), Value::String(config.model.clone()));
+    body.insert("model".to_string(), Value::String(model.to_string()));
+    if let Some(thinking) = thinking {
+        body.insert("thinking".to_string(), json!({ "type": thinking }));
+    }
     body.insert("messages".to_string(), Value::Array(serialized_messages));
     body.insert("stream".to_string(), Value::Bool(stream));
     body.insert(
@@ -266,7 +310,7 @@ impl LlmClient for OpenAiCompatClient {
         }
 
         let endpoint = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
-        let mut include_vision = allows_vision(config);
+        let mut include_vision = true;
         let response = loop {
             let (payload, has_images) =
                 build_payload(config, messages, tools, true, include_vision);
@@ -279,10 +323,7 @@ impl LlmClient for OpenAiCompatClient {
                 _ = cancel.cancelled() => return Err(LlmError::Cancelled),
                 resp = req.send() => resp.map_err(|e| LlmError::Transport(e.to_string()))?,
             };
-            if has_images
-                && config.kind == ProviderKind::OpenAiCompat
-                && matches!(response.status().as_u16(), 400 | 422)
-            {
+            if has_images && matches!(response.status().as_u16(), 400 | 422) {
                 include_vision = false;
                 continue;
             }
@@ -442,22 +483,24 @@ impl LlmClient for OpenAiCompatClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+    fn png_attachment(path: &Path) -> LlmImageRef {
+        std::fs::write(path, STANDARD.decode(PNG).unwrap()).unwrap();
+        LlmImageRef {
+            attachment_id: "att_pixel".into(),
+            filename: "pixel.png".into(),
+            mime_type: "image/png".into(),
+            storage_path: path.to_string_lossy().into_owned(),
+        }
+    }
 
     #[test]
     fn vision_payload_preserves_text_requests_and_decodes_to_original_bytes() {
         let workspace = tempfile::tempdir().unwrap();
-        let image_path = workspace.path().join("pixel.png");
-        let image_bytes = STANDARD.decode(PNG).unwrap();
-        std::fs::write(&image_path, image_bytes).unwrap();
-        let image = LlmImageRef {
-            attachment_id: "att_pixel".into(),
-            filename: "pixel.png".into(),
-            mime_type: "image/png".into(),
-            storage_path: image_path.to_string_lossy().into_owned(),
-        };
-
+        let image = png_attachment(&workspace.path().join("pixel.png"));
         let prior: LlmMessage =
             serde_json::from_value(json!({"role": "user", "content": "old"})).unwrap();
         assert_eq!(
@@ -496,16 +539,117 @@ mod tests {
     }
 
     #[test]
+    fn official_legacy_deepseek_models_send_pixels_and_preserve_thinking_modes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let messages = [
+            LlmMessage::user_with_images(
+                "这张图里有什么",
+                vec![png_attachment(&workspace.path().join("pixel.png"))],
+            ),
+            LlmMessage::user("What about the colors?"),
+        ];
+        let mut provider = ProviderConfig::deepseek_default();
+        for (legacy_model, thinking) in [
+            ("deepseek-reasoner", "enabled"),
+            ("deepseek-chat", "disabled"),
+        ] {
+            provider.model = legacy_model.into();
+            let payload = build_chat_completions_payload(&provider, &messages, &[], true);
+            assert_eq!(payload["model"], DEEPSEEK_FLASH);
+            assert_eq!(payload["thinking"]["type"], thinking);
+            assert_eq!(
+                payload["messages"][0]["content"][1]["image_url"]["url"],
+                format!("data:image/png;base64,{PNG}")
+            );
+            assert_eq!(payload["messages"][1]["content"], "What about the colors?");
+
+            let fallback =
+                build_chat_completions_payload_with_options(&provider, &messages, &[], true, false);
+            assert_eq!(fallback["model"], DEEPSEEK_FLASH);
+            assert_eq!(fallback["thinking"]["type"], thinking);
+            assert!(
+                fallback["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains(TEXT_ONLY_NOTE)
+            );
+            let text_only = build_chat_completions_payload(&provider, &messages[1..], &[], true);
+            assert_eq!(text_only["model"], DEEPSEEK_FLASH);
+            assert_eq!(
+                text_only["messages"][0]["content"],
+                "What about the colors?"
+            );
+            assert_eq!(provider.model, legacy_model);
+        }
+        for model in [
+            DEEPSEEK_FLASH,
+            "deepseek-v4-flash",
+            "deepseek-v4-flash-vision-exp",
+            "deepseek-v4-pro",
+        ] {
+            provider.model = model.into();
+            let payload = build_chat_completions_payload(&provider, &messages, &[], true);
+            assert_eq!(payload["model"], model);
+            assert!(payload.get("thinking").is_none());
+            assert_eq!(
+                payload["messages"][0]["content"].is_array(),
+                model != "deepseek-v4-pro"
+            );
+        }
+    }
+
+    #[test]
+    fn does_not_rewrite_legacy_model_ids_for_other_endpoints() {
+        let mut provider = ProviderConfig::deepseek_default();
+        let messages = [LlmMessage::user("hello")];
+        for base_url in [
+            "https://api.deepseek.com.example.test/v1",
+            "https://api.deepseek.com@proxy.example.test/v1",
+            "http://api.deepseek.com/v1",
+            "https://api.deepseek.com:8443/v1",
+            "http://localhost:8000/v1",
+        ] {
+            provider.base_url = base_url.into();
+            let payload = build_chat_completions_payload(&provider, &messages, &[], false);
+            assert_eq!(payload["model"], "deepseek-reasoner", "{base_url}");
+            assert!(payload.get("thinking").is_none(), "{base_url}");
+        }
+        provider.base_url = "https://api.deepseek.com/".into();
+        provider.kind = ProviderKind::OpenAiCompat;
+        let payload = build_chat_completions_payload(&provider, &messages, &[], false);
+        assert_eq!(payload["model"], "deepseek-reasoner");
+    }
+
+    #[test]
+    fn official_inline_image_budget_prioritizes_the_latest_attachment() {
+        let workspace = tempfile::tempdir().unwrap();
+        let large_path = workspace.path().join("large.png");
+        let image = png_attachment(&large_path);
+        // Use a sparse file with a PNG header to exercise the byte budget without a large fixture.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(large_path)
+            .unwrap()
+            .set_len(DEEPSEEK_IMAGE_BUDGET / 2 + 1)
+            .unwrap();
+        let messages = [
+            LlmMessage::user_with_images("older attachment", vec![image.clone()]),
+            LlmMessage::user_with_images("newest attachment", vec![image]),
+        ];
+        let payload = build_chat_completions_payload(
+            &ProviderConfig::deepseek_default(),
+            &messages,
+            &[],
+            true,
+        );
+        assert_eq!(payload["messages"][0]["content"], "older attachment");
+        assert!(payload["messages"][1]["content"].is_array());
+    }
+
+    #[test]
     fn keeps_only_the_six_latest_readable_images_in_order() {
         let workspace = tempfile::tempdir().unwrap();
-        let image_path = workspace.path().join("pixel.png");
-        std::fs::write(&image_path, STANDARD.decode(PNG).unwrap()).unwrap();
-        let image = LlmImageRef {
-            attachment_id: "att_pixel".into(),
-            filename: "pixel.png".into(),
-            mime_type: "image/png".into(),
-            storage_path: image_path.to_string_lossy().into_owned(),
-        };
+        let image = png_attachment(&workspace.path().join("pixel.png"));
         let unreadable = LlmImageRef {
             storage_path: workspace
                 .path()

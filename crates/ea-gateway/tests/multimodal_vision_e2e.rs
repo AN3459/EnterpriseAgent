@@ -391,10 +391,26 @@ async fn svg_is_passed_as_text_and_delegate_receives_copied_raster() {
 }
 
 #[tokio::test]
-async fn compatible_endpoint_retries_once_as_text_on_400_or_422() {
-    for rejection in [StatusCode::BAD_REQUEST, StatusCode::UNPROCESSABLE_ENTITY] {
+async fn deepseek_and_compatible_endpoints_keep_their_model_when_retrying_images_as_text() {
+    use ProviderKind::{DeepSeek, OpenAiCompat};
+    for (kind, rejection) in [
+        (OpenAiCompat, Some(StatusCode::BAD_REQUEST)),
+        (OpenAiCompat, Some(StatusCode::UNPROCESSABLE_ENTITY)),
+        (DeepSeek, None),
+        (DeepSeek, Some(StatusCode::BAD_REQUEST)),
+        (DeepSeek, Some(StatusCode::UNPROCESSABLE_ENTITY)),
+    ] {
         let data = tempfile::tempdir().unwrap();
-        let (_state, gateway, mut requests) = setup(data.path(), Some(rejection)).await;
+        let (state, gateway, mut requests) = setup(data.path(), rejection).await;
+        let model = if kind == DeepSeek {
+            let mut config = state.config.write();
+            config.provider.kind = DeepSeek;
+            config.provider.model = "deepseek-flash".into();
+            config.provider.api_key = Some("mock-deepseek-key".into());
+            "deepseek-flash"
+        } else {
+            "test-vision"
+        };
         let client = Client::new();
         let token = login(&client, &gateway).await;
         let session = create_session(&client, &gateway, &token, "agt_personal_muse").await;
@@ -411,14 +427,21 @@ async fn compatible_endpoint_retries_once_as_text_on_400_or_422() {
         .await
         .error_for_status()
         .unwrap();
-        assert_received_image(&next_request(&mut requests).await);
-        let retried = next_request(&mut requests).await;
-        let messages = retried["messages"].as_array().unwrap();
-        assert!(messages.iter().all(|msg| msg["content"].is_string()));
-        let text = messages.last().unwrap()["content"].as_str().unwrap();
-        assert!(text.contains("model endpoint only accepts text"));
-        assert!(text.contains("pixel.png"));
-        wait_reply(data.path(), &session, TEXT_REPLY).await;
+        let request = next_request(&mut requests).await;
+        assert_eq!(request["model"], model);
+        assert_received_image(&request);
+        if rejection.is_some() {
+            let retried = next_request(&mut requests).await;
+            assert_eq!(retried["model"], model);
+            let messages = retried["messages"].as_array().unwrap();
+            assert!(messages.iter().all(|msg| msg["content"].is_string()));
+            let text = messages.last().unwrap()["content"].as_str().unwrap();
+            assert!(text.contains("model endpoint only accepts text"));
+            assert!(text.contains("pixel.png"));
+            wait_reply(data.path(), &session, TEXT_REPLY).await;
+        } else {
+            wait_reply(data.path(), &session, VISION_REPLY).await;
+        }
         assert!(requests.try_recv().is_err());
     }
 }
