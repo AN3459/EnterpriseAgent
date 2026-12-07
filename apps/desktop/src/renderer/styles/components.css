@@ -267,11 +267,6 @@ code,
 }
 
 /* Agent list row */
-.sand-agent-wrap {
-  display: flex;
-  flex-direction: column;
-}
-
 .sand-agent-row {
   position: relative;
   display: flex;
@@ -324,20 +319,6 @@ code,
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.sand-agent-hover-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  opacity: 0;
-  transition: opacity 100ms ease;
-}
-
-.sand-agent-row:hover .sand-agent-hover-actions,
-.sand-agent-row:focus-within .sand-agent-hover-actions,
-.sand-agent-row[data-active='true'] .sand-agent-hover-actions {
-  opacity: 1;
 }
 
 /* Tree-indented subthreads */
@@ -2531,12 +2512,6 @@ code,
   font-size: 12px;
 }
 
-.sand-team-bot-row {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
 /* ============================================================================
    10. Authentic Grok Bot Conversation Sidebar, Group Avatars, Stage,
        Author Runs, Attachments Tray & Lightbox/FileStage Viewers
@@ -2578,6 +2553,28 @@ code,
 
 .sand-agent-item[data-active='true'] {
   background: var(--sand-bg-active);
+}
+
+.sand-team-bot-row {
+  position: relative;
+}
+
+.sand-team-bot-row:has(> .sand-team-bot-row__configure) > .sand-agent-item {
+  padding-inline-end: 40px;
+}
+
+.sand-team-bot-row__configure {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 8px;
+  margin-block: auto;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.sand-team-bot-row:is(:hover, :focus-within, [data-active='true']) > .sand-team-bot-row__configure {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .sand-agent-item--empty-cta {

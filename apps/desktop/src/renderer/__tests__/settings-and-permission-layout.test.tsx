@@ -405,6 +405,48 @@ it('keeps the notification bell in the footer of both sidebar layouts', async ()
   }
 });
 
+it.each([
+  { role: 'member', scopedManager: false, canConfigure: false },
+  { role: 'member', scopedManager: true, canConfigure: true },
+  { role: 'team_bot_admin', scopedManager: false, canConfigure: true },
+  { role: 'system_admin', scopedManager: false, canConfigure: true },
+] as const)('keeps Team Bot chat and configuration independent for $role ($scopedManager)', async ({
+  role,
+  scopedManager,
+  canConfigure,
+}) => {
+  runtime.appStore.update((state) => ({
+    ...state,
+    authSession: { ...state.authSession!, principal: { ...bob, system_role: role } },
+    activePrincipalId: bob.id,
+    agents: [{ ...team, managers: scopedManager ? [bob.id] : [] }],
+  }));
+  const selectAgent = vi.spyOn(runtime, 'selectAgent').mockResolvedValue();
+  await render(<SidebarPane />);
+
+  const row = get('.sand-team-bot-row');
+  const chat = get<HTMLButtonElement>(':scope > .sand-agent-item', row);
+  const configure = row.querySelector<HTMLButtonElement>(':scope > .sand-team-bot-row__configure');
+  expect(Boolean(configure)).toBe(canConfigure);
+  expect(chat.textContent).toContain(team.name);
+  await act(async () => chat.click());
+  expect(selectAgent).toHaveBeenCalledExactlyOnceWith(team.id);
+  expect(runtime.appStore.get().modal).toBeNull();
+
+  if (configure) {
+    expect(configure.getAttribute('aria-label')).toBe(
+      translate('zh-CN', 'sidebar.configureBot', { name: team.name }),
+    );
+    await act(async () => configure.click());
+    expect(runtime.appStore.get().modal).toEqual({
+      kind: 'bot-config',
+      agentId: team.id,
+      initialTab: 'overview',
+    });
+    expect(selectAgent).toHaveBeenCalledOnce();
+  }
+});
+
 it('uses the dialog surface for file previews and keeps the backdrop dismissible', async () => {
   const close = vi.fn();
   const attachment = {

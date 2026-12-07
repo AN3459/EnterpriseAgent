@@ -410,12 +410,11 @@ export const SidebarPane: React.FC = () => {
               const canManage = canManageTeamBot(bot, currentPrincipal);
               const info = getAgentPreview(bot);
               return (
-                <div key={bot.id} className="sand-agent-wrap" data-active={selected}>
+                <div key={bot.id} className="sand-team-bot-row" data-active={selected}>
                   <button
                     type="button"
                     className="sand-agent-item"
                     data-active={selected}
-                    style={{ width: '100%' }}
                     onClick={() => void runtime.selectAgent(bot.id)}
                   >
                     <div className="sand-agent-item__avatar">
@@ -444,20 +443,19 @@ export const SidebarPane: React.FC = () => {
                     </div>
                   </button>
                   {canManage && (
-                    <div className="sand-agent-hover-actions">
-                      <IconButton
-                        icon="sliders"
-                        label={t('sidebar.configureBot', { name: bot.name })}
-                        size="sm"
-                        onClick={() =>
-                          runtime.openModal({
-                            kind: 'bot-config',
-                            agentId: bot.id,
-                            initialTab: 'overview',
-                          })
-                        }
-                      />
-                    </div>
+                    <IconButton
+                      className="sand-team-bot-row__configure"
+                      icon="sliders"
+                      label={t('sidebar.configureBot', { name: bot.name })}
+                      size="sm"
+                      onClick={() =>
+                        runtime.openModal({
+                          kind: 'bot-config',
+                          agentId: bot.id,
+                          initialTab: 'overview',
+                        })
+                      }
+                    />
                   )}
                 </div>
               );
