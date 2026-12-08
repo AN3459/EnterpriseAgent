@@ -5,9 +5,11 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type {
   AgentProfile,
   AgentWorkSnapshot,
+  EventMsg,
   PrincipalRecord,
   TeamBotQueueItemView,
 } from '../../shared/ea-types.js';
+import { translate } from '../../shared/i18n/index.js';
 import { AppRuntime, AppRuntimeProvider } from '../app-runtime/index.js';
 import { shouldSendAsSteer } from '../chat-stage-identity/index.js';
 import { setActiveLocale } from '../i18n/index.js';
@@ -189,6 +191,9 @@ it('shows the same current task and queue in chat and details and lets Bob cance
   expect(getAgentWork).toHaveBeenCalledTimes(1);
   expect(banner.title).toBe(workspace);
   expect(details.querySelector(`[title="${workspace}"]`)?.textContent).toBe(team.id);
+  expect(banner.querySelector('.sand-team-bot-activity-text[data-moving]')?.textContent)
+    .toBe('运行工具 git');
+  expect(details.querySelector('.sand-team-bot-activity-text')).toBeNull();
 
   for (const view of [banner, details]) {
     expect(view.textContent).toContain('Alice Chen (E1001)');
@@ -216,6 +221,89 @@ it('shows the same current task and queue in chat and details and lets Bob cance
   expect(runtime.appStore.get().stateRevisions.work).toBe(2);
   expect(container.querySelector('[data-testid="team-bot-queue-banner"]')).toBeNull();
   expect(details.textContent).toContain('当前空闲');
+});
+
+async function mountRunningTeamBot() {
+  const sessionId = bobTask.session_id;
+  const turnId = 'turn_team';
+  snapshot = {
+    ...snapshot,
+    queue: {
+      shared_workspace_cwd: workspace,
+      active: { ...bobTask, status: 'running', position: 0 },
+      queued: [],
+    },
+  };
+  runtime.appStore.update((state) => ({ ...state, selectedSessionId: sessionId }));
+  await act(async () => root.render(
+    <AppRuntimeProvider runtime={runtime}><TranscriptStage /></AppRuntimeProvider>,
+  ));
+  let seq = 0;
+  async function emit(msg: EventMsg) {
+    await act(async () => runtime.transcripts.applyEvent(sessionId, {
+      session_id: sessionId,
+      timestamp_ms: 1,
+      seq: ++seq,
+      msg,
+    }));
+  }
+  await emit({ type: 'turn_started', turn_id: turnId, mode: 'execute', user_prompt: 'Review dependencies.' });
+  return { emit, turnId };
+}
+
+function inlineActivity() {
+  return container.querySelector('.sand-team-bot-turn-activity[role="status"]');
+}
+
+it('keeps one activity label through a partial reply, tool use, and an approval pause', async () => {
+  const { emit, turnId } = await mountRunningTeamBot();
+  expect(inlineActivity()?.textContent).toBe(translate('zh-CN', 'activity.thinking'));
+  expect(container.querySelectorAll('.sand-team-bot-activity-text[data-moving]')).toHaveLength(1);
+
+  await emit({ type: 'text_delta', delta: 'I’ll check the dependencies.' });
+  expect(inlineActivity()?.textContent).toBe(translate('zh-CN', 'activity.processing'));
+  expect(container.textContent).toContain('I’ll check the dependencies.');
+
+  await emit({
+    type: 'tool_call_started', call_id: 'call_1', tool_name: 'web_fetch',
+    args_summary: 'Example documentation', is_mutating: false,
+  });
+  expect(inlineActivity()?.textContent).toBe(translate('zh-CN', 'activity.web'));
+  expect(inlineActivity()?.querySelector('[data-moving]')).not.toBeNull();
+
+  await emit({
+    type: 'approval_required', approval_id: 'apr_1', category: 'network_egress',
+    title: 'Fetch documentation', detail: 'Read the external documentation',
+    command_or_origin: 'example.test',
+  });
+  expect(inlineActivity()?.textContent).toBe(translate('zh-CN', 'teamBotQueue.waitingApproval'));
+  expect(inlineActivity()?.querySelector('[data-moving]')).toBeNull();
+  await emit({ type: 'approval_resolved', approval_id: 'apr_1', decision: { kind: 'approve_once' } });
+  expect(inlineActivity()?.querySelector('[data-moving]')).not.toBeNull();
+
+  await emit({
+    type: 'turn_completed', turn_id: turnId, status: 'completed',
+    usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, estimated_context_pct: 0 },
+  });
+  expect(inlineActivity()).toBeNull();
+  expect(container.querySelector('.sand-team-bot-activity-text[data-moving]')).toBeNull();
+});
+
+it.each([
+  ['en-US', 'interrupted'],
+  ['ja-JP', 'failed'],
+] as const)('clears the translated %s activity after a turn is %s', async (locale, status) => {
+  setActiveLocale(locale);
+  const { emit, turnId } = await mountRunningTeamBot();
+  expect(inlineActivity()?.textContent).toBe(translate(locale, 'activity.thinking'));
+  await emit({ type: 'text_delta', delta: 'I’ll check the dependencies.' });
+  expect(inlineActivity()?.textContent).toBe(translate(locale, 'activity.processing'));
+  await emit({
+    type: 'turn_completed', turn_id: turnId, status,
+    usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, estimated_context_pct: 0 },
+  });
+  expect(inlineActivity()).toBeNull();
+  expect(container.querySelector('.sand-team-bot-activity-text[data-moving]')).toBeNull();
 });
 
 it('saves a server directory and keeps Team Bot submissions on the queued UserTurn path', async () => {

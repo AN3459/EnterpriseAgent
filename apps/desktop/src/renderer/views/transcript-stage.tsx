@@ -5,7 +5,7 @@
  * - Clean `sand-chat-header` with `<GroupAvatar />` / Bot avatar, Find (`⌘F`), Info Pane toggle
  * - Time separators (`sand-transcript-time-separator`), `sand-author-run` assistant speaker gutters
  * - User & Assistant file attachments (`MessageAttachmentGrid`) + Lightbox / FileStage viewers
- * - 3-dot animated `sand-message-typing` indicator while streaming/thinking
+ * - Live activity feedback while assistants respond or use tools
  * - Floating Scroll-to-Bottom CTA (`sand-scroll-bottom-btn`)
  * - Unified Grok Bot `<ChatComposer />` with `+` picker, paste capture, staged tray, `@mention` popover
  */
@@ -65,6 +65,7 @@ import {
 } from '../chat-stage-identity/index.js';
 import { useI18n } from '../i18n/index.js';
 import { TeamBotLiveQueueBanner } from '../components/team-bot-live-queue.js';
+import { TeamBotActivityText } from '../components/team-bot-activity-text.js';
 import type { Locale } from '../i18n/index.js';
 import { translate } from '../../shared/i18n/index.js';
 
@@ -272,6 +273,32 @@ export const TranscriptStage: React.FC = () => {
     () => getVisibleTranscriptItems(transcript?.items ?? []),
     [transcript?.items],
   );
+  const activeTurnId = transcript?.activeTurnId;
+  const liveTeamBotTurn =
+    isTeamBot && isRunning
+      ? visibleItems.findLast(
+          (item) =>
+            item.kind === 'assistant-turn' &&
+            item.status === 'running' &&
+            item.turnId === activeTurnId &&
+            !item.duplicateTask,
+        )
+      : undefined;
+  const queueTask = teamBotQueue?.active;
+  const activeQueueTask = queueTask?.session_id === state.selectedSessionId ? queueTask : undefined;
+  const teamBotWaitingForApproval = Boolean(liveTeamBotTurn) && (
+    activeQueueTask?.status === 'waiting_approval' ||
+    visibleItems.some((item) => item.kind === 'approval' && item.approval.turnId === activeTurnId)
+  );
+  let teamBotActivity: string | null = null;
+  if (liveTeamBotTurn?.kind === 'assistant-turn') {
+    const currentToolActivity = activeQueueTask?.current_step === 'thinking'
+      ? null
+      : resolveAssistantActivityLabel(liveTeamBotTurn, locale);
+    teamBotActivity = teamBotWaitingForApproval
+      ? t('teamBotQueue.waitingApproval')
+      : currentToolActivity ?? t(liveTeamBotTurn.text.trim() ? 'activity.processing' : 'activity.thinking');
+  }
 
   const matchingIds = useMemo(
     () => (findOpen ? findMatchingTranscriptIds(visibleItems, findQuery) : []),
@@ -654,6 +681,7 @@ export const TranscriptStage: React.FC = () => {
           key={activeAgent.id}
           queue={teamBotQueue}
           principalId={currentPrincipal?.id ?? state.activePrincipalId}
+          showActivityMotion={!liveTeamBotTurn && !activeQueueTask}
         />
       )}
 
@@ -1088,7 +1116,7 @@ export const TranscriptStage: React.FC = () => {
                           )}
                         </div>
 
-                        {waitingForText && (
+                        {waitingForText && !isTeamBot && (
                           <div className="sand-message-typing" aria-live="polite">
                             <span className="sand-message-typing__dots" aria-hidden="true">
                               <span className="sand-message-typing__dot" />
@@ -1110,6 +1138,14 @@ export const TranscriptStage: React.FC = () => {
                             <MarkdownContent
                               content={item.proactiveRoutine ? formatRoutineFinishedBody(item.text, t) : item.text}
                             />
+                          </div>
+                        )}
+
+                        {item === liveTeamBotTurn && teamBotActivity && (
+                          <div className="sand-team-bot-turn-activity" role="status">
+                            <TeamBotActivityText moving={!teamBotWaitingForApproval}>
+                              {teamBotActivity}
+                            </TeamBotActivityText>
                           </div>
                         )}
 

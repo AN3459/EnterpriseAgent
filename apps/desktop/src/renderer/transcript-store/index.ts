@@ -40,6 +40,7 @@ export interface FileDiffEntry {
 
 export interface ApprovalEntry {
   approvalId: string;
+  turnId?: string | null;
   category: ApprovalCategory;
   title: string;
   detail: string;
@@ -423,6 +424,7 @@ export function reduceSessionEvent(
             kind: 'approval',
             approval: {
               approvalId: msg.approval_id,
+              turnId: ev.turn_id ?? prev.activeTurnId,
               category: msg.category,
               title: msg.title,
               detail: msg.detail,

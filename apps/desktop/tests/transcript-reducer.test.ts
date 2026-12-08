@@ -143,7 +143,7 @@ test('getVisibleTranscriptItems hides resolved approval cards and empty settled 
     state,
     ev(1, {
       type: 'turn_started',
-      turn_id: 't1',
+      turn_id: 'turn_1',
       user_prompt: 'Check remote API',
       mode: 'execute',
     }),
@@ -163,7 +163,10 @@ test('getVisibleTranscriptItems hides resolved approval cards and empty settled 
   // Pending approval card is visible while awaiting user decision
   const whilePending = getVisibleTranscriptItems(state.items);
   assert.equal(
-    whilePending.some((it) => it.kind === 'approval' && it.approval.approvalId === 'apr_net_1'),
+    whilePending.some((it) =>
+      it.kind === 'approval' && it.approval.approvalId === 'apr_net_1' &&
+      it.approval.turnId === 'turn_1',
+    ),
     true,
   );
 
@@ -187,7 +190,7 @@ test('getVisibleTranscriptItems hides resolved approval cards and empty settled 
     state,
     ev(4, {
       type: 'turn_completed',
-      turn_id: 't1',
+      turn_id: 'turn_1',
       status: 'completed',
       usage: {
         prompt_tokens: 10,

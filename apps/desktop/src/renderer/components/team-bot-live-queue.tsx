@@ -3,6 +3,7 @@ import type { TeamBotQueueItemView, TeamBotQueueSnapshot } from '../../shared/ea
 import { useAppRuntime } from '../app-runtime/index.js';
 import { useI18n } from '../i18n/index.js';
 import { Icon } from './icons.js';
+import { TeamBotActivityText } from './team-bot-activity-text.js';
 
 function callerName(task: TeamBotQueueItemView): string {
   return task.caller_employee_id
@@ -25,10 +26,12 @@ function QueueBoard({
   queue,
   principalId,
   compact,
+  showActivityMotion = false,
 }: {
   queue: TeamBotQueueSnapshot;
   principalId?: string;
   compact?: boolean;
+  showActivityMotion?: boolean;
 }) {
   const runtime = useAppRuntime();
   const { t } = useI18n();
@@ -46,13 +49,11 @@ function QueueBoard({
       ? t('teamBotQueue.seconds', { seconds })
       : t('teamBotQueue.minutes', { minutes: Math.floor(seconds / 60), seconds: seconds % 60 });
   };
-  const step = active?.current_step?.startsWith('tool:')
-    ? t('teamBotQueue.tool', { name: active.current_step.slice('tool:'.length) })
-    : t(
-        active?.status === 'waiting_approval'
-          ? 'teamBotQueue.waitingApproval'
-          : 'teamBotQueue.thinking',
-      );
+  const step = active?.status === 'waiting_approval'
+    ? t('teamBotQueue.waitingApproval')
+    : active?.current_step?.startsWith('tool:')
+      ? t('teamBotQueue.tool', { name: active.current_step.slice('tool:'.length) })
+      : t('teamBotQueue.thinking');
   const workspace = queue.shared_workspace_cwd;
   const workspaceName = workspace.split(/[\\/]/).filter(Boolean).at(-1) ?? workspace;
 
@@ -98,7 +99,11 @@ function QueueBoard({
             </span>
           </div>
           <div className="sand-team-queue__meta">
-            <span className="sand-team-queue__step">{step}</span>
+            <span className="sand-team-queue__step" role={showActivityMotion ? 'status' : undefined}>
+              {showActivityMotion ? (
+                <TeamBotActivityText moving={active.status === 'running'}>{step}</TeamBotActivityText>
+              ) : step}
+            </span>
             <span className="sand-team-queue__duration">
               {elapsed(active.started_at_ms ?? active.enqueued_at_ms)}
             </span>
@@ -176,6 +181,7 @@ function QueueBoard({
 export function TeamBotLiveQueueBanner(props: {
   queue: TeamBotQueueSnapshot;
   principalId?: string;
+  showActivityMotion?: boolean;
 }) {
   return props.queue.active || props.queue.queued.length > 0 ? (
     <QueueBoard {...props} compact />
