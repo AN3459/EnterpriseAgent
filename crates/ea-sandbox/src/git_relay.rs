@@ -54,6 +54,11 @@ impl GitRelay {
         let local = format!("http://127.0.0.1:{port}{prefix}");
         let client = reqwest::Client::builder()
             .no_proxy()
+            // Git negotiates HTTP content coding and decodes the response itself.
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(120))
@@ -136,7 +141,14 @@ async fn forward(State(remote): State<Arc<GitRemote>>, request: Request) -> Resp
         .client
         .request(parts.method.clone(), target)
         .basic_auth(&remote.config.username, Some(&remote.config.token));
-    for key in ["Content-Type", "Content-Length", "Accept", "Git-Protocol"] {
+    for key in [
+        "Content-Type",
+        "Content-Length",
+        "Content-Encoding",
+        "Accept",
+        "Accept-Encoding",
+        "Git-Protocol",
+    ] {
         if let Some(value) = parts.headers.get(key) {
             upstream = upstream.header(key, value);
         }
@@ -151,7 +163,12 @@ async fn forward(State(remote): State<Arc<GitRemote>>, request: Request) -> Resp
         return response.status().into_response();
     }
     let mut downstream = Response::builder().status(response.status());
-    for key in ["Content-Type", "Content-Length", "Cache-Control"] {
+    for key in [
+        "Content-Type",
+        "Content-Length",
+        "Content-Encoding",
+        "Cache-Control",
+    ] {
         if let Some(value) = response.headers().get(key) {
             downstream = downstream.header(key, value);
         }
@@ -164,22 +181,36 @@ async fn forward(State(remote): State<Arc<GitRemote>>, request: Request) -> Resp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Bytes;
     use axum::extract::State;
     use axum::http::{HeaderMap, Uri};
     use tokio::sync::Mutex;
 
     #[tokio::test]
     async fn git_relay_uses_bot_identity_and_gates_pushes_at_the_host_boundary() {
-        type Hits = Arc<Mutex<Vec<(Method, Uri, HeaderMap, String)>>>;
+        // A gzip-encoded Git flush packet.
+        const GZIP_PACKET: &[u8] = &[
+            31, 139, 8, 0, 0, 0, 0, 0, 2, 19, 51, 48, 48, 48, 0, 0, 114, 196, 155, 12, 4, 0, 0, 0,
+        ];
+        type Hits = Arc<Mutex<Vec<(Method, Uri, HeaderMap, Bytes)>>>;
         async fn mock(
             State(hits): State<Hits>,
             method: Method,
             uri: Uri,
             headers: HeaderMap,
-            body: String,
-        ) -> &'static str {
+            body: Bytes,
+        ) -> Response {
+            let is_fetch = uri.path().ends_with("/git-upload-pack");
             hits.lock().await.push((method, uri, headers, body));
-            "git response"
+            if is_fetch {
+                (
+                    [("Content-Encoding", "gzip")],
+                    Bytes::from_static(GZIP_PACKET),
+                )
+                    .into_response()
+            } else {
+                "git response".into_response()
+            }
         }
         let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream = format!("http://{}/gitea", mock_listener.local_addr().unwrap());
@@ -201,7 +232,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_gzip().build().unwrap();
         let url = |suffix: &str| format!("{}team/demo.git/{suffix}", relay.local);
         assert_eq!(
             client
@@ -212,6 +243,18 @@ mod tests {
                 .status(),
             StatusCode::OK
         );
+        let fetched = client
+            .post(url("git-upload-pack"))
+            .header("Content-Encoding", "gzip")
+            .header("Accept-Encoding", "gzip")
+            .body(GZIP_PACKET)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(fetched.headers()["content-encoding"], "gzip");
+        assert_eq!(fetched.bytes().await.unwrap(), GZIP_PACKET);
         assert_eq!(
             client.get(url("config")).send().await.unwrap().status(),
             StatusCode::NOT_FOUND
@@ -238,9 +281,13 @@ mod tests {
             StatusCode::OK
         );
         let hits = hits.lock().await;
-        assert_eq!(hits.len(), 2);
+        assert_eq!(hits.len(), 3);
         assert_eq!(hits[0].1.path(), "/gitea/team/demo.git/info/refs");
-        assert_eq!(hits[1].3, "pack");
+        assert_eq!(hits[1].1.path(), "/gitea/team/demo.git/git-upload-pack");
+        assert_eq!(hits[1].2["content-encoding"], "gzip");
+        assert_eq!(hits[1].2["accept-encoding"], "gzip");
+        assert_eq!(hits[1].3, GZIP_PACKET);
+        assert_eq!(hits[2].3, b"pack".as_slice());
         assert!(
             hits.iter()
                 .all(|(_, _, headers, _)| headers["authorization"]
