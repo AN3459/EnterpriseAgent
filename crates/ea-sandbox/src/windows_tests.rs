@@ -106,6 +106,111 @@ fn windows_policy_uses_only_workspace_and_session_grants() {
     assert!(build_request(&unsafe_request, scratch.path()).is_err());
 }
 
+#[test]
+fn windows_git_policy_only_targets_paths_with_directory_parents() {
+    let fixture = Workspace::new();
+    let scratch = tempfile::tempdir().unwrap();
+    let git_dir = dunce::canonicalize(&fixture.req.workspace_cwd)
+        .unwrap()
+        .join(".git");
+    let hooks = git_dir.join("hooks");
+    let config = git_dir.join("config");
+    let policy = || {
+        build_request(&fixture.req, scratch.path())
+            .unwrap()
+            .filesystem
+            .unwrap()
+    };
+
+    let plain = policy();
+    assert!(plain.denied_paths.contains(&path_string(&git_dir).unwrap()));
+    assert!(!plain.denied_paths.contains(&path_string(&hooks).unwrap()));
+    assert!(!plain.denied_paths.contains(&path_string(&config).unwrap()));
+
+    fs::write(&git_dir, "gitdir: checkout-metadata").unwrap();
+    let worktree = policy();
+    assert!(
+        worktree
+            .readonly_paths
+            .contains(&path_string(&git_dir).unwrap())
+    );
+    assert!(
+        !worktree
+            .denied_paths
+            .contains(&path_string(&hooks).unwrap())
+    );
+    assert!(
+        !worktree
+            .denied_paths
+            .contains(&path_string(&config).unwrap())
+    );
+
+    fs::remove_file(&git_dir).unwrap();
+    fs::create_dir(&git_dir).unwrap();
+    fs::write(&config, "[core]\nrepositoryformatversion = 0\n").unwrap();
+    let repository = policy();
+    assert!(
+        repository
+            .denied_paths
+            .contains(&path_string(&hooks).unwrap())
+    );
+    assert!(
+        repository
+            .readonly_paths
+            .contains(&path_string(&config).unwrap())
+    );
+}
+
+#[test]
+fn windows_spawn_error_keeps_the_native_code_and_redacts_paths() {
+    let mut setup_error = v1::Error::new(v1::ErrorCode::BackendError, r"Details: C:\private\path");
+    setup_error.operation = Some("CreateProcessSecurityEnvironment".into());
+    setup_error.native_code = Some("0x80070003".into());
+    let message = spawn_error(setup_error).to_string();
+    assert!(message.contains("CreateProcessSecurityEnvironment [0x80070003]"));
+    assert!(!message.contains("private"));
+
+    let launch_error = v1::Error::new(
+        v1::ErrorCode::BackendError,
+        r"CreateProcessW(PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT) failed: WIN32_ERROR(267) (working directory: C:\private\path)",
+    );
+    let message = spawn_error(launch_error).to_string();
+    assert!(message.contains("CreateProcessW [0x0000010B]"));
+    assert!(!message.contains("private"));
+}
+
+#[tokio::test]
+async fn windows_shell_starts_with_a_read_only_worktree_git_file() {
+    if !native_available() {
+        return;
+    }
+    let mut fixture = Workspace::new();
+    let git_file = fixture.req.workspace_cwd.join(".git");
+    fs::write(&git_file, "gitdir: checkout-metadata").unwrap();
+    fixture.req.command = format!(
+        "[IO.File]::ReadAllText({0})\ntry {{ [IO.File]::WriteAllText({0}, 'modified'); exit 9 }} catch {{ Write-Output 'GIT_FILE_READ_ONLY' }}",
+        ps_literal(&git_file)
+    );
+    let status = run(fixture.req, None, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(status.exit_code, 0, "{}", status.llm_output);
+    assert!(
+        status.llm_output.contains("gitdir: checkout-metadata"),
+        "{}",
+        status.llm_output
+    );
+    assert!(
+        status.llm_output.contains("GIT_FILE_READ_ONLY"),
+        "{}",
+        status.llm_output
+    );
+    assert_eq!(
+        fs::read_to_string(git_file).unwrap(),
+        "gitdir: checkout-metadata"
+    );
+}
+
 #[tokio::test]
 async fn windows_shell_enforces_workspace_attachment_and_network_boundaries() {
     let mut fixture = Workspace::new();

@@ -114,6 +114,8 @@ If a remote Windows daemon reports `failed to spawn shell` or `failed to spawn P
 
 `windows-mxc-processcontainer` indicates host support for the sandbox. `windows-mxc-unavailable` indicates that the required MXC features are unavailable. `windows-powershell-unavailable` indicates that the host cannot locate Windows PowerShell. `not reported by the running daemon` indicates an older daemon without this diagnostic. After an update, verify with a new chat turn asking the agent to run `Get-Location` via `run_shell`.
 
+The version check reports host capabilities. An actual launch can still fail while Windows applies the sandbox policy or starts the process. If `run_shell` fails to start, use the reported stage and Windows error code to diagnose the launch. On affected Windows builds, a deny rule beneath a missing directory can cause `CreateProcessSecurityEnvironment` to return `0x80070003`. The daemon handles ordinary directories, Git repositories, and Git worktrees when building those rules. [Microsoft MXC issue #1576](https://github.com/microsoft/mxc/issues/1576)
+
 On a supported Windows host, run the isolation and cancellation tests with:
 
 ```powershell

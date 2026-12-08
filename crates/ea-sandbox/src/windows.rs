@@ -86,12 +86,7 @@ fn run_blocking(
             Default::default(),
         ));
     }
-    let mut child = v1::spawn(request, Default::default()).map_err(|err| {
-        SandboxError::Spawn(format!(
-            "Could not start Windows ProcessContainer ({:?})",
-            err.code
-        ))
-    })?;
+    let mut child = v1::spawn(request, Default::default()).map_err(spawn_error)?;
     drop(child.take_stdin());
     let stdout = child.take_stdout();
     let stderr = child.take_stderr();
@@ -109,6 +104,57 @@ fn run_blocking(
         let (exit_code, timed_out, cancelled) = status?;
         Ok(result(exit_code, timed_out, cancelled, stdout, stderr))
     })
+}
+
+fn spawn_error(error: v1::Error) -> SandboxError {
+    // SDK error messages and details can contain workspace paths or policy data.
+    // Report only known stages and a numeric OS status to the model.
+    let operation = match error.operation.as_deref() {
+        Some("CreateProcessSecurityEnvironment") => Some("CreateProcessSecurityEnvironment"),
+        _ if error.message.contains("CreateProcessW") => Some("CreateProcessW"),
+        _ if error.message.contains("job-object setup failed") => Some("Windows job object setup"),
+        _ if error
+            .message
+            .contains("failed to attach the process security environment") =>
+        {
+            Some("Attach process security environment")
+        }
+        _ => None,
+    };
+    let native_code = error
+        .native_code
+        .as_deref()
+        .and_then(parse_native_code)
+        .or_else(|| {
+            let (_, status) = error.message.split_once("WIN32_ERROR(")?;
+            parse_native_code(status.split_once(')')?.0)
+        });
+
+    let mut summary = format!(
+        "Could not start Windows ProcessContainer ({:?})",
+        error.code
+    );
+    if let Some(operation) = operation {
+        summary.push_str(&format!(" during {operation}"));
+    }
+    if let Some(code) = native_code {
+        summary.push_str(&format!(" [0x{code:08X}]"));
+        match code {
+            2 | 3 | 267 | 0x80070002 | 0x80070003 | 0x8007010B => {
+                summary.push_str(". Windows could not resolve a path required by the sandbox");
+            }
+            1260 | 0x800704EC => summary.push_str(". Windows policy blocked the sandbox launch"),
+            _ => {}
+        }
+    }
+    SandboxError::Spawn(summary)
+}
+
+fn parse_native_code(status: &str) -> Option<u32> {
+    match status.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => status.parse().ok(),
+    }
 }
 
 fn wait_for_process(
@@ -204,24 +250,33 @@ fn build_request(req: &ShellExecRequest, scratch: &Path) -> Result<ContainerRequ
 
     let mut denied = vec![
         path_string(&data_dir)?,
-        path_string(&git_dir.join("hooks"))?,
         path_string(&workspace.join(".vscode"))?,
         path_string(&dunce::canonicalize(std::env::current_exe()?)?)?,
     ];
-    if let Some(profile) =
-        std::env::var_os("USERPROFILE").filter(|path| Path::new(path).is_absolute())
+    if let Some(profile) = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_dir())
     {
         for name in [".ssh", ".aws", ".gnupg"] {
-            denied.push(path_string(&Path::new(&profile).join(name))?);
+            denied.push(path_string(&profile.join(name))?);
         }
     }
     let powershell_home = powershell.parent().expect("PowerShell path has a parent");
     let mut readonly = vec![path_string(powershell_home)?];
-    let config = git_dir.join("config");
-    if config.is_file() {
-        readonly.push(path_string(&config)?);
+    // PSEC can reject a deny rule when the target's parent is missing or
+    // is a regular file. Keep Git metadata protected in either layout.
+    if git_dir.is_dir() {
+        denied.push(path_string(&git_dir.join("hooks"))?);
+        let config = git_dir.join("config");
+        if config.is_file() {
+            readonly.push(path_string(&config)?);
+        } else {
+            denied.push(path_string(&config)?);
+        }
+    } else if git_dir.is_file() {
+        readonly.push(path_string(&git_dir)?);
     } else {
-        denied.push(path_string(&config)?);
+        denied.push(path_string(&git_dir)?);
     }
     for path in &req.extra_read_dirs {
         if let Ok(root) = dunce::canonicalize(path)
