@@ -2,16 +2,21 @@
 //! (`portable-pty` + `alacritty_terminal` VT100 screen buffer) with broadcast
 //! output streaming for live WebSocket attachment.
 
+#[cfg(not(windows))]
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use dashmap::DashMap;
+#[cfg(not(windows))]
 use ptyctl::pty::PtyConfig;
-use ptyctl::session::{PtySession, SessionConfig};
+use ptyctl::session::PtySession;
+#[cfg(not(windows))]
+use ptyctl::session::SessionConfig;
 use ptyctl::term::ScreenOpts;
 use tokio::sync::broadcast;
+#[cfg(not(windows))]
 use uuid::Uuid;
 
 pub struct PtySessionManager {
@@ -35,6 +40,19 @@ impl PtySessionManager {
         self.sessions.iter().map(|e| e.key().clone()).collect()
     }
 
+    #[cfg(windows)]
+    pub async fn exec_or_open(
+        &self,
+        _pty_id: Option<&str>,
+        _command: Option<&str>,
+        _cwd: &Path,
+        _cols: u16,
+        _rows: u16,
+    ) -> anyhow::Result<(String, String, bool)> {
+        anyhow::bail!("Use run_shell for sandboxed PowerShell commands on Windows")
+    }
+
+    #[cfg(not(windows))]
     pub async fn exec_or_open(
         &self,
         pty_id: Option<&str>,

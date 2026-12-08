@@ -3,7 +3,7 @@ name = "ea-sandbox"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "macOS Seatbelt subprocess sandbox, process-group runner, and Egress Proxy bridge"
+description = "macOS Seatbelt and Windows ProcessContainer shell confinement"
 
 [dependencies]
 anyhow = { workspace = true }
@@ -24,6 +24,11 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 xai-grok-egress-proxy = { path = "../../vendor/grok-build/xai-grok-egress-proxy" }
 xai-sandbox-net = { path = "../../vendor/grok-build/xai-sandbox-net" }
+
+[target.'cfg(windows)'.dependencies]
+base64 = { workspace = true }
+mxc-sdk = "=1.2.0"
+tempfile = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

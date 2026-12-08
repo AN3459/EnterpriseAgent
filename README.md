@@ -12,7 +12,7 @@ EnterpriseAgent is a headless Rust Agent Daemon (`crates/*`) paired with a forma
 - `crates/ea-llm`: DeepSeek (`deepseek-reasoner` / `deepseek-chat` with multi-turn `reasoning_content` + prompt cache metrics), Mac Studio OpenAI-compatible inference (`Qwen 3.8 Next`), and `Mock` provider
 - `crates/ea-policy`: Enterprise Sentinel policy engine (`Allow`/`Ask`/`Deny`) + SQLite WAL `audit_events`
 - `crates/ea-workspace`: Path-confined FS tools, 3-pass fuzzy `apply_patch`, Shadow Git checkpoints, and per-session `WorktreeGuard` isolation
-- `crates/ea-sandbox`: macOS `/usr/bin/sandbox-exec` Seatbelt confinement, `killpg` reaper, dual-ring stdout/stderr truncation, and Egress Proxy bridge
+- `crates/ea-sandbox`: macOS Seatbelt and native Windows MXC ProcessContainer shell isolation, bounded streaming output, and process-tree cleanup
 - `crates/ea-mcp`: Native JSON-RPC 2.0 MCP Client Hub (`stdio` subprocesses & Streamable `http`)
 - `crates/ea-extensions`: Active Memory (`global` / `workspace` / `agent`), `SKILL.md` discovery & persistence, Lifecycle Hooks, and Outbound IM Notifications
 - `crates/ea-scheduler`: Persistent Cron, Interval, One-Shot, and authenticated Webhook routine scheduler
@@ -98,7 +98,20 @@ node node_modules\electron\install.js
 
 Personal and group chats no longer send the employee machine's local `cwd` to the daemon. When no workspace is chosen, the daemon provisions an isolated per-session sandbox under `<data_dir>/workspaces/<caller_id>/<session_id>`. The new-conversation page calls `GET /api/workspaces` and lets users pick that sandbox or a server-hosted repository; local folder browsing remains available only when the daemon endpoint is loopback. Configure discoverable server roots in **Settings → Daemon → Server workspace roots** (one path per line), in `config.toml` (`workspace_roots = ["/Users/bot/repos"]`), or via the daemon-side `EA_WORKSPACE_ROOTS` environment variable (path-separator separated).
 
-Attachments are stored only under `<data_dir>/sessions/<session_id>/attachments/`; the daemon grants the session's `read_file` and macOS Seatbelt shell command read-only access to that directory and the session `mcp/` spill directory without exposing `enterprise_agent.db` or sibling sessions.
+Attachments are stored under `<data_dir>/sessions/<session_id>/attachments/`. The daemon grants `read_file` and sandboxed shell commands read-only access to that directory and the session's `mcp/` spill directory.
+
+### Windows daemon shell
+
+`run_shell` launches Windows PowerShell through [Microsoft MXC ProcessContainer](https://learn.microsoft.com/en-us/windows/apps/develop/mxc/platform-support). Use a current Windows 11 installation with native ProcessContainer and filesystem deny support. Build the daemon from a Visual Studio Developer PowerShell using `cargo build --release -p ea-daemon`. The daemon checks those capabilities before executing any shell command.
+
+Shell commands start in the session workspace and retain the normal Sentinel approval policy, output streaming, timeout, and interruption. The workspace and per-run temporary directory are writable. Shell networking, including localhost, is blocked. Use `web_fetch` or a configured connector for network operations. Interactive PTY sessions require a separate backend.
+
+On a supported Windows host, run the isolation and cancellation tests with:
+
+```powershell
+$env:EA_REQUIRE_WINDOWS_SHELL_SANDBOX = '1'
+cargo test -p ea-sandbox windows::tests
+```
 
 ## Team Bot Completion
 

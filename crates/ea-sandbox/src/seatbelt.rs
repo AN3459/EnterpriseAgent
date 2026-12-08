@@ -1,23 +1,24 @@
-use std::collections::VecDeque;
+#[cfg(not(windows))]
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Stdio;
-use std::time::Instant;
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+#[cfg(not(windows))]
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::egress::EgressProxyBridge;
-use crate::git_relay::{GitRelay, GitRelayConfig};
+#[cfg(not(windows))]
+use crate::git_relay::GitRelay;
+use crate::git_relay::GitRelayConfig;
 use crate::{SandboxError, ShellExecRequest, ShellExecResult};
 
-const HEAD_CAP: usize = 64 * 1024;
-const TAIL_CAP: usize = 64 * 1024;
+#[cfg(not(windows))]
+use crate::output::{format_dual_output, read_stream_bounded};
 
-/// Runs a shell command inside a macOS Seatbelt (`/usr/bin/sandbox-exec`) sandbox
-/// with independent process group (`killpg`), clean env, closed stdin, and egress proxy routing.
+/// Runs a shell command with the host's sandbox and bounded output capture.
 pub async fn run_sandboxed_shell(
     req: ShellExecRequest,
     egress: Option<&EgressProxyBridge>,
@@ -28,6 +29,25 @@ pub async fn run_sandboxed_shell(
 }
 
 pub async fn run_sandboxed_shell_with_git(
+    req: ShellExecRequest,
+    egress: Option<&EgressProxyBridge>,
+    output_tx: Option<mpsc::UnboundedSender<(String, String)>>,
+    cancel: CancellationToken,
+    git: Option<GitRelayConfig>,
+) -> Result<ShellExecResult, SandboxError> {
+    #[cfg(windows)]
+    {
+        let _ = (egress, git);
+        crate::windows::run(req, output_tx, cancel).await
+    }
+    #[cfg(not(windows))]
+    {
+        run_unix_shell(req, egress, output_tx, cancel, git).await
+    }
+}
+
+#[cfg(not(windows))]
+async fn run_unix_shell(
     req: ShellExecRequest,
     egress: Option<&EgressProxyBridge>,
     output_tx: Option<mpsc::UnboundedSender<(String, String)>>,
@@ -273,6 +293,7 @@ pub fn build_seatbelt_sbpl_with_reads(
     )
 }
 
+#[cfg(not(windows))]
 fn configure_child_env(
     cmd: &mut Command,
     ws_canon: &Path,
@@ -347,118 +368,8 @@ fn kill_process_group(pid: Option<u32>) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(windows)))]
 fn kill_process_group(_pid: Option<u32>) {}
-
-#[derive(Default)]
-struct DualRingOutput {
-    head: Vec<u8>,
-    tail: VecDeque<u8>,
-    total_bytes: usize,
-}
-
-impl DualRingOutput {
-    fn push(&mut self, chunk: &[u8]) {
-        self.total_bytes = self.total_bytes.saturating_add(chunk.len());
-        if self.head.len() < HEAD_CAP {
-            let take = (HEAD_CAP - self.head.len()).min(chunk.len());
-            self.head.extend_from_slice(&chunk[..take]);
-            for &b in &chunk[take..] {
-                if self.tail.len() == TAIL_CAP {
-                    self.tail.pop_front();
-                }
-                self.tail.push_back(b);
-            }
-        } else {
-            for &b in chunk {
-                if self.tail.len() == TAIL_CAP {
-                    self.tail.pop_front();
-                }
-                self.tail.push_back(b);
-            }
-        }
-    }
-
-    fn render_stripped(&self) -> String {
-        let mut combined = Vec::with_capacity(self.head.len() + self.tail.len() + 64);
-        combined.extend_from_slice(&self.head);
-        if self.total_bytes > HEAD_CAP + TAIL_CAP {
-            let omitted = self.total_bytes - (HEAD_CAP + TAIL_CAP);
-            let marker = format!("\n... [truncated {omitted} bytes] ...\n");
-            combined.extend_from_slice(marker.as_bytes());
-        }
-        let (t1, t2) = self.tail.as_slices();
-        combined.extend_from_slice(t1);
-        combined.extend_from_slice(t2);
-        let clean = strip_ansi_escapes::strip(&combined);
-        String::from_utf8_lossy(&clean).to_string()
-    }
-}
-
-async fn read_stream_bounded<R: AsyncRead + Unpin>(
-    reader_opt: Option<R>,
-    stream_name: &str,
-    tx: Option<mpsc::UnboundedSender<(String, String)>>,
-) -> DualRingOutput {
-    let mut ring = DualRingOutput::default();
-    let Some(mut reader) = reader_opt else {
-        return ring;
-    };
-    let mut buf = [0u8; 4096];
-    let mut pending_ui = String::new();
-    let mut last_flush = Instant::now();
-
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => {
-                let slice = &buf[..n];
-                ring.push(slice);
-                if let Some(sender) = &tx {
-                    pending_ui.push_str(&String::from_utf8_lossy(slice));
-                    if pending_ui.len() >= 1024 || last_flush.elapsed().as_millis() >= 50 {
-                        let _ = sender.send((stream_name.to_string(), std::mem::take(&mut pending_ui)));
-                        last_flush = Instant::now();
-                    }
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    if let Some(sender) = &tx
-        && !pending_ui.is_empty()
-    {
-        let _ = sender.send((stream_name.to_string(), pending_ui));
-    }
-    ring
-}
-
-fn format_dual_output(
-    exit_code: i32,
-    timed_out: bool,
-    cancelled: bool,
-    stdout: &DualRingOutput,
-    stderr: &DualRingOutput,
-) -> String {
-    let mut out = format!("exit_code={exit_code}");
-    if timed_out {
-        out.push_str(" (TIMED OUT)");
-    }
-    if cancelled {
-        out.push_str(" (CANCELLED)");
-    }
-    let s_out = stdout.render_stripped();
-    let s_err = stderr.render_stripped();
-    if !s_out.trim().is_empty() {
-        out.push_str("\n--- stdout ---\n");
-        out.push_str(s_out.trim_end());
-    }
-    if !s_err.trim().is_empty() {
-        out.push_str("\n--- stderr ---\n");
-        out.push_str(s_err.trim_end());
-    }
-    out
-}
 
 #[cfg(test)]
 mod tests {

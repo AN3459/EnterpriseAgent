@@ -89,11 +89,11 @@ pub fn static_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "run_shell".to_string(),
-            description: "Execute a shell command inside the workspace under macOS Seatbelt sandbox & Sentinel approval rules.".to_string(),
+            description: "Execute a shell command inside the workspace under the host sandbox and Sentinel approval rules.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "Shell command to execute via zsh." }
+                    "command": { "type": "string", "description": "Command in Windows PowerShell syntax on Windows or zsh syntax on macOS." }
                 },
                 "required": ["command"]
             }),
@@ -502,6 +502,10 @@ pub fn capture_workspace_bootstrap_for_policy(
     memory_write_policy: &ea_protocol::MemoryWritePolicy,
 ) -> String {
     let mut sections = Vec::new();
+    #[cfg(windows)]
+    sections.push(
+        "<workspace_shell>run_shell uses Windows PowerShell and Windows paths. Shell networking is disabled. Use web_fetch or a configured connector for network operations. Use run_shell for non-interactive commands on this host.</workspace_shell>".into(),
+    );
     if let Some(a) = agent {
         let kind_str = match a.kind {
             AgentKind::Personal => "personal",

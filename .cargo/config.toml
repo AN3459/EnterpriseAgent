@@ -1,0 +1,3 @@
+[env]
+# Build the Microsoft MXC SDK without the bundled telemetry routing component.
+MXC_TELEMETRY_COMPONENT_PATH = { value = "", force = true }

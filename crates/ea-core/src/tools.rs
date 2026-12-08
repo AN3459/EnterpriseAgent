@@ -15,7 +15,7 @@ use ea_protocol::{
 };
 use ea_sandbox::ShellExecRequest;
 use ea_sandbox::git_relay::{GitPushApproval, GitRelayConfig};
-use ea_sandbox::seatbelt::run_sandboxed_shell_with_git;
+use ea_sandbox::run_sandboxed_shell_with_git;
 use ea_sandbox::egress::EgressProxyBridge;
 use ea_scheduler::RoutineScheduler;
 use ea_workspace::checkpoint::WorktreeGuard;
@@ -2177,6 +2177,7 @@ rl.on('line', (line) => {
         assert!(spill_file.is_file());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn pty_tools_lifecycle_exec_input_snapshot_kill() {
         let dir = tempfile::tempdir().unwrap();
@@ -2217,6 +2218,24 @@ rl.on('line', (line) => {
         )
         .await;
         assert!(kill_out.contains("killed=true"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pty_tool_requires_sandboxed_shell_on_windows() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let env = make_test_env(data.path(), workspace.path(), None, McpInheritance::None);
+        let call = ToolCallSpec {
+            id: "pty-open".into(),
+            name: "pty_exec_or_open".into(),
+            arguments: "{}".into(),
+        };
+
+        let (output, _) = execute_tool_dispatch(&env, &call, &json!({"pty_id": "term_1"})).await;
+
+        assert!(output.contains("Use run_shell for sandboxed PowerShell commands"));
+        assert!(env.pty_manager.list_ids().is_empty());
     }
 
     #[tokio::test]

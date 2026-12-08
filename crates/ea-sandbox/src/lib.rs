@@ -1,6 +1,11 @@
 pub mod git_relay;
 pub mod egress;
+mod output;
 pub mod seatbelt;
+#[cfg(windows)]
+mod windows;
+
+pub use seatbelt::{run_sandboxed_shell, run_sandboxed_shell_with_git};
 
 use std::path::PathBuf;
 use std::time::Duration;
