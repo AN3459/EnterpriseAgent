@@ -62,7 +62,7 @@ export async function runBuild() {
     format: 'esm',
     target: 'chrome132',
     jsx: 'automatic',
-    loader: { '.woff2': 'file' },
+    loader: { '.woff2': 'file', '.svg': 'dataurl' },
     publicPath: './',
     sourcemap: true,
     logLevel: 'info',

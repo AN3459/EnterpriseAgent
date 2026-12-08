@@ -4792,6 +4792,59 @@ code,
   gap: 10px;
 }
 
+.sand-mcp-service-icon {
+  flex: none;
+  object-fit: contain;
+}
+
+.sand-skills-tab,
+.sand-skills-form {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.sand-skill-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.sand-skill-row-actions {
+  display: grid;
+  align-items: center;
+  grid-template-columns: auto;
+  gap: 6px;
+}
+
+.sand-skill-row-actions[data-manage-catalog='true'] {
+  grid-template-columns: auto 24px;
+}
+
+.sand-skills-form h3,
+.sand-skill-confirm p,
+.sand-skills-feedback {
+  margin: 0;
+  font-size: var(--sand-font-size-sm);
+}
+
+.sand-skill-confirm p {
+  overflow-wrap: anywhere;
+}
+
+.sand-skill-actions {
+  justify-content: flex-end;
+}
+
+.sand-skills-feedback {
+  color: var(--sand-danger-bright);
+}
+
+[data-theme='dark'] .sand-mcp-service-icon[data-brand='github'] {
+  filter: invert(1);
+}
+
 .sand-connector-row .sand-connector-check {
   display: inline-flex;
   align-items: center;

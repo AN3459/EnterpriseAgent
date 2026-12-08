@@ -15,6 +15,7 @@ import type {
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import type { AppRuntime } from '../../app-runtime/index.js';
 import { Icon, type IconName } from '../../components/icons.js';
+import { McpServiceIcon } from '../../components/mcp-service-icon.js';
 import { useI18n, type MessageKey } from '../../i18n/index.js';
 import { canManageTeamBot } from '../../bot-config-navigation/index.js';
 
@@ -30,7 +31,6 @@ type ConnectorApi = Pick<
   | 'startOutlookDeviceCode'
   | 'pollOutlookDeviceCode'
   | 'openExternal'
-  | 'pickWorkspaceDirectory'
 >;
 
 type Draft = {
@@ -46,13 +46,25 @@ const mask = '••••••••';
 const knownIcons: Readonly<Record<string, IconName>> = {
   mail: 'mail',
   'git-branch': 'git-branch',
-  folder: 'folder',
   globe: 'globe',
   database: 'database',
   'message-square': 'chat-bubble',
   'file-text': 'file-text',
   terminal: 'terminal',
 };
+
+function isRetiredTemplate(id?: string): boolean {
+  return id === 'filesystem' || id === 'fetch';
+}
+
+function isRetiredServer(server: AgentConnector['server'], kind = server.spec?.transport): boolean {
+  return kind === 'stdio' && (isRetiredTemplate(server.preset_id) || (
+    !server.preset_id && server.name.toLowerCase() === 'fetch' &&
+    server.spec?.transport === 'stdio' && server.spec.command === 'uvx' &&
+    server.spec.args.length === 1 && server.spec.args[0] === 'mcp-server-fetch' &&
+    Object.keys(server.spec.env).length === 0
+  ));
+}
 
 export const connectorLoadErrorLabel: Record<AgentConnectorsLoadError, MessageKey> = {
   not_found: 'connectors.endpointMissing',
@@ -96,6 +108,7 @@ export function ConnectorsTab({ agent }: { agent: AgentProfile }) {
   const runtime = useAppRuntime();
   const state = useAppState();
   const result = useAgentConnectors(agent.id);
+  const sharedServers = state.mcpServers.filter(({ server }) => !isRetiredServer(server));
   return (
     <ConnectorsPanel
       key={state.authSession?.session_token ?? ''}
@@ -105,10 +118,10 @@ export function ConnectorsTab({ agent }: { agent: AgentProfile }) {
       api={runtime.mainRpc}
       refresh={() => runtime.handleAgentStateChanged(agent.id, ['connectors'])}
       shared={
-        state.mcpServers.length > 0 && (
+        sharedServers.length > 0 && (
           <SharedMcpServers
             agent={agent}
-            servers={state.mcpServers}
+            servers={sharedServers}
             editable={agent.kind === 'team_bot'
               && canManageTeamBot(agent, state.authSession?.principal)
               && !!result && 'can_configure' in result && result.can_configure}
@@ -176,6 +189,7 @@ function SharedMcpServers({
               disabled={!editable || busy}
               onChange={(event) => void setServer(server, event.target.checked)}
             />
+            <McpServiceIcon server={server} fallback={server.spec.transport === 'http' ? 'globe' : 'terminal'} size="md" />
             <span>{server.name}</span>
           </label>
           <span className="sand-connector-status" data-connected={connected}>
@@ -297,7 +311,7 @@ export function ConnectorsPanel({
     void api
       .listMcpPresets()
       .then((items) => {
-        if (active) setPresets(items);
+        if (active) setPresets(items.filter((item) => !isRetiredTemplate(item.id)));
       })
       .catch(() => {
         if (active) setFeedback({ key: 'connectors.catalogError', error: true });
@@ -402,7 +416,9 @@ export function ConnectorsPanel({
     { kind: 'builtin_gitea', title: 'connectors.gitea', icon: 'git-branch' },
   ] as const;
   const connectedBuiltIns = result.connectors.filter((item) => item.kind.startsWith('builtin_'));
-  const external = result.connectors.filter((item) => !item.kind.startsWith('builtin_'));
+  const external = result.connectors.filter((item) =>
+    !item.kind.startsWith('builtin_') && !isRetiredServer(item.server, item.kind),
+  );
   const configuredTemplates = presets.filter(
     (item) =>
       !item.id.startsWith('custom_') &&
@@ -426,7 +442,8 @@ export function ConnectorsPanel({
     return (
       <article className="sand-connector-card" key={item.server.id}>
         <div className="sand-connector-row">
-          <Icon name={card?.icon ?? (item.kind === 'http' ? 'globe' : 'terminal')} size="lg" />
+          <McpServiceIcon server={item.server} transport={item.kind}
+            fallback={card?.icon ?? (item.kind === 'http' ? 'globe' : 'terminal')} />
           <div className="sand-connector-identity">
             <strong>{name}</strong>
             {item.server.account_identity && <span>{item.server.account_identity}</span>}
@@ -565,7 +582,7 @@ export function ConnectorsPanel({
             .map((card) => (
               <article key={card.kind} className="sand-connector-card">
                 <div className="sand-connector-row">
-                  <Icon name={card.icon} size="lg" />
+                  <McpServiceIcon server={{}} transport={card.kind} fallback={card.icon} />
                   <div className="sand-connector-identity">
                     <strong>{t(card.title)}</strong>
                     <span>
@@ -662,7 +679,8 @@ export function ConnectorsPanel({
                       }
                     }}
                   >
-                    <Icon name={knownIcons[preset.icon] ?? 'terminal'} size="md" />
+                    <McpServiceIcon server={{ preset_id: preset.id }} transport={preset.transport}
+                      fallback={knownIcons[preset.icon] ?? 'terminal'} size="md" />
                     <span>
                       <strong>{t(preset.title_key as MessageKey)}</strong>
                       <small>{t(preset.description_key as MessageKey)}</small>
@@ -676,7 +694,6 @@ export function ConnectorsPanel({
                 key={template.id}
                 preset={template}
                 busy={busy}
-                api={api}
                 save={(config) => void save(config)}
                 cancel={() => setTemplate(undefined)}
               />
@@ -832,13 +849,11 @@ function RuntimeChecks({ runtimes }: { runtimes: McpRuntimeCheck[] }) {
 
 function PresetForm({
   preset,
-  api,
   save,
   cancel,
   busy,
 }: {
   preset: McpPresetTemplate;
-  api: ConnectorApi;
   save: (draft: Draft) => void;
   cancel: () => void;
   busy: boolean;
@@ -866,23 +881,6 @@ function PresetForm({
           onChange={(value) => setValues((previous) => ({ ...previous, [field.name]: value }))}
         />
       ))}
-      {preset.id === 'filesystem' && (
-        <button
-          className="sand-btn"
-          data-size="sm"
-          type="button"
-          onClick={() => {
-            void api
-              .pickWorkspaceDirectory()
-              .then((directory) => {
-                if (directory) setValues((previous) => ({ ...previous, directory }));
-              })
-              .catch(() => {});
-          }}
-        >
-          {t('connectors.chooseDirectory')}
-        </button>
-      )}
       <div className="sand-connector-actions">
         <button className="sand-btn" data-variant="primary" type="submit" disabled={busy}>
           {t('connectors.addTemplate')}

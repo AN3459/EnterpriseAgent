@@ -1550,6 +1550,8 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/skills",
             get(routes_ext::list_skills).post(routes_ext::save_skill),
         )
+        .route("/api/skills/import/preview", post(routes_ext::preview_skill))
+        .route("/api/skills/{name}", delete(routes_ext::delete_skill))
         .route(
             "/api/hooks",
             get(routes_ext::list_hooks).post(routes_ext::create_hook),
@@ -3320,6 +3322,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unauth_me.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(client.delete(format!("http://{addr}/api/skills/release-readiness-audit"))
+            .send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
 
         // 2. Wrong password -> 401
         let bad_login = client
@@ -3391,6 +3395,17 @@ mod tests {
             .unwrap();
         assert_eq!(bob_save_skill.status(), StatusCode::FORBIDDEN);
 
+        let upload = serde_json::json!({
+            "filename": "SKILL.md",
+            "content": "---\nname: team-sec-triage\ntitle: 'Triage: Weekly'\ndescription: Custom team triage SOP\n---\n\nAlways verify Cargo.lock."
+        });
+        assert_eq!(client.post(format!("http://{addr}/api/skills/import/preview"))
+            .header("X-EA-Session-Token", &bob_auth.session_token)
+            .json(&upload).send().await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(client.delete(format!("http://{addr}/api/skills/release-readiness-audit"))
+            .header("X-EA-Session-Token", &bob_auth.session_token)
+            .send().await.unwrap().status(), StatusCode::FORBIDDEN);
+
         let bob_patch_bot = client
             .patch(format!("http://{addr}/api/agents/agt_team_sec_fixer"))
             .header("X-EA-Session-Token", &bob_auth.session_token)
@@ -3459,18 +3474,25 @@ mod tests {
             .unwrap();
         assert_eq!(carol_cfg.status(), StatusCode::FORBIDDEN);
 
+        let mut skill: serde_json::Value = client.post(format!("http://{addr}/api/skills/import/preview"))
+            .header("X-EA-Session-Token", &carol_auth.session_token)
+            .json(&upload).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(skill["title"], "Triage: Weekly");
+        assert_eq!(skill["description"], "Custom team triage SOP");
+        assert_eq!(skill["instructions"], "Always verify Cargo.lock.");
+        skill["create_only"] = true.into();
+
         let carol_skill = client
             .post(format!("http://{addr}/api/skills"))
             .header("X-EA-Session-Token", &carol_auth.session_token)
-            .json(&serde_json::json!({
-                "name": "team-sec-triage",
-                "description": "Custom team triage SOP",
-                "instructions": "Always verify Cargo.lock and npm audit."
-            }))
+            .json(&skill)
             .send()
             .await
             .unwrap();
         assert_eq!(carol_skill.status(), StatusCode::OK);
+        assert_eq!(client.post(format!("http://{addr}/api/skills"))
+            .header("X-EA-Session-Token", &carol_auth.session_token)
+            .json(&skill).send().await.unwrap().status(), StatusCode::CONFLICT);
 
         let carol_patch_bot = client
             .patch(format!("http://{addr}/api/agents/agt_team_sec_fixer"))
@@ -3487,6 +3509,13 @@ mod tests {
         assert!(updated_bot.skill_names.contains(&"team-sec-triage".to_string()));
         assert_eq!(updated_bot.default_security, SecurityPreset::StrictAsk);
 
+        let removed: serde_json::Value = client.delete(format!("http://{addr}/api/skills/team-sec-triage"))
+            .header("X-EA-Session-Token", &carol_auth.session_token)
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(removed["deleted"], true);
+        let bot_after_delete = state.agent_store.get("agt_team_sec_fixer").unwrap().unwrap();
+        assert_eq!(bot_after_delete.skill_names, ["oss-vuln-remediation"]);
+
         // 6. System Admin E1001 (Alice Chen) can update daemon/model config (200 OK) and logout revokes token
         let alice_auth: ea_protocol::AuthSessionInfo = client
             .post(format!("http://{addr}/api/auth/login"))
@@ -3501,6 +3530,14 @@ mod tests {
             .await
             .unwrap();
         assert!(alice_auth.capabilities.can_configure_system);
+
+        let removed: serde_json::Value = client.delete(format!("http://{addr}/api/skills/release-readiness-audit"))
+            .header("X-EA-Session-Token", &alice_auth.session_token)
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(removed["deleted"], true);
+        let reopened = GatewayState::initialize(data.path().to_path_buf(), None).unwrap();
+        let remaining = ea_extensions::SkillRegistry::list_skills(&reopened.data_dir, None);
+        assert!(!remaining.iter().any(|s| s.name == "release-readiness-audit" || s.name == "team-sec-triage"));
 
         let alice_cfg = client
             .put(format!("http://{addr}/api/config"))

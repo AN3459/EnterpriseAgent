@@ -183,6 +183,20 @@ pub struct ConnectorUpdate {
     pub expected_email: Option<String>,
 }
 
+// These shipped stdio presets duplicate native tools. Keep their stored records for
+// compatibility, but don't start them or include them in any agent's MCP catalog.
+fn is_retired_preset(name: &str, preset_id: Option<&str>, spec: &McpTransportSpec) -> bool {
+    let McpTransportSpec::Stdio { command, args, env } = spec else {
+        return false;
+    };
+    matches!(preset_id, Some("filesystem" | "fetch"))
+        || (preset_id.is_none()
+            && name.eq_ignore_ascii_case("fetch")
+            && command == "uvx"
+            && args == &["mcp-server-fetch"]
+            && env.is_empty())
+}
+
 /// Match returned by `McpHub::search_tools` for Block 0 `search_tool`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct McpToolMatch {
@@ -310,7 +324,13 @@ impl McpHub {
                 },
             );
         }
-        Ok(by_name.into_values().collect())
+        Ok(by_name
+            .into_values()
+            .filter(|meta| {
+                let server = &meta.record;
+                !is_retired_preset(&server.name, server.preset_id.as_deref(), &server.spec)
+            })
+            .collect())
     }
 
     pub fn list_statuses(&self) -> anyhow::Result<Vec<McpServerStatus>> {
@@ -449,6 +469,10 @@ impl McpHub {
             !name.is_empty() && name.len() <= 100,
             "Invalid MCP server name"
         );
+        anyhow::ensure!(
+            !is_retired_preset(&name, preset_id.as_deref(), &spec),
+            "The workspace file and web fetch tools are built in"
+        );
         let servers = self.effective_servers()?;
         let previous = if let Some(id) = id {
             let existing = self.store.get(&id)?;
@@ -466,18 +490,18 @@ impl McpHub {
             }
             .map(|existing| (id.clone(), Some(existing)))
             .unwrap_or((id, None))
-        } else if replace_outlook {
-            let existing = servers
-                .iter()
-                .find(|m| m.record.owner_agent_id.as_deref() == owner && m.record.name == name)
-                .map(|m| m.record.clone());
+        } else {
+            let existing = self.store.list()?.into_iter().find(|server| {
+                server.owner_agent_id.as_deref() == owner
+                    && server.name == name
+                    && (replace_outlook
+                        || is_retired_preset(&server.name, server.preset_id.as_deref(), &server.spec))
+            });
             let id = existing
                 .as_ref()
                 .map(|m| m.id.clone())
                 .unwrap_or_else(new_server_id);
             (id, existing)
-        } else {
-            (new_server_id(), None)
         };
         let (id, previous) = previous;
         if owner.is_some() {
@@ -1348,6 +1372,51 @@ fn flatten_mcp_content(res: &Value) -> String {
 mod tests {
     use super::*;
     use axum::{Json, Router, routing::post};
+
+    #[tokio::test]
+    async fn legacy_builtin_presets_are_inactive_and_custom_servers_remain_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("mcp.db");
+        let store = McpStore::open(&db).unwrap();
+        for (id, name, owner, preset, spec) in [
+            ("old-fetch", "fetch", None, None, McpTransportSpec::Stdio {
+                command: "uvx".into(), args: vec!["mcp-server-fetch".into()], env: BTreeMap::new(),
+            }),
+            ("old-files", "workspace files", Some("agent"), Some("filesystem"), McpTransportSpec::Stdio {
+                command: "npx".into(),
+                args: vec!["-y".into(), "@modelcontextprotocol/server-filesystem".into(), "/tmp".into()],
+                env: BTreeMap::new(),
+            }),
+            ("custom", "fetch", Some("agent"), None, McpTransportSpec::Http {
+                url: "https://example.test/mcp".into(), headers: BTreeMap::new(),
+            }),
+        ] {
+            store.save(&McpServerRecord {
+                id: id.into(), name: name.into(), owner_agent_id: owner.map(str::to_owned),
+                preset_id: preset.map(str::to_owned), account_identity: None, enabled: true,
+                spec, created_at_ms: 0,
+            }).unwrap();
+        }
+        let hub = McpHub::open(&db).unwrap();
+        assert!(hub.list_statuses().unwrap().is_empty());
+        let scoped = hub.list_statuses_for_scope(Some("agent")).unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].server.id, "custom");
+        assert!(hub.refresh_server("old-fetch").await.is_err());
+        assert!(hub.refresh_scoped(Some("agent"), "old-files").await.is_err());
+        assert!(store.get("old-fetch").unwrap().is_some());
+        let replacement = hub.upsert_and_connect(
+            None,
+            "fetch".into(),
+            false,
+            McpTransportSpec::Http {
+                url: "https://example.test/extraction".into(),
+                headers: BTreeMap::new(),
+            },
+        ).await.unwrap();
+        assert_eq!(replacement.server.id, "old-fetch");
+        assert_eq!(hub.list_statuses().unwrap().len(), 1);
+    }
 
     #[tokio::test]
     async fn stdio_mcp_roundtrip_and_inheritance_filtering() {

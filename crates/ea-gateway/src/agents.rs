@@ -890,6 +890,10 @@ impl AgentStore {
 
     pub fn list_all(&self) -> anyhow::Result<Vec<AgentProfile>> {
         let conn = self.conn.lock();
+        Self::list_all_on(&conn)
+    }
+
+    fn list_all_on(conn: &rusqlite::Connection) -> anyhow::Result<Vec<AgentProfile>> {
         let mut stmt = conn.prepare(
             "SELECT profile_json FROM agents ORDER BY CASE WHEN kind = 'personal' THEN 0 WHEN kind = 'group' THEN 1 ELSE 2 END, updated_at_ms DESC",
         )?;
@@ -939,13 +943,16 @@ impl AgentStore {
     }
 
     pub fn upsert(&self, profile: &AgentProfile) -> anyhow::Result<()> {
+        Self::upsert_on(&self.conn.lock(), profile)
+    }
+
+    fn upsert_on(conn: &rusqlite::Connection, profile: &AgentProfile) -> anyhow::Result<()> {
         let kind_str = match profile.kind {
             AgentKind::Personal => "personal",
             AgentKind::TeamBot => "team_bot",
             AgentKind::Group => "group",
         };
         let profile_json = serde_json::to_string(profile)?;
-        let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO agents (id, kind, owner_id, published, profile_json, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -965,6 +972,22 @@ impl AgentStore {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn remove_skill_assignments(&self, name: &str) -> anyhow::Result<Vec<AgentProfile>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut changed = Vec::new();
+        for mut profile in Self::list_all_on(&tx)? {
+            let previous = profile.skill_names.len();
+            profile.skill_names.retain(|assigned| assigned != name);
+            if profile.skill_names.len() != previous {
+                Self::upsert_on(&tx, &profile)?;
+                changed.push(profile);
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     pub fn delete(&self, id: &str) -> anyhow::Result<bool> {
@@ -1098,8 +1121,7 @@ fn redact_secret(raw: &str) -> String {
 /// along with global `SKILL.md` playbooks so both archetypes work immediately on fresh install.
 pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> anyhow::Result<()> {
     // Seed default global skills if missing
-    let global_skills = data_dir.join("skills");
-    if !global_skills.join("oss-vuln-remediation/SKILL.md").exists() {
+    if SkillRegistry::should_seed_skill(data_dir, "oss-vuln-remediation") {
         let _ = SkillRegistry::save_skill(
             data_dir,
             "oss-vuln-remediation",
@@ -1111,7 +1133,7 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
              5. Run project test suites under macOS Seatbelt (`run_shell`) and summarize diffs + residual risk for human approver review.",
         );
     }
-    if !global_skills.join("daily-workspace-briefing/SKILL.md").exists() {
+    if SkillRegistry::should_seed_skill(data_dir, "daily-workspace-briefing") {
         let _ = SkillRegistry::save_skill(
             data_dir,
             "daily-workspace-briefing",
@@ -1121,7 +1143,7 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
              3. Present an executive summary grouped by Priority, Open Automations, and Action Items.",
         );
     }
-    if !global_skills.join("release-readiness-audit/SKILL.md").exists() {
+    if SkillRegistry::should_seed_skill(data_dir, "release-readiness-audit") {
         let _ = SkillRegistry::save_skill(
             data_dir,
             "release-readiness-audit",

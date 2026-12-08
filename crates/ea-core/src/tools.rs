@@ -2052,6 +2052,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_read_and_web_extraction_work_without_mcp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let env = make_test_env(data.path(), workspace.path(), None, McpInheritance::None);
+        std::fs::write(workspace.path().join("brief.md"), "Workspace report").unwrap();
+        let read = ToolCallSpec {
+            id: "native-read".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "brief.md"}).to_string(),
+        };
+        assert!(execute_single_tool(&env, &read).await.0.contains("Workspace report"));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock = tokio::spawn(async move {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            connection.read(&mut request).await.unwrap();
+            let html = "<html><script>testScript()</script><main>Quarterly report</main></html>";
+            connection.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                html.len(),
+            ).as_bytes()).await.unwrap();
+        });
+        let fetch = ToolCallSpec {
+            id: "native-fetch".into(),
+            name: "web_fetch".into(),
+            arguments: json!({"url": format!("http://{addr}/report")}).to_string(),
+        };
+        let (text, _) = execute_single_tool(&env, &fetch).await;
+        assert!(text.contains("Quarterly report"), "{text}");
+        assert!(!text.contains("testScript"));
+        mock.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn meta_tools_isolate_mcp_handle_input_file_and_spill_over_20kb() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("data");

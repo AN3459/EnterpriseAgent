@@ -3,7 +3,7 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { AdminSystemOverview, AgentProfile, BotMarkdownDocView, PrincipalRecord } from '../../shared/ea-types.js';
-import { translate } from '../../shared/i18n/index.js';
+import { SUPPORTED_LOCALES, translate } from '../../shared/i18n/index.js';
 import { AppRuntime, AppRuntimeProvider } from '../app-runtime/index.js';
 import { AppShell } from '../app-shell.js';
 import { CardItem, FileStageModal, SoulMemoryDocModal } from '../components/index.js';
@@ -101,6 +101,13 @@ const memory: BotMarkdownDocView = {
   updated_at_ms: 1,
 };
 const getBotMemoryDoc = vi.fn(async () => memory);
+const importedSkill = {
+  name: 'weekly-release',
+  title: 'Weekly Release',
+  description: 'Review tags and changelogs.',
+  instructions: '# Review\n\nCheck the tags.',
+};
+const previewSkillDocument = vi.fn(async (_input: { filename: string; content: string }) => importedSkill);
 const importPersonalMemoryDoc = vi.fn(async () => ({
   doc: { ...memory, markdown: '# MEMORY.md\n\n- Uses Rust at work', memory_version: 2, entry_count: 1 },
   imported_fact_count: 1,
@@ -136,6 +143,7 @@ beforeEach(() => {
         importPersonalMemoryDoc,
         listAgentConnectors: async () => ({ can_configure: true, connectors: [] }),
         listMcpPresets: async () => [],
+        previewSkillDocument,
         checkMcpRuntimes: async () => [],
         listSentinelAudit: async () => [],
         listAgentTasks: async () => [],
@@ -304,6 +312,72 @@ it('keeps Team Bot runtime controls with a SOUL.md shortcut and moves shared MCP
   })));
   expect(get<HTMLInputElement>('section[aria-label="工作区自动发现的共享 MCP"] input[type="checkbox"]').disabled)
     .toBe(true);
+});
+
+it.each(['system_admin', 'team_bot_admin', 'scoped_manager', 'member'] as const)(
+  'shows shared Skill actions according to %s access and keeps workspace documents read-only',
+  async (role) => {
+    const principal: PrincipalRecord = {
+      ...bob,
+      system_role: role === 'scoped_manager' ? 'member' : role,
+    };
+    const agent = role === 'scoped_manager' ? { ...team, managers: [bob.id] } : team;
+    runtime.appStore.update((state) => ({
+      ...state,
+      agents: [agent],
+      authSession: { ...state.authSession!, principal },
+      skills: [
+        { ...importedSkill, scope: 'global', path: '/catalog/weekly-release/SKILL.md' },
+        { ...importedSkill, name: 'workspace', title: 'Workspace Report', scope: 'workspace', path: '/workspace/SKILL.md' },
+      ],
+    }));
+    await render(<BotConfigureDialog agentId={agent.id} initialTab="skills" />);
+    expect(container.querySelectorAll('input[type="file"]')).toHaveLength(role === 'member' ? 0 : 1);
+    expect(container.querySelectorAll('button[aria-label="删除 Weekly Release"]'))
+      .toHaveLength(role === 'member' ? 0 : 1);
+    expect(container.querySelector('button[aria-label="删除 Workspace Report"]')).toBeNull();
+    expect(get<HTMLInputElement>('input[aria-label="为此 Bot 启用 Weekly Release"]').disabled)
+      .toBe(role === 'member');
+  },
+);
+
+it('previews a Skill file, saves the extracted fields, and requires confirmation to delete', async () => {
+  const save = vi.spyOn(runtime, 'saveSkill').mockResolvedValue('saved');
+  const remove = vi.spyOn(runtime, 'deleteSkill').mockResolvedValue();
+  runtime.appStore.update((state) => ({
+    ...state,
+    skills: [{ ...importedSkill, scope: 'global', path: '/catalog/weekly-release/SKILL.md' }],
+  }));
+  await render(<BotConfigureDialog agentId={team.id} initialTab="skills" />);
+  const file = get<HTMLInputElement>('input[type="file"]');
+  const markdown = '---\nname: weekly-release\n---\n# Weekly Release';
+  const upload = new File([markdown], 'SKILL.md', { type: 'text/markdown' });
+  Object.defineProperty(file, 'files', { configurable: true, value: [upload] });
+  await act(async () => file.dispatchEvent(new Event('change', { bubbles: true })));
+  expect(previewSkillDocument).toHaveBeenCalledWith({ filename: 'SKILL.md', content: markdown });
+  expect([...container.querySelectorAll<HTMLInputElement>('.sand-skills-form input:not([type="file"])')]
+    .map((input) => input.value)).toEqual([importedSkill.title, importedSkill.name, importedSkill.description]);
+  expect(get<HTMLTextAreaElement>('.sand-skills-form textarea').value).toBe(importedSkill.instructions);
+  expect(save).not.toHaveBeenCalled();
+  await act(async () => get<HTMLFormElement>('.sand-skills-form').dispatchEvent(
+    new Event('submit', { bubbles: true, cancelable: true }),
+  ));
+  expect(save).toHaveBeenCalledWith(importedSkill);
+
+  const startDelete = get<HTMLButtonElement>('button[aria-label="删除 Weekly Release"]');
+  await act(async () => startDelete.click());
+  expect(remove).not.toHaveBeenCalled();
+  expect(get('.sand-skill-confirm p').textContent).toContain(importedSkill.title);
+  await act(async () => get<HTMLButtonElement>('.sand-skill-confirm button[data-variant="danger"]').click());
+  expect(remove).toHaveBeenCalledWith(importedSkill.name);
+
+  for (const locale of SUPPORTED_LOCALES) {
+    expect(translate(locale, 'tabs.skills.deleteConfirm', { name: 'Weekly Release' }))
+      .toContain('Weekly Release');
+    expect(translate(locale, 'tabs.skills.enable', { name: 'Weekly Release' }))
+      .toContain('Weekly Release');
+    expect(translate(locale, 'tabs.skills.upload')).not.toBe('tabs.skills.upload');
+  }
 });
 
 it.each([['overview', 'soul'], ['memories', 'memory']] as const)(

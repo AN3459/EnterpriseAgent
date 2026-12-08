@@ -1002,9 +1002,17 @@ export interface BotTemplateRecipe {
 
 export interface SkillRecord {
   name: string;
+  title?: string;
   description: string;
   scope: string;
   path: string;
+  instructions: string;
+}
+
+export interface SkillDocument {
+  name: string;
+  title: string;
+  description: string;
   instructions: string;
 }
 

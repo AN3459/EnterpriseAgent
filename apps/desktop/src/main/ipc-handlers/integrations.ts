@@ -1,9 +1,11 @@
+import { GatewayHttpError } from '../../coordinator/transport/gateway-http.js';
 import type { MainArguments } from '../../shared/desktop-contracts/edges.js';
 import type {
   AuditRecord,
   HookRuleRecord,
   McpDoctorReport,
   McpServerStatus,
+  SkillDocument,
   SkillRecord,
 } from '../../shared/ea-types.js';
 import type { MainHandlerHost } from './types.js';
@@ -31,8 +33,22 @@ export function createIntegrationHandlers(host: MainHandlerHost) {
       return http.get<SkillRecord[]>(`/api/skills${q}`);
     },
 
-    saveSkillDocument: async (args: MainArguments<'saveSkillDocument'>) =>
-      http.post<SkillRecord>('/api/skills', args),
+    previewSkillDocument: async (args: MainArguments<'previewSkillDocument'>) =>
+      http.post<SkillDocument>('/api/skills/import/preview', args),
+
+    saveSkillDocument: async (args: MainArguments<'saveSkillDocument'>) => {
+      try {
+        return await http.post<SkillRecord>('/api/skills', args);
+      } catch (err) {
+        if (err instanceof GatewayHttpError && err.httpStatus === 409) {
+          return { error: 'conflict' as const };
+        }
+        throw err;
+      }
+    },
+
+    deleteSkillDocument: async ({ name }: MainArguments<'deleteSkillDocument'>) =>
+      http.delete<{ deleted: boolean }>(`/api/skills/${encodeURIComponent(name)}`),
 
     listLifecycleHooks: async () => http.get<HookRuleRecord[]>('/api/hooks'),
 

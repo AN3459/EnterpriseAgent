@@ -43,6 +43,7 @@ import type {
   SecurityPreset,
   ServerWorkspaceEntry,
   SessionMeta,
+  SkillDocument,
   SkillRecord,
   TeamContextSummaryView,
   StagedAttachment,
@@ -1630,12 +1631,28 @@ export class AppRuntime {
     return task;
   }
 
-  async saveSkill(name: string, description: string, instructions: string): Promise<void> {
-    await this.mainRpc.saveSkillDocument({ name, description, instructions });
+  async saveSkill(document: SkillDocument): Promise<'saved' | 'conflict'> {
+    const result = await this.mainRpc.saveSkillDocument({ ...document, create_only: true });
+    if ('error' in result) return result.error;
+    await this.refreshSkillsCatalog();
+    return 'saved';
+  }
+
+  async deleteSkill(name: string): Promise<void> {
+    await this.mainRpc.deleteSkillDocument({ name });
+    await Promise.all([this.refreshSkillsCatalog(), this.refreshRosterAndSessions()]);
+  }
+
+  private async refreshSkillsCatalog(): Promise<void> {
+    const current = this.appStore.get();
     const skills = await this.mainRpc.listSkillsCatalog({
-      workspace_cwd: this.appStore.get().defaultWorkspace || undefined,
+      workspace_cwd: current.defaultWorkspace || undefined,
     });
-    this.appStore.update((prev) => ({ ...prev, skills }));
+    this.appStore.update((prev) =>
+      prev.authSession === current.authSession && prev.defaultWorkspace === current.defaultWorkspace
+        ? { ...prev, skills }
+        : prev,
+    );
   }
 
   private async startUserNotifications(): Promise<void> {

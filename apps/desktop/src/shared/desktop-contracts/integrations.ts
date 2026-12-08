@@ -17,6 +17,7 @@ import type {
   HookRuleRecord,
   McpDoctorReport,
   McpServerStatus,
+  SkillDocument,
   SkillRecord,
 } from '../ea-types.js';
 import { nonBlankString } from './fields.js';
@@ -56,10 +57,19 @@ export function createIntegrationMethods() {
     listSkillsCatalog: rpcMethod<SkillRecord[]>().args({
       workspace_cwd: rpcOptional(rpcString()),
     }),
-    saveSkillDocument: rpcMethod<SkillRecord>().args({
+    previewSkillDocument: rpcMethod<SkillDocument>().args({
+      filename: nonBlankString,
+      content: rpcString(),
+    }),
+    saveSkillDocument: rpcMethod<SkillRecord | { error: 'conflict' }>().args({
       name: nonBlankString,
+      title: rpcOptional(rpcString()),
       description: rpcString(),
       instructions: nonBlankString,
+      create_only: rpcOptional(rpcBoolean()),
+    }),
+    deleteSkillDocument: rpcMethod<{ deleted: boolean }>().args({
+      name: nonBlankString,
     }),
     listLifecycleHooks: rpcMethod<HookRuleRecord[]>().noArgs,
     createLifecycleHook: rpcMethod<HookRuleRecord>().args({

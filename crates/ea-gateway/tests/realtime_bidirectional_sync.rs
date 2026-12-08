@@ -362,14 +362,20 @@ async fn http_memory_skill_and_secret_writes_broadcast_families_e2e() {
         .send()
         .await
         .unwrap();
+    let auth: ea_protocol::AuthSessionInfo = client
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({ "employee_id": "E1001", "password": "123456" }))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     client
         .post(format!("{base}/api/skills"))
-        .header(ALICE.0, ALICE.1)
+        .header("X-EA-Session-Token", &auth.session_token)
         .json(&json!({
             "name": "realtime-skill", "description": "sync", "instructions": "do it"
         }))
         .send()
         .await
+        .unwrap()
+        .error_for_status()
         .unwrap();
     client
         .post(format!("{base}/api/agents/agt_team_sec_fixer/secrets"))

@@ -32,6 +32,21 @@ const filesystem: McpPresetTemplate = {
   fields: [{ name: 'directory', label_key: 'connectors.directory', secret: false, required: true }],
 };
 
+const slack: McpPresetTemplate = {
+  id: 'slack',
+  icon: 'message-square',
+  audience: 'both',
+  transport: 'stdio',
+  title_key: 'connectors.slack',
+  description_key: 'connectors.slackDescription',
+  command: 'npx',
+  args: ['-y', '@modelcontextprotocol/server-slack'],
+  fields: [
+    { name: 'SLACK_BOT_TOKEN', label_key: 'connectors.token', secret: true, required: true },
+    { name: 'SLACK_TEAM_ID', label_key: 'connectors.workspaceId', secret: false, required: true },
+  ],
+};
+
 const outlook: McpServerStatus = {
   connected: true,
   tools: [],
@@ -75,7 +90,7 @@ const gitea: McpServerStatus = {
 function mocks() {
   return {
     listAgentConnectors: vi.fn(async () => ({ can_configure: true, connectors: [] })),
-    listMcpPresets: vi.fn(async () => [filesystem]),
+    listMcpPresets: vi.fn(async () => [filesystem, slack]),
     checkMcpRuntimes: vi.fn(async () => [{ name: 'npx', available: true, version: '11.0.0' }]),
     parseMcpSnippet: vi.fn(async () => ({
       servers: [
@@ -116,7 +131,6 @@ function mocks() {
     ),
     pollOutlookDeviceCode: vi.fn(async () => ({ state: 'authorized' as const, status: outlook })),
     openExternal: vi.fn(async () => true),
-    pickWorkspaceDirectory: vi.fn(async () => '/projects/docs'),
   };
 }
 
@@ -246,18 +260,21 @@ describe('Agent connector panel', () => {
 
   it('generates the preset command and imports redacted JSON into editable fields', async () => {
     const { api } = await mount(false, { can_configure: true, connectors: [] });
-    await click('FilesystemRead and write files in one host folder.');
-    await click('Choose folder');
-    expect(field('Host directory').value).toBe('/projects/docs');
+    expect(container.textContent).not.toContain('Filesystem');
+    const preset = container.querySelector<HTMLButtonElement>('button:has(img[data-brand="slack"])');
+    expect(preset).not.toBeNull();
+    await act(async () => preset?.click());
+    await type('Access token', 'fake-test-token');
+    await type('Workspace ID', 'test-workspace');
     await click('Add connection');
     expect(api.upsertAgentConnector).toHaveBeenCalledWith(
       expect.objectContaining({
-        name: 'filesystem',
+        name: 'slack',
         spec: {
           transport: 'stdio',
           command: 'npx',
-          args: ['-y', '@modelcontextprotocol/server-filesystem', '/projects/docs'],
-          env: {},
+          args: ['-y', '@modelcontextprotocol/server-slack'],
+          env: { SLACK_BOT_TOKEN: 'fake-test-token', SLACK_TEAM_ID: 'test-workspace' },
         },
       }),
     );
@@ -273,6 +290,41 @@ describe('Agent connector panel', () => {
     expect(field('Value').value).toBe('');
     expect(field('Value').placeholder).toBe('••••••••0123');
     expect(container.innerHTML).not.toContain('paste-only');
+  });
+
+  it('uses a local service logo for a custom Slack endpoint and hides only retired configurations', async () => {
+    const { api } = await mount(true, {
+      can_configure: true,
+      connectors: [
+        {
+          kind: 'http', connected: true, tool_count: 1,
+          server: {
+            id: 'chat', name: 'Company chat', enabled: true,
+            spec: { transport: 'http', url: 'https://mcp.slack.com/mcp', headers: {} },
+          },
+        },
+        {
+          kind: 'stdio', connected: false, tool_count: 0,
+          server: { id: 'old', name: 'Old Fetch', enabled: true, preset_id: 'fetch' },
+        },
+        {
+          kind: 'http', connected: true, tool_count: 1,
+          server: {
+            id: 'custom', name: 'Custom Fetch', enabled: true,
+            spec: { transport: 'http', url: 'https://custom.invalid/fetch', headers: {} },
+          },
+        },
+      ],
+    });
+    expect(api.listMcpPresets).toHaveBeenCalled();
+    const cards = [...container.querySelectorAll('article')];
+    const logo = cards.find((card) => card.textContent?.includes('Company chat'))
+      ?.querySelector('img[data-brand="slack"]');
+    expect(logo?.getAttribute('src')).toBeTruthy();
+    expect(logo?.getAttribute('alt')).toBe('');
+    expect(container.textContent).not.toContain('Old Fetch');
+    expect(cards.find((card) => card.textContent?.includes('Custom Fetch'))?.querySelector('svg'))
+      .toBeTruthy();
   });
 
   it('uses server RBAC to make collaborators read-only and enables managers to verify Outlook and Gitea', async () => {

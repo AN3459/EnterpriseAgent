@@ -1,114 +1,253 @@
-import React, { useState } from 'react';
-import type { AgentProfile } from '../../../shared/ea-types.js';
+import React, { useRef, useState } from 'react';
+import type { AgentProfile, SkillDocument } from '../../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import { canManageSkills, canManageTeamBot } from '../../bot-config-navigation/index.js';
-import { CardField, CardItem, CardItems } from '../../components/index.js';
-import { useI18n } from '../../i18n/index.js';
+import { CardField, CardItem, CardItems, IconButton } from '../../components/index.js';
+import { useI18n, type MessageKey } from '../../i18n/index.js';
+
+const emptyDraft: SkillDocument = { name: '', title: '', description: '', instructions: '' };
+const maxUploadBytes = 256 * 1024;
 
 export const SkillsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
   const runtime = useAppRuntime();
   const state = useAppState();
   const { t } = useI18n();
-  const currentPrincipal = state.authSession?.principal ?? null;
-  const editable = canManageTeamBot(agent, currentPrincipal);
-  const canCreateSkill = canManageSkills(currentPrincipal, state.agents);
+  const principal = state.authSession?.principal ?? null;
+  const editable = canManageTeamBot(agent, principal);
+  const manageCatalog = canManageSkills(principal, state.agents);
 
-  const [newName, setNewName] = useState('');
-  const [newDesc, setNewDesc] = useState('');
-  const [newBody, setNewBody] = useState('');
+  const fileInput = useRef<HTMLInputElement>(null);
+  const form = useRef<HTMLFormElement>(null);
+  const [draft, setDraft] = useState(emptyDraft);
+  const [pendingDelete, setPendingDelete] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<MessageKey>();
 
-  const toggleSkill = async (skillName: string) => {
-    if (!editable) return;
-    const has = agent.skill_names.includes(skillName);
-    const next = has
-      ? agent.skill_names.filter((s) => s !== skillName)
-      : [...agent.skill_names, skillName];
+  function updateDraft(field: keyof SkillDocument, value: string) {
+    setDraft((previous) => ({ ...previous, [field]: value }));
+    setError(undefined);
+  }
+
+  async function run(action: () => Promise<unknown>, errorKey: MessageKey) {
+    setBusy(true);
+    setError(undefined);
     try {
-      await runtime.updateAgent(agent.id, { skill_names: next });
-    } catch (err) {
-      runtime.setError(err instanceof Error ? err.message : String(err));
+      await action();
+    } catch {
+      setError(errorKey);
+    } finally {
+      setBusy(false);
     }
-  };
+  }
 
-  const handleCreateSkill = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!canCreateSkill || !newName.trim() || !newBody.trim()) return;
-    try {
-      await runtime.saveSkill(newName.trim(), newDesc.trim(), newBody);
-      setNewName('');
-      setNewDesc('');
-      setNewBody('');
-    } catch (err) {
-      runtime.setError(err instanceof Error ? err.message : String(err));
+  async function toggleSkill(name: string) {
+    if (!editable || busy) return;
+    const skill_names = agent.skill_names.includes(name)
+      ? agent.skill_names.filter((skill) => skill !== name)
+      : [...agent.skill_names, name];
+    await run(() => runtime.updateAgent(agent.id, { skill_names }), 'tabs.skills.toggleError');
+  }
+
+  async function importSkill(file?: File) {
+    if (!manageCatalog || !file || busy) return;
+    if (!/\.(md|markdown)$/i.test(file.name) || file.size > maxUploadBytes) {
+      setError('tabs.skills.invalidFile');
+      return;
     }
-  };
+    await run(async () => {
+      const document = await runtime.mainRpc.previewSkillDocument({
+        filename: file.name,
+        content: await file.text(),
+      });
+      setDraft(document);
+      form.current?.scrollIntoView({ block: 'nearest' });
+    }, 'tabs.skills.importError');
+  }
+
+  async function createSkill(event: React.FormEvent) {
+    event.preventDefault();
+    if (!manageCatalog || busy || !draft.name.trim() || !draft.instructions.trim()) return;
+    await run(async () => {
+      const result = await runtime.saveSkill({ ...draft, name: draft.name.trim() });
+      if (result === 'conflict') {
+        setError('tabs.skills.duplicate');
+      } else {
+        setDraft(emptyDraft);
+      }
+    }, 'tabs.skills.saveError');
+  }
+
+  async function deleteSkill(name: string) {
+    if (!manageCatalog || busy || pendingDelete !== name) return;
+    await run(async () => {
+      await runtime.deleteSkill(name);
+      setPendingDelete(undefined);
+    }, 'tabs.skills.deleteError');
+  }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+    <div className="sand-skills-tab">
       {!editable && <div className="sand-standing-lock-badge">{t('tabs.skills.readOnly')}</div>}
+      {error && (
+        <p className="sand-skills-feedback" role="alert">
+          {t(error)}
+        </p>
+      )}
 
-      <CardItems title={t('tabs.skills.title')}>
+      <CardItems
+        title={t('tabs.skills.title')}
+        action={
+          manageCatalog && (
+            <button
+              type="button"
+              className="sand-btn"
+              data-size="sm"
+              disabled={busy}
+              onClick={() => fileInput.current?.click()}
+            >
+              {t('tabs.skills.upload')}
+            </button>
+          )
+        }
+      >
         {state.skills.length === 0 ? (
           <CardItem
             title={t('tabs.skills.emptyTitle')}
-            description={
-              canCreateSkill ? t('tabs.skills.emptyDescCreate') : t('tabs.skills.emptyDesc')
-            }
+            description={t(manageCatalog ? 'tabs.skills.emptyDescCreate' : 'tabs.skills.emptyDesc')}
           />
         ) : (
           state.skills.map((skill) => {
-            const attached = agent.skill_names.includes(skill.name);
+            const label = skill.title || skill.name;
             return (
-              <CardItem
-                key={skill.name}
-                title={skill.name}
-                description={skill.description || skill.scope}
-                trailing={
-                  <input
-                    type="checkbox"
-                    disabled={!editable}
-                    checked={attached}
-                    onChange={() => void toggleSkill(skill.name)}
-                  />
-                }
-              />
+              <React.Fragment key={skill.name}>
+                <CardItem
+                  title={label}
+                  description={
+                    skill.scope === 'workspace' ? (
+                      <>
+                        {skill.description && (
+                          <>
+                            {skill.description}
+                            <br />
+                          </>
+                        )}
+                        {t('tabs.skills.workspace')}
+                      </>
+                    ) : (
+                      skill.description
+                    )
+                  }
+                  trailing={
+                    <span className="sand-skill-row-actions" data-manage-catalog={manageCatalog}>
+                      <input
+                        type="checkbox"
+                        aria-label={t('tabs.skills.enable', { name: label })}
+                        disabled={!editable || busy}
+                        checked={agent.skill_names.includes(skill.name)}
+                        onChange={() => void toggleSkill(skill.name)}
+                      />
+                      {manageCatalog && skill.scope === 'global' && (
+                        <IconButton
+                          icon="trash"
+                          label={t('tabs.skills.delete', { name: label })}
+                          size="sm"
+                          disabled={busy}
+                          onClick={() => {
+                            setError(undefined);
+                            setPendingDelete(skill.name);
+                          }}
+                        />
+                      )}
+                    </span>
+                  }
+                />
+                {manageCatalog && pendingDelete === skill.name && (
+                  <div className="sand-card-inset sand-skill-confirm">
+                    <p>{t('tabs.skills.deleteConfirm', { name: label })}</p>
+                    <div className="sand-skill-actions">
+                      <button
+                        className="sand-btn"
+                        data-size="sm"
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setPendingDelete(undefined)}
+                      >
+                        {t('common.cancel')}
+                      </button>
+                      <button
+                        className="sand-btn"
+                        data-variant="danger"
+                        data-size="sm"
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void deleteSkill(skill.name)}
+                      >
+                        {t('tabs.skills.deleteAction')}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </React.Fragment>
             );
           })
         )}
       </CardItems>
 
-      {canCreateSkill && (
-        <form
-          onSubmit={(e) => void handleCreateSkill(e)}
-          style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
-        >
+      {manageCatalog && (
+        <form ref={form} className="sand-skills-form" onSubmit={(event) => void createSkill(event)}>
+          <h3>{t('tabs.skills.create')}</h3>
+          <input
+            ref={fileInput}
+            type="file"
+            accept=".md,.markdown,text/markdown"
+            hidden
+            onChange={(event) => {
+              const file = event.currentTarget.files?.[0];
+              event.currentTarget.value = '';
+              void importSkill(file);
+            }}
+          />
           <div className="sand-row-2">
-            <CardField label={t('tabs.skills.newName')}>
+            <CardField label={t('tabs.skills.displayTitle')}>
               <input
-                placeholder={t('tabs.skills.namePlaceholder')}
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
+                value={draft.title}
+                onChange={(event) => updateDraft('title', event.target.value)}
               />
             </CardField>
-            <CardField label={t('tabs.skills.summary')}>
+            <CardField label={t('tabs.skills.newName')}>
               <input
-                placeholder={t('tabs.skills.summaryPlaceholder')}
-                value={newDesc}
-                onChange={(e) => setNewDesc(e.target.value)}
+                required
+                placeholder={t('tabs.skills.namePlaceholder')}
+                value={draft.name}
+                onChange={(event) => updateDraft('name', event.target.value)}
               />
             </CardField>
           </div>
+          <CardField label={t('tabs.skills.summary')}>
+            <input
+              placeholder={t('tabs.skills.summaryPlaceholder')}
+              value={draft.description}
+              onChange={(event) => updateDraft('description', event.target.value)}
+            />
+          </CardField>
           <CardField label={t('tabs.skills.instructions')} asTextarea>
             <textarea
+              required
               className="sand-field-textarea"
               rows={4}
               placeholder={t('tabs.skills.instructionsPlaceholder')}
-              value={newBody}
-              onChange={(e) => setNewBody(e.target.value)}
+              value={draft.instructions}
+              onChange={(event) => updateDraft('instructions', event.target.value)}
             />
           </CardField>
-          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-            <button type="submit" className="sand-btn" data-variant="primary" data-size="sm">
+          <div className="sand-skill-actions">
+            <button
+              type="submit"
+              className="sand-btn"
+              data-variant="primary"
+              data-size="sm"
+              disabled={busy || !draft.name.trim() || !draft.instructions.trim()}
+            >
               {t('tabs.skills.save')}
             </button>
           </div>

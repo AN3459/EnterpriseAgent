@@ -16,10 +16,9 @@ reqwest = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml_ng = "0.10"
+tempfile = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 xai-hooks-plugins-types = { path = "../../vendor/grok-build/xai-hooks-plugins-types" }
-
-[dev-dependencies]
-tempfile = { workspace = true }

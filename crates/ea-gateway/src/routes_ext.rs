@@ -10,7 +10,7 @@ use ea_protocol::{
     AgentKind, BotAccessGrant, BotAccessRole, BotVisibility, AgentMode, AgentProfile, AuthSessionInfo, BotSecretView, HookRuleRecord,
     McpServerStatus, McpTransportSpec, MemoryRecord, MemoryScope, MemoryTier, PeerTaskSummary,
     PrincipalRecord, ProviderConfig, RoutineRecord, RoutineTrigger, SecurityPreset, SessionMeta,
-    SkillRecord, Submission, SystemRole, now_ms,
+    SkillDocument, SkillRecord, Submission, SystemRole, now_ms,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1197,8 +1197,17 @@ pub struct SkillQuery {
 #[derive(Deserialize)]
 pub struct SaveSkillRequest {
     pub name: String,
+    pub title: Option<String>,
     pub description: String,
     pub instructions: String,
+    #[serde(default)]
+    pub create_only: bool,
+}
+
+#[derive(Deserialize)]
+pub struct PreviewSkillRequest {
+    pub filename: String,
+    pub content: String,
 }
 
 pub async fn list_skills(
@@ -1215,25 +1224,83 @@ pub async fn list_skills(
     )))
 }
 
+fn require_skill_admin(state: &GatewayState, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+    if !state.is_authorized(headers, None)
+        || headers.get("x-ea-session-token")
+            .and_then(|value| value.to_str().ok())
+            .is_none_or(|token| token.trim().is_empty())
+    {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(state, headers)?;
+    if !caller.system_role.can_manage_skills() && !state.agent_store.manages_any_team_bot(&caller) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Only Bot administrators and System Admins may manage skills".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub async fn preview_skill(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Json(req): Json<PreviewSkillRequest>,
+) -> Result<Json<SkillDocument>, (StatusCode, String)> {
+    require_skill_admin(&state, &headers)?;
+    SkillRegistry::preview_upload(&req.filename, &req.content)
+        .map(Json)
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))
+}
+
 pub async fn save_skill(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     Json(req): Json<SaveSkillRequest>,
 ) -> Result<Json<SkillRecord>, (StatusCode, String)> {
-    if !state.is_authorized(&headers, None) {
-        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    require_skill_admin(&state, &headers)?;
+    if req.name.trim().is_empty() || req.instructions.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "A skill ID and instructions are required".into()));
     }
-    let caller = resolve_caller_principal(&state, &headers)?;
-    if !caller.system_role.can_manage_skills() && !state.agent_store.manages_any_team_bot(&caller) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Only Team Bot administrators or System Admins may create or update skills".to_string(),
-        ));
-    }
-    let rec = SkillRegistry::save_skill(&state.data_dir, &req.name, &req.description, &req.instructions)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _guard = state.team_bot_profile_write.lock();
+    let rec = SkillRegistry::write_skill(
+        &state.data_dir, &req.name, req.title.as_deref(), &req.description, &req.instructions, req.create_only,
+    ).map_err(|err| {
+        if err.downcast_ref::<std::io::Error>()
+            .is_some_and(|err| err.kind() == std::io::ErrorKind::AlreadyExists)
+        {
+            (StatusCode::CONFLICT, "A skill with this ID already exists".into())
+        } else {
+            tracing::warn!(%err, "could not save skill");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Could not save the skill".into())
+        }
+    })?;
     state.notify_agent_state_changed("*", &["skills"]);
     Ok(Json(rec))
+}
+
+pub async fn delete_skill(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    require_skill_admin(&state, &headers)?;
+    let _guard = state.team_bot_profile_write.lock();
+    let mut changed = Vec::new();
+    let deleted = SkillRegistry::delete_skill(&state.data_dir, &name, || {
+        changed = state.agent_store.remove_skill_assignments(&name)?;
+        Ok(())
+    }).map_err(|err| {
+        tracing::warn!(%err, "could not delete skill");
+        (StatusCode::INTERNAL_SERVER_ERROR, "Could not delete the skill".into())
+    })?;
+    if deleted {
+        for agent in &changed {
+            state.sync_agent_profile_to_live_sessions(agent);
+        }
+        state.notify_agent_state_changed("*", &["skills", "soulProfile"]);
+    }
+    Ok(Json(json!({ "deleted": deleted })))
 }
 
 #[derive(Deserialize)]
