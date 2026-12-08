@@ -553,6 +553,69 @@ async fn personal_boro_outlook_is_self_service_and_strictly_isolated_per_employe
 }
 
 #[tokio::test]
+async fn gitea_public_version_and_authenticated_account_checks_are_distinct() {
+    let fixture = Fixture::new().await;
+    let alice = fixture.token("usr_alice").await;
+    let mock = run(
+        Router::new()
+            .route("/forge/api/v1/version", axum::routing::get(|| async {
+                Json(json!({"version": "1.26.0"}))
+            }))
+            .route("/forge/api/v1/user", axum::routing::get(|headers: HeaderMap| async move {
+                let auth = headers.get("authorization").and_then(|value| value.to_str().ok());
+                match auth {
+                    Some("token no-user-scope-token") =>
+                        (StatusCode::FORBIDDEN, "upstream text includes no-user-scope-token").into_response(),
+                    Some("token sign-in-proxy-token") =>
+                        (StatusCode::FOUND, [("location", "/forge/login")]).into_response(),
+                    Some("token html-response-token") =>
+                        axum::response::Html("<html>html-response-token</html>").into_response(),
+                    Some("token bad-gateway-token") => StatusCode::BAD_GATEWAY.into_response(),
+                    Some(header) if header == format!("token {TEAM_TOKEN}") =>
+                        Json(json!({"login":"sec-fixer-bot","email":"bot@enterprise.local"})).into_response(),
+                    _ => StatusCode::UNAUTHORIZED.into_response(),
+                }
+            })),
+    ).await;
+    let version: Value = json_body(fixture.client.get(format!("{mock}/forge/api/v1/version"))).await;
+    assert_eq!(version["version"], "1.26.0");
+
+    let route = format!("/api/agents/{TEAM}/connectors");
+    let mut id = None;
+    for (token, path, expected) in [
+        ("invalid-credential-token", "/forge/api/v1/version", "gitea_account_http_401"),
+        ("no-user-scope-token", "/forge/api/v1/", "gitea_account_http_403"),
+        ("sign-in-proxy-token", "/forge", "gitea_account_http_302"),
+        ("html-response-token", "/forge", "gitea_account_invalid_profile"),
+        ("bad-gateway-token", "/forge", "gitea_account_http_502"),
+        ("wrong-subdirectory-token", "/elsewhere", "gitea_account_http_404"),
+    ] {
+        let saved: Value = json_body(fixture.request(Method::POST, &route, &alice).json(&json!({
+            "id": id, "name": "gitea",
+            "spec": { "transport": "builtin_gitea", "base_url": format!("{mock}{path}"),
+                "access_token": token, "require_write_approval": true }
+        }))).await;
+        assert_eq!(saved["connected"], false);
+        assert_eq!(saved["error"], expected);
+        assert!(!saved.to_string().contains(token));
+        let connector_id = saved["server"]["id"].as_str().unwrap();
+        let probe: Value = json_body(fixture.request(Method::POST, &format!("{route}/{connector_id}/test"), &alice)).await;
+        assert_eq!(probe["status"]["error"], expected);
+        assert!(!probe.to_string().contains(token));
+        id = Some(connector_id.to_owned());
+    }
+    let saved: Value = json_body(fixture.request(Method::POST, &route, &alice).json(&json!({
+        "id": id, "name": "gitea",
+        "spec": { "transport": "builtin_gitea", "base_url": format!("{mock}/forge/api/v1/user"),
+            "access_token": format!(" {TEAM_TOKEN} "), "require_write_approval": true }
+    }))).await;
+    assert_eq!(saved["connected"], true);
+    assert_eq!(saved["server"]["account_identity"], "@sec-fixer-bot (bot@enterprise.local)");
+    assert_eq!(fixture.state.mcp_hub.gitea_git_credentials(TEAM).unwrap().base_url, format!("{mock}/forge"));
+    assert!(!saved.to_string().contains(TEAM_TOKEN));
+}
+
+#[tokio::test]
 async fn team_bot_outlook_and_gitea_act_as_independent_employee_and_enforce_admin_rbac_e2e() {
     let fixture = Fixture::new().await;
     let mut carol = fixture.state.agent_store.resolve_principal("usr_carol");

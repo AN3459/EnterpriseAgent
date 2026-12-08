@@ -42,6 +42,41 @@ type Draft = {
   spec: McpTransportSpec;
 };
 
+type ConnectorFeedback = {
+  key: MessageKey;
+  params?: Record<string, string>;
+  error?: boolean;
+  inline?: boolean;
+};
+
+function giteaAccountFeedback(error?: string | null): ConnectorFeedback {
+  const status = /^gitea_account_http_([1-5]\d{2})$/.exec(error ?? '')?.[1];
+  switch (status) {
+    case '401':
+      return { key: 'connectors.giteaAccountUnauthorized' };
+    case '403':
+      return { key: 'connectors.giteaAccountForbidden' };
+    case '404':
+      return { key: 'connectors.giteaAccountNotFound' };
+  }
+  if (status) {
+    return {
+      key: status.startsWith('3') ? 'connectors.giteaAccountRedirected' : 'connectors.giteaAccountHttp',
+      params: { status },
+    };
+  }
+  switch (error) {
+    case 'gitea_account_timeout':
+      return { key: 'connectors.giteaAccountTimeout' };
+    case 'gitea_account_unreachable':
+      return { key: 'connectors.giteaAccountUnreachable' };
+    case 'gitea_account_invalid_profile':
+      return { key: 'connectors.giteaAccountInvalidProfile' };
+    default:
+      return { key: 'connectors.connectionFailed' };
+  }
+}
+
 const mask = '••••••••';
 const knownIcons: Readonly<Record<string, IconName>> = {
   mail: 'mail',
@@ -292,11 +327,7 @@ export function ConnectorsPanel({
   const [snippet, setSnippet] = useState('');
   const [parsed, setParsed] = useState<McpSnippetServer[]>([]);
   const [busy, setBusy] = useState(false);
-  const [feedback, setFeedback] = useState<{
-    key: MessageKey;
-    params?: Record<string, string>;
-    error?: boolean;
-  }>();
+  const [feedback, setFeedback] = useState<ConnectorFeedback>();
   const [confirm, setConfirm] = useState<string>();
 
   useEffect(() => {
@@ -353,7 +384,12 @@ export function ConnectorsPanel({
     }
   }
 
-  const statusFeedback = (status: McpServerStatus, latency?: number) => {
+  const statusFeedback = (status: McpServerStatus, latency?: number, inline = false) => {
+    if (!status.connected && status.server.enabled && status.server.spec.transport === 'builtin_gitea') {
+      setFeedback({ ...giteaAccountFeedback(status.error), error: true, inline });
+      refresh();
+      return;
+    }
     setFeedback(
       status.connected
         ? {
@@ -396,11 +432,17 @@ export function ConnectorsPanel({
   const save = (next: Draft, verify = false) =>
     run(async () => {
       const status = await api.upsertAgentConnector({ agentId, ...next });
-      if (verify && status.connected) {
-        const probe = await api.testAgentConnector({ agentId, connectorId: status.server.id });
-        statusFeedback(probe.status, probe.latency_ms);
-      } else {
-        statusFeedback(status);
+      const probe = verify && status.connected
+        ? await api.testAgentConnector({ agentId, connectorId: status.server.id })
+        : undefined;
+      const verified = probe?.status ?? status;
+      const retryGitea = verify && verified.server.enabled && !verified.connected &&
+        verified.server.spec.transport === 'builtin_gitea';
+      statusFeedback(verified, probe?.latency_ms, retryGitea);
+      if (retryGitea) {
+        const { id, name, enabled, preset_id, spec } = verified.server;
+        setDraft({ id, name, enabled, preset_id, spec });
+        return;
       }
       setDraft(undefined);
       setTemplate(undefined);
@@ -564,7 +606,7 @@ export function ConnectorsPanel({
             : 'connectors.readOnlyBanner',
         )}
       </p>
-      {feedback && (
+      {feedback && !feedback.inline && (
         <p className="sand-connector-feedback" role={feedback.error ? 'alert' : 'status'}>
           {t(feedback.key, feedback.params)}
         </p>
@@ -620,8 +662,12 @@ export function ConnectorsPanel({
           api={api}
           agentId={agentId}
           busy={busy}
+          feedback={feedback?.inline ? feedback : undefined}
           save={(config) => void save(config, true)}
-          cancel={() => setDraft(undefined)}
+          cancel={() => {
+            setDraft(undefined);
+            if (feedback?.inline) setFeedback(undefined);
+          }}
           onAuthorized={(status) => {
             statusFeedback(status);
             setDraft(undefined);
@@ -962,6 +1008,7 @@ function ConnectorEditor({
   cancel,
   onAuthorized,
   runtimes,
+  feedback,
 }: {
   draft: Draft;
   setDraft: (draft: Draft) => void;
@@ -973,6 +1020,7 @@ function ConnectorEditor({
   cancel: () => void;
   onAuthorized: (status: McpServerStatus) => void;
   runtimes?: McpRuntimeCheck[];
+  feedback?: ConnectorFeedback;
 }) {
   const { t } = useI18n();
   const spec = draft.spec;
@@ -1102,6 +1150,11 @@ function ConnectorEditor({
               : 'connectors.giteaApproval',
           )}
         </label>
+      )}
+      {feedback && (
+        <p className="sand-connector-feedback" role="alert">
+          {t(feedback.key, feedback.params)}
+        </p>
       )}
       <div className="sand-connector-actions">
         {canSave && (

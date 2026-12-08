@@ -25,7 +25,8 @@ use ea_protocol::{
 use serde_json::{Value, json};
 use xai_circuit_breaker::{BreakerConfig, CircuitBreakerRegistry};
 
-use crate::builtins::{gitea::GiteaConnectorClient, outlook::OutlookConnectorClient};
+use crate::builtins::gitea::{self, AccountVerificationError, GiteaConnectorClient};
+use crate::builtins::outlook::OutlookConnectorClient;
 use crate::config_discovery::{DiscoveredMcpServer, discover_mcp_configs};
 use crate::credentials::{McpCredentialRecord, McpCredentialStore};
 use crate::http::HttpMcpClient;
@@ -517,6 +518,9 @@ impl McpHub {
             spec.restore_masked_secrets(previous.as_ref().map(|r| &r.spec)),
             "Re-enter credentials for this connector destination"
         );
+        if let McpTransportSpec::BuiltinGitea { access_token, .. } = &mut spec {
+            *access_token = access_token.trim().to_owned();
+        }
         let identity = previous
             .as_ref()
             .filter(|old| old.spec == spec || same_builtin_credentials(&old.spec, &spec));
@@ -690,12 +694,16 @@ impl McpHub {
         let (client, mut tools_val) = match tokio::time::timeout(startup_timeout, connected).await {
             Ok(Ok(result)) => result,
             outcome => {
-                let message = outcome.err().map_or(
-                    "Connector verification failed",
-                    |_| "Connector verification timed out",
-                );
-                self.last_errors
-                    .insert(server.id.clone(), message.to_owned());
+                let message = match outcome {
+                    Ok(Err(err)) => err.downcast_ref::<AccountVerificationError>()
+                        .map(AccountVerificationError::code)
+                        .unwrap_or_else(|| "Connector verification failed".into()),
+                    Err(_) if matches!(server.spec, McpTransportSpec::BuiltinGitea { .. }) =>
+                        AccountVerificationError::Timeout.code(),
+                    Err(_) => "Connector verification timed out".into(),
+                    Ok(Ok(_)) => unreachable!(),
+                };
+                self.last_errors.insert(server.id.clone(), message);
                 return Ok(self.status(meta));
             }
         };
@@ -1188,7 +1196,7 @@ impl McpHub {
             return None;
         };
         Some(GiteaGitCredentials {
-            base_url,
+            base_url: gitea::instance_url(&base_url).ok()?.to_string(),
             access_token,
             account_login,
             require_write_approval,
@@ -1282,7 +1290,7 @@ fn validate_spec(spec: &McpTransportSpec) -> anyhow::Result<()> {
             access_token,
             ..
         } => {
-            builtins::base_url(base_url)?;
+            gitea::instance_url(base_url)?;
             reqwest::header::HeaderValue::from_str(&GiteaConnectorClient::authorization(
                 access_token,
             ))?;

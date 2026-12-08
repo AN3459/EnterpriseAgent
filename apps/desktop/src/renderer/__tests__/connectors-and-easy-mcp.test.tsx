@@ -390,6 +390,71 @@ describe('Agent connector panel', () => {
     expect(api.testAgentConnector).toHaveBeenCalledTimes(2);
     expect(container.textContent).toContain('12 ms');
   });
+
+  it('keeps Gitea open on a scope failure and retries with the same connector ID and masked token', async () => {
+    setActiveLocale('zh-CN');
+    const fakeToken = 'test-credential-never-rendered';
+    const api = mocks();
+    api.upsertAgentConnector.mockResolvedValueOnce({
+      ...gitea,
+      connected: false,
+      error: 'gitea_account_http_403',
+    });
+    await mount(true, { can_configure: true, connectors: [] }, api);
+    const t = createTranslator('zh-CN');
+    const configure = [...container.querySelectorAll('button')]
+      .find((button) => button.closest('article')?.textContent?.includes(t('connectors.gitea')));
+    await act(async () => configure?.click());
+    await type(t('connectors.giteaUrl'), 'https://forge.example.test');
+    await type(t('connectors.employeeToken'), fakeToken);
+    await click(t('connectors.verifyAndSave'));
+    const editor = container.querySelector('.sand-connector-editor');
+    expect(editor?.querySelector('[role="alert"]')?.textContent).toBe(t('connectors.giteaAccountForbidden'));
+    const tokenInput = field(t('connectors.employeeToken')) as HTMLInputElement;
+    expect(tokenInput.value).toBe('');
+    expect(tokenInput.placeholder).toBe('••••••••1234');
+    expect(container.innerHTML).not.toContain(fakeToken);
+    expect(api.testAgentConnector).not.toHaveBeenCalled();
+
+    await type(t('connectors.employeeToken'), 'replacement-token');
+    await click(t('connectors.verifyAndSave'));
+    expect(api.upsertAgentConnector).toHaveBeenLastCalledWith(expect.objectContaining({
+      id: gitea.server.id,
+      spec: expect.objectContaining({ access_token: 'replacement-token' }),
+    }));
+    expect(container.querySelector('.sand-connector-editor')).toBeNull();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it.each([
+    ['gitea_account_http_401', 'connectors.giteaAccountUnauthorized', undefined],
+    ['gitea_account_http_404', 'connectors.giteaAccountNotFound', undefined],
+    ['gitea_account_http_302', 'connectors.giteaAccountRedirected', '302'],
+    ['gitea_account_http_502', 'connectors.giteaAccountHttp', '502'],
+    ['gitea_account_timeout', 'connectors.giteaAccountTimeout', undefined],
+    ['gitea_account_unreachable', 'connectors.giteaAccountUnreachable', undefined],
+    ['gitea_account_invalid_profile', 'connectors.giteaAccountInvalidProfile', undefined],
+    ['unrecognized upstream text', 'connectors.connectionFailed', undefined],
+  ] as const)('shows approved Gitea details for test response %s', async (error, key, status) => {
+    const api = mocks();
+    api.testAgentConnector.mockResolvedValueOnce({
+      status: { ...gitea, connected: false, error },
+      latency_ms: 12,
+    });
+    await mount(true, {
+      can_configure: true,
+      connectors: [{ server: gitea.server, connected: false, tool_count: 0, kind: 'builtin_gitea' }],
+    }, api);
+    const t = createTranslator('en-US');
+    await click(t('connectors.test'));
+    expect(container.querySelector('[role="alert"]')?.textContent)
+      .toBe(t(key, status ? { status } : undefined));
+    for (const locale of SUPPORTED_LOCALES) {
+      const translated = createTranslator(locale)(key, status ? { status } : undefined);
+      expect(translated).not.toBe(key);
+      if (status) expect(translated).toContain(status);
+    }
+  });
 });
 
 it('resolves the connectors link and localizes account-specific transcript approvals in all locales', () => {

@@ -8,6 +8,51 @@ use super::{
     required, tool,
 };
 
+pub(crate) fn instance_url(value: &str) -> anyhow::Result<Url> {
+    let mut url = base_url(value.trim())?;
+    // Users often paste the API endpoint they used to verify reachability.
+    let path = url.path().trim_end_matches('/');
+    if let Some(prefix) = ["/api/v1/version", "/api/v1/user", "/api/v1"]
+        .into_iter()
+        .find_map(|suffix| path.strip_suffix(suffix))
+        .map(str::to_owned)
+    {
+        url.set_path(&prefix);
+    }
+    Ok(url)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AccountVerificationError {
+    #[error("Gitea account endpoint returned HTTP {0}")]
+    Http(StatusCode),
+    #[error("Gitea account endpoint could not be reached")]
+    Unreachable,
+    #[error("Gitea account verification timed out")]
+    Timeout,
+    #[error("Gitea account endpoint returned no account identity")]
+    InvalidProfile,
+}
+
+impl AccountVerificationError {
+    pub(crate) fn code(&self) -> String {
+        match self {
+            Self::Http(status) => format!("gitea_account_http_{}", status.as_u16()),
+            Self::Unreachable => "gitea_account_unreachable".into(),
+            Self::Timeout => "gitea_account_timeout".into(),
+            Self::InvalidProfile => "gitea_account_invalid_profile".into(),
+        }
+    }
+
+    fn request_error(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else {
+            Self::Unreachable
+        }
+    }
+}
+
 pub struct GiteaConnectorClient {
     http: Client,
     api: Url,
@@ -20,7 +65,7 @@ impl GiteaConnectorClient {
         ensure!(!token.trim().is_empty(), "Gitea access token is required");
         Ok(Self {
             http: client()?,
-            api: extend_url(base_url(base)?, &["api", "v1"])?,
+            api: extend_url(instance_url(base)?, &["api", "v1"])?,
             token: token.to_owned(),
             default_owner: default_owner.to_owned(),
         })
@@ -39,10 +84,25 @@ impl GiteaConnectorClient {
     }
 
     pub async fn profile(&self) -> anyhow::Result<Value> {
-        let user = json_response(self.request(Method::GET, &["user"])?.send().await?).await?;
+        let response = self
+            .request(Method::GET, &["user"])?
+            .send()
+            .await
+            .map_err(AccountVerificationError::request_error)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(AccountVerificationError::Http(status).into());
+        }
+        let user: Value = response.json().await.map_err(|error| {
+            if error.is_decode() {
+                AccountVerificationError::InvalidProfile
+            } else {
+                AccountVerificationError::request_error(error)
+            }
+        })?;
         ensure!(
-            !optional(&user, "login").is_empty(),
-            "Gitea account has no login"
+            !optional(&user, "login").trim().is_empty(),
+            AccountVerificationError::InvalidProfile
         );
         Ok(json!({"login": user["login"], "full_name": user["full_name"], "email": user["email"]}))
     }
