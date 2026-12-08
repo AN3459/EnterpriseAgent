@@ -19,6 +19,10 @@ use tokio::sync::broadcast;
 #[cfg(not(windows))]
 use uuid::Uuid;
 
+#[cfg(windows)]
+pub(crate) const WINDOWS_PTY_UNAVAILABLE: &str =
+    "Interactive PTY tools are unavailable on Windows. Use run_shell for non-interactive PowerShell commands.";
+
 pub struct PtySessionManager {
     sessions: DashMap<String, Arc<PtySession>>,
 }
@@ -49,7 +53,7 @@ impl PtySessionManager {
         _cols: u16,
         _rows: u16,
     ) -> anyhow::Result<(String, String, bool)> {
-        anyhow::bail!("Use run_shell for sandboxed PowerShell commands on Windows")
+        anyhow::bail!(WINDOWS_PTY_UNAVAILABLE)
     }
 
     #[cfg(not(windows))]

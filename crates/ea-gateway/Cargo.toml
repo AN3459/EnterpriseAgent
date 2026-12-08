@@ -19,6 +19,7 @@ ea-llm = { path = "../ea-llm" }
 ea-mcp = { path = "../ea-mcp" }
 ea-policy = { path = "../ea-policy" }
 ea-protocol = { path = "../ea-protocol" }
+ea-sandbox = { path = "../ea-sandbox" }
 ea-scheduler = { path = "../ea-scheduler" }
 ea-workspace = { path = "../ea-workspace" }
 futures = { workspace = true }
@@ -42,7 +43,6 @@ uuid = { workspace = true }
 xai-sqlite-journal = { workspace = true }
 
 [dev-dependencies]
-ea-sandbox = { path = "../ea-sandbox" }
 tempfile = { workspace = true }
 tokio-tungstenite = "0.26"
 tokio-util = { workspace = true }

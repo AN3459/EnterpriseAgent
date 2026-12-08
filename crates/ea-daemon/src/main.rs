@@ -154,6 +154,7 @@ struct DaemonHealth {
     status: String,
     version: String,
     active_sessions: usize,
+    shell_sandbox: Option<String>,
 }
 
 async fn print_status(port: u16, auth_token: Option<String>) -> anyhow::Result<()> {
@@ -178,6 +179,13 @@ async fn print_status(port: u16, auth_token: Option<String>) -> anyhow::Result<(
     println!(
         "Daemon is running at {address} (version {}, active sessions: {})",
         health.version, health.active_sessions
+    );
+    println!(
+        "Shell sandbox: {}",
+        health
+            .shell_sandbox
+            .as_deref()
+            .unwrap_or("not reported by the running daemon")
     );
     Ok(())
 }

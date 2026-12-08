@@ -240,6 +240,14 @@ async fn execute_single_tool(env: &ToolExecEnv, call: &ToolCallSpec) -> (String,
         return (msg, false);
     }
 
+    #[cfg(windows)]
+    if matches!(
+        call.name.as_str(),
+        "pty_exec_or_open" | "pty_send_input" | "pty_snapshot" | "pty_kill"
+    ) {
+        return (crate::pty_manager::WINDOWS_PTY_UNAVAILABLE.into(), false);
+    }
+
     if let Some(hooks) = &env.hooks {
         let payload = json!({
             "event": "pre_tool_use",
@@ -2225,16 +2233,25 @@ rl.on('line', (line) => {
     async fn pty_tool_requires_sandboxed_shell_on_windows() {
         let data = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let env = make_test_env(data.path(), workspace.path(), None, McpInheritance::None);
-        let call = ToolCallSpec {
-            id: "pty-open".into(),
-            name: "pty_exec_or_open".into(),
-            arguments: "{}".into(),
-        };
-
-        let (output, _) = execute_tool_dispatch(&env, &call, &json!({"pty_id": "term_1"})).await;
-
-        assert!(output.contains("Use run_shell for sandboxed PowerShell commands"));
+        let mut env = make_test_env(data.path(), workspace.path(), None, McpInheritance::None);
+        env.policy = Arc::new(SentinelPolicy::new(SecurityPreset::StrictAsk, vec![], None));
+        env.request_approval = Arc::new(|_, _, _, _, _| {
+            panic!("Windows PTY cannot request approval")
+        });
+        for name in ["pty_exec_or_open", "pty_send_input", "pty_snapshot", "pty_kill"] {
+            let call = ToolCallSpec {
+                id: "pty-test".into(),
+                name: name.into(),
+                arguments: json!({
+                    "pty_id": "term_1",
+                    "command": "Get-Location",
+                    "input": "Get-Location"
+                }).to_string(),
+            };
+            let (output, modified) = execute_single_tool(&env, &call).await;
+            assert_eq!(output, crate::pty_manager::WINDOWS_PTY_UNAVAILABLE);
+            assert!(!modified);
+        }
         assert!(env.pty_manager.list_ids().is_empty());
     }
 

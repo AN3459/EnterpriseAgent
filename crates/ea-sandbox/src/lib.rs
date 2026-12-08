@@ -10,6 +10,19 @@ pub use seatbelt::{run_sandboxed_shell, run_sandboxed_shell_with_git};
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// Report the host's shell sandbox capability without launching a process.
+pub fn shell_sandbox_status() -> &'static str {
+    #[cfg(windows)]
+    return windows::status();
+
+    #[cfg(not(windows))]
+    if cfg!(target_os = "macos") && std::path::Path::new("/usr/bin/sandbox-exec").is_file() {
+        "macos-seatbelt"
+    } else {
+        "unavailable"
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ShellExecRequest {
     pub call_id: String,

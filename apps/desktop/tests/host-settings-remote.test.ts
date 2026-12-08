@@ -107,7 +107,14 @@ test('endpoint probing verifies the protocol and the gateway token independently
   const server = createServer((req, res) => {
     if (req.url === '/api/health') {
       res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ status: 'ok', version: '0.1.0', auth_required: true }));
+      res.end(
+        JSON.stringify({
+          status: 'ok',
+          version: '0.1.0',
+          auth_required: true,
+          shell_sandbox: 'windows-mxc-processcontainer',
+        }),
+      );
     } else if (req.url === '/api/config') {
       res.statusCode = req.headers.authorization === 'Bearer expected-token' ? 200 : 401;
       res.end('{}');

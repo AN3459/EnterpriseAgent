@@ -83,6 +83,27 @@ async fn deployment_cli_resets_password_and_applies_runtime_options() -> anyhow:
         }
     })
     .await?;
+    let health: serde_json::Value = client
+        .get(format!("{base}/api/health"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let sandbox = health["shell_sandbox"]
+        .as_str()
+        .expect("daemon shell sandbox status");
+    #[cfg(windows)]
+    assert!(matches!(
+        sandbox,
+        "windows-mxc-processcontainer"
+            | "windows-mxc-unavailable"
+            | "windows-powershell-unavailable"
+    ));
+    #[cfg(target_os = "macos")]
+    assert_eq!(sandbox, "macos-seatbelt");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    assert_eq!(sandbox, "unavailable");
     let config: serde_json::Value = client
         .get(format!("{base}/api/config"))
         .bearer_auth(gateway_token)
@@ -117,6 +138,7 @@ async fn deployment_cli_resets_password_and_applies_runtime_options() -> anyhow:
     );
     let text = String::from_utf8(status.stdout)?;
     assert!(text.contains("active sessions: 0") && text.contains(env!("CARGO_PKG_VERSION")));
+    assert!(text.contains(&format!("Shell sandbox: {sandbox}")));
     assert!(!text.contains(gateway_token));
     Ok(())
 }

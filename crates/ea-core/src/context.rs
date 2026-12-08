@@ -504,7 +504,7 @@ pub fn capture_workspace_bootstrap_for_policy(
     let mut sections = Vec::new();
     #[cfg(windows)]
     sections.push(
-        "<workspace_shell>run_shell uses Windows PowerShell and Windows paths. Shell networking is disabled. Use web_fetch or a configured connector for network operations. Use run_shell for non-interactive commands on this host.</workspace_shell>".into(),
+        "<workspace_shell>Use run_shell for non-interactive Windows PowerShell commands and use Windows paths. Interactive pty_* tools are unavailable. If run_shell reports that MXC is unavailable, use the built-in file tools instead of retrying or opening a PTY. Use web_fetch or a configured connector for network operations.</workspace_shell>".into(),
     );
     if let Some(a) = agent {
         let kind_str = match a.kind {

@@ -60,6 +60,7 @@ pub struct GatewayState {
     pub data_dir: PathBuf,
     /// Startup metadata for the running image. The path can point to a rebuilt binary later.
     binary_mtime_ms: Option<i64>,
+    shell_sandbox: &'static str,
     pub auth_token: Option<String>,
     pub config: RwLock<DaemonConfig>,
     pub sessions: DashMap<String, SessionHandle>,
@@ -185,6 +186,7 @@ impl GatewayState {
         let state = Arc::new_cyclic(|weak| Self {
             data_dir,
             binary_mtime_ms,
+            shell_sandbox: ea_sandbox::shell_sandbox_status(),
             auth_token: auth_token.filter(|t| !t.trim().is_empty()),
             config: RwLock::new(config),
             sessions: DashMap::new(),
@@ -1571,6 +1573,7 @@ struct HealthResponse {
     default_provider: ProviderConfig,
     auth_required: bool,
     pid: u32,
+    shell_sandbox: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     binary_mtime_ms: Option<i64>,
 }
@@ -1584,6 +1587,7 @@ async fn health_handler(State(state): State<Arc<GatewayState>>) -> Json<HealthRe
         default_provider: cfg.provider.redacted(),
         auth_required: state.auth_token.is_some(),
         pid: std::process::id(),
+        shell_sandbox: state.shell_sandbox,
         binary_mtime_ms: state.binary_mtime_ms,
     })
 }

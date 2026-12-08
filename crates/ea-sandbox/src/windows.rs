@@ -17,6 +17,22 @@ use crate::{SandboxError, ShellExecRequest, ShellExecResult};
 const MODE: &str = "windows-mxc-processcontainer";
 const UNSUPPORTED: &str = "Windows Shell sandbox requires Windows 11 with native MXC ProcessContainer and denied-path support";
 
+pub(crate) fn status() -> &'static str {
+    if !supports_process_container(None) {
+        "windows-mxc-unavailable"
+    } else if powershell_executable().is_err() {
+        "windows-powershell-unavailable"
+    } else {
+        MODE
+    }
+}
+
+fn supports_process_container(request: Option<&ContainerRequest>) -> bool {
+    v1::probe(request).is_ok_and(|probe| {
+        probe.tier == Some("base-container") && probe.probes.base_container_supports_deny_paths
+    })
+}
+
 pub(crate) async fn run(
     req: ShellExecRequest,
     output: Option<OutputSender>,
@@ -44,11 +60,22 @@ fn run_blocking(
         ));
     }
 
-    let scratch = tempfile::Builder::new().prefix("ea-shell-").tempdir()?;
+    let scratch = tempfile::Builder::new()
+        .prefix("ea-shell-")
+        .tempdir()
+        .map_err(|error| {
+            SandboxError::Spawn(format!(
+                "Could not create Windows Shell scratch directory ({error})"
+            ))
+        })?;
     let request = build_request(&req, scratch.path())?;
-    let probe = v1::probe(Some(&request)).map_err(|_| SandboxError::Spawn(UNSUPPORTED.into()))?;
-    if probe.tier != Some("base-container") || !probe.probes.base_container_supports_deny_paths {
-        return Err(SandboxError::Spawn(UNSUPPORTED.into()));
+    if !supports_process_container(Some(&request)) {
+        let message = if supports_process_container(None) {
+            "Windows MXC rejected the shell policy for this workspace"
+        } else {
+            UNSUPPORTED
+        };
+        return Err(SandboxError::Spawn(message.into()));
     }
     if cancel.is_cancelled() {
         return Ok(result(
@@ -154,11 +181,10 @@ fn result(
 }
 
 fn build_request(req: &ShellExecRequest, scratch: &Path) -> Result<ContainerRequest, SandboxError> {
-    let workspace = dunce::canonicalize(&req.workspace_cwd)?;
-    let data_dir = dunce::canonicalize(&req.data_dir)?;
-    let scratch = dunce::canonicalize(scratch)?;
-    if !workspace.is_dir()
-        || workspace.parent().is_none()
+    let workspace = resolve_directory(&req.workspace_cwd, "session workspace")?;
+    let data_dir = resolve_directory(&req.data_dir, "daemon data directory")?;
+    let scratch = resolve_directory(scratch, "shell scratch directory")?;
+    if workspace.parent().is_none()
         || data_dir.starts_with(&workspace)
         || (workspace.starts_with(&data_dir) && !is_managed_workspace(&workspace, &data_dir))
     {
@@ -172,22 +198,13 @@ fn build_request(req: &ShellExecRequest, scratch: &Path) -> Result<ContainerRequ
         ));
     }
 
-    let system_root = std::env::var_os("SystemRoot")
-        .filter(|path| Path::new(path).is_absolute())
-        .map(PathBuf::from)
-        .ok_or_else(|| SandboxError::Spawn("Windows SystemRoot is unavailable".into()))?;
+    let (system_root, powershell) = powershell_executable()?;
     let system = system_root.join("System32");
-    let powershell_home = system.join("WindowsPowerShell/v1.0");
-    let powershell = powershell_home.join("powershell.exe");
-    if !powershell.is_file() {
-        return Err(SandboxError::Spawn(
-            "Windows PowerShell is unavailable".into(),
-        ));
-    }
+    let git_dir = workspace.join(".git");
 
     let mut denied = vec![
         path_string(&data_dir)?,
-        path_string(&workspace.join(".git/hooks"))?,
+        path_string(&git_dir.join("hooks"))?,
         path_string(&workspace.join(".vscode"))?,
         path_string(&dunce::canonicalize(std::env::current_exe()?)?)?,
     ];
@@ -198,8 +215,9 @@ fn build_request(req: &ShellExecRequest, scratch: &Path) -> Result<ContainerRequ
             denied.push(path_string(&Path::new(&profile).join(name))?);
         }
     }
-    let mut readonly = vec![path_string(&powershell_home)?];
-    let config = workspace.join(".git/config");
+    let powershell_home = powershell.parent().expect("PowerShell path has a parent");
+    let mut readonly = vec![path_string(powershell_home)?];
+    let config = git_dir.join("config");
     if config.is_file() {
         readonly.push(path_string(&config)?);
     } else {
@@ -273,6 +291,38 @@ fn build_request(req: &ShellExecRequest, scratch: &Path) -> Result<ContainerRequ
         timeout_ms: Some(req.timeout.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32),
         ..ContainerRequest::new(command)
     })
+}
+
+fn resolve_directory(path: &Path, label: &str) -> Result<PathBuf, SandboxError> {
+    let directory = dunce::canonicalize(path).map_err(|error| {
+        SandboxError::Spawn(format!(
+            "Windows {label} could not be opened on the daemon host ({error})"
+        ))
+    })?;
+    if !directory.is_dir() {
+        return Err(SandboxError::Spawn(format!(
+            "Windows {label} must be a directory on the daemon host"
+        )));
+    }
+    Ok(directory)
+}
+
+fn powershell_executable() -> Result<(PathBuf, PathBuf), SandboxError> {
+    let system_root = std::env::var_os("SystemRoot")
+        .filter(|path| Path::new(path).is_absolute())
+        .map(PathBuf::from)
+        .ok_or_else(|| SandboxError::Spawn("Windows SystemRoot is unavailable".into()))?;
+    let powershell = system_root
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if !powershell.is_file() {
+        return Err(SandboxError::Spawn(
+            "Windows PowerShell is unavailable".into(),
+        ));
+    }
+    Ok((system_root, powershell))
 }
 
 fn is_managed_workspace(path: &Path, data_dir: &Path) -> bool {

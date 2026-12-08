@@ -106,6 +106,14 @@ Attachments are stored under `<data_dir>/sessions/<session_id>/attachments/`. Th
 
 Shell commands start in the session workspace and retain the normal Sentinel approval policy, output streaming, timeout, and interruption. The workspace and per-run temporary directory are writable. Shell networking, including localhost, is blocked. Use `web_fetch` or a configured connector for network operations. Interactive PTY sessions require a separate backend.
 
+If a remote Windows daemon reports `failed to spawn shell` or `failed to spawn PTY` alongside a Windows path error, rebuild on the server, replace the executable used by its launcher or service, and restart the daemon with its existing configuration and data directory. From the Windows host, use the newly built executable to check the running daemon on its configured port.
+
+```powershell
+.\target\release\ea-daemon.exe status --port 9800
+```
+
+`windows-mxc-processcontainer` indicates host support for the sandbox. `windows-mxc-unavailable` indicates that the required MXC features are unavailable. `windows-powershell-unavailable` indicates that the host cannot locate Windows PowerShell. `not reported by the running daemon` indicates an older daemon without this diagnostic. After an update, verify with a new chat turn asking the agent to run `Get-Location` via `run_shell`.
+
 On a supported Windows host, run the isolation and cancellation tests with:
 
 ```powershell

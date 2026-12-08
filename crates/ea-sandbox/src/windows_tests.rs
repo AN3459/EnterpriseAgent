@@ -40,14 +40,24 @@ impl Workspace {
 }
 
 fn native_available() -> bool {
-    let available = v1::probe(None).is_ok_and(|probe| {
-        probe.tier == Some("base-container") && probe.probes.base_container_supports_deny_paths
-    });
+    let available = supports_process_container(None);
     assert!(
         available || std::env::var_os("EA_REQUIRE_WINDOWS_SHELL_SANDBOX").is_none(),
         "{UNSUPPORTED}"
     );
     available
+}
+
+#[test]
+fn windows_shell_identifies_a_missing_workspace_without_exposing_the_path() {
+    let mut fixture = Workspace::new();
+    fixture.req.workspace_cwd = fixture.req.workspace_cwd.join("missing-private-directory");
+    let scratch = tempfile::tempdir().unwrap();
+    let error = build_request(&fixture.req, scratch.path())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Windows session workspace could not be opened on the daemon host"));
+    assert!(!error.contains("missing-private-directory"));
 }
 
 fn ps_literal(path: &Path) -> String {
