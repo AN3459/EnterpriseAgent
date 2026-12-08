@@ -100,6 +100,8 @@ Personal and group chats no longer send the employee machine's local `cwd` to th
 
 Attachments are stored under `<data_dir>/sessions/<session_id>/attachments/`. The daemon grants `read_file` and sandboxed shell commands read-only access to that directory and the session's `mcp/` spill directory.
 
+The Mac mini deployment script creates and registers `$HOME/.enterprise-agent/repositories` on `install` and `update`. With `EA_DAEMON_HOME` set, it uses `repositories` under that directory. Select it as the Team Bot's shared code workspace and clone each repository into its own subdirectory. Use `--workspace-root` to register additional server directories.
+
 ### Windows daemon shell
 
 `run_shell` launches Windows PowerShell through [Microsoft MXC ProcessContainer](https://learn.microsoft.com/en-us/windows/apps/develop/mxc/platform-support). Use a current Windows 11 installation with native ProcessContainer and filesystem deny support. Build the daemon from a Visual Studio Developer PowerShell using `cargo build --release -p ea-daemon`. The daemon checks those capabilities before executing any shell command.

@@ -9,7 +9,8 @@ Usage: mac-mini-daemon.sh install [--admin-password PASSWORD] [--workspace-root 
        mac-mini-daemon.sh status | logs | backup | restart | stop | uninstall
 
 A fresh installation prompts for the E1001 password when no password is supplied.
-The user LaunchAgent starts at login. Uninstall preserves data, credentials and backups.
+Install and update register a repositories directory alongside the daemon data directory.
+The user LaunchAgent starts at login. Uninstall preserves data, credentials, backups and repositories.
 HELP
 }
 
@@ -23,6 +24,7 @@ service="$domain/$label"
 plist="$agent_dir/$label.plist"
 env_file="$base/daemon.env"
 data="$base/data"
+repositories="$base/repositories"
 bin="$base/bin/ea-daemon"
 runner="$base/bin/mac-mini-daemon.sh"
 log="$base/logs/daemon.log"
@@ -34,6 +36,13 @@ case "$command" in
 esac
 [[ "$(uname -s)" == Darwin ]] || fail 'This service script requires macOS.'
 
+workspace_root() {
+  local path
+  path="$(CDPATH= cd -- "$1" && pwd -P)" || fail 'Provide an accessible workspace directory.'
+  [[ "$path" != *:* && "$path" != *$'\n'* ]] || fail 'Workspace paths cannot contain a colon or newline.'
+  printf '%s\n' "$path"
+}
+
 password=
 roots=()
 while [[ $# -gt 0 ]]; do
@@ -44,8 +53,7 @@ while [[ $# -gt 0 ]]; do
     --workspace-root)
       [[ "$command" == install || "$command" == update ]] || fail 'Use --workspace-root with install or update.'
       [[ $# -ge 2 && -d "$2" ]] || fail 'Provide an existing workspace directory.'
-      root="$(cd "$2" && pwd -P)"
-      [[ "$root" != *:* && "$root" != *$'\n'* ]] || fail 'Workspace paths cannot contain a colon or newline.'
+      root="$(workspace_root "$2")"
       roots+=("$root"); shift 2 ;;
     *) fail "Unknown option: $1" ;;
   esac
@@ -179,6 +187,15 @@ if [[ "$command" == update && ( ! -f "$env_file" || ! -x "$bin" ) ]]; then
   fail 'Run install before update.'
 fi
 
+mkdir -p "$repositories"
+repository_root="$(workspace_root "$repositories")"
+data_root="$(cd "$data" && pwd -P)"
+[[ "$repository_root" != / && "$data_root" != / &&
+   "$repository_root/" != "$data_root/"* && "$data_root/" != "$repository_root/"* ]] ||
+  fail 'The repository workspace must be outside the daemon data directory.'
+[[ -w "$repository_root" ]] || fail 'The repository workspace must be writable by the daemon user.'
+roots+=("$repository_root")
+
 stage="$(mktemp -d "$base/.deploy.XXXXXX")"
 if [[ -x "$script_dir/ea-daemon" ]]; then
   source_bin="$script_dir/ea-daemon"
@@ -217,14 +234,12 @@ fi
 
 EA_AUTH_TOKEN="${EA_AUTH_TOKEN:-$(openssl rand -hex 24)}"
 [[ "$EA_AUTH_TOKEN" =~ ^[A-Za-z0-9._~-]+$ ]] || fail 'Invalid gateway token in daemon.env.'
-if [[ ${#roots[@]} -gt 0 ]]; then
-  for root in "${roots[@]}"; do
-    case ":$EA_WORKSPACE_ROOTS:" in
-      *":$root:"*) ;;
-      *) EA_WORKSPACE_ROOTS="${EA_WORKSPACE_ROOTS:+$EA_WORKSPACE_ROOTS:}$root" ;;
-    esac
-  done
-fi
+for root in "${roots[@]}"; do
+  case ":$EA_WORKSPACE_ROOTS:" in
+    *":$root:"*) ;;
+    *) EA_WORKSPACE_ROOTS="${EA_WORKSPACE_ROOTS:+$EA_WORKSPACE_ROOTS:}$root" ;;
+  esac
+done
 printf 'EA_HOST=%s\nEA_PORT=%s\nEA_AUTH_TOKEN=%s\nEA_ALLOW_PRIVATE_EGRESS=%s\nEA_WORKSPACE_ROOTS=%s\n' \
   "$EA_HOST" "$EA_PORT" "$EA_AUTH_TOKEN" "$EA_ALLOW_PRIVATE_EGRESS" "$EA_WORKSPACE_ROOTS" > "$stage/daemon.env"
 
@@ -271,4 +286,5 @@ if ! start_service; then
   fail 'Service failed to start. Previous installation files were restored where available.'
 fi
 "$bin" status
+printf 'Repository workspace: %s\n' "$repository_root"
 show_addresses

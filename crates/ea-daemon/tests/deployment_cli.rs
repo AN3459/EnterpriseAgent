@@ -13,6 +13,101 @@ impl Drop for Daemon {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_mini_deployment_registers_repository_workspace_across_updates() -> anyhow::Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let bundle = root.join("bundle");
+    let service_home = root.join("service home");
+    let mocks = root.join("mocks");
+    let extra = root.join("additional workspace");
+    for path in [&bundle, &mocks, &extra] {
+        fs::create_dir(path)?;
+    }
+    let deploy = bundle.join("mac-mini-daemon.sh");
+    fs::write(
+        &deploy,
+        include_bytes!("../../../deploy/mac-mini-daemon.sh"),
+    )?;
+    let executable = |path: &Path, contents: &str| -> std::io::Result<()> {
+        fs::write(path, contents)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    };
+    executable(
+        &bundle.join("ea-daemon"),
+        "#!/bin/bash\nif [[ $1 == set-password ]]; then cat >/dev/null; touch \"$EA_DATA_DIR/enterprise_agent.db\"; fi\n",
+    )?;
+    executable(&mocks.join("launchctl"), "#!/bin/bash\n[[ $1 != print ]]\n")?;
+    executable(
+        &mocks.join("curl"),
+        "#!/bin/bash\nif [[ $1 == --config ]]; then cat >/dev/null; else echo '{\"auth_required\":true}'; fi\n",
+    )?;
+
+    let path = std::env::join_paths([mocks.as_path(), Path::new("/usr/bin"), Path::new("/bin")])?;
+    let deploy_with = |args: &[&str]| -> anyhow::Result<String> {
+        let output = Command::new("/bin/bash")
+            .arg(&deploy)
+            .args(args)
+            .env_clear()
+            .env("PATH", &path)
+            .env("HOME", &root)
+            .env("EA_DAEMON_HOME", &service_home)
+            .env("EA_LAUNCH_AGENTS_DIR", root.join("launch agents"))
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let repositories = service_home.join("repositories");
+    let config_path = service_home.join("daemon.env");
+    let workspace_line = format!("EA_WORKSPACE_ROOTS={}\n", repositories.display());
+
+    let install = deploy_with(&["install", "--admin-password", "fixture-password"])?;
+    assert!(install.contains(&format!("Repository workspace: {}", repositories.display())));
+    assert!(repositories.is_dir());
+    let fresh_config = fs::read_to_string(&config_path)?;
+    assert!(fresh_config.contains(&workspace_line));
+
+    // Simulate upgrading a prior deployment with its own configured root.
+    fs::remove_dir(&repositories)?;
+    let legacy_workspace_line = format!("EA_WORKSPACE_ROOTS={}\n", extra.display());
+    fs::write(
+        &config_path,
+        fresh_config.replace(&workspace_line, &legacy_workspace_line),
+    )?;
+    deploy_with(&["update"])?;
+    assert!(repositories.is_dir());
+    let expected_config = fresh_config.replace(
+        &workspace_line,
+        &format!(
+            "EA_WORKSPACE_ROOTS={}:{}\n",
+            extra.display(),
+            repositories.display()
+        ),
+    );
+    assert_eq!(fs::read_to_string(&config_path)?, expected_config);
+
+    for name in ["api", "frontend"] {
+        fs::create_dir(repositories.join(name))?;
+        fs::write(repositories.join(name).join("README.md"), name)?;
+    }
+    deploy_with(&["update", "--workspace-root", repositories.to_str().unwrap()])?;
+    assert_eq!(fs::read_to_string(&config_path)?, expected_config);
+    for name in ["api", "frontend"] {
+        assert_eq!(
+            fs::read_to_string(repositories.join(name).join("README.md"))?,
+            name
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn deployment_cli_resets_password_and_applies_runtime_options() -> anyhow::Result<()> {
     let binary = env!("CARGO_BIN_EXE_ea-daemon");
