@@ -5,7 +5,8 @@
  * - Shared Files (`共享文件` modeled on `qlnp99`, listing session attachments with click-to-preview & download)
  * - Clean RBAC-gated capabilities, Checkpoints, and Conversation Reset / Group Delete
  */
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { FileBadge, officeFileCount } from '../components/attachment-cards.js';
 import type {
   AgentProfile,
   AgentTaskView,
@@ -50,6 +51,9 @@ import { TeamBotQueueDetails } from '../components/team-bot-live-queue.js';
 
 export const BotDetailsPane: React.FC = () => {
   const runtime = useAppRuntime();
+  const loadAttachmentPreview = useCallback((sid: string, aid: string) => runtime.getAttachmentPreview(sid, aid), [runtime]);
+  const loadOfficePreview = useCallback((sid: string, aid: string) => runtime.getOfficePreview(sid, aid), [runtime]);
+  const loadSlideImage = useCallback((sid: string, aid: string, page: number) => runtime.getOfficeSlideImage(sid, aid, page), [runtime]);
   const state = useAppState();
   const sidebar = useSidebarState();
   const transcript = useSessionTranscript(state.selectedSessionId);
@@ -242,8 +246,10 @@ export const BotDetailsPane: React.FC = () => {
             <CardItem
               key={file.attachment_id}
               title={file.filename}
-              description={`${ext} · ${sizeLabel}`}
-              leading={<Icon name={file.kind === 'image' ? 'image' : 'file-text'} size="md" />}
+              description={[ext, sizeLabel, officeFileCount(file, t)].filter(Boolean).join(' · ')}
+              leading={file.kind === 'spreadsheet' || file.kind === 'presentation' || /^(XLSX?|XLSM|PPTX?)$/.test(ext)
+                ? <FileBadge kind={file.kind} extension={ext} />
+                : <Icon name={file.kind === 'image' ? 'image' : 'file-text'} size="md" />}
               onClick={() => openSharedFile(file)}
               trailing={
                 <IconButton
@@ -1037,7 +1043,7 @@ export const BotDetailsPane: React.FC = () => {
           images={sessionImages}
           activeId={lightboxAtt.activeId}
           initialPreview={lightboxAtt.initialPreview}
-          loadPreview={(sid, aid) => runtime.getAttachmentPreview(sid, aid)}
+          loadPreview={loadAttachmentPreview}
           onDownload={(att) =>
             void runtime.downloadAttachment(lightboxAtt.sessionId, att.attachment_id, att.filename)
           }
@@ -1049,7 +1055,9 @@ export const BotDetailsPane: React.FC = () => {
         <FileStageModal
           sessionId={fileStageAtt.sessionId}
           attachment={fileStageAtt.attachment}
-          loadPreview={(sid, aid) => runtime.getAttachmentPreview(sid, aid)}
+          loadOfficePreview={loadOfficePreview}
+          loadSlideImage={loadSlideImage}
+          loadPreview={loadAttachmentPreview}
           onDownload={(att) =>
             void runtime.downloadAttachment(fileStageAtt.sessionId, att.attachment_id, att.filename)
           }

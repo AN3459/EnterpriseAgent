@@ -747,6 +747,7 @@ async fn run_session_actor(
         bootstrap.push_str("\n\n");
         bootstrap.push_str(summary);
     }
+    let boot_templates = crate::office::templates::context_summary(&data_dir,connector_agent_id.as_deref());
     let initial_profile_hash = profile_fingerprint(agent_profile.as_ref());
     let initial_memory_block = current_memory_block(
         memory_store.as_deref(),
@@ -1199,6 +1200,11 @@ async fn run_session_actor(
                             current_skills_block
                         ));
                     }
+                    let templates = crate::office::templates::context_summary(&data_dir, connector_agent_id.as_deref());
+                    if templates != boot_templates {
+                        let current = templates.as_deref().unwrap_or("<office_ppt_templates/>");
+                        live_parts.push(format!("<live_office_templates>Current template library: {current}</live_office_templates>"));
+                    }
                     let connectors = integration_summary(mcp_hub.as_deref(), connector_agent_id.as_deref(), current_agent_profile.as_ref());
                     if connectors != initial_connectors {
                         live_parts.push(format!(
@@ -1326,15 +1332,22 @@ async fn run_session_actor(
                     });
 
                     let results = execute_tool_batch(exec_env, calls).await;
-                    for (tc, out, modified) in results {
-                        if modified {
-                            workspace_touched = true;
-                        }
+                    let mut frames = Vec::new();
+                    for result in results {
+                        workspace_touched |= result.modified_files;
                         history.push(LlmMessage::Tool {
-                            tool_call_id: tc.id,
-                            name: tc.name,
-                            content: out,
+                            tool_call_id: result.call.id,
+                            name: result.call.name,
+                            content: result.output,
                         });
+                        frames.extend(result.images);
+                    }
+                    if !frames.is_empty() {
+                        let names = frames.iter().map(|frame|frame.filename.as_str()).collect::<Vec<_>>().join(", ");
+                        history.push(LlmMessage::user_with_images(
+                            format!("<visual_inspection_frames>Office preview frames in order: {names}</visual_inspection_frames>"),
+                            frames,
+                        ));
                     }
                 }
 
@@ -1578,13 +1591,16 @@ fn format_user_turn_with_attachments(prompt: &str, attachments: &[AttachmentRef]
     for att in attachments {
         lines.push(format!(
             "  <file id=\"{}\" name=\"{}\" kind=\"{}\" mime=\"{}\" bytes=\"{}\" path=\"{}\" />",
-            att.attachment_id,
-            att.filename,
-            att.kind,
-            att.mime_type,
+            crate::office::escape(&att.attachment_id),
+            crate::office::escape(&att.filename),
+            crate::office::escape(&att.kind),
+            crate::office::escape(&att.mime_type),
             att.byte_size,
-            att.storage_path
+            crate::office::escape(&att.storage_path)
         ));
+        if let Some(map) = crate::office::attachment_map(Path::new(&att.storage_path),&att.filename) {
+            lines.push(map);
+        }
 
         let is_svg = is_svg_attachment(att);
         if (att.kind == "text" || is_svg)

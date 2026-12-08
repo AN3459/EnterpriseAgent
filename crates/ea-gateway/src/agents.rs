@@ -1120,6 +1120,7 @@ fn redact_secret(raw: &str) -> String {
 /// Seeds built-in Personal Assistant (`@muse`) and flagship Team Bots (`@sec-fixer`, `@release-steward`)
 /// along with global `SKILL.md` playbooks so both archetypes work immediately on fresh install.
 pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> anyhow::Result<()> {
+    ea_extensions::skills::seed_office_skills(data_dir)?;
     // Seed default global skills if missing
     if SkillRegistry::should_seed_skill(data_dir, "oss-vuln-remediation") {
         let _ = SkillRegistry::save_skill(
@@ -1214,7 +1215,8 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
             isolate_worktree: false,
             default_workspace_cwd: None,
             service_account_label: None,
-            skill_names: vec!["daily-workspace-briefing".to_string()],
+            skill_names: std::iter::once("daily-workspace-briefing".to_string())
+                .chain(ea_extensions::skills::office_skill_names(data_dir,true,true)).collect(),
             mcp_server_ids: vec![],
             mcp_inheritance: ea_protocol::McpInheritance::default(),
             allow_bot_collaboration: true,

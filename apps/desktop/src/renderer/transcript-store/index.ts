@@ -79,6 +79,8 @@ export type TranscriptItem =
       speaker?: MessageAuthor;
       reasoning: string;
       text: string;
+      deliveredAttachments?: AttachmentRef[];
+      deliveryLabels?: Record<string, string>;
       tools: ToolCallEntry[];
       diffs: FileDiffEntry[];
       status: 'running' | 'completed' | 'interrupted' | 'failed';
@@ -170,6 +172,7 @@ function withSpeakerAssistantTurn(
         !entryKey &&
         entry.text === '' &&
         entry.reasoning === '' &&
+        !entry.deliveredAttachments?.length &&
         entry.tools.length === 0 &&
         entry.diffs.length === 0
       ) {
@@ -362,6 +365,22 @@ export function reduceSessionEvent(
           ...t,
           text: t.text + msg.delta,
         })),
+      };
+
+    case 'assistant_attachment_delivered':
+      return {
+        ...prev,
+        maxSeq,
+        items: withSpeakerAssistantTurn(prev, ev.seq, msg.speaker, (turn) => {
+          if (turn.deliveredAttachments?.some((file) => file.attachment_id === msg.attachment.attachment_id)) return turn;
+          return {
+            ...turn,
+            deliveredAttachments: [...(turn.deliveredAttachments ?? []), msg.attachment],
+            deliveryLabels: msg.label
+              ? { ...turn.deliveryLabels, [msg.attachment.attachment_id]: msg.label }
+              : turn.deliveryLabels,
+          };
+        }),
       };
 
     case 'tool_call_started':
@@ -601,6 +620,7 @@ export function getVisibleTranscriptItems(items: readonly TranscriptItem[]): Tra
       item.kind === 'assistant-turn' &&
       item.status !== 'running' &&
       item.text.trim().length === 0 &&
+      !item.deliveredAttachments?.length &&
       !item.error
     ) {
       return false;

@@ -318,6 +318,14 @@ fn configure_child_env(
         .env("CI", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
 
+    cmd.env("MPLCONFIGDIR", tmp_canon.join("mpl"))
+        .env("PYTHONIOENCODING", "utf-8");
+    if let Some(path) = std::env::var_os("EA_OFFICE_PYTHON").map(PathBuf::from)
+        && path.is_absolute() && path.is_file()
+    {
+        cmd.env("EA_OFFICE_PYTHON", path);
+    }
+
     if let Some((_addr, proxy_url)) = proxy {
         cmd.env("HTTP_PROXY", &proxy_url)
             .env("HTTPS_PROXY", &proxy_url)

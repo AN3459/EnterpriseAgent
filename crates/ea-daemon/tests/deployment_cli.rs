@@ -46,6 +46,19 @@ fn mac_mini_deployment_registers_repository_workspace_across_updates() -> anyhow
         "#!/bin/bash\nif [[ $1 == --config ]]; then cat >/dev/null; else echo '{\"auth_required\":true}'; fi\n",
     )?;
 
+    executable(
+        &mocks.join("python3"),
+        r#"#!/bin/bash
+if [[ $1 == -m && $2 == venv ]]; then
+    mkdir -p "$3/bin"
+    cp "$0" "$3/bin/python3"
+else
+    exit 0
+fi
+"#,
+    )?;
+    executable(&mocks.join("soffice"), "#!/bin/bash\nexit 0\n")?;
+
     let path = std::env::join_paths([mocks.as_path(), Path::new("/usr/bin"), Path::new("/bin")])?;
     let deploy_with = |args: &[&str]| -> anyhow::Result<String> {
         let output = Command::new("/bin/bash")
@@ -73,6 +86,11 @@ fn mac_mini_deployment_registers_repository_workspace_across_updates() -> anyhow
     assert!(repositories.is_dir());
     let fresh_config = fs::read_to_string(&config_path)?;
     assert!(fresh_config.contains(&workspace_line));
+    assert!(fresh_config.contains(&format!("EA_OFFICE_PYTHON={}/office-venv/bin/python3\n",service_home.display())));
+    assert!(service_home.join("office-venv/.ea-office-packages").is_file());
+    let status = deploy_with(&["status"])?;
+    assert!(status.contains("Office Python Runtime: ready"));
+    assert!(status.contains("LibreOffice Visual Renderer: ready"));
 
     // Simulate upgrading a prior deployment with its own configured root.
     fs::remove_dir(&repositories)?;

@@ -1,5 +1,7 @@
 pub mod bot_router;
+pub mod attachments;
 pub mod context;
+pub mod office;
 pub mod pty_manager;
 pub mod repo_ledger;
 pub mod session;

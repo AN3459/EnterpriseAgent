@@ -62,6 +62,8 @@ const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'b
 /** Infers canonical AttachmentKind (`image` | `text` | `pdf` | `file`) from filename and MIME hint. */
 export function classifyAttachmentKind(filename: string, mimeType?: string): AttachmentKind {
   const ext = filename.split('.').pop()?.toLowerCase() ?? '';
+  if (['xlsx', 'xlsm', 'xls'].includes(ext)) return 'spreadsheet';
+  if (ext === 'pptx' || ext === 'ppt') return 'presentation';
   if (IMAGE_EXTENSIONS.has(ext) || mimeType?.startsWith('image/')) return 'image';
   if (ext === 'pdf' || mimeType === 'application/pdf') return 'pdf';
   if (

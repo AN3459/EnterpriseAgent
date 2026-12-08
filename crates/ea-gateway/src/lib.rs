@@ -1,5 +1,6 @@
 pub mod agents;
 pub mod attachments;
+mod office_routes;
 pub mod tasks;
 pub mod task_routes;
 mod team_bot_queue;
@@ -88,7 +89,6 @@ pub struct GatewayState {
     pub room_message_counter: std::sync::atomic::AtomicU64,
     pub group_create_nonces: DashMap<(String, String), String>,
     pub group_message_nonces: DashMap<(String, String, String), ()>,
-    attachment_index_lock: parking_lot::Mutex<()>,
     pub(crate) team_bot_profile_write: parking_lot::Mutex<()>,
     /// `(agent_or_global, routine_id) -> (last_manual_trigger_ms, active_session_id)`
     pub routine_manual_runs: DashMap<(String, String), (i64, Option<String>)>,
@@ -170,6 +170,7 @@ impl GatewayState {
         let session_store = Arc::new(SessionStore::open(&db_path)?);
         let agent_store = Arc::new(AgentStore::open(&db_path)?);
         seed_default_agents_and_skills(&agent_store, &data_dir)?;
+        ea_core::office::templates::seed(&data_dir)?;
         backfill_legacy_session_owners(&session_store, &agent_store);
         let audit_store = Arc::new(AuditStore::open(&db_path)?);
         let mcp_hub = Arc::new(McpHub::open(&db_path)?);
@@ -214,7 +215,6 @@ impl GatewayState {
             room_message_counter: std::sync::atomic::AtomicU64::new(0),
             group_create_nonces: DashMap::new(),
             group_message_nonces: DashMap::new(),
-            attachment_index_lock: parking_lot::Mutex::new(()),
             team_bot_profile_write: parking_lot::Mutex::new(()),
             routine_manual_runs: DashMap::new(),
             global_events_tx: tokio::sync::broadcast::channel(256).0,
@@ -1441,6 +1441,10 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/sessions/{id}/attachments/{attachment_id}/preview",
             get(attachments::preview_session_attachment),
         )
+        .route("/api/sessions/{id}/attachments/{attachment_id}/office-preview", get(attachments::office_preview))
+        .route("/api/sessions/{id}/attachments/{attachment_id}/download", get(attachments::download_session_attachment))
+        .route("/api/office/ppt-templates", get(office_routes::list_templates).post(office_routes::upload_template))
+        .route("/api/office/ppt-templates/{id}", axum::routing::delete(office_routes::delete_template))
         .route("/api/sessions/{id}/submit", post(routes_ext::submit_session_op))
         .route(
             "/api/sessions/{id}/group-turns/{agent_id}/cancel",

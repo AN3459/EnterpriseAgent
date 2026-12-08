@@ -15,6 +15,10 @@ import type {
   AgentMode,
   AgentProfile,
   AttachmentPreviewPayload,
+  OfficePreview,
+  OfficeSlideImage,
+  OfficeTemplate,
+  OfficeTemplateUpload,
   AttachmentRef,
   CheckpointRecord,
   DecisionKind,
@@ -108,6 +112,10 @@ export interface CoordinatorSource {
     options?: CallOptions,
   ): Promise<AttachmentRef>;
   listSessionAttachments(sessionId: string, options?: CallOptions): Promise<AttachmentRef[]>;
+  getOfficePreview(sessionId: string, attachmentId: string, page?: number): Promise<OfficePreview | OfficeSlideImage>;
+  listOfficeTemplates(): Promise<OfficeTemplate[]>;
+  uploadOfficeTemplate(args: OfficeTemplateUpload): Promise<OfficeTemplate>;
+  deleteOfficeTemplate(id: string): Promise<{ deleted: boolean }>;
   getAttachmentPreview(
     sessionId: string,
     attachmentId: string,
@@ -395,6 +403,11 @@ export function createCoordinatorSource(port: CoordinatorPortClient): Coordinato
     uploadSessionAttachment: (args, opt) => port.call('uploadSessionAttachment', args, opt),
     listSessionAttachments: (sessionId, opt) =>
       port.call('listSessionAttachments', { sessionId }, opt),
+    getOfficePreview: (sessionId, attachmentId, page) =>
+      port.call('getOfficePreview', { sessionId, attachmentId, page }),
+    listOfficeTemplates: () => port.call('listOfficeTemplates', {}),
+    uploadOfficeTemplate: (args) => port.call('uploadOfficeTemplate', { ...args }),
+    deleteOfficeTemplate: (id) => port.call('deleteOfficeTemplate', { id }),
     getAttachmentPreview: (sessionId, attachmentId, opt) =>
       port.call('getAttachmentPreview', { sessionId, attachmentId }, opt),
     deleteSessionAttachment: (sessionId, attachmentId, opt) =>

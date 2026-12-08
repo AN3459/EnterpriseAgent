@@ -5,6 +5,9 @@ import type {
   AgentMode,
   AgentProfile,
   AttachmentPreviewPayload,
+  OfficePreview,
+  OfficeSlideImage,
+  OfficeTemplate,
   AttachmentRef,
   CheckpointRecord,
   DecisionKind,
@@ -189,6 +192,30 @@ export function createCoordinatorHandlers(deps: {
         signal,
       );
     },
+
+    getOfficePreview: async (args, signal) => {
+      const sessionId = reqStr(args, 'sessionId');
+      const attachmentId = reqStr(args, 'attachmentId');
+      const page = typeof args.page === 'number' ? `?page=${args.page}` : '';
+      return http.get<OfficePreview | OfficeSlideImage>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}/office-preview${page}`,
+        signal,
+      );
+    },
+
+    listOfficeTemplates: async (_args, signal) => http.get<OfficeTemplate[]>('/api/office/ppt-templates', signal),
+
+    uploadOfficeTemplate: async (args, signal) => http.post<OfficeTemplate>('/api/office/ppt-templates', {
+      name: reqStr(args, 'name'),
+      description: typeof args.description === 'string' ? args.description : '',
+      agent_id: typeof args.agent_id === 'string' ? args.agent_id : undefined,
+      data_base64: reqStr(args, 'data_base64'),
+    }, signal),
+
+    deleteOfficeTemplate: async (args, signal) => http.delete<{ deleted: boolean }>(
+      `/api/office/ppt-templates/${encodeURIComponent(reqStr(args, 'id'))}`,
+      signal,
+    ),
 
     deleteSessionAttachment: async (args, signal) => {
       const sessionId = reqStr(args, 'sessionId');

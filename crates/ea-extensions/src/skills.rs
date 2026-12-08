@@ -10,6 +10,39 @@ pub const MAX_SKILL_DOCUMENT_BYTES: usize = 256 * 1024;
 const SKILL_FILE: &str = "SKILL.md";
 const DELETED_MARKER: &str = ".deleted-skill";
 
+pub const ENTERPRISE_EXCEL_SKILL: &str = "enterprise-excel-analyst";
+pub const ENTERPRISE_PPT_SKILL: &str = "enterprise-ppt-architect";
+
+pub fn seed_office_skills(data_dir: &Path) -> anyhow::Result<()> {
+    for (name, title, description, instructions) in [
+        (
+            ENTERPRISE_EXCEL_SKILL, "Enterprise Excel Analyst",
+            "Inspect formulas and workbook structure, compute exact results, and deliver workbooks that preserve the source template.",
+            r#"1. Start with the attached <office_workbook_map>. Inspect relevant headers, merged regions, and cell formulas with office_inspect. Ground each calculation in the actual column and units.
+2. For sums, groups, comparisons, or anomaly checks spanning more than ten rows, run pandas with "$EA_OFFICE_PYTHON" in the session workspace. Verify totals against source data. If the Python environment is missing, report the limitation and use an available deterministic calculation method.
+3. Use office_edit with excel_patch_cells or excel_clone_sheet for existing templates. For new workbooks write live formulas in summary rows and derived columns, freeze the first row, size columns for their contents (allow extra width for CJK), and format numbers (#,##0.00) and percentages (0.0%) using the appropriate units.
+4. Verify output values and formulas with office_inspect. Use deliver_file to attach the final workbook to the conversation."#,
+        ),
+        (
+            ENTERPRISE_PPT_SKILL, "Enterprise PowerPoint Architect",
+            "Build editable presentations from enterprise templates and inspect layout before delivery.",
+            r#"1. Organize findings around the decision the audience needs to make. Each slide title states a conclusion. Use 3–5 concise points per body slide, typically no more than 25 CJK characters per point.
+2. Use office_edit ppt_patch_shapes for an existing deck. For a new deck, use ppt_compose_from_template with the appropriate company template from <office_ppt_templates>, or corporate_cobalt, sand_editorial, or slate_executive. Vary the layout across at least three slide types, such as cover, KPI/data or contrast, and next steps.
+3. Call office_render_preview after generation or a major edit. Review alignment, contrast, cropped text, and label collisions visually when possible. Review static layout warnings when rendering is unavailable. Correct crowded pages, verify the result, and use deliver_file to attach the final deck."#,
+        ),
+    ] {
+        if SkillRegistry::should_seed_skill(data_dir, name) {
+            SkillRegistry::write_skill(data_dir, name, Some(title), description, instructions, false)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn office_skill_names(data_dir: &Path, excel: bool, ppt: bool) -> impl Iterator<Item = String> + '_ {
+    [(ENTERPRISE_EXCEL_SKILL, excel), (ENTERPRISE_PPT_SKILL, ppt)].into_iter()
+        .filter_map(move |(name, enabled)| (enabled && SkillRegistry::get_skill(data_dir, None, name).is_some()).then(|| name.to_owned()))
+}
+
 pub struct SkillRegistry;
 
 impl SkillRegistry {

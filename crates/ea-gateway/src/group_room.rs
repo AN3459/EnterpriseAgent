@@ -724,6 +724,18 @@ pub fn bridge_worker_event_into_room(
     requested_by: &str,
 ) {
     match msg {
+        EventMsg::AssistantAttachmentDelivered { attachment, label, .. } => {
+            let room_id = room_handle.meta.lock().session_id.clone();
+            match ea_core::attachments::store_file(
+                &state.data_dir, &room_id, std::path::Path::new(&attachment.storage_path),
+                &attachment.filename, Some(&attachment.mime_type),
+            ) {
+                Ok(attachment) => room_handle.emit_event_msg(EventMsg::AssistantAttachmentDelivered {
+                    attachment, label, speaker: Some(speaker.clone()),
+                }),
+                Err(error) => tracing::warn!(%error, %room_id, "Could not deliver worker attachment to room"),
+            }
+        }
         EventMsg::ReasoningDelta { delta, .. } => {
             room_handle.emit_event_msg(EventMsg::ReasoningDelta {
                 delta,

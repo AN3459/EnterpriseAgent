@@ -412,6 +412,7 @@ impl BotRouter for GatewayBotRouter {
                     kind,
                     storage_path: path.to_string_lossy().into_owned(),
                     workspace_rel_path: None,
+                    office_count: None,
                     created_at_ms: now_ms(),
                 })
             })

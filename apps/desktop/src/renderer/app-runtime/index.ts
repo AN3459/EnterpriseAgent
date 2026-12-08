@@ -12,6 +12,10 @@ import type {
   AgentTaskView,
   AgentWorkSnapshot,
   AttachmentPreviewPayload,
+  OfficePreview,
+  OfficeSlideImage,
+  OfficeTemplate,
+  OfficeTemplateUpload,
   AttachmentRef,
   AuditRecord,
   AuthSessionInfo,
@@ -75,7 +79,7 @@ import type {
 import { TranscriptStoreRegistry } from '../transcript-store/index.js';
 
 export type SettingsSectionId =
-  'account' | 'models' | 'daemon' | 'appearance' | 'language' | 'security' | 'principals' | 'notifications';
+  'account' | 'models' | 'daemon' | 'appearance' | 'language' | 'security' | 'principals' | 'notifications' | 'office';
 
 export type ActiveModalState =
   | null
@@ -552,6 +556,13 @@ export class AppRuntime {
             ...prev,
             sessions: upsertSessionList(prev.sessions, updatedSession),
           }));
+        } else if (event.msg.type === 'assistant_attachment_delivered') {
+          const attachment = event.msg.attachment;
+          this.appStore.update((prev) => {
+            const files = prev.sessionAttachments[attachment.session_id] ?? [];
+            if (files.some((file) => file.attachment_id === attachment.attachment_id)) return prev;
+            return { ...prev, sessionAttachments: { ...prev.sessionAttachments, [attachment.session_id]: [...files, attachment] } };
+          });
         } else if (event.msg.type === 'checkpoint_created') {
           if (this.appStore.get().selectedSessionId === sessionId) {
             void this.refreshSelectedSessionArtifacts(sessionId);
@@ -1030,6 +1041,29 @@ export class AppRuntime {
       },
     }));
     return list;
+  }
+
+  async getOfficePreview(sessionId: string, attachmentId: string): Promise<OfficePreview> {
+    const preview = await this.requireCoordinator().getOfficePreview(sessionId, attachmentId);
+    if (preview.kind === 'slide_image') throw new Error('Unexpected slide image response');
+    return preview;
+  }
+
+  async getOfficeSlideImage(sessionId: string, attachmentId: string, page: number): Promise<string | null> {
+    const preview: OfficePreview | OfficeSlideImage = await this.requireCoordinator().getOfficePreview(sessionId, attachmentId, page);
+    return preview.kind === 'slide_image' ? preview.image_data_url : null;
+  }
+
+  listOfficeTemplates(): Promise<OfficeTemplate[]> {
+    return this.requireCoordinator().listOfficeTemplates();
+  }
+
+  uploadOfficeTemplate(args: OfficeTemplateUpload): Promise<OfficeTemplate> {
+    return this.requireCoordinator().uploadOfficeTemplate(args);
+  }
+
+  deleteOfficeTemplate(id: string): Promise<{ deleted: boolean }> {
+    return this.requireCoordinator().deleteOfficeTemplate(id);
   }
 
   async getAttachmentPreview(

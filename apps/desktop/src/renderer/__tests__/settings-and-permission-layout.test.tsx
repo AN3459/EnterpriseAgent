@@ -548,7 +548,7 @@ it('uses the dialog surface for file previews and keeps the backdrop dismissible
     />,
   );
   const scrim = get<HTMLDivElement>('.sand-dialog-scrim');
-  const dialog = get<HTMLDivElement>('[role="dialog"]', scrim);
+  const dialog = get<HTMLDivElement>('.sand-file-stage', scrim);
   expect(dialog.textContent).toContain('Release notes');
   await act(async () => dialog.click());
   expect(close).not.toHaveBeenCalled();

@@ -1,7 +1,7 @@
 //! Session file attachment storage, workspace materialization, and HTTP upload/preview/download handlers.
 //! Modeled on `grok-bot-client-source/src/main/attachment-service/`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use axum::Json;
@@ -11,15 +11,20 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use ea_protocol::{AttachmentRef, now_ms};
+use ea_protocol::AttachmentRef;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::GatewayState;
 use crate::routes_ext::resolve_caller_principal;
 
-pub const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
-pub const MAX_FILE_BYTES: usize = 50 * 1024 * 1024;
+use ea_core::attachments::{INDEX_LOCK, read_index, write_index};
+pub use ea_core::attachments::{
+    MAX_FILE_BYTES, MAX_IMAGE_BYTES, classify_mime_and_kind, sanitize_filename,
+};
+
+fn internal_error(error: impl std::fmt::Display) -> (StatusCode, String) {
+    (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+}
 pub const MAX_TEXT_PREVIEW_BYTES: usize = 128 * 1024;
 pub const MAX_INLINE_IMAGE_PREVIEW_BYTES: usize = 10 * 1024 * 1024;
 
@@ -40,114 +45,6 @@ pub struct AttachmentPreviewResponse {
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data_url: Option<String>,
-}
-
-/// Sanitizes an untrusted filename into a single path-safe segment preserving UTF-8 and extension.
-pub fn sanitize_filename(raw: &str) -> String {
-    let base = raw
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("attachment.bin")
-        .trim()
-        .trim_matches('.');
-    let mut cleaned: String = base
-        .chars()
-        .filter(|c| !c.is_control() && *c != '/' && *c != '\\' && *c != '\0')
-        .collect();
-    cleaned = cleaned.replace("..", "_").trim().to_string();
-    if cleaned.is_empty() {
-        return "attachment.bin".to_string();
-    }
-    if cleaned.len() > 160 {
-        cleaned.chars().take(160).collect()
-    } else {
-        cleaned
-    }
-}
-
-/// Classifies attachment MIME & UI kind (`"image"` | `"text"` | `"pdf"` | `"file"`) from extension and optional MIME hint.
-pub fn classify_mime_and_kind(filename: &str, mime_hint: Option<&str>) -> (String, String) {
-    let ext = Path::new(filename)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    let hinted = mime_hint
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "application/octet-stream")
-        .map(ToString::to_string);
-
-    let (inferred_mime, kind) = match ext.as_str() {
-        "png" => ("image/png".to_string(), "image"),
-        "jpg" | "jpeg" => ("image/jpeg".to_string(), "image"),
-        "gif" => ("image/gif".to_string(), "image"),
-        "webp" => ("image/webp".to_string(), "image"),
-        "svg" => ("image/svg+xml".to_string(), "image"),
-        "bmp" => ("image/bmp".to_string(), "image"),
-        "ico" => ("image/x-icon".to_string(), "image"),
-        "pdf" => ("application/pdf".to_string(), "pdf"),
-        "md" | "markdown" => ("text/markdown".to_string(), "text"),
-        "json" => ("application/json".to_string(), "text"),
-        "yaml" | "yml" => ("text/yaml".to_string(), "text"),
-        "toml" => ("text/toml".to_string(), "text"),
-        "csv" => ("text/csv".to_string(), "text"),
-        "tsv" => ("text/tab-separated-values".to_string(), "text"),
-        "html" | "htm" => ("text/html".to_string(), "text"),
-        "xml" => ("application/xml".to_string(), "text"),
-        "txt" | "log" | "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go"
-        | "java" | "c" | "cc" | "cpp" | "h" | "hpp" | "css" | "scss" | "sh" | "zsh"
-        | "bash" | "sql" | "ini" | "conf" | "env" | "gitignore" | "dockerfile" => {
-            ("text/plain; charset=utf-8".to_string(), "text")
-        }
-        _ => {
-            if let Some(ref m) = hinted {
-                if m.starts_with("image/") {
-                    (m.clone(), "image")
-                } else if m == "application/pdf" {
-                    ("application/pdf".to_string(), "pdf")
-                } else if m.starts_with("text/")
-                    || m == "application/json"
-                    || m == "application/xml"
-                    || m.ends_with("+json")
-                    || m.ends_with("+xml")
-                {
-                    (m.clone(), "text")
-                } else {
-                    ("application/octet-stream".to_string(), "file")
-                }
-            } else {
-                ("application/octet-stream".to_string(), "file")
-            }
-        }
-    };
-
-    let final_mime = hinted.unwrap_or(inferred_mime);
-    let final_kind = if final_mime.starts_with("image/") && kind == "file" {
-        "image"
-    } else {
-        kind
-    };
-    (final_mime, final_kind.to_string())
-}
-
-fn attachments_dir(data_dir: &Path, session_id: &str) -> PathBuf {
-    data_dir
-        .join("sessions")
-        .join(session_id)
-        .join("attachments")
-}
-
-fn index_path(data_dir: &Path, session_id: &str) -> PathBuf {
-    attachments_dir(data_dir, session_id).join("index.json")
-}
-
-fn read_index(data_dir: &Path, session_id: &str) -> Vec<AttachmentRef> {
-    let path = index_path(data_dir, session_id);
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Vec<AttachmentRef>>(&raw).ok())
-        .unwrap_or_default()
 }
 
 pub(crate) fn resolve_turn_attachments(
@@ -171,28 +68,25 @@ pub(crate) fn resolve_turn_attachments(
         .collect()
 }
 
-fn write_index(data_dir: &Path, session_id: &str, items: &[AttachmentRef]) -> std::io::Result<()> {
-    let dir = attachments_dir(data_dir, session_id);
-    std::fs::create_dir_all(&dir)?;
-    let path = index_path(data_dir, session_id);
-    let tmp = path.with_extension("json.tmp");
-    let json = serde_json::to_string_pretty(items)?;
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
-}
-
 async fn resolve_authorized_session(
     state: &Arc<GatewayState>,
     headers: &HeaderMap,
     session_id: &str,
 ) -> Result<ea_protocol::SessionMeta, (StatusCode, String)> {
+    if !state.is_authorized(headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "Invalid gateway token".into()));
+    }
     let caller = resolve_caller_principal(state, headers)?;
     let meta = state
         .session_store
         .get(session_id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Session not found: {session_id}")))?;
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("Session not found: {session_id}"),
+            )
+        })?;
 
     if !crate::routes_ext::session_read_allowed(state, headers, &caller, &meta) {
         return Err((
@@ -212,7 +106,7 @@ pub async fn upload_session_attachment(
 ) -> Result<(StatusCode, Json<AttachmentRef>), (StatusCode, String)> {
     let _meta = resolve_authorized_session(&state, &headers, &session_id).await?;
     let safe_name = sanitize_filename(&req.filename);
-    let (mime_type, kind) = classify_mime_and_kind(&safe_name, req.mime_type.as_deref());
+    let (_, kind) = classify_mime_and_kind(&safe_name, req.mime_type.as_deref());
 
     let raw_b64 = req
         .data_base64
@@ -220,9 +114,12 @@ pub async fn upload_session_attachment(
         .map(|(_, b)| b)
         .unwrap_or(&req.data_base64)
         .trim();
-    let bytes = STANDARD
-        .decode(raw_b64)
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid base64 payload: {e}")))?;
+    let bytes = STANDARD.decode(raw_b64).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("Invalid base64 payload: {e}"),
+        )
+    })?;
 
     let limit = if kind == "image" {
         MAX_IMAGE_BYTES
@@ -239,45 +136,19 @@ pub async fn upload_session_attachment(
         ));
     }
 
-    let attachment_id = format!("att_{}", &Uuid::new_v4().to_string().replace('-', "")[..12]);
-    let short_id = &attachment_id[4..12];
-    let stored_filename = format!("{short_id}_{safe_name}");
-
-    let store_dir = attachments_dir(&state.data_dir, &session_id);
-    std::fs::create_dir_all(&store_dir)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o700));
-    }
-    let raw_storage_path = store_dir.join(&stored_filename);
-    std::fs::write(&raw_storage_path, &bytes)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let storage_path = dunce::canonicalize(&raw_storage_path).unwrap_or(raw_storage_path);
-
-    // Zero workspace pollution: keep attachments strictly under `<data_dir>/sessions/<id>/attachments/`
-    // (never materialize `.ea_attachments/` inside the user Git repository or workspace).
-    let record = AttachmentRef {
-        attachment_id,
-        session_id: session_id.clone(),
-        filename: safe_name,
-        mime_type,
-        byte_size: bytes.len() as u64,
-        storage_path: storage_path.to_string_lossy().to_string(),
-        workspace_rel_path: None,
-        kind,
-        created_at_ms: now_ms(),
-    };
-
-    // Concurrent uploads from the composer must all remain in the authoritative index.
-    let _index_lock = state.attachment_index_lock.lock();
-    let mut existing = read_index(&state.data_dir, &session_id);
-    existing.push(record.clone());
-    write_index(&state.data_dir, &session_id, &existing).map_err(|e| {
-        let _ = std::fs::remove_file(&record.storage_path);
-        (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-    })?;
+    let data_dir = state.data_dir.clone();
+    let record = tokio::task::spawn_blocking(move || {
+        ea_core::attachments::store(
+            &data_dir,
+            &session_id,
+            &safe_name,
+            req.mime_type.as_deref(),
+            &bytes,
+        )
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(internal_error)?;
 
     Ok((StatusCode::CREATED, Json(record)))
 }
@@ -304,8 +175,12 @@ pub async fn download_session_attachment(
         .find(|a| a.attachment_id == attachment_id)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Attachment not found".to_string()))?;
 
-    let bytes = std::fs::read(&record.storage_path)
-        .map_err(|e| (StatusCode::NOT_FOUND, format!("Attachment missing on disk: {e}")))?;
+    let bytes = std::fs::read(&record.storage_path).map_err(|e| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("Attachment missing on disk: {e}"),
+        )
+    })?;
 
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
@@ -331,8 +206,12 @@ pub async fn preview_session_attachment(
         .find(|a| a.attachment_id == attachment_id)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Attachment not found".to_string()))?;
 
-    let bytes = std::fs::read(&record.storage_path)
-        .map_err(|e| (StatusCode::NOT_FOUND, format!("Attachment missing on disk: {e}")))?;
+    let bytes = std::fs::read(&record.storage_path).map_err(|e| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("Attachment missing on disk: {e}"),
+        )
+    })?;
 
     let mut text_preview = None;
     let mut truncated = false;
@@ -344,7 +223,12 @@ pub async fn preview_session_attachment(
             record.mime_type,
             STANDARD.encode(&bytes)
         ));
-    } else if record.kind == "text" || bytes.iter().take(1024).all(|&b| b == b'\n' || b == b'\r' || b == b'\t' || b >= 0x20) {
+    } else if record.kind == "text"
+        || bytes
+            .iter()
+            .take(1024)
+            .all(|&b| b == b'\n' || b == b'\r' || b == b'\t' || b >= 0x20)
+    {
         let take = bytes.len().min(MAX_TEXT_PREVIEW_BYTES);
         truncated = bytes.len() > take;
         if let Ok(utf8) = std::str::from_utf8(&bytes[..take]) {
@@ -370,7 +254,7 @@ pub async fn delete_session_attachment(
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, String)> {
     resolve_authorized_session(&state, &headers, &session_id).await?;
-    let _index_lock = state.attachment_index_lock.lock();
+    let _index_lock = INDEX_LOCK.lock();
     let mut items = read_index(&state.data_dir, &session_id);
     let idx = items
         .iter()
@@ -380,6 +264,106 @@ pub async fn delete_session_attachment(
     write_index(&state.data_dir, &session_id, &items)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = std::fs::remove_file(&removed.storage_path);
+    let _ = std::fs::remove_dir_all(preview_dir(
+        &state.data_dir,
+        &session_id,
+        &removed.attachment_id,
+    ));
 
     Ok(Json(serde_json::json!({ "deleted": true })).into_response())
+}
+
+fn preview_dir(data: &Path, session_id: &str, attachment_id: &str) -> std::path::PathBuf {
+    ea_core::attachments::attachments_dir(data, session_id)
+        .join(".previews")
+        .join(attachment_id)
+}
+
+#[derive(Deserialize)]
+pub struct OfficePreviewQuery {
+    page: Option<u32>,
+}
+
+pub async fn office_preview(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath((session_id, attachment_id)): AxumPath<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<OfficePreviewQuery>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    use ea_core::office::{extension, render::RenderRuntime, structured_preview};
+    resolve_authorized_session(&state, &headers, &session_id).await?;
+    let attachment = read_index(&state.data_dir, &session_id)
+        .into_iter()
+        .find(|a| a.attachment_id == attachment_id)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Attachment not found".to_owned()))?;
+    let source = std::path::PathBuf::from(&attachment.storage_path);
+    if let Some(page) = query.page {
+        if extension(&source) != "pptx" {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Slide preview requires a .pptx file".into(),
+            ));
+        }
+        let num = attachment
+            .office_count
+            .or_else(|| ea_core::office::attachment_count(&source))
+            .unwrap_or_default();
+        if page == 0 || page as usize > num {
+            return Err((StatusCode::NOT_FOUND, "Slide not found".into()));
+        }
+        let modified = tokio::fs::metadata(&source)
+            .await
+            .map_err(internal_error)?
+            .modified()
+            .map_err(internal_error)?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(internal_error)?
+            .as_nanos();
+        let cache = preview_dir(&state.data_dir, &session_id, &attachment_id);
+        let root = cache.join(modified.to_string());
+        // Only expose the verified PNG, never the cached PDF or a caller-controlled disk path.
+        let mut runtime = RenderRuntime::discover();
+        runtime.protected_dirs.push(state.data_dir.clone());
+        let image = match runtime.cached_slide(&source, &root, page).await {
+            Ok(path) => tokio::fs::read(path)
+                .await
+                .ok()
+                .map(|png| format!("data:image/png;base64,{}", STANDARD.encode(png))),
+            Err(error) => {
+                tracing::debug!(%error,%attachment_id,page,"Using slide wireframe preview");
+                None
+            }
+        };
+        if !read_index(&state.data_dir, &session_id)
+            .iter()
+            .any(|file| file.attachment_id == attachment_id)
+        {
+            let _ = tokio::fs::remove_dir_all(cache).await;
+            return Err((StatusCode::NOT_FOUND, "Attachment no longer exists".into()));
+        }
+        return Ok(Json(
+            serde_json::json!({"kind":"slide_image","page":page,"image_data_url":image}),
+        ));
+    }
+    let delimited_name = matches!(extension(&source).as_str(), "csv" | "tsv").then(|| {
+        Path::new(&attachment.filename)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    });
+    let mut preview = tokio::task::spawn_blocking(move || structured_preview(&source))
+        .await
+        .map_err(internal_error)?
+        .map_err(|error| (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?;
+    if let Some(name) = delimited_name {
+        preview["sheets"][0]["name"] = name.into();
+    }
+    if preview["kind"] == "presentation" {
+        let runtime = RenderRuntime::discover();
+        preview["images_available"] = (runtime.soffice.is_some()
+            && (runtime.python.is_some() || runtime.pdftoppm.is_some()))
+        .into();
+    }
+    Ok(Json(preview))
 }

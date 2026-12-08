@@ -10,7 +10,7 @@
  * - Unified Grok Bot `<ChatComposer />` with `+` picker, paste capture, staged tray, `@mention` popover
  */
 import { formatRoutineFinishedBody, formatTeamBotDuplicateReply } from '../../shared/i18n/notification-copy.js';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { localizeApproval } from '../transcript-store/index.js';
 import type {
   AgentProfile,
@@ -89,6 +89,9 @@ function formatTimeSeparator(tsMs: number, locale: Locale): string {
 
 export const TranscriptStage: React.FC = () => {
   const runtime = useAppRuntime();
+  const loadAttachmentPreview = useCallback((sid: string, aid: string) => runtime.getAttachmentPreview(sid, aid), [runtime]);
+  const loadOfficePreview = useCallback((sid: string, aid: string) => runtime.getOfficePreview(sid, aid), [runtime]);
+  const loadSlideImage = useCallback((sid: string, aid: string, page: number) => runtime.getOfficeSlideImage(sid, aid, page), [runtime]);
   const state = useAppState();
   const sidebar = useSidebarState();
   const transcript = useSessionTranscript(state.selectedSessionId);
@@ -326,7 +329,7 @@ export const TranscriptStage: React.FC = () => {
     const sid = activeSession?.session_id;
     const fromSession = sid ? (state.sessionAttachments[sid] ?? []) : [];
     const fromTurns = visibleItems.flatMap((it) =>
-      it.kind === 'user' ? (it.attachments ?? []) : [],
+      it.kind === 'user' ? (it.attachments ?? []) : it.kind === 'assistant-turn' ? (it.deliveredAttachments ?? []) : [],
     );
     const map = new Map<string, AttachmentRef>();
     for (const att of [...fromSession, ...fromTurns]) {
@@ -916,7 +919,7 @@ export const TranscriptStage: React.FC = () => {
                               sessionId={activeSession.session_id}
                               attachments={atts}
                               align="left"
-                              loadPreview={(sid, aid) => runtime.getAttachmentPreview(sid, aid)}
+                              loadPreview={loadAttachmentPreview}
                               onOpenAttachment={openAttachmentViewer}
                               onDownloadAttachment={handleDownloadAttachment}
                             />
@@ -950,7 +953,7 @@ export const TranscriptStage: React.FC = () => {
                           sessionId={activeSession.session_id}
                           attachments={atts}
                           align="right"
-                          loadPreview={(sid, aid) => runtime.getAttachmentPreview(sid, aid)}
+                          loadPreview={loadAttachmentPreview}
                           onOpenAttachment={openAttachmentViewer}
                           onDownloadAttachment={handleDownloadAttachment}
                         />
@@ -1139,6 +1142,18 @@ export const TranscriptStage: React.FC = () => {
                               content={item.proactiveRoutine ? formatRoutineFinishedBody(item.text, t) : item.text}
                             />
                           </div>
+                        )}
+
+                        {item.deliveredAttachments && item.deliveredAttachments.length > 0 && (
+                          <MessageAttachmentGrid
+                            align="left"
+                            sessionId={activeSession?.session_id ?? item.deliveredAttachments[0].session_id}
+                            attachments={item.deliveredAttachments}
+                            labels={item.deliveryLabels}
+                            loadPreview={loadAttachmentPreview}
+                            onOpenAttachment={openAttachmentViewer}
+                            onDownloadAttachment={handleDownloadAttachment}
+                          />
                         )}
 
                         {item === liveTeamBotTurn && teamBotActivity && (
@@ -1380,7 +1395,7 @@ export const TranscriptStage: React.FC = () => {
           images={sessionImages}
           activeId={lightboxTarget.activeId}
           initialPreview={lightboxTarget.initialPreview}
-          loadPreview={(sid, aid) => runtime.getAttachmentPreview(sid, aid)}
+          loadPreview={loadAttachmentPreview}
           onDownload={handleDownloadAttachment}
           onClose={() => setLightboxTarget(null)}
         />
@@ -1390,7 +1405,9 @@ export const TranscriptStage: React.FC = () => {
         <FileStageModal
           sessionId={fileStageTarget.sessionId}
           attachment={fileStageTarget.attachment}
-          loadPreview={(sid, aid) => runtime.getAttachmentPreview(sid, aid)}
+          loadOfficePreview={loadOfficePreview}
+          loadSlideImage={loadSlideImage}
+          loadPreview={loadAttachmentPreview}
           onDownload={handleDownloadAttachment}
           onClose={() => setFileStageTarget(null)}
         />

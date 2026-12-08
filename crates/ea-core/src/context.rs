@@ -24,9 +24,59 @@ Follow these principles in every conversation:\n\
 5. If a `<system-reminder>` says `current_mode=plan`, you MUST NOT attempt file edits or mutating shell commands; inspect and explain concisely.\n\
 6. Proactively remember user preferences via `memory_save` and keep replies concise, clear, and grounded in what you observed.\n";
 
+fn office_slide_schema() -> serde_json::Value {
+    json!({"type":"array","items":{"type":"object","required":["layout"],"properties":{
+                    "layout":{"type":"string","enum":crate::office::compose::SEMANTIC_LAYOUTS},"layout_name":{"type":"string","description":"Optional exact brand layout name"},
+                    "title":{"type":"string"},"subtitle":{"type":"string"},"kicker":{"type":"string"},"notes":{"type":"string"},
+                    "bullets":{"type":"array","items":{"type":"string"}},"columns":{"type":"array","items":{"type":"object","description":"title, body or bullets"}},
+                    "cards":{"type":"array","items":{"type":"object","description":"title, body or bullets"}},"metrics":{"type":"array","items":{"type":"object","description":"label, value and description"}},
+                    "steps":{"type":"array","items":{"type":"object","description":"date or phase, title and description"}},
+                    "table":{"type":"object","properties":{"headers":{"type":"array","items":{}},"rows":{"type":"array","items":{"type":"array","items":{}}}}},
+                    "chart":{"type":"object","properties":{"kind":{"type":"string","enum":["bar","line","pie"]},"title":{"type":"string"},"categories":{"type":"array","items":{"type":"string"}},"series":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"values":{"type":"array","items":{"type":"number"}}}}}}}
+                }}})
+}
+
 /// Returns the fixed-order tool definitions (block 0). Never mutated mid-session to preserve KV cache.
 pub fn static_tool_definitions() -> Vec<ToolDefinition> {
     vec![
+        ToolDefinition {
+            name: "office_inspect".into(),
+            description: "Read Excel display values, formulas, merges and headers or PowerPoint slide layouts, shape geometry, tables, charts, notes and overflow warnings. Use the attachment path from the file map.".into(),
+            parameters: json!({"type":"object","required":["path"],"properties":{
+                "path":{"type":"string"},"sheet":{"description":"Sheet name or 1-based index","anyOf":[{"type":"string"},{"type":"integer"}]},
+                "range":{"type":"string","description":"Excel range, default A1:O30"},"include_formulas":{"type":"boolean","default":true},
+                "slide_number":{"type":"integer","description":"Optional 1-based slide number"}
+            }}),
+        },
+        ToolDefinition {
+            name: "office_edit".into(),
+            description: "Patch Excel cells or clone a worksheet while preserving formatting. Patch PowerPoint shapes or compose native slides with an enterprise template. Use output_path to save a workspace copy of a read-only attachment.".into(),
+            parameters: json!({"type":"object","required":["operation"],"properties":{
+                "operation":{"type":"string","enum":["excel_patch_cells","excel_clone_sheet","ppt_patch_shapes","ppt_compose_from_template"]},
+                "path":{"type":"string","description":"Source file or workspace .pptx template path"},"output_path":{"type":"string","description":"Workspace output path"},
+                "cells":{"type":"array","items":{"type":"object","required":["sheet","cell"],"properties":{"sheet":{"anyOf":[{"type":"string"},{"type":"integer"}]},"cell":{"type":"string"},"value":{},"formula":{"type":"string"}}}},
+                "source_sheet":{"anyOf":[{"type":"string"},{"type":"integer"}]},"new_sheet":{"type":"string"},
+                "shapes":{"type":"array","items":{"type":"object","properties":{"slide_number":{"type":"integer"},"shape_id":{"anyOf":[{"type":"string"},{"type":"integer"}]},"text":{"type":"string"},"notes":{"type":"string"},"autofit":{"type":"boolean"},"table_cells":{"type":"array","items":{"type":"object","properties":{"row":{"type":"integer"},"col":{"type":"integer"},"text":{"type":"string"}}}}}}},
+                "replace_tokens":{"type":"object","additionalProperties":{"type":"string"}},"autofit":{"type":"boolean"},
+                "clone_slide":{"description":"1-based slide number or object with slide_number and after","anyOf":[{"type":"integer"},{"type":"object"}]},
+                "delete_slide":{"type":"integer"},"reorder_slides":{"type":"array","items":{"type":"integer"}},
+                "template_id":{"type":"string","description":"Template ID from office_ppt_templates"},
+                "slides": office_slide_schema()
+            }}),
+        },
+        ToolDefinition {
+            name: "office_render_preview".into(),
+            description: "Render selected pages of a PowerPoint, Excel workbook or PDF for visual inspection. If rendering is unavailable, read the static layout/structure report.".into(),
+            parameters: json!({"type":"object","required":["path"],"properties":{
+                "path":{"type":"string"},"pages":{"type":"array","maxItems":6,"items":{"type":"integer","minimum":1},"description":"1-based pages, defaults to the first four"},
+                "dpi":{"type":"integer","minimum":96,"maximum":200,"default":144}
+            }}),
+        },
+        ToolDefinition {
+            name: "deliver_file".into(),
+            description: "Attach a completed workspace file up to 50 MB to the assistant reply for preview and download.".into(),
+            parameters: json!({"type":"object","required":["path"],"properties":{"path":{"type":"string"},"label":{"type":"string"}}}),
+        },
         ToolDefinition {
             name: "read_file".to_string(),
             description: "Read a file in the workspace or an allowed session attachment/MCP path with 1-based line numbers.".to_string(),
@@ -502,6 +552,15 @@ pub fn capture_workspace_bootstrap_for_policy(
     memory_write_policy: &ea_protocol::MemoryWritePolicy,
 ) -> String {
     let mut sections = Vec::new();
+    if let Some(templates) = crate::office::templates::context_summary(data_dir,agent.map(|a|a.id.as_str())) {
+        sections.push(templates);
+    }
+    let office = crate::office::render::RenderRuntime::discover();
+    if office.python.is_some() || office.soffice.is_some() || office.pdftoppm.is_some() {
+        let python = office.python.as_ref().map(|p|crate::office::escape(&p.to_string_lossy())).unwrap_or_default();
+        sections.push(format!("<office_runtime python=\"{python}\" libreoffice=\"{}\">Use $EA_OFFICE_PYTHON in the workspace shell for pandas, openpyxl, xlsxwriter, python-pptx, matplotlib and PDF preview when a Python path is supplied.</office_runtime>",office.soffice.is_some()));
+    }
+
     #[cfg(windows)]
     sections.push(
         "<workspace_shell>Use run_shell for non-interactive Windows PowerShell commands and use Windows paths. Interactive pty_* tools are unavailable. If run_shell reports that MXC is unavailable, use the built-in file tools instead of retrying or opening a PTY. Use web_fetch or a configured connector for network operations.</workspace_shell>".into(),

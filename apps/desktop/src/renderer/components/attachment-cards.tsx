@@ -13,9 +13,12 @@ import {
   formatAttachmentExtension,
 } from '../chat-composer-draft-flow/attachments.js';
 import { useI18n } from '../i18n/index.js';
+import type { TranslateFn } from '../i18n/index.js';
 import { Icon, IconButton } from './icons.js';
 
 function fileBadgeColor(kind: string, ext: string): string {
+  if (kind === 'spreadsheet' || ['XLSX', 'XLSM', 'XLS'].includes(ext)) return '#167354';
+  if (kind === 'presentation' || ['PPTX', 'PPT'].includes(ext)) return '#ad4c37';
   if (kind === 'pdf' || ext === 'PDF') return '#e5484d';
   if (ext === 'JSON' || ext === 'TOML' || ext === 'YAML' || ext === 'YML') return '#d97706';
   if (
@@ -30,6 +33,15 @@ function fileBadgeColor(kind: string, ext: string): string {
   }
   if (ext === 'MD' || ext === 'TXT' || ext === 'CSV') return '#0e9f5a';
   return '#6366f1';
+}
+
+export function officeFileCount(file: AttachmentRef, t: TranslateFn): string | undefined {
+  if (file.office_count === undefined) return undefined;
+  return t(/\.pptx?$/i.test(file.filename) ? 'office.slideCount' : 'office.sheetCount', { count: file.office_count });
+}
+
+export function FileBadge({ kind, extension }: { kind: string; extension: string }) {
+  return <span className="sand-attachment-chip__badge" style={{ background: fileBadgeColor(kind, extension) }}>{extension}</span>;
 }
 
 export interface StagedAttachmentStripProps {
@@ -116,6 +128,7 @@ export interface MessageAttachmentGridProps {
   sessionId: string;
   attachments: readonly AttachmentRef[];
   align?: 'left' | 'right';
+  labels?: Readonly<Record<string, string>>;
   loadPreview: (sessionId: string, attachmentId: string) => Promise<AttachmentPreviewPayload>;
   onOpenAttachment: (att: AttachmentRef, preview: AttachmentPreviewPayload | null) => void;
   onDownloadAttachment: (att: AttachmentRef) => void;
@@ -176,6 +189,7 @@ export const MessageAttachmentGrid: React.FC<MessageAttachmentGridProps> = ({
   sessionId,
   attachments,
   align = 'right',
+  labels,
   loadPreview,
   onOpenAttachment,
   onDownloadAttachment,
@@ -215,16 +229,11 @@ export const MessageAttachmentGrid: React.FC<MessageAttachmentGridProps> = ({
                   onClick={() => onOpenAttachment(file, null)}
                   title={t('attachments.preview', { name: file.filename })}
                 >
-                  <span
-                    className="sand-attachment-chip__badge"
-                    style={{ background: fileBadgeColor(file.kind, ext) }}
-                  >
-                    {ext}
-                  </span>
+                  <FileBadge kind={file.kind} extension={ext} />
                   <span className="sand-file-card__text">
                     <span className="sand-file-card__name">{file.filename}</span>
                     <span className="sand-file-card__meta">
-                      {ext} · {sizeLabel}
+                      {[sizeLabel, officeFileCount(file, t), labels?.[file.attachment_id]].filter(Boolean).join(' · ')}
                     </span>
                   </span>
                 </button>

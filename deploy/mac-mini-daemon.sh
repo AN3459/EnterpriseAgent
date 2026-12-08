@@ -24,6 +24,8 @@ service="$domain/$label"
 plist="$agent_dir/$label.plist"
 env_file="$base/daemon.env"
 data="$base/data"
+office_venv="$base/office-venv"
+office_imports="import openpyxl, xlsxwriter, pandas, pptx, matplotlib, pypdfium2"
 repositories="$base/repositories"
 bin="$base/bin/ea-daemon"
 runner="$base/bin/mac-mini-daemon.sh"
@@ -65,6 +67,7 @@ read_config() {
   EA_ALLOW_PRIVATE_EGRESS="${EA_ALLOW_PRIVATE_EGRESS:-true}"
   EA_WORKSPACE_ROOTS="${EA_WORKSPACE_ROOTS:-}"
   EA_AUTH_TOKEN=
+  EA_OFFICE_PYTHON=
   if [[ -f "$env_file" ]]; then
     while IFS='=' read -r key value || [[ -n "${key:-}" ]]; do
       case "$key" in
@@ -73,6 +76,7 @@ read_config() {
         EA_ALLOW_PRIVATE_EGRESS) EA_ALLOW_PRIVATE_EGRESS="$value" ;;
         EA_WORKSPACE_ROOTS) EA_WORKSPACE_ROOTS="$value" ;;
         EA_AUTH_TOKEN) EA_AUTH_TOKEN="$value" ;;
+        EA_OFFICE_PYTHON) EA_OFFICE_PYTHON="$value" ;;
       esac
     done < "$env_file"
   fi
@@ -80,7 +84,7 @@ read_config() {
     fail 'EA_PORT must be between 1 and 65535.'
   [[ "$EA_ALLOW_PRIVATE_EGRESS" == true || "$EA_ALLOW_PRIVATE_EGRESS" == false ]] ||
     fail 'EA_ALLOW_PRIVATE_EGRESS must be true or false.'
-  export EA_HOST EA_PORT EA_ALLOW_PRIVATE_EGRESS EA_WORKSPACE_ROOTS EA_AUTH_TOKEN
+  export EA_HOST EA_PORT EA_ALLOW_PRIVATE_EGRESS EA_WORKSPACE_ROOTS EA_AUTH_TOKEN EA_OFFICE_PYTHON
   export EA_DATA_DIR="$data"
 }
 
@@ -123,6 +127,45 @@ show_addresses() {
     "${address:-127.0.0.1}" "$EA_PORT"
 }
 
+office_python_ready() {
+  [[ -x "$office_venv/bin/python3" ]] &&
+    "$office_venv/bin/python3" -I -c "$office_imports" >/dev/null 2>&1
+}
+
+office_renderer_ready() {
+  [[ -x "${EA_SOFFICE_BIN:-/Applications/LibreOffice.app/Contents/MacOS/soffice}" ]] ||
+    command -v soffice >/dev/null 2>&1 || command -v libreoffice >/dev/null 2>&1
+}
+
+provision_office() {
+  local -a packages install_args
+  packages=(openpyxl==3.1.5 xlsxwriter==3.2.5 pandas==2.2.3 python-pptx==1.0.2 matplotlib==3.9.4 pypdfium2==5.15.2)
+  local stamp="${packages[*]}"
+  if office_python_ready && [[ -f "$office_venv/.ea-office-packages" ]] &&
+    [[ "$(cat "$office_venv/.ea-office-packages")" == "$stamp" ]]; then return 0; fi
+
+  if [[ ! -x "$office_venv/bin/python3" ]]; then
+    if command -v python3 >/dev/null 2>&1 &&
+      python3 -I -c 'import sys; raise SystemExit(not ((3, 9) <= sys.version_info[:2] <= (3, 13)))' >/dev/null 2>&1; then
+      python3 -m venv "$office_venv" || return 1
+    elif command -v uv >/dev/null 2>&1; then
+      UV_PYTHON_DOWNLOADS=never uv venv --seed --python '>=3.9,<3.14' "$office_venv" || return 1
+    else
+      return 1
+    fi
+  fi
+
+  install_args=(--disable-pip-version-check --no-input --timeout 5 --retries 0 --only-binary=:all:)
+  if [[ -d "$script_dir/wheels" ]]; then
+    install_args+=(--no-index --find-links "$script_dir/wheels")
+  fi
+  "$office_venv/bin/python3" -I -m pip install "${install_args[@]}" "${packages[@]}" || return 1
+  office_python_ready || return 1
+  printf '%s\n' "$stamp" > "$office_venv/.ea-office-packages"
+}
+
+# launchd does not inherit the interactive shell's package-manager search paths.
+export PATH="${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}:/opt/homebrew/bin:/usr/local/bin"
 read_config
 case "$command" in
   run)
@@ -131,6 +174,16 @@ case "$command" in
   status)
     [[ -x "$bin" ]] || fail 'Run install first.'
     show_addresses
+    if office_python_ready; then
+      printf 'Office Python Runtime: ready (%s)\n' "$office_venv/bin/python3"
+    else
+      printf 'Office Python Runtime: missing\n'
+    fi
+    if office_renderer_ready; then
+      printf 'LibreOffice Visual Renderer: ready\n'
+    else
+      printf 'LibreOffice Visual Renderer: missing (brew install --cask libreoffice)\n'
+    fi
     exec "$bin" status ;;
   logs)
     [[ -f "$log" ]] || fail 'The daemon log does not exist yet.'
@@ -240,8 +293,17 @@ for root in "${roots[@]}"; do
     *) EA_WORKSPACE_ROOTS="${EA_WORKSPACE_ROOTS:+$EA_WORKSPACE_ROOTS:}$root" ;;
   esac
 done
-printf 'EA_HOST=%s\nEA_PORT=%s\nEA_AUTH_TOKEN=%s\nEA_ALLOW_PRIVATE_EGRESS=%s\nEA_WORKSPACE_ROOTS=%s\n' \
-  "$EA_HOST" "$EA_PORT" "$EA_AUTH_TOKEN" "$EA_ALLOW_PRIVATE_EGRESS" "$EA_WORKSPACE_ROOTS" > "$stage/daemon.env"
+if ! provision_office > "$base/logs/office-runtime.log" 2>&1; then
+  printf 'Office Python dependencies could not be installed. See %s. To install offline, place wheels in %s/wheels and rerun this command.\n' \
+    "$base/logs/office-runtime.log" "$script_dir" >&2
+fi
+if office_python_ready; then
+  EA_OFFICE_PYTHON="$(cd "$office_venv" && pwd -P)/bin/python3"
+else
+  EA_OFFICE_PYTHON=
+fi
+printf 'EA_HOST=%s\nEA_PORT=%s\nEA_AUTH_TOKEN=%s\nEA_ALLOW_PRIVATE_EGRESS=%s\nEA_WORKSPACE_ROOTS=%s\nEA_OFFICE_PYTHON=%s\n' \
+  "$EA_HOST" "$EA_PORT" "$EA_AUTH_TOKEN" "$EA_ALLOW_PRIVATE_EGRESS" "$EA_WORKSPACE_ROOTS" "$EA_OFFICE_PYTHON" > "$stage/daemon.env"
 
 xml_escape() { printf '%s' "$1" | sed -e 's/\&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
 cat > "$stage/agent.plist" <<PLIST

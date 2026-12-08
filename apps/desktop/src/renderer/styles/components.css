@@ -5488,3 +5488,273 @@ code,
 .sand-team-create .sand-admin-error {
   margin: 0;
 }
+
+.sand-file-stage[data-office] {
+  width: min(1040px, 100%);
+  height: min(82vh, 820px);
+}
+
+.sand-file-stage[data-office] .sand-file-stage__body {
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.sand-office-excel {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.sand-office-sheets {
+  display: flex;
+  gap: 4px;
+  flex: 0 0 auto;
+  padding: 8px 16px;
+  overflow: auto;
+  border-bottom: 1px solid var(--sand-border-quaternary-translucent);
+}
+
+.sand-office-sheets button,
+.sand-office-slide-nav button {
+  appearance: none;
+  color: var(--sand-text-secondary);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--sand-radius-md);
+  font: inherit;
+  cursor: pointer;
+}
+
+.sand-office-sheets button {
+  padding: 5px 10px;
+  white-space: nowrap;
+}
+
+.sand-office-sheets button[aria-selected='true'],
+.sand-office-slide-nav button[aria-selected='true'] {
+  color: var(--sand-accent-bright);
+  background: var(--sand-accent-soft);
+  border-color: var(--sand-accent-primary);
+}
+
+.sand-office-sheets button:not([aria-selected='true']):hover,
+.sand-office-slide-nav button:not([aria-selected='true']):hover {
+  background: var(--sand-bg-secondary-hover);
+}
+
+.sand-office-grid-panel {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.sand-office-grid-scroll {
+  height: 100%;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.sand-office-grid {
+  border-spacing: 0;
+  width: max-content;
+  min-width: 100%;
+  font-size: var(--sand-font-size-sm);
+}
+
+.sand-office-grid :is(th, td) {
+  border-bottom: 1px solid var(--sand-border-quaternary-translucent);
+  border-inline-end: 1px solid var(--sand-border-quaternary-translucent);
+  height: 31px;
+  min-width: 86px;
+  max-width: 250px;
+  padding: 4px 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.sand-office-grid thead :is(th, td),
+.sand-office-grid tbody th {
+  position: sticky;
+  color: var(--sand-text-tertiary);
+  background: var(--sand-bg-elevated);
+  font-size: var(--sand-font-size-xs);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  font-weight: 500;
+}
+
+.sand-office-grid thead :is(th, td) { top: 0; z-index: 2; }
+.sand-office-grid tr > :first-child:is(th, thead td) { left: 0; min-width: 48px; }
+.sand-office-grid thead td { z-index: 3; }
+.sand-office-grid tbody th { z-index: 1; }
+
+.sand-office-grid td[data-numeric] {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.sand-office-grid__formula {
+  display: inline-block;
+  margin-inline-start: 6px;
+  color: var(--sand-accent-bright);
+  font-size: var(--sand-font-size-xs);
+  font-style: italic;
+  vertical-align: super;
+  cursor: help;
+}
+
+.sand-office-footer {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 8px 16px;
+  border-top: 1px solid var(--sand-border-quaternary-translucent);
+  color: var(--sand-text-tertiary);
+  font-size: var(--sand-font-size-xs);
+}
+
+.sand-office-ppt {
+  height: 100%;
+  display: grid;
+  grid-template-columns: clamp(110px, 21%, 170px) minmax(0, 1fr);
+}
+
+.sand-office-slide-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  padding: 10px;
+  overflow: auto;
+  border-inline-end: 1px solid var(--sand-border-quaternary-translucent);
+}
+
+.sand-office-slide-nav button {
+  padding: 5px;
+  text-align: start;
+}
+
+.sand-office-slide-nav__caption {
+  display: block;
+  margin-top: 4px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--sand-font-size-xs);
+}
+
+.sand-office-slide-panel {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  padding: clamp(8px, 3vw, 24px);
+}
+
+.sand-office-wireframe {
+  position: relative;
+  container-type: inline-size;
+  overflow: hidden;
+  border: 1px solid var(--sand-border-secondary-translucent);
+  background: var(--sand-bg-elevated);
+  color: var(--sand-text-primary);
+}
+
+.sand-office-wireframe img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.sand-office-slide-panel > .sand-office-wireframe {
+  width: min(100%, calc((min(82vh, 820px) - 190px) * var(--sand-office-slide-ratio)));
+  margin-inline: auto;
+}
+
+.sand-office-wireframe__shape {
+  position: absolute;
+  overflow: hidden;
+  padding: .45cqw;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.19;
+}
+
+.sand-office-wireframe__shape:is([data-kind='title'], [data-kind='ctrTitle']) {
+  font-weight: 650;
+}
+
+.sand-office-wireframe__shape:is([data-kind='pic'], [data-kind='tbl'], [data-kind='chart']) {
+  border: 1px solid var(--sand-border-secondary-translucent);
+  background: var(--sand-bg-secondary);
+}
+
+.sand-office-wireframe__shape table { width: 100%; border-collapse: collapse; }
+.sand-office-wireframe__shape td { border-bottom: 1px solid var(--sand-border-quaternary-translucent); }
+.sand-office-slide-panel .sand-office-footer { padding-inline: 0; }
+
+.sand-office-notes {
+  padding: 10px 12px;
+  background: var(--sand-bg-secondary);
+  border-radius: var(--sand-radius-md);
+  color: var(--sand-text-secondary);
+}
+
+.sand-office-notes summary { cursor: pointer; }
+.sand-office-notes div { padding-top: 7px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.sand-office-template-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.sand-office-template-scope {
+  width: min(240px, 100%);
+}
+
+.sand-file-stage-dialog {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: none;
+  color: inherit;
+  background: transparent;
+}
+
+.sand-file-stage-dialog::backdrop { background: transparent; }
+
+.sand-office-grid td:focus-visible {
+  outline: 2px solid var(--sand-accent-primary);
+  outline-offset: -2px;
+}
+
+.sand-office-footer__formula {
+  flex-basis: 100%;
+  min-width: 0;
+  max-height: 4.5em;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  font-family: var(--sand-font-mono);
+}
+
+.sand-file-stage[data-office] .sand-file-stage__meta,
+.sand-office-grid thead :is(th, td),
+.sand-office-grid tbody th,
+.sand-office-footer,
+.sand-office-templates .sand-card-item-desc {
+  color: var(--sand-text-secondary);
+}

@@ -11,6 +11,7 @@ const domSuites = [
   'settings-and-permission-layout.test.tsx',
   'markdown-gfm-rendering.test.tsx',
   'media-lightbox.test.tsx',
+  'office-stage-preview-and-delivery.test.tsx',
   'team-bot-queue-visibility.test.tsx',
   'create-team-bot-import-and-password.test.tsx',
 ];

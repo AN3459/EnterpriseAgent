@@ -45,6 +45,9 @@ uninlined_format_args = "allow"
 useless_format = "allow"
 
 [workspace.dependencies]
+csv = "1.3"
+quick-xml = "0.37"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 alacritty_terminal = "0.26.0"
 anyhow = "1"
 arc-swap = "1.7"

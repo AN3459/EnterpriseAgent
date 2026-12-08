@@ -224,7 +224,8 @@ pub(crate) fn ensure_personal_assistant_for_principal(
         isolate_worktree: false,
         default_workspace_cwd: None,
         service_account_label: None,
-        skill_names: vec!["daily-workspace-briefing".to_string()],
+        skill_names: std::iter::once("daily-workspace-briefing".to_string())
+            .chain(ea_extensions::skills::office_skill_names(&state.data_dir,true,true)).collect(),
         mcp_server_ids: vec![],
         mcp_inheritance: ea_protocol::McpInheritance::default(),
         allow_bot_collaboration: true,
@@ -1751,6 +1752,17 @@ pub async fn create_agent(
         req.approver_ids
     };
 
+    let mut skill_names = req.skill_names;
+    if req.kind == AgentKind::TeamBot {
+        let role = format!("{} {} {} {} {}", req.name, req.description, req.instructions,
+            req.title.as_deref().unwrap_or_default(), req.role.as_deref().unwrap_or_default()).to_lowercase();
+        let excel = ["excel", "spreadsheet", "财务", "分析", "表計算"].iter().any(|tag| role.contains(tag));
+        let ppt = ["ppt", "powerpoint", "presentation", "汇报", "演示", "プレゼン"].iter().any(|tag| role.contains(tag));
+        for skill in ea_extensions::skills::office_skill_names(&state.data_dir, excel, ppt) {
+            if !skill_names.contains(&skill) { skill_names.push(skill); }
+        }
+    }
+
     let profile = AgentProfile {
         id,
         kind: req.kind,
@@ -1796,7 +1808,7 @@ pub async fn create_agent(
         isolate_worktree: req.isolate_worktree,
         default_workspace_cwd,
         service_account_label: req.service_account_label,
-        skill_names: req.skill_names,
+        skill_names,
         mcp_server_ids: req.mcp_server_ids,
         mcp_inheritance: req.mcp_inheritance,
         allow_bot_collaboration: req.allow_bot_collaboration,

@@ -495,7 +495,7 @@ export type DecisionKind =
 
 export type ApprovalCategory = 'shell_command' | 'file_write' | 'network_egress' | 'connector_write';
 
-export type AttachmentKind = 'image' | 'text' | 'pdf' | 'file';
+export type AttachmentKind = 'image' | 'text' | 'pdf' | 'spreadsheet' | 'presentation' | 'file';
 
 export interface AttachmentRef {
   attachment_id: string;
@@ -507,6 +507,7 @@ export interface AttachmentRef {
   workspace_rel_path?: string | null;
   kind: string;
   created_at_ms: number;
+  office_count?: number;
 }
 
 export interface AttachmentPreviewPayload {
@@ -515,6 +516,74 @@ export interface AttachmentPreviewPayload {
   text_preview?: string | null;
   truncated: boolean;
   data_url?: string | null;
+}
+
+export interface OfficeCell {
+  cell: string;
+  row: number;
+  col: number;
+  value: string;
+  formula?: string;
+  is_numeric: boolean;
+  row_span: number;
+  col_span: number;
+  merged_into?: string | null;
+}
+
+export interface OfficeSheet {
+  name: string;
+  cells: OfficeCell[];
+  total_rows: number;
+  total_cols: number;
+  truncated: boolean;
+}
+
+export interface OfficeShape {
+  shape_id: string;
+  placeholder_type: string;
+  x_pct: number;
+  y_pct: number;
+  w_pct: number;
+  h_pct: number;
+  pt: number;
+  text: string;
+  table?: string[][];
+  chart_title?: string;
+}
+
+export interface OfficeSlide {
+  page: number;
+  title: string;
+  notes: string;
+  shapes: OfficeShape[];
+  layout_warnings: string[];
+}
+
+export type OfficePreview =
+  | { kind: 'workbook'; sheets: OfficeSheet[] }
+  | { kind: 'presentation'; images_available: boolean; deck: { aspect_ratio: number; slides: OfficeSlide[] } };
+
+export interface OfficeSlideImage {
+  kind: 'slide_image';
+  page: number;
+  image_data_url: string | null;
+}
+
+export interface OfficeTemplate {
+  id: string;
+  name: string;
+  description: string;
+  builtin: boolean;
+  scope: 'global' | 'agent_id';
+  agent_id?: string | null;
+  layouts: { name: string; kind: string; slots: { kind: string; index?: string | null; name: string }[] }[];
+}
+
+export interface OfficeTemplateUpload {
+  name: string;
+  description: string;
+  agent_id?: string;
+  data_base64: string;
 }
 
 export interface PickedAttachmentPayload {
@@ -601,6 +670,7 @@ export type EventMsg =
   | { type: 'steer_applied'; message: string }
   | { type: 'reasoning_delta'; delta: string; speaker?: MessageAuthor | null }
   | { type: 'text_delta'; delta: string; speaker?: MessageAuthor | null }
+  | { type: 'assistant_attachment_delivered'; attachment: AttachmentRef; label?: string | null; speaker?: MessageAuthor | null }
   | {
       type: 'tool_call_started';
       call_id: string;

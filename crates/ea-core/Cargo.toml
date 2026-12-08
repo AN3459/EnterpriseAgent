@@ -9,6 +9,8 @@ description = "Headless Agent Runtime: Session Actor, SQ/EQ event sourcing, RwLo
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 blake3 = { workspace = true }
+chrono = { workspace = true }
+csv = { workspace = true }
 dashmap = { workspace = true }
 dunce = { workspace = true }
 ea-extensions = { path = "../ea-extensions" }
@@ -23,10 +25,12 @@ futures = { workspace = true }
 parking_lot = { workspace = true }
 ptyctl = { path = "../../vendor/grok-build/ptyctl" }
 regex = { workspace = true }
+quick-xml = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
@@ -38,6 +42,4 @@ xai-interjection-core = { path = "../../vendor/grok-build/xai-interjection-core"
 xai-message-delivery-core = { path = "../../vendor/grok-build/xai-message-delivery-core" }
 xai-prompt-queue = { path = "../../vendor/grok-build/xai-prompt-queue" }
 xai-token-estimation = { path = "../../vendor/grok-build/xai-token-estimation" }
-
-[dev-dependencies]
-tempfile = { workspace = true }
+zip = { workspace = true }

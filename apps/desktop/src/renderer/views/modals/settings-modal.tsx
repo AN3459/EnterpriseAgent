@@ -16,6 +16,7 @@ import { canConfigureSystem, canCreateTeamBot, getSystemRoleLabel } from '../../
 import { AccountEmailEditor } from './account-email-editor.js';
 import { AccountPasswordEditor } from './account-password-editor.js';
 import { AdminConsolePanel } from './admin-console-panel.js';
+import { OfficeTemplatesPanel } from './office-templates-panel.js';
 import {
   CardField,
   CardItem,
@@ -34,6 +35,7 @@ const NAV_ITEMS: readonly { id: SettingsSectionId; labelKey: MessageKey; icon: I
   { id: 'appearance', labelKey: 'settings.sections.appearance', icon: 'sun' },
   { id: 'language', labelKey: 'settings.sections.language', icon: 'globe' },
   { id: 'security', labelKey: 'settings.sections.security', icon: 'shield' },
+  { id: 'office', labelKey: 'settings.sections.office', icon: 'file-text' },
   { id: 'principals', labelKey: 'settings.sections.principals', icon: 'users' },
   { id: 'notifications', labelKey: 'settings.sections.notifications', icon: 'bell' },
 ];
@@ -60,7 +62,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
     ) {
       return true;
     }
-    return item.id === 'principals' ? canCreate : isSysAdmin;
+    return item.id === 'principals' || item.id === 'office' ? canCreate : isSysAdmin;
   });
 
   const resolvedSection: SettingsSectionId = visibleNavItems.some((n) => n.id === initialSection)
@@ -837,6 +839,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                 </div>
               </div>
             )}
+            {section === 'office' && canCreate && <OfficeTemplatesPanel />}
             {section === 'principals' && canCreate && <AdminConsolePanel />}
           </div>
         </section>

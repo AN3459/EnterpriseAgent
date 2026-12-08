@@ -286,9 +286,12 @@ pub struct AttachmentRef {
     /// New uploads always store bytes under `storage_path` and set this to `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_rel_path: Option<String>,
-    /// Classified UI category: `"image"` | `"text"` | `"pdf"` | `"file"`.
+    /// Classified UI category, including spreadsheet and presentation.
     pub kind: String,
     pub created_at_ms: i64,
+    /// Number of sheets or slides when the attachment has a readable Office directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub office_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -418,6 +421,13 @@ pub struct Event {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventMsg {
+    AssistantAttachmentDelivered {
+        attachment: AttachmentRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speaker: Option<MessageAuthor>,
+    },
     SessionConfigured {
         session: SessionMeta,
     },
