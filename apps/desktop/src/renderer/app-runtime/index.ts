@@ -1604,7 +1604,13 @@ export class AppRuntime {
 
   async deleteAgent(agentId: string): Promise<void> {
     await this.mainRpc.deleteGrokBotAgent({ agentId });
-    await this.refreshRosterAndSessions();
+    this.appStore.update((prev) => ({
+      ...prev,
+      agents: prev.agents.filter((agent) => agent.id !== agentId),
+      ...(prev.selectedAgentId === agentId && { selectedAgentId: null, selectedSessionId: null }),
+      ...(prev.modal?.kind === 'bot-config' && prev.modal.agentId === agentId && { modal: null }),
+    }));
+    await this.refreshRosterAndSessions().catch(() => {});
   }
 
   async togglePublished(agent: AgentProfile): Promise<AgentProfile> {
@@ -2009,9 +2015,10 @@ export class AppRuntime {
       bump({ memories: 1 });
       if (targetAgentId) this.refreshMemorySlot(targetAgentId);
     }
-    if (supported.some((f) => ['soulProfile', 'soulDoc'].includes(f))) {
-      bump({ soul: 1 });
-      void this.refreshRosterAndSessions();
+    const soulChanged = supported.includes('soulProfile') || supported.includes('soulDoc');
+    if (soulChanged) bump({ soul: 1 });
+    if (soulChanged || supported.includes('agentCatalog')) {
+      void this.refreshRosterAndSessions().catch(() => {});
     }
     if (supported.includes('skills')) {
       bump({ skills: 1 });

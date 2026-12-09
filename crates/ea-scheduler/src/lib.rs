@@ -245,6 +245,15 @@ impl RoutineScheduler {
         Ok(n > 0)
     }
 
+    pub fn disable_for_agent(&self, agent_id: &str) -> anyhow::Result<()> {
+        self.conn.lock().execute(
+            "UPDATE routines SET enabled = 0, next_run_ms = NULL WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+        self.wake.notify_one();
+        Ok(())
+    }
+
     pub fn update_run_result(&self, id: &str, session_id: Option<&str>, status: &str) {
         let conn = self.conn.lock();
         let _ = conn.execute(

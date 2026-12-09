@@ -598,6 +598,28 @@ impl GatewayState {
         self.bot_router.remove_worker_sessions(&removed_set);
     }
 
+    fn retire_team_bot(&self, agent_id: &str) {
+        let removed: std::collections::HashSet<String> = self.sessions.iter()
+            .filter(|entry| entry.value().meta.lock().agent_id.as_deref() == Some(agent_id))
+            .map(|entry| entry.key().clone())
+            .collect();
+        for session_id in &removed {
+            if let Some((_, handle)) = self.sessions.remove(session_id) {
+                handle.retire();
+            }
+        }
+        self.team_bot_queues.retire(agent_id);
+        self.bot_router.remove_worker_sessions(&removed);
+        self.group_pending_approvals.retain(|approval_id, session_id| {
+            let keep = !removed.contains(session_id);
+            if !keep { self.group_approval_requesters.remove(approval_id); }
+            keep
+        });
+        if let Err(error) = self.scheduler.disable_for_agent(agent_id) {
+            tracing::warn!(%error, %agent_id, "Could not disable retired bot routines");
+        }
+    }
+
     /// Rehydrates a stored session lazily if the daemon restarted.
     pub async fn ensure_session_loaded(self: &Arc<Self>, session_id: &str) -> Option<SessionHandle> {
         if let Some(h) = self.sessions.get(session_id) {
@@ -613,6 +635,9 @@ impl GatewayState {
             .agent_id
             .as_deref()
             .and_then(|aid| self.agent_store.get(aid).ok().flatten());
+        if meta.agent_kind == Some(AgentKind::TeamBot) && agent_profile.is_none() {
+            return None;
+        }
         let extra_egress_headers = meta
             .agent_id
             .as_deref()
@@ -833,9 +858,13 @@ impl GatewayState {
             return Err(msg);
         }
 
-        if let Some(aid) = meta.agent_id.as_deref()
-            && let Ok(Some(agent)) = self.agent_store.get(aid)
-        {
+        let bound_agent = meta.agent_id.as_deref()
+            .map(|id| self.agent_store.get(id)).transpose()
+            .map_err(|error| error.to_string())?.flatten();
+        if meta.agent_kind == Some(AgentKind::TeamBot) && bound_agent.is_none() {
+            return Err("This Team Bot was deleted".into());
+        }
+        if let Some(agent) = &bound_agent {
             let role = agent.effective_role_for(&caller);
             if agent.kind == AgentKind::TeamBot && role.is_none() && matches!(sub.op, Op::UserTurn { .. }) {
                 return Err("Team Bot is not visible to this employee".into());

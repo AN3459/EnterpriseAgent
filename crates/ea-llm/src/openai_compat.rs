@@ -397,8 +397,9 @@ impl LlmClient for OpenAiCompatClient {
                 continue;
             };
 
-            if let Some(rc) = delta.get("reasoning_content").and_then(|v| v.as_str())
-                && !rc.is_empty()
+            if let Some(rc) = ["reasoning_content", "reasoning"].into_iter()
+                .filter_map(|field| delta.get(field).and_then(Value::as_str))
+                .find(|value| !value.is_empty())
             {
                 full_reasoning.push_str(rc);
                 let _ = chunk_tx.send(StreamChunk::Reasoning(rc.to_string()));

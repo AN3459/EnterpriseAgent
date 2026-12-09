@@ -1,7 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { AgentMode, AgentProfile, SecurityPreset, ServerWorkspaceEntry } from '../../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
-import { canManageTeamBot } from '../../bot-config-navigation/index.js';
+import { canConfigureSystem, canManageTeamBot } from '../../bot-config-navigation/index.js';
 import { CardField } from '../../components/index.js';
 import { useI18n } from '../../i18n/index.js';
 
@@ -24,6 +24,29 @@ export function OverviewTab({ agent }: { agent: AgentProfile }) {
   const editable = canManageTeamBot(agent, state.authSession?.principal);
   const [draft, setDraft] = useState(() => runtimeFields(agent));
   const [saving, setSaving] = useState(false);
+  const canDelete = agent.kind === 'team_bot' && canConfigureSystem(state.authSession?.principal);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteFailed, setDeleteFailed] = useState(false);
+  const deleteButton = useRef<HTMLButtonElement>(null);
+  const cancelDeleteButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (confirmDelete) cancelDeleteButton.current?.focus();
+  }, [confirmDelete]);
+
+  async function deleteBot() {
+    if (!canDelete || deleting || !confirmDelete) return;
+    setDeleting(true);
+    setDeleteFailed(false);
+    try {
+      await runtime.deleteAgent(agent.id);
+    } catch {
+      setDeleteFailed(true);
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   const [workspaces, setWorkspaces] = useState<ServerWorkspaceEntry[]>([]);
   const [workspaceListError, setWorkspaceListError] = useState(false);
 
@@ -193,6 +216,55 @@ export function OverviewTab({ agent }: { agent: AgentProfile }) {
           {t('tabs.overview.duplicate')}
         </button>
       </div>
+      {canDelete && (
+        <div className="sand-runtime-delete">
+          {confirmDelete ? (
+            <>
+              <p>{t('tabs.overview.deleteTeamPrompt', { name: agent.name })}</p>
+              <div className="sand-card-actions">
+                <button
+                  type="button"
+                  className="sand-btn"
+                  ref={cancelDeleteButton}
+                  disabled={deleting}
+                  onClick={() => {
+                    setConfirmDelete(false);
+                    setDeleteFailed(false);
+                    requestAnimationFrame(() => deleteButton.current?.focus());
+                  }}
+                >
+                  {t('common.cancel')}
+                </button>
+                <button
+                  type="button"
+                  className="sand-btn"
+                  data-variant="danger"
+                  disabled={deleting}
+                  onClick={() => void deleteBot()}
+                >
+                  {t(deleting ? 'tabs.overview.deletingTeam' : 'tabs.overview.confirmDeleteTeam')}
+                </button>
+              </div>
+              {deleteFailed && (
+                <div className="sand-error-strip" role="alert">
+                  {t('tabs.overview.deleteTeamError')}
+                </div>
+              )}
+            </>
+          ) : (
+            <button
+              type="button"
+              className="sand-btn"
+              data-variant="danger"
+              ref={deleteButton}
+              disabled={saving}
+              onClick={() => setConfirmDelete(true)}
+            >
+              {t('tabs.overview.deleteTeam')}
+            </button>
+          )}
+        </div>
+      )}
     </form>
   );
 }

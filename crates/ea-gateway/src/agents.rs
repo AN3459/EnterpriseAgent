@@ -990,11 +990,29 @@ impl AgentStore {
         Ok(changed)
     }
 
-    pub fn delete(&self, id: &str) -> anyhow::Result<bool> {
-        let conn = self.conn.lock();
-        let _ = conn.execute("DELETE FROM bot_secrets WHERE agent_id = ?1", params![id]);
-        let n = conn.execute("DELETE FROM agents WHERE id = ?1", params![id])?;
-        Ok(n > 0)
+    pub fn delete(&self, agent: &AgentProfile) -> anyhow::Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let deleted = tx.execute("DELETE FROM agents WHERE id = ?1", params![agent.id])? > 0;
+        if deleted {
+            tx.execute("DELETE FROM bot_secrets WHERE agent_id = ?1", params![agent.id])?;
+            if agent.kind == AgentKind::TeamBot {
+                for mut group in Self::list_all_on(&tx)?.into_iter().filter(|profile| {
+                    profile.kind == AgentKind::Group
+                        && (profile.member_agent_ids.contains(&agent.id)
+                            || profile.primary_agent_id.as_ref() == Some(&agent.id))
+                }) {
+                    group.member_agent_ids.retain(|id| id != &agent.id);
+                    if group.primary_agent_id.as_ref() == Some(&agent.id) {
+                        group.primary_agent_id = group.member_agent_ids.first().cloned();
+                    }
+                    group.updated_at_ms = now_ms();
+                    Self::upsert_on(&tx, &group)?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
     }
 
     /// Lists redacted secret metadata (never returns raw `secret_value`).

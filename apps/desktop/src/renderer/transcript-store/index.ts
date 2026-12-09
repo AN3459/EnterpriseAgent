@@ -606,6 +606,42 @@ export class TranscriptStoreRegistry {
   }
 }
 
+// Some earlier gateways streamed tagged thought blocks as text. Route those blocks
+// to the same disclosure as reasoning_delta while keeping literal Markdown code intact.
+function assistantForDisplay(item: AssistantTurnEntry): AssistantTurnEntry {
+  if (!item.text.includes('<think>')) return item;
+
+  const tokens = /`+|^[ 	]{0,3}~{3,}|<\/?think>/gm;
+  let code: string | null = null;
+  let thinking = false;
+  let cursor = 0;
+  let text = '';
+  const thoughts: string[] = [];
+  for (const match of item.text.matchAll(tokens)) {
+    const [token] = match;
+    const at = match.index;
+    if (thinking && token === '</think>') {
+      thoughts.push(item.text.slice(cursor, at).trim());
+      cursor = at + token.length;
+      thinking = false;
+    } else if (!thinking && (token.startsWith('`') || token.trimStart().startsWith('~'))) {
+      const marker = token.trimStart();
+      if (!code) code = marker;
+      else if (marker[0] === code[0] && (
+        marker.length === code.length || (code.length >= 3 && marker.length > code.length)
+      )) code = null;
+    } else if (!thinking && !code && token === '<think>' && item.text[at - 1] !== '\\') {
+      text += item.text.slice(cursor, at);
+      cursor = at + token.length;
+      thinking = true;
+    }
+  }
+  if (thinking) thoughts.push(item.text.slice(cursor).trim());
+  else text += item.text.slice(cursor);
+  if (text === item.text) return item;
+  return { ...item, text: text.trim(), reasoning: [item.reasoning, ...thoughts].filter(Boolean).join('\n\n') };
+}
+
 /**
  * Filters raw transcript items for human-like Grok Bot chat display:
  * - Removes internal compaction and steer markers
@@ -613,13 +649,14 @@ export class TranscriptStoreRegistry {
  * - Hides empty settled assistant placeholders
  */
 export function getVisibleTranscriptItems(items: readonly TranscriptItem[]): TranscriptItem[] {
-  return items.filter((item) => {
+  return items.map((item) => item.kind === 'assistant-turn' ? assistantForDisplay(item) : item).filter((item) => {
     if (item.kind === 'compacted' || item.kind === 'steer') return false;
     if (item.kind === 'approval' && item.approval.resolvedDecision !== null) return false;
     if (
       item.kind === 'assistant-turn' &&
       item.status !== 'running' &&
       item.text.trim().length === 0 &&
+      !item.reasoning.trim() &&
       !item.deliveredAttachments?.length &&
       !item.error
     ) {
@@ -648,7 +685,7 @@ export function getConversationPreview(
     if (item.kind === 'assistant-turn') {
       const text = (item.duplicateTask
         ? formatTeamBotDuplicateReply(item.duplicateTask, (key, values) => translate(locale, key, values))
-        : item.text).replace(/\s+/g, ' ').trim();
+        : assistantForDisplay(item).text).replace(/\s+/g, ' ').trim();
       if (text) {
         return { preview: text, timestampMs: item.timestampMs ?? null };
       }

@@ -69,6 +69,7 @@ export function shouldCapturePrintableKeyForComposer(input: {
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || input.isContentEditable) {
     return false;
   }
+  if (input.key === ' ' && (tag === 'BUTTON' || tag === 'SUMMARY')) return false;
   return true;
 }
 

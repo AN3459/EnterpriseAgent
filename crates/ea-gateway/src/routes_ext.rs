@@ -2621,6 +2621,7 @@ pub async fn publish_agent(
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
     let caller = resolve_caller_principal(&state, &headers)?;
+    let _guard = state.team_bot_profile_write.lock();
     let mut agent = state
         .agent_store
         .get(&id)
@@ -2744,18 +2745,31 @@ pub async fn delete_agent(
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
     let caller = resolve_caller_principal(&state, &headers)?;
+    let _guard = state.team_bot_profile_write.lock();
     let agent = state
         .agent_store
         .get(&id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
-    if !agent.can_manage_by(&caller) {
-        return Err((StatusCode::FORBIDDEN, "Only owner/managers may delete this agent".to_string()));
+    if agent.kind == AgentKind::TeamBot {
+        if !headers
+            .get("x-ea-session-token")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|token| !token.trim().is_empty())
+        {
+            return Err((StatusCode::UNAUTHORIZED, "Employee sign-in is required".into()));
+        }
+        if !caller.system_role.can_configure_system() {
+            return Err((StatusCode::FORBIDDEN, "Only system administrators may delete a Team Bot".into()));
+        }
+    } else if !agent.can_manage_by(&caller) {
+        return Err((StatusCode::FORBIDDEN, "Only owner/managers may delete this agent".into()));
     }
-    let deleted = state
-        .agent_store
-        .delete(&id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let deleted = state.agent_store.delete(&agent).map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    if deleted && agent.kind == AgentKind::TeamBot {
+        state.retire_team_bot(&id);
+        state.notify_agent_state_changed("*", &["agentCatalog"]);
+    }
     Ok(Json(json!({ "deleted": deleted })))
 }
 

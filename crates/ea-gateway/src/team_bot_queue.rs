@@ -437,6 +437,7 @@ impl TeamBotWorkCoordinator {
         let queue = self.bots.entry(agent.id.clone()).or_default().clone();
         {
             let mut bot = queue.lock();
+            anyhow::ensure!(state.agent_store.get(&agent.id)?.is_some(), "This Team Bot was deleted");
             bot.incoming.push_back(task);
             if bot.admitting {
                 return Ok(());
@@ -689,6 +690,18 @@ impl TeamBotWorkCoordinator {
                 None,
                 None,
             );
+        }
+    }
+
+    pub(crate) fn retire(&self, agent_id: &str) {
+        if let Some((_, queue)) = self.bots.remove(agent_id) {
+            let mut bot = queue.lock();
+            for task in std::mem::take(&mut bot.incoming).into_iter().chain(bot.queued.drain(..)) {
+                task.emit_dequeued("cancelled");
+            }
+            if let Some(active) = bot.active.take() {
+                active.emit_dequeued("cancelled");
+            }
         }
     }
 

@@ -1733,6 +1733,23 @@ code,
   font-size: var(--sand-font-size-sm);
 }
 
+.sand-runtime-delete {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 0.5px solid var(--sand-border-secondary-translucent);
+}
+
+.sand-runtime-delete p {
+  margin: 0;
+  color: var(--sand-text-secondary);
+  font-size: var(--sand-font-size-sm);
+  overflow-wrap: anywhere;
+}
+
+.sand-runtime-delete .sand-card-actions { width: 100%; }
+
 .sand-brain-memory-actions {
   margin-inline-start: auto;
 }
@@ -2941,10 +2958,47 @@ code,
   }
 }
 
+.sand-scroll-bottom-anchor {
+  position: relative;
+  flex: 0 0 40px;
+}
+
+.sand-assistant-reasoning {
+  max-width: 100%;
+  color: var(--sand-text-secondary);
+  font-size: var(--sand-font-size-sm);
+}
+
+.sand-assistant-reasoning summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  width: fit-content;
+  padding-inline: 6px 10px;
+  border-radius: var(--sand-radius-md);
+  cursor: pointer;
+}
+
+.sand-assistant-reasoning summary::-webkit-details-marker { display: none; }
+.sand-assistant-reasoning summary:hover { background: var(--sand-bg-secondary-hover); }
+.sand-assistant-reasoning[open] summary svg { transform: rotate(90deg); }
+
+.sand-assistant-reasoning__content {
+  margin-block: 4px 2px;
+  padding: 3px 12px 3px 13px;
+  max-height: min(280px, 36vh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-inline-start: 1px solid var(--sand-border-secondary-translucent);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
 .sand-scroll-bottom-btn {
   position: absolute;
   left: 50%;
-  bottom: 112px;
+  bottom: 3px;
   transform: translateX(-50%);
   z-index: 20;
   width: 34px;

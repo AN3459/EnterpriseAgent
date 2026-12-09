@@ -10,7 +10,7 @@
  * - Unified Grok Bot `<ChatComposer />` with `+` picker, paste capture, staged tray, `@mention` popover
  */
 import { formatRoutineFinishedBody, formatTeamBotDuplicateReply } from '../../shared/i18n/notification-copy.js';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { localizeApproval } from '../transcript-store/index.js';
 import type {
   AgentProfile,
@@ -68,6 +68,8 @@ import { TeamBotLiveQueueBanner } from '../components/team-bot-live-queue.js';
 import { TeamBotActivityText } from '../components/team-bot-activity-text.js';
 import type { Locale } from '../i18n/index.js';
 import { translate } from '../../shared/i18n/index.js';
+
+const BOTTOM_THRESHOLD = 24;
 
 function formatTimeSeparator(tsMs: number, locale: Locale): string {
   const d = new Date(tsMs);
@@ -134,12 +136,14 @@ export const TranscriptStage: React.FC = () => {
   const [mentionCursor, setMentionCursor] = useState(0);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollContentRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const prevTurnActiveRef = useRef(false);
   const dragDepthRef = useRef(0);
   const isPinnedBottomRef = useRef(true);
+  const scrollDimensionsRef = useRef({ height: 0, viewport: 0 });
 
   const activeAgent =
     state.agents.find((a) => a.id === state.selectedAgentId) ??
@@ -217,18 +221,33 @@ export const TranscriptStage: React.FC = () => {
     overrideMood: null,
   });
 
-  // Scroll transcript to bottom automatically when user is pinned at bottom
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (el && isPinnedBottomRef.current) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [transcript?.items.length, transcript?.maxSeq]);
+  const updateScrollPosition = useCallback(() => {
+    const list = scrollRef.current;
+    if (!list) return;
+    scrollDimensionsRef.current = { height: list.scrollHeight, viewport: list.clientHeight };
+    if (isPinnedBottomRef.current) list.scrollTop = list.scrollHeight;
+    setShowScrollBottom(list.scrollHeight - list.clientHeight - list.scrollTop > BOTTOM_THRESHOLD);
+  }, []);
 
-  // Reset staged attachments notice/pin state on session change
-  useEffect(() => {
+  const scrollToLatest = useCallback(() => {
     isPinnedBottomRef.current = true;
-    setShowScrollBottom(false);
+    updateScrollPosition();
+  }, [updateScrollPosition]);
+
+  useLayoutEffect(scrollToLatest, [state.selectedSessionId, scrollToLatest]);
+  useLayoutEffect(updateScrollPosition, [transcript?.maxSeq, updateScrollPosition]);
+
+  useLayoutEffect(() => {
+    const list = scrollRef.current;
+    const contents = scrollContentRef.current;
+    if (!list || !contents || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(updateScrollPosition);
+    observer.observe(list);
+    observer.observe(contents);
+    return () => observer.disconnect();
+  }, [updateScrollPosition]);
+
+  useEffect(() => {
     setReplyTarget(null);
     setMentionMatch(null);
   }, [state.selectedSessionId]);
@@ -249,6 +268,7 @@ export const TranscriptStage: React.FC = () => {
       }
 
       const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl?.closest('.sand-assistant-reasoning__content')) return;
       if (
         shouldCapturePrintableKeyForComposer({
           key: event.key,
@@ -316,7 +336,10 @@ export const TranscriptStage: React.FC = () => {
 
   const scrollToRow = (id: string) => {
     const el = rowRefs.current.get(id);
-    el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if (el) {
+      isPinnedBottomRef.current = false;
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
   };
 
   useEffect(() => {
@@ -431,7 +454,7 @@ export const TranscriptStage: React.FC = () => {
         setReplyTarget(null);
         setMentionMatch(null);
       }
-      isPinnedBottomRef.current = true;
+      scrollToLatest();
       await runtime.sendOrCreateAndSend(packaged, {
         mentionedAgentIds: mentionedAgentIds.length > 0 ? mentionedAgentIds : undefined,
         stagedAttachments: filesToSend,
@@ -702,12 +725,18 @@ export const TranscriptStage: React.FC = () => {
         ref={scrollRef}
         onScroll={(e) => {
           const el = e.currentTarget;
+          const { height, viewport } = scrollDimensionsRef.current;
+          // A layout change may dispatch scroll before the ResizeObserver callback.
+          if (isPinnedBottomRef.current && (height !== el.scrollHeight || viewport !== el.clientHeight)) {
+            updateScrollPosition();
+            return;
+          }
           const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-          isPinnedBottomRef.current = distFromBottom < 48;
-          setShowScrollBottom(distFromBottom > 120);
+          isPinnedBottomRef.current = distFromBottom <= BOTTOM_THRESHOLD;
+          setShowScrollBottom(!isPinnedBottomRef.current);
         }}
       >
-        <div className="sand-transcript-column sand-virtual-transcript__inner">
+        <div className="sand-transcript-column sand-virtual-transcript__inner" ref={scrollContentRef}>
           {isEmptyChat ? (
             activeAgent ? (
               isTeamBot ? (
@@ -1132,6 +1161,21 @@ export const TranscriptStage: React.FC = () => {
                           </div>
                         )}
 
+                        {item.reasoning.trim() && (
+                          <details className="sand-assistant-reasoning">
+                            <summary onClick={(event) => {
+                              const disclosure = event.currentTarget.parentElement as HTMLDetailsElement;
+                              if (!disclosure.open) isPinnedBottomRef.current = false;
+                            }}>
+                              <Icon name="chevron-right" size="sm" />
+                              <span>{t('chat.reasoning')}</span>
+                            </summary>
+                            <div className="sand-assistant-reasoning__content" tabIndex={0}>
+                              <MarkdownContent content={item.reasoning} />
+                            </div>
+                          </details>
+                        )}
+
                         {item.duplicateTask ? (
                           <div className="sand-agent-bubble sand-team-queue__reply">
                             {formatTeamBotDuplicateReply(item.duplicateTask, t)}
@@ -1304,22 +1348,20 @@ export const TranscriptStage: React.FC = () => {
       </div>
 
       {showScrollBottom && (
-        <button
-          type="button"
-          className="sand-scroll-bottom-btn"
-          aria-label={t('chat.scrollLatest')}
-          title={t('chat.scrollLatest')}
-          onClick={() => {
-            const el = scrollRef.current;
-            if (el) {
-              isPinnedBottomRef.current = true;
-              el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-              setShowScrollBottom(false);
-            }
-          }}
-        >
-          <Icon name="arrow-down" size="md" />
-        </button>
+        <div className="sand-scroll-bottom-anchor">
+          <button
+            type="button"
+            className="sand-scroll-bottom-btn"
+            aria-label={t('chat.scrollLatest')}
+            title={t('chat.scrollLatest')}
+            onClick={() => {
+              scrollToLatest();
+              textareaRef.current?.focus({ preventScroll: true });
+            }}
+          >
+            <Icon name="arrow-down" size="md" />
+          </button>
+        </div>
       )}
 
       {isGroupRoom && (transcript?.groupActiveMembers.length ?? 0) > 0 && (

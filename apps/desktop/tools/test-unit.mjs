@@ -13,6 +13,7 @@ const domSuites = [
   'media-lightbox.test.tsx',
   'office-stage-preview-and-delivery.test.tsx',
   'team-bot-queue-visibility.test.tsx',
+  'team-bot-delete-and-chat-flow.test.tsx',
   'create-team-bot-import-and-password.test.tsx',
 ];
 const testFiles = [

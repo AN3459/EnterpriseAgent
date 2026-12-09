@@ -88,7 +88,7 @@ export const BotConfigureDialog: React.FC<{
       bodyKey={tab}
       onClose={() => runtime.openModal(null)}
     >
-      {tab === 'overview' && <OverviewTab agent={agent} />}
+      {tab === 'overview' && <OverviewTab key={agent.id} agent={agent} />}
       {tab === 'automations' && <AutomationsTab agent={agent} />}
       {tab === 'skills' && <SkillsTab agent={agent} />}
       {tab === 'connectors' && <ConnectorsTab key={agent.id} agent={agent} />}

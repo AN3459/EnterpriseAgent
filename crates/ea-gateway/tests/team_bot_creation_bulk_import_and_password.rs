@@ -451,3 +451,64 @@ async fn external_directory_auth_stays_read_only_after_session_refresh() {
         "usr_bob"
     );
 }
+
+#[tokio::test]
+async fn only_authenticated_system_admins_can_delete_team_bots() {
+    let server = Server::new().await;
+    let admin = server.login("E1001", DEMO_PASSWORD).await;
+    let owner = server.login("E1002", DEMO_PASSWORD).await;
+    let manager = server.login("E1003", DEMO_PASSWORD).await;
+    let bot: AgentProfile = server.post("/api/agents", &owner, &json!({
+        "kind":"team_bot", "name":"Retirement Fixture",
+        "managers":[manager.principal.id], "visibility":"organization",
+    })).await.error_for_status().unwrap().json().await.unwrap();
+    let path = format!("/api/agents/{}", bot.id);
+    let group: AgentProfile = server.post("/api/groups", &admin, &json!({
+        "name":"Retirement Room",
+        "member_agent_ids":[bot.id,"agt_team_release_steward"],
+        "primary_agent_id":bot.id,
+        "visibility":"organization"
+    })).await.error_for_status().unwrap().json().await.unwrap();
+    let session: ea_protocol::SessionMeta = server.post(&format!("{path}/sessions"), &owner, &json!({
+        "title":"Keep this transcript",
+    })).await.error_for_status().unwrap().json().await.unwrap();
+    let routine = server.state.scheduler.create_full(
+        "Bot routine".into(),
+        session.cwd.clone(),
+        "Prepare the weekly report".into(),
+        ea_protocol::AgentMode::Execute,
+        ea_protocol::RoutineTrigger::Interval { seconds: 600 },
+        true,
+        Some(bot.id.clone()),
+        Some(owner.principal.id.clone()),
+        Some(session.session_id.clone()),
+        false,
+    ).unwrap();
+    server.state.agent_store.put_secret(
+        &bot.id, "fixture", "", "example.test", "Authorization", "fixture-secret"
+    ).unwrap();
+
+    for caller in [&owner, &manager] {
+        let response = server.client.delete(format!("{}{path}", server.base))
+            .header("X-EA-Session-Token", &caller.session_token)
+            .header("X-EA-Principal", &admin.principal.id).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    let forged = server.client.delete(format!("{}{path}", server.base))
+        .header("X-EA-Principal", &admin.principal.id).send().await.unwrap();
+    assert_eq!(forged.status(), StatusCode::UNAUTHORIZED);
+    assert!(server.state.agent_store.get(&bot.id).unwrap().is_some());
+
+    let response: Value = server.client.delete(format!("{}{path}", server.base))
+        .header("X-EA-Session-Token", &admin.session_token)
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(response["deleted"], true);
+    assert!(server.state.agent_store.get(&bot.id).unwrap().is_none());
+    assert!(server.state.agent_store.list_secrets_redacted(&bot.id).unwrap().is_empty());
+    assert!(server.state.session_store.get(&session.session_id).unwrap().is_some());
+    assert!(server.state.ensure_session_loaded(&session.session_id).await.is_none());
+    assert!(!server.state.scheduler.get(&routine.id).unwrap().unwrap().enabled);
+    let group = server.state.agent_store.get(&group.id).unwrap().unwrap();
+    assert!(!group.member_agent_ids.contains(&bot.id));
+    assert_eq!(group.primary_agent_id.as_deref(), Some("agt_team_release_steward"));
+}

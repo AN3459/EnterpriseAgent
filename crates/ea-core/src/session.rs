@@ -102,6 +102,7 @@ type ScopedEmit = Arc<dyn Fn(EventMsg, Option<String>) + Send + Sync>;
 pub struct SessionHandle {
     pub meta: Arc<Mutex<SessionMeta>>,
     is_group_session: bool,
+    lifetime: CancellationToken,
     sq_tx: mpsc::UnboundedSender<SessionCommand>,
     eq_tx: broadcast::Sender<Event>,
     pending_approvals: Arc<DashMap<String, oneshot::Sender<DecisionKind>>>,
@@ -343,9 +344,11 @@ impl SessionHandle {
         }
 
         let live_agent_profile = Arc::new(RwLock::new(runtime_cfg.agent_profile.clone()));
+        let lifetime = CancellationToken::new();
         let handle = Self {
             meta: meta_arc.clone(),
             is_group_session: is_group,
+            lifetime: lifetime.clone(),
             sq_tx,
             eq_tx,
             pending_approvals: pending_approvals.clone(),
@@ -363,6 +366,7 @@ impl SessionHandle {
 
         tokio::spawn(run_session_actor(
             sq_rx,
+            lifetime,
             meta_arc,
             is_group,
             runtime_cfg.default_speaker,
@@ -544,6 +548,15 @@ impl SessionHandle {
         }
     }
 
+    /// Retires this live actor and cancels its current turn, including a turn just queued.
+    pub fn retire(&self) {
+        self.lifetime.cancel();
+        self.pending_approvals.clear();
+        for id in self.pty_manager.list_ids() {
+            self.pty_manager.kill(&id);
+        }
+    }
+
     /// Submits an operation to the Session Actor.
     /// Control-plane operations (`ApprovalDecision`, `Interrupt`, `Steer`) bypass turn blocking immediately!
     pub fn submit(&self, sub: Submission) -> anyhow::Result<()> {
@@ -677,6 +690,7 @@ fn append_live_state_reminder(messages: &mut Vec<LlmMessage>, parts: &[String]) 
 #[allow(clippy::too_many_arguments)]
 async fn run_session_actor(
     mut sq_rx: mpsc::UnboundedReceiver<SessionCommand>,
+    lifetime: CancellationToken,
     meta: Arc<Mutex<SessionMeta>>,
     is_group_session: bool,
     default_speaker: Option<MessageAuthor>,
@@ -787,7 +801,11 @@ async fn run_session_actor(
         }
     }
 
-    while let Some(command) = sq_rx.recv().await {
+    while let Some(command) = tokio::select! {
+        biased;
+        _ = lifetime.cancelled() => None,
+        command = sq_rx.recv() => command,
+    } {
         let (sub, completion) = match command {
             SessionCommand::Submit(sub, completion) => (sub, completion),
             SessionCommand::RecordDuplicateReply { prompt, attachments, reply } => {
@@ -864,7 +882,7 @@ async fn run_session_actor(
             }
             Op::CompactNow => {
                 let prov = meta.lock().provider.clone();
-                let cancel = CancellationToken::new();
+                let cancel = lifetime.child_token();
                 if let Some(memory) = &memory_store {
                     let snapshot = meta.lock().clone();
                     crate::context::flush_memories_before_compaction(
@@ -951,7 +969,7 @@ async fn run_session_actor(
             } => {
                 let turn_id = format!("turn_{}", &Uuid::new_v4().to_string()[..8]);
                 let turn_started_at = std::time::Instant::now();
-                let cancel = CancellationToken::new();
+                let cancel = lifetime.child_token();
                 *active_turn_cancel.lock() = Some(cancel.clone());
 
                 let (mode, provider, session_id, agent_id_snap, caller_id_snap, caller_name_snap) = {
