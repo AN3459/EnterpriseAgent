@@ -20,6 +20,8 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+xai-grok-extra-ca = { workspace = true }
+xai-grok-image = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

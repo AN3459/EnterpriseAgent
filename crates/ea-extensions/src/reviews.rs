@@ -32,12 +32,9 @@ impl TeamReviewStore {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(db_path)?;
+        let conn = xai_sqlite_journal::JournalMode::for_db_path(db_path).open(db_path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA busy_timeout = 5000;
-             PRAGMA synchronous = NORMAL;
-             CREATE TABLE IF NOT EXISTS team_review_items (
+            "CREATE TABLE IF NOT EXISTS team_review_items (
                  id TEXT PRIMARY KEY,
                  agent_id TEXT NOT NULL,
                  kind TEXT NOT NULL,

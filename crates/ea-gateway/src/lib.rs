@@ -797,9 +797,14 @@ impl GatewayState {
             .clone()
             .filter(|u| !u.trim().is_empty())
         {
-            let payload = serde_json::to_value(&rec).unwrap_or_default();
+            let mut payload = serde_json::to_value(&rec).unwrap_or_default();
+            xai_grok_secrets::redact_json_string_values(&mut payload);
             tokio::spawn(async move {
-                let _ = reqwest::Client::new().post(url).json(&payload).send().await;
+                if let Ok(client) = xai_grok_extra_ca::build_reqwest_client(|b| {
+                    b.timeout(std::time::Duration::from_secs(10))
+                }) {
+                    let _ = client.post(url).json(&payload).send().await;
+                }
             });
         }
         Some(rec)

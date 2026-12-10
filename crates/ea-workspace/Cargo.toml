@@ -18,6 +18,9 @@ serde_json = { workspace = true }
 similar = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
+xai-grok-paths = { workspace = true }
+xai-tty-utils = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+xai-test-utils = { workspace = true }

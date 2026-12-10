@@ -19,7 +19,17 @@ serde = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+xai-crash-handler = { workspace = true }
+xai-dirs = { workspace = true }
+xai-grok-diag-server = { workspace = true }
+xai-grok-extra-ca = { workspace = true }
+xai-grok-lifecycle = { workspace = true }
+xai-grok-workspace-daemon = { workspace = true }
+xai-system-power = { workspace = true }
+xai-tracing-macros = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+xai-test-utils = { workspace = true }

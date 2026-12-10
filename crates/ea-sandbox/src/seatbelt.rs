@@ -126,9 +126,9 @@ async fn run_unix_shell(
             .env("no_proxy", "127.0.0.1");
     }
 
-    // Put child into its own process group so timeouts/interrupts reap the whole tree.
-    #[cfg(unix)]
-    cmd.process_group(0);
+    // Detach from the controlling TTY and put child into its own session/process group so
+    // timeouts/interrupts reap the whole tree and interactive prompts cannot block on /dev/tty.
+    xai_tty_utils::detach_command(&mut cmd);
 
     let mut child = cmd
         .spawn()

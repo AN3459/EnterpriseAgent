@@ -21,4 +21,7 @@ tempfile = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+xai-grok-extra-ca = { workspace = true }
 xai-hooks-plugins-types = { path = "../../vendor/grok-build/xai-hooks-plugins-types" }
+xai-sqlite-journal = { workspace = true }
+xai-tty-utils = { workspace = true }

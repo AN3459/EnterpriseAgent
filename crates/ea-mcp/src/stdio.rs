@@ -53,8 +53,7 @@ impl StdioMcpClient {
         if isolate_home && let Some(path) = cmd.as_std().get_current_dir().map(Path::to_path_buf) {
             cmd.env("HOME", &path).env("TMPDIR", &path).env("USERPROFILE", path);
         }
-        #[cfg(unix)]
-        cmd.process_group(0);
+        xai_tty_utils::detach_command(&mut cmd);
 
         let mut child = cmd
             .spawn()

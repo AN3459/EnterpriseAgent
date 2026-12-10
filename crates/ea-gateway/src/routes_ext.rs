@@ -116,10 +116,10 @@ pub async fn login_handler(
     }
 
     let (principal, source) = if let Some(ext_url) = external_directory_auth_url() {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
-            .build()
-            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+        let client = xai_grok_extra_ca::build_reqwest_client(|b| {
+            b.timeout(std::time::Duration::from_secs(5))
+        })
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
         let resp = client
             .post(&ext_url)
             .json(&json!({ "employee_id": account, "password": req.password }))

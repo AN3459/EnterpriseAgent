@@ -16,12 +16,9 @@ impl NotificationStore {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(db_path)?;
+        let conn = xai_sqlite_journal::JournalMode::for_db_path(db_path).open(db_path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA busy_timeout = 5000;
-             PRAGMA synchronous = NORMAL;
-             CREATE TABLE IF NOT EXISTS notifications (
+            "CREATE TABLE IF NOT EXISTS notifications (
                  id TEXT PRIMARY KEY,
                  recipient_principal_id TEXT NOT NULL,
                  kind TEXT NOT NULL,
@@ -58,13 +55,15 @@ impl NotificationStore {
         report_session_id: Option<&str>,
         routine_id: Option<&str>,
     ) -> anyhow::Result<NotificationRecord> {
+        let clean_title = xai_grok_secrets::redact_secrets(title);
+        let clean_body = xai_grok_secrets::redact_secrets(body);
         let rec = NotificationRecord {
             id: format!("ntf_{}", &Uuid::new_v4().to_string()[..12]),
             recipient_principal_id: recipient_principal_id.to_string(),
             kind: kind.to_string(),
             priority,
-            title: title.chars().take(200).collect(),
-            body: body.chars().take(2000).collect(),
+            title: clean_title.chars().take(200).collect(),
+            body: clean_body.chars().take(2000).collect(),
             agent_id: agent_id.map(ToString::to_string),
             agent_name: agent_name.map(ToString::to_string),
             target_session_id: target_session_id.map(ToString::to_string),
@@ -348,4 +347,32 @@ pub fn state_change_notifier(
             state.notify_agent_state_changed(agent_id, families);
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_store_redacts_secrets_in_title_and_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = NotificationStore::open(&dir.path().join("ntf.db")).unwrap();
+        let rec = store
+            .insert(
+                "usr_alice",
+                "info",
+                NotificationPriority::Info,
+                "Alert password=topsecretpassword99",
+                "Webhook failed with token sk-test_abcdefghijklmnopqrstuvwxyz0123 and https://hooks.example.com/cb?token=verysecretparam",
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(!rec.title.contains("topsecretpassword99"));
+        assert!(!rec.body.contains("sk-test_abcdefghijklmnopqrstuvwxyz0123"));
+        assert!(!rec.body.contains("verysecretparam"));
+    }
 }

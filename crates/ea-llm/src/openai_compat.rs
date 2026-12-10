@@ -16,7 +16,7 @@ use crate::LlmClient;
 use crate::think_split::ThinkTagSplitter;
 use crate::types::{
     LlmError, LlmImageRef, LlmMessage, LlmResponse, LlmUsage, StreamChunk, ToolCallSpec,
-    ToolDefinition, raster_image_mime,
+    ToolDefinition,
 };
 
 const MAX_VISION_IMAGES: usize = 6;
@@ -60,14 +60,28 @@ fn encode_image(image: &LlmImageRef, remaining_bytes: u64) -> Option<(Value, u64
         .take(limit + 1)
         .read_to_end(&mut data)
         .ok()?;
-    let bytes = data.len() as u64;
-    if bytes > limit || raster_image_mime(&data)? != image.mime_type {
+    if (data.len() as u64) > limit {
         return None;
     }
-    let url = format!("data:{};base64,{}", image.mime_type, STANDARD.encode(data));
+    let (payload_bytes, mime) = if xai_grok_image::needs_endpoint_transcode(&data) {
+        xai_grok_image::validate_image_bytes(&data).ok()?;
+        let transcoded = xai_grok_image::transcode_to_endpoint_png(&data)?.ok()?;
+        if (transcoded.len() as u64) > limit {
+            return None;
+        }
+        (transcoded, "image/png")
+    } else {
+        if !xai_grok_image::image_structurally_complete(&data) {
+            return None;
+        }
+        let (_w, _h, detected_mime) = xai_grok_image::validate_image_bytes(&data).ok()?;
+        (data, detected_mime)
+    };
+    let encoded_len = payload_bytes.len() as u64;
+    let url = format!("data:{mime};base64,{}", STANDARD.encode(payload_bytes));
     Some((
         json!({ "type": "image_url", "image_url": { "url": url } }),
-        bytes,
+        encoded_len,
     ))
 }
 
@@ -83,12 +97,12 @@ impl Default for OpenAiCompatClient {
 
 impl OpenAiCompatClient {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            // Large local prefill on Mac Studio Qwen 3.8 Next can take time before first token.
-            .read_timeout(Duration::from_secs(300))
-            .build()
-            .expect("reqwest client");
+        let client = xai_grok_extra_ca::build_reqwest_client(|b| {
+            b.connect_timeout(Duration::from_secs(15))
+                // Large local prefill on Mac Studio Qwen 3.8 Next can take time before first token.
+                .read_timeout(Duration::from_secs(300))
+        })
+        .expect("reqwest client");
         Self { client }
     }
 }
@@ -732,5 +746,41 @@ mod tests {
         assert_eq!(arr[2]["reasoning_content"], "");
         assert_eq!(arr[3]["reasoning_content"], "need to inspect dir");
         assert_eq!(arr[3]["tool_calls"][0]["id"], "call_1");
+    }
+
+    #[test]
+    fn rejects_truncated_png_and_transcodes_bmp_to_png() {
+        let workspace = tempfile::tempdir().unwrap();
+
+        // 1. Truncated PNG stub must be rejected before hitting vision endpoint.
+        let truncated_path = workspace.path().join("truncated.png");
+        std::fs::write(&truncated_path, b"\x89PNG\r\n\x1a\n").unwrap();
+        let truncated = LlmImageRef {
+            attachment_id: "att_trunc".into(),
+            filename: "truncated.png".into(),
+            mime_type: "image/png".into(),
+            storage_path: truncated_path.to_string_lossy().into_owned(),
+        };
+        assert!(encode_image(&truncated, MAX_IMAGE_BYTES).is_none());
+
+        // 2. Valid 1x1 24-bit BMP must be validated and transparently transcoded to PNG.
+        // 14-byte BITMAPFILEHEADER + 40-byte BITMAPINFOHEADER + 4-byte padded RGB row = 58 bytes.
+        let bmp_bytes: Vec<u8> = vec![
+            b'B', b'M', 58, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, // File header
+            40, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 24, 0, // Info header (1x1, 24bpp)
+            0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // Sizes
+            0x00, 0x80, 0xff, 0x00, // 1 BGR pixel + 1 pad byte
+        ];
+        let bmp_path = workspace.path().join("sample.bmp");
+        std::fs::write(&bmp_path, bmp_bytes).unwrap();
+        let bmp_ref = LlmImageRef {
+            attachment_id: "att_bmp".into(),
+            filename: "sample.bmp".into(),
+            mime_type: "image/bmp".into(),
+            storage_path: bmp_path.to_string_lossy().into_owned(),
+        };
+        let (encoded, _) = encode_image(&bmp_ref, MAX_IMAGE_BYTES).expect("bmp should transcode");
+        let url = encoded["image_url"]["url"].as_str().unwrap();
+        assert!(url.starts_with("data:image/png;base64,"));
     }
 }

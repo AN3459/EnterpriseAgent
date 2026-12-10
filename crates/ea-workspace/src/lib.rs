@@ -4,6 +4,8 @@ pub mod patch;
 
 use std::path::{Component, Path, PathBuf};
 
+pub use xai_grok_paths::{AbsPathBuf, RelPathBuf, normalize_lexically};
+
 #[derive(Debug, thiserror::Error)]
 pub enum WorkspaceError {
     #[error("path escapes workspace root: {0}")]
@@ -41,10 +43,10 @@ pub fn resolve_workspace_path(
     };
 
     // Normalize `.` and `..` lexically first to find deepest existing ancestor.
-    let normalized = lexical_normalize(&joined);
+    let normalized = normalize_lexically(&joined);
     let resolved = canonicalize_with_nonexistent_tail(&normalized)?;
 
-    if !resolved.starts_with(&root) {
+    if !path_contains(&root, &resolved) {
         return Err(WorkspaceError::PathEscape(trimmed.to_string()));
     }
 
@@ -73,12 +75,12 @@ pub fn resolve_readable_path(
             if !candidate.is_absolute() || extra_read_roots.is_empty() {
                 return Err(WorkspaceError::PathEscape(trimmed.to_string()));
             }
-            let normalized = lexical_normalize(candidate);
+            let normalized = normalize_lexically(candidate);
             let resolved = canonicalize_with_nonexistent_tail(&normalized)?;
             for extra in extra_read_roots {
                 if extra.exists()
                     && let Ok(canon_extra) = dunce::canonicalize(extra)
-                    && resolved.starts_with(&canon_extra)
+                    && path_contains(&canon_extra, &resolved)
                 {
                     return Ok(resolved);
                 }
@@ -111,20 +113,14 @@ fn is_protected_write_rel(rel: &Path) -> bool {
     false
 }
 
-fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp);
-                }
-            }
-            other => out.push(other),
-        }
+fn path_contains(root: &Path, target: &Path) -> bool {
+    match (
+        AbsPathBuf::new(root.to_path_buf()),
+        AbsPathBuf::new(target.to_path_buf()),
+    ) {
+        (Ok(root_abs), Ok(target_abs)) => root_abs.contains_path(&target_abs),
+        _ => target.starts_with(root),
     }
-    out
 }
 
 fn canonicalize_with_nonexistent_tail(path: &Path) -> Result<PathBuf, WorkspaceError> {
@@ -201,5 +197,24 @@ mod readable_path_tests {
         .expect_err("edit_file must never accept extra read roots");
         assert!(matches!(write_err, WorkspaceError::PathEscape(_)));
         assert_eq!(std::fs::read_to_string(&attachment).unwrap(), "attachment body\n");
+    }
+
+    #[test]
+    fn hermetic_git_with_safe_paths_and_detached_shadow_checkpoints() {
+        xai_test_utils::require_git!();
+        let ws = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        xai_test_utils::git::init_git_repo(ws.path());
+        std::fs::write(ws.path().join("README.md"), "v1\n").unwrap();
+        xai_test_utils::git::git_commit_all(ws.path(), "init");
+
+        let resolved = resolve_workspace_path(ws.path(), "sub/../README.md", false).unwrap();
+        let abs_root = AbsPathBuf::new(dunce::canonicalize(ws.path()).unwrap()).unwrap();
+        let abs_file = AbsPathBuf::new(resolved).unwrap();
+        assert!(abs_root.contains_path(&abs_file));
+
+        let mgr = checkpoint::ShadowGitCheckpointManager::new(data.path(), "sess_hermetic").unwrap();
+        let cp = mgr.create_checkpoint(ws.path(), "before edit", None).unwrap();
+        assert!(!cp.checkpoint_id.is_empty());
     }
 }

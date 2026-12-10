@@ -28,12 +28,9 @@ impl HookManager {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(db_path)?;
+        let conn = xai_sqlite_journal::JournalMode::for_db_path(db_path).open(db_path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA busy_timeout = 5000;
-             PRAGMA synchronous = NORMAL;
-             CREATE TABLE IF NOT EXISTS hooks (
+            "CREATE TABLE IF NOT EXISTS hooks (
                  id TEXT PRIMARY KEY,
                  name TEXT NOT NULL,
                  event TEXT NOT NULL,
@@ -44,10 +41,10 @@ impl HookManager {
                  created_at_ms INTEGER NOT NULL
              );",
         )?;
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10))
-            .build()?;
+        let http = xai_grok_extra_ca::build_reqwest_client(|b| {
+            b.connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(10))
+        })?;
         Ok(Self {
             conn: Mutex::new(conn),
             http,
@@ -164,6 +161,7 @@ impl HookManager {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .kill_on_drop(true);
+                xai_tty_utils::detach_command(&mut cmd);
                 if let Ok(mut child) = cmd.spawn() {
                     if let Some(mut stdin) = child.stdin.take() {
                         let bytes = serde_json::to_vec(payload).unwrap_or_default();
@@ -206,9 +204,8 @@ pub async fn send_outbound_notification(webhook_url: &str, title: &str, text: &s
         "text": combined,
         "content": { "text": combined }
     });
-    if let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
+    if let Ok(client) =
+        xai_grok_extra_ca::build_reqwest_client(|b| b.timeout(Duration::from_secs(8)))
     {
         let _ = client.post(trimmed).json(&body).send().await;
     }

@@ -34,6 +34,7 @@ url = { workspace = true }
 uuid = { workspace = true }
 xai-circuit-breaker = { workspace = true }
 xai-sqlite-journal = { workspace = true }
+xai-tty-utils = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }

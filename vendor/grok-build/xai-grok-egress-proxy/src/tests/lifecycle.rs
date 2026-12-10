@@ -84,8 +84,12 @@ async fn explicit_abort_joins_active_tasks_and_drops_resources() {
     connector.push_io(HeldIo {
         _drop_signal: DropSignal(Some(dropped_tx)),
     });
-    let mut fixture =
-        Fixture::start_with(allow(&["http://allowed.example"]), resolver, connector).await;
+    let mut fixture = Fixture::start_with(
+        allow(&["http://allowed.example"]),
+        resolver,
+        connector.clone(),
+    )
+    .await;
     let address = fixture.addr();
     let auth = fixture.auth();
     let client = tokio::spawn(async move {
@@ -97,16 +101,21 @@ async fn explicit_abort_joins_active_tasks_and_drops_resources() {
         let mut response = Vec::new();
         let _ = stream.read_to_end(&mut response).await;
     });
-    for _ in 0..20 {
-        if fixture.handle.tracked_tasks() == 1 {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if fixture.handle.tracked_tasks() == 1 && connector.peers.lock().unwrap().is_empty() {
             break;
         }
-        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     assert_eq!(fixture.handle.tracked_tasks(), 1);
+    assert!(connector.peers.lock().unwrap().is_empty());
     assert!(dropped_rx.try_recv().is_err());
     fixture.handle.abort().await.unwrap();
-    dropped_rx.await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), dropped_rx)
+        .await
+        .expect("abort should drop active upstream connector")
+        .unwrap();
     assert_eq!(fixture.handle.tracked_tasks(), 0);
     assert!(!fixture.handle.is_running());
     assert!(TcpStream::connect(address).await.is_err());

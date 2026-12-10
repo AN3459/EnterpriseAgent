@@ -7,6 +7,12 @@ use uuid::Uuid;
 
 use crate::WorkspaceError;
 
+fn detached_git() -> Command {
+    let mut cmd = Command::new("git");
+    xai_tty_utils::detach_std_command(&mut cmd);
+    cmd
+}
+
 /// Non-invasive Shadow Git checkpoint manager.
 /// Keeps a bare Git object store in `<data_dir>/checkpoints/<session_id>/git`
 /// and NEVER mutates the user's `<workspace>/.git/index` or working tree history.
@@ -25,7 +31,7 @@ impl ShadowGitCheckpointManager {
 
         if !shadow_git_dir.exists() {
             std::fs::create_dir_all(&shadow_git_dir)?;
-            let out = Command::new("git")
+            let out = detached_git()
                 .arg("init")
                 .arg("--bare")
                 .arg(&shadow_git_dir)
@@ -147,7 +153,7 @@ impl ShadowGitCheckpointManager {
     }
 
     fn git_cmd(&self, work_tree: &Path) -> Command {
-        let mut cmd = Command::new("git");
+        let mut cmd = detached_git();
         cmd.env("GIT_DIR", &self.shadow_git_dir)
             .env("GIT_WORK_TREE", work_tree)
             .env("GIT_INDEX_FILE", &self.shadow_index)
@@ -203,7 +209,7 @@ impl WorktreeGuard {
         }
 
         if canonical.join(".git").exists() {
-            let out = Command::new("git")
+            let out = detached_git()
                 .current_dir(&canonical)
                 .args(["worktree", "add", "--detach"])
                 .arg(&wt_path)
@@ -231,7 +237,7 @@ impl WorktreeGuard {
 impl Drop for WorktreeGuard {
     fn drop(&mut self) {
         if self.is_git_worktree {
-            let _ = Command::new("git")
+            let _ = detached_git()
                 .current_dir(&self.parent_repo)
                 .args(["worktree", "remove", "--force"])
                 .arg(&self.path)
@@ -259,7 +265,7 @@ pub fn create_persistent_session_worktree(
     }
 
     if canonical.join(".git").exists() {
-        let out = Command::new("git")
+        let out = detached_git()
             .current_dir(&canonical)
             .args(["worktree", "add", "--detach"])
             .arg(&wt_path)
@@ -303,11 +309,11 @@ pub fn diff_worktree_status(worktree_cwd: &Path) -> Result<String, WorkspaceErro
     if !worktree_cwd.join(".git").exists() {
         return Ok("Workspace is an isolated non-git copy (use Shadow Git checkpoints to review per-turn changes).".to_string());
     }
-    let status_out = Command::new("git")
+    let status_out = detached_git()
         .current_dir(worktree_cwd)
         .args(["status", "--short"])
         .output()?;
-    let diff_out = Command::new("git")
+    let diff_out = detached_git()
         .current_dir(worktree_cwd)
         .args(["diff", "HEAD"])
         .output()?;
@@ -360,12 +366,12 @@ pub fn apply_worktree_to_source_repo(
     }
 
     // Track untracked files with intent-to-add so they are included in `git diff HEAD`.
-    let _ = Command::new("git")
+    let _ = detached_git()
         .current_dir(worktree_cwd)
         .args(["add", "-N", "."])
         .output();
 
-    let names_out = Command::new("git")
+    let names_out = detached_git()
         .current_dir(worktree_cwd)
         .args([
             "diff",
@@ -399,7 +405,7 @@ pub fn apply_worktree_to_source_repo(
         });
     }
 
-    let diff_out = Command::new("git")
+    let diff_out = detached_git()
         .current_dir(worktree_cwd)
         .args([
             "diff",
@@ -432,7 +438,7 @@ pub fn apply_worktree_to_source_repo(
 
     // Strict `--check` without `--3way` fails before touching `source_repo_cwd` on any conflict
     // instead of writing `<<<<<<< ours` conflict markers into the user's checkout.
-    let check_out = Command::new("git")
+    let check_out = detached_git()
         .current_dir(source_repo_cwd)
         .args(["apply", "--check"])
         .arg(&patch_path)
@@ -482,7 +488,7 @@ pub fn apply_worktree_to_source_repo(
         });
     }
 
-    let apply_out = Command::new("git")
+    let apply_out = detached_git()
         .current_dir(source_repo_cwd)
         .args(["apply"])
         .arg(&patch_path)

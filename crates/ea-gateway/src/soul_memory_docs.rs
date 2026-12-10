@@ -84,6 +84,9 @@ pub fn render_soul_markdown(agent: &AgentProfile) -> BotMarkdownDocView {
         .chars()
         .take(90)
         .collect();
+    let entry_count = xai_grok_markdown_core::analyze(&markdown)
+        .stats
+        .headings() as usize;
     BotMarkdownDocView {
         agent_id: agent.id.clone(),
         doc_kind: "soul".to_string(),
@@ -91,7 +94,7 @@ pub fn render_soul_markdown(agent: &AgentProfile) -> BotMarkdownDocView {
         subtitle: subtitle.to_string(),
         markdown,
         preview_excerpt: preview,
-        entry_count: 3,
+        entry_count,
         memory_version: None,
         can_edit: false,
         governance_hint: governance_hint.to_string(),
@@ -427,6 +430,19 @@ pub async fn get_memory_doc(
     Ok(Json(view))
 }
 
+fn acquire_doc_lock(
+    state: &GatewayState,
+    agent_id: &str,
+) -> Result<xai_grok_file_lock::LockedFile, (StatusCode, String)> {
+    let locks_dir = state.data_dir.join("locks");
+    std::fs::create_dir_all(&locks_dir)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let opts = xai_grok_file_lock::LockOptions::new()
+        .with_poll(std::time::Duration::from_secs(5), std::time::Duration::from_millis(10));
+    xai_grok_file_lock::lock_file(&locks_dir.join(format!("doc_{agent_id}.lock")), &opts)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
 pub async fn put_soul_doc(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -439,6 +455,11 @@ pub async fn put_soul_doc(
             StatusCode::FORBIDDEN,
             "Only System Administrators or designated Team Bot / Group Managers may edit SOUL.md or MEMORY.md".to_string(),
         ));
+    }
+    let _doc_lock = acquire_doc_lock(&state, &agent.id)?;
+    let analysis = xai_grok_markdown_core::analyze(&req.markdown);
+    if !analysis.issues.is_empty() {
+        tracing::debug!(agent_id = %agent.id, issues = ?analysis.issues, "SOUL.md structural markdown notes");
     }
     apply_soul_markdown(&mut agent, &req.markdown)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -465,6 +486,11 @@ pub async fn put_memory_doc(
             StatusCode::FORBIDDEN,
             "Only System Administrators or designated Team Bot / Group Managers may edit SOUL.md or MEMORY.md".to_string(),
         ));
+    }
+    let _doc_lock = acquire_doc_lock(&state, &agent.id)?;
+    let analysis = xai_grok_markdown_core::analyze(&req.markdown);
+    if !analysis.issues.is_empty() {
+        tracing::debug!(agent_id = %agent.id, issues = ?analysis.issues, "MEMORY.md structural markdown notes");
     }
     let memory_agent_id = resolve_doc_memory_agent_id(&agent);
     let (summary, entries) = parse_memory_markdown(&req.markdown);

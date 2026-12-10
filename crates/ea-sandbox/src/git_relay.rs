@@ -52,17 +52,17 @@ impl GitRelay {
         let port = listener.local_addr()?.port();
         let prefix = format!("/{}/", uuid::Uuid::new_v4().simple());
         let local = format!("http://127.0.0.1:{port}{prefix}");
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            // Git negotiates HTTP content coding and decodes the response itself.
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .no_zstd()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(120))
-            .build()?;
+        let client = xai_grok_extra_ca::build_reqwest_client(|b| {
+            b.no_proxy()
+                // Git negotiates HTTP content coding and decodes the response itself.
+                .no_gzip()
+                .no_brotli()
+                .no_deflate()
+                .no_zstd()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(120))
+        })?;
         let router = Router::new()
             .fallback(forward)
             .with_state(Arc::new(GitRemote {

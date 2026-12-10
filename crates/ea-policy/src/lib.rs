@@ -52,11 +52,21 @@ impl AuditStore {
         decision: &str,
         reason: &str,
     ) -> anyhow::Result<()> {
+        let redacted_target = xai_grok_secrets::redact_secrets(target);
+        let redacted_reason = xai_grok_secrets::redact_secrets(reason);
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO audit_events (timestamp_ms, session_id, actor, category, target, decision, reason)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![now_ms(), session_id, actor, category, target, decision, reason],
+            params![
+                now_ms(),
+                session_id,
+                actor,
+                category,
+                redacted_target.as_ref(),
+                decision,
+                redacted_reason.as_ref()
+            ],
         )?;
         Ok(())
     }
@@ -383,5 +393,28 @@ mod tests {
             strict.evaluate_shell("s1", "rm -rf /"),
             PolicyVerdict::Deny { .. }
         ));
+    }
+
+    #[test]
+    fn audit_store_redacts_api_keys_bearer_jwts_and_query_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuditStore::open(&dir.path().join("audit.db")).unwrap();
+        store
+            .record(
+                "sess_secret",
+                "usr_alice",
+                "shell",
+                "curl https://api.example.com/v1?api_key=supersecret123456 -H 'Authorization: Bearer my_secret_token_abcdef123456'",
+                "allow",
+                "matched sk-proj_abcdefghijklmnopqrstuvwxyz123456 and eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.signaturevalue1234",
+            )
+            .unwrap();
+        let items = store.list_recent(Some("sess_secret"), 10).unwrap();
+        assert_eq!(items.len(), 1);
+        let rec = &items[0];
+        assert!(!rec.target.contains("supersecret123456"));
+        assert!(!rec.target.contains("my_secret_token_abcdef123456"));
+        assert!(!rec.reason.contains("sk-proj_abcdefghijklmnopqrstuvwxyz123456"));
+        assert!(!rec.reason.contains("signaturevalue1234"));
     }
 }

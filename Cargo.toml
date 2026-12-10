@@ -17,6 +17,20 @@ members = [
     "vendor/grok-build/xai-prompt-queue",
     "vendor/grok-build/xai-sqlite-journal",
     "vendor/grok-build/xai-grok-file-lock",
+    "vendor/grok-build/xai-tty-utils",
+    "vendor/grok-build/xai-grok-paths",
+    "vendor/grok-build/xai-dirs",
+    "vendor/grok-build/xai-grok-extra-ca",
+    "vendor/grok-build/xai-grok-image",
+    "vendor/grok-build/xai-grok-secrets",
+    "vendor/grok-build/xai-grok-markdown-core",
+    "vendor/grok-build/xai-crash-handler",
+    "vendor/grok-build/xai-system-power",
+    "vendor/grok-build/xai-grok-diag-server",
+    "vendor/grok-build/xai-grok-lifecycle",
+    "vendor/grok-build/xai-grok-workspace-daemon",
+    "vendor/grok-build/xai-tracing-macros",
+    "vendor/grok-build/xai-test-utils",
     "crates/ea-protocol",
     "crates/ea-llm",
     "crates/ea-policy",
@@ -54,11 +68,14 @@ arc-swap = "1.7"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["macros", "ws"] }
 backon = "1.6"
+backtrace = "0.3"
 base64 = "0.22"
 blake3 = "1"
 bytes = "1"
+camino = "1.1.10"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
+crc32fast = "1.4"
 dashmap = "6"
 dunce = "1"
 eventsource-stream = "0.2"
@@ -68,18 +85,27 @@ futures-util = "0.3"
 http = "1"
 httparse = "1"
 ignore = "0.4"
+image = { version = "0.25.10", default-features = false }
 libc = "0.2"
 log = { version = "0.4", features = ["kv", "kv_unstable"] }
 minijinja = "2.9"
+nix = { version = "0.30", features = ["poll", "process", "signal", "sched", "term", "mount", "fs", "ioctl", "mman", "reboot", "user"] }
 notify = "8"
 oauth2 = "5"
 parking_lot = "0.12"
 portable-pty = "0.9"
+pretty_assertions = "1"
+prometheus = { version = "0.14", features = ["process"] }
+pulldown-cmark = "0.13"
 rand = "0.9"
+rcgen = { version = "0.13", features = ["pem"] }
 reflink-copy = "0.1"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2"] }
+runfiles = "0.1"
 rusqlite = { version = "0.37", features = ["bundled"] }
+rustls = { version = "0.23", features = ["aws-lc-rs"] }
+rustls-native-certs = "0.8"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -98,6 +124,7 @@ tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["rt", "io"] }
 toml = "0.8"
 toml_edit = "0.22"
+tower = "0.5"
 tower-http = { version = "0.6", features = ["cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
@@ -106,13 +133,30 @@ tree-sitter-bash = "0.25"
 typeshare = "1"
 url = "2"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
+webpki-roots = "0.26"
+windows = { version = "0.61", features = ["Win32_Security", "Win32_Security_Authorization", "Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Console", "Win32_System_Pipes"] }
+zbus = "5"
 xai-circuit-breaker = { path = "vendor/grok-build/xai-circuit-breaker" }
 xai-computer-hub-core = { path = "vendor/grok-build/xai-computer-hub-core" }
+xai-crash-handler = { path = "vendor/grok-build/xai-crash-handler" }
+xai-dirs = { path = "vendor/grok-build/xai-dirs" }
+xai-grok-diag-server = { path = "vendor/grok-build/xai-grok-diag-server" }
+xai-grok-extra-ca = { path = "vendor/grok-build/xai-grok-extra-ca" }
 xai-grok-file-lock = { path = "vendor/grok-build/xai-grok-file-lock" }
+xai-grok-image = { path = "vendor/grok-build/xai-grok-image" }
+xai-grok-lifecycle = { path = "vendor/grok-build/xai-grok-lifecycle" }
+xai-grok-markdown-core = { path = "vendor/grok-build/xai-grok-markdown-core" }
+xai-grok-paths = { path = "vendor/grok-build/xai-grok-paths" }
+xai-grok-secrets = { path = "vendor/grok-build/xai-grok-secrets" }
+xai-grok-workspace-daemon = { path = "vendor/grok-build/xai-grok-workspace-daemon" }
 xai-message-delivery-core = { path = "vendor/grok-build/xai-message-delivery-core" }
 xai-prompt-queue = { path = "vendor/grok-build/xai-prompt-queue" }
 xai-sqlite-journal = { path = "vendor/grok-build/xai-sqlite-journal" }
+xai-system-power = { path = "vendor/grok-build/xai-system-power" }
+xai-test-utils = { path = "vendor/grok-build/xai-test-utils" }
 xai-tool-protocol = { path = "vendor/grok-build/xai-tool-protocol" }
 xai-tool-runtime = { path = "vendor/grok-build/xai-tool-runtime" }
 xai-tool-types = { path = "vendor/grok-build/xai-tool-types" }
+xai-tracing-macros = { path = "vendor/grok-build/xai-tracing-macros" }
+xai-tty-utils = { path = "vendor/grok-build/xai-tty-utils" }
 ptyctl = { path = "vendor/grok-build/ptyctl" }

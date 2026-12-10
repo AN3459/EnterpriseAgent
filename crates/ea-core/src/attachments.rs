@@ -141,6 +141,17 @@ fn index_path(data_dir: &Path, session_id: &str) -> PathBuf {
     attachments_dir(data_dir, session_id).join("index.json")
 }
 
+pub fn lock_index(
+    data_dir: &Path,
+    session_id: &str,
+) -> std::io::Result<xai_grok_file_lock::LockedFile> {
+    let dir = attachments_dir(data_dir, session_id);
+    std::fs::create_dir_all(&dir)?;
+    let opts = xai_grok_file_lock::LockOptions::new()
+        .with_poll(std::time::Duration::from_secs(5), std::time::Duration::from_millis(10));
+    xai_grok_file_lock::lock_file(&dir.join("index.json.lock"), &opts).map_err(std::io::Error::other)
+}
+
 pub fn read_index(data_dir: &Path, session_id: &str) -> Vec<AttachmentRef> {
     let path = index_path(data_dir, session_id);
     std::fs::read_to_string(path)
@@ -174,6 +185,19 @@ pub fn store(
     let name = sanitize_filename(name);
     let (mime_type, kind) = classify_mime_and_kind(&name, mime);
     ensure!(bytes.len() <= MAX_FILE_BYTES, "Attachment exceeds 50 MB");
+    let mime_type = if kind == "image" && mime_type != "image/svg+xml" {
+        match xai_grok_image::validate_image_bytes(bytes) {
+            Ok((_w, _h, detected_mime)) => detected_mime.to_string(),
+            Err(err) => {
+                // Keep storing small/stub image uploads rather than rejecting existing API callers,
+                // while ea-llm enforces strict pixel validation before sending vision payloads.
+                tracing::debug!(filename = %name, error = %err, "attachment image bytes failed strict validation");
+                mime_type
+            }
+        }
+    } else {
+        mime_type
+    };
     let id = Uuid::new_v4().simple().to_string();
     let dir = attachments_dir(data_dir, session_id);
     std::fs::create_dir_all(&dir)?;
@@ -200,6 +224,7 @@ pub fn store(
     };
 
     let _guard = INDEX_LOCK.lock();
+    let _file_lock = lock_index(data_dir, session_id)?;
     let mut index = read_index(data_dir, session_id);
     index.push(record.clone());
     if let Err(error) = write_index(data_dir, session_id, &index) {
@@ -222,4 +247,47 @@ pub fn store_file(
     file.take(MAX_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     store(data_dir, session_id, name, mime, &bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xC9, 0xFE, 0x92, 0xEF, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    #[test]
+    fn sniffs_spoofed_extension_mime_and_serializes_concurrent_stores() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_path_buf();
+
+        let att = store(&data, "sess_att", "spoofed.jpg", Some("image/jpeg"), PNG_1X1).unwrap();
+        assert_eq!(att.mime_type, "image/png");
+        assert_eq!(att.kind, "image");
+
+        let mut handles = Vec::new();
+        for idx in 0..4 {
+            let d = data.clone();
+            handles.push(std::thread::spawn(move || {
+                store(
+                    &d,
+                    "sess_att",
+                    &format!("note_{idx}.txt"),
+                    Some("text/plain"),
+                    format!("payload {idx}").as_bytes(),
+                )
+                .unwrap()
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let index = read_index(&data, "sess_att");
+        assert_eq!(index.len(), 5);
+    }
 }

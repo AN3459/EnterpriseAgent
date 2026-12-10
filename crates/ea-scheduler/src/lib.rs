@@ -34,12 +34,9 @@ impl RoutineScheduler {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(db_path)?;
+        let conn = xai_sqlite_journal::JournalMode::for_db_path(db_path).open(db_path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA busy_timeout = 5000;
-             PRAGMA synchronous = NORMAL;
-             CREATE TABLE IF NOT EXISTS routines (
+            "CREATE TABLE IF NOT EXISTS routines (
                  id TEXT PRIMARY KEY,
                  name TEXT NOT NULL,
                  cwd TEXT NOT NULL,
@@ -301,6 +298,11 @@ impl RoutineScheduler {
                 Err(e)
             }
         }
+    }
+
+    /// Wakes the background polling loop immediately (e.g., after system sleep/wake recovery).
+    pub fn notify_wake(&self) {
+        self.wake.notify_one();
     }
 
     /// Starts the background polling loop (ticks every 2 seconds + wakes on routine creation).

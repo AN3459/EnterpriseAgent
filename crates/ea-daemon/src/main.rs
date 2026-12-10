@@ -1,12 +1,20 @@
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use ea_gateway::{GatewayState, agents::AgentStore, build_router};
 use tracing_subscriber::EnvFilter;
+use xai_crash_handler::CrashHandlerConfig;
+use xai_grok_diag_server::{DiagHandle, DiagListener, DiagServeOptions};
+use xai_grok_lifecycle::{
+    HandlerName, HandlerOutcome, LifecycleBroker, LifecycleConfig, PreStopEvent, PreStopHandler,
+};
+use xai_grok_workspace_daemon::daemonize::PidFile;
+use xai_tracing_macros::timed;
 
 #[derive(Parser)]
 #[command(name = "ea-daemon", version, about = "EnterpriseAgent Headless Daemon")]
@@ -38,6 +46,15 @@ enum Commands {
         /// Allow private addresses in daemon egress policy.
         #[arg(long, env = "EA_ALLOW_PRIVATE_EGRESS")]
         allow_private_egress: bool,
+        /// Optional loopback TCP port for the diagnostics/lifecycle HTTP server (/ready, /statusz).
+        #[arg(long, env = "EA_DIAG_PORT")]
+        diag_port: Option<u16>,
+        /// Optional Unix socket path for the diagnostics/lifecycle HTTP server.
+        #[arg(long, env = "EA_DIAG_SOCKET")]
+        diag_socket: Option<PathBuf>,
+        /// Disable OS sleep assertion while the daemon is serving.
+        #[arg(long, env = "EA_ALLOW_SLEEP")]
+        allow_sleep: bool,
     },
     /// Reset the password of an existing employee in the local data directory.
     SetPassword {
@@ -65,8 +82,40 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+struct DaemonShutdownHandler {
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl PreStopHandler for DaemonShutdownHandler {
+    fn pre_stop<'a>(
+        &'a self,
+        _event: &'a PreStopEvent,
+    ) -> xai_grok_lifecycle::HandlerFuture<'a> {
+        Box::pin(async move {
+            let _ = self.shutdown_tx.send(true);
+            HandlerOutcome::Ok
+        })
+    }
+}
+
+fn build_lifecycle_broker(
+    data_dir: &std::path::Path,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+) -> anyhow::Result<LifecycleBroker> {
+    let broker = LifecycleBroker::new(LifecycleConfig {
+        image_dir: data_dir.join("lifecycle/handlers.d"),
+        state_dir: Some(data_dir.join("lifecycle/state")),
+        exec_log: data_dir.join("lifecycle/exec.log"),
+    });
+    broker.register_builtin(
+        HandlerName::try_from("daemon-shutdown")?,
+        Arc::new(DaemonShutdownHandler { shutdown_tx }),
+    )?;
+    Ok(broker)
+}
+
+fn main() -> anyhow::Result<()> {
+    xai_grok_extra_ca::ensure_default_crypto_provider();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
@@ -83,31 +132,119 @@ async fn main() -> anyhow::Result<()> {
             auth_token,
             workspace_roots,
             allow_private_egress,
+            diag_port,
+            diag_socket,
+            allow_sleep,
         } => {
             let resolved_data = data_dir.unwrap_or_else(default_data_dir);
-            let addr = SocketAddr::new(host.trim_matches(['[', ']']).parse()?, port);
-            let state = GatewayState::initialize(resolved_data.clone(), auth_token)?;
-            {
-                let mut config = state.config.write();
-                let roots_from_env = std::env::var_os("EA_WORKSPACE_ROOTS").unwrap_or_default();
-                for root in std::env::split_paths(&roots_from_env).chain(workspace_roots) {
-                    if !root.as_os_str().is_empty() && !config.workspace_roots.contains(&root) {
-                        config.workspace_roots.push(root);
-                    }
-                }
-                config.allow_private_egress_ips |= allow_private_egress;
+            let crash_dir = resolved_data.join("crashes");
+            if let Some(report) = xai_crash_handler::check_previous_crash(&crash_dir) {
+                tracing::warn!(
+                    signal = report.signal_name,
+                    timestamp = report.timestamp,
+                    report_path = %report.report_path.display(),
+                    "Detected crash report from previous ea-daemon run"
+                );
             }
-            state.start_background_services();
-            let router = build_router(state);
+            let _ = xai_crash_handler::install(CrashHandlerConfig {
+                app_version: env!("CARGO_PKG_VERSION").to_string(),
+                crash_dir,
+            });
 
-            let listener = tokio::net::TcpListener::bind(addr).await?;
-            tracing::info!(
-                "EnterpriseAgent Daemon listening on http://{addr} (data_dir={})",
-                resolved_data.display()
-            );
-            axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown_signal())
-                .await?;
+            let pid_path = resolved_data.join("ea-daemon.pid");
+            let _pid_lock = PidFile::acquire(&pid_path)?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "another ea-daemon instance is already running for data_dir {} (pidfile {})",
+                    resolved_data.display(),
+                    pid_path.display()
+                )
+            })?;
+            let _sleep_guard = (!allow_sleep).then(|| {
+                xai_system_power::hold_awake("EnterpriseAgent daemon active")
+            });
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(async move {
+                let addr = SocketAddr::new(host.trim_matches(['[', ']']).parse()?, port);
+                let state = timed!(try: info, "gateway_initialize", {
+                    GatewayState::initialize(resolved_data.clone(), auth_token)
+                })?;
+                {
+                    let mut config = state.config.write();
+                    let roots_from_env = std::env::var_os("EA_WORKSPACE_ROOTS").unwrap_or_default();
+                    for root in std::env::split_paths(&roots_from_env).chain(workspace_roots) {
+                        if !root.as_os_str().is_empty() && !config.workspace_roots.contains(&root) {
+                            config.workspace_roots.push(root);
+                        }
+                    }
+                    config.allow_private_egress_ips |= allow_private_egress;
+                }
+                state.start_background_services();
+
+                let scheduler_for_wake = state.scheduler.clone();
+                let _power_listener = xai_system_power::SystemPowerListener::start(move |ev| {
+                    if matches!(ev, xai_system_power::PowerEvent::DidWake) {
+                        tracing::info!("System wake event detected; waking routine scheduler");
+                        scheduler_for_wake.notify_wake();
+                    }
+                });
+
+                let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+                let lifecycle = build_lifecycle_broker(&resolved_data, shutdown_tx)?;
+                let diag = DiagHandle::new(Some(uuid::Uuid::new_v4().to_string()));
+                let mut _diag_servers = Vec::new();
+                if let Some(d_port) = diag_port {
+                    let bound = xai_grok_diag_server::serve_with(
+                        DiagListener::Tcp(d_port),
+                        diag.clone(),
+                        DiagServeOptions {
+                            log_file: None,
+                            extra_routes: lifecycle.router(),
+                        },
+                    )
+                    .await?;
+                    tracing::info!(addr = %bound.addr, "Diagnostics/Lifecycle server listening");
+                    _diag_servers.push(bound);
+                }
+                #[cfg(unix)]
+                if let Some(d_socket) = diag_socket {
+                    let bound = xai_grok_diag_server::serve_with(
+                        DiagListener::Unix(d_socket),
+                        diag.clone(),
+                        DiagServeOptions {
+                            log_file: None,
+                            extra_routes: lifecycle.router(),
+                        },
+                    )
+                    .await?;
+                    tracing::info!(addr = %bound.addr, "Diagnostics/Lifecycle Unix socket listening");
+                    _diag_servers.push(bound);
+                }
+                #[cfg(not(unix))]
+                let _ = diag_socket;
+
+                let router = build_router(state);
+                let listener = tokio::net::TcpListener::bind(addr).await?;
+                diag.set_connected();
+                tracing::info!(
+                    "EnterpriseAgent Daemon listening on http://{addr} (data_dir={})",
+                    resolved_data.display()
+                );
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        tokio::select! {
+                            _ = shutdown_signal() => {}
+                            _ = shutdown_rx.wait_for(|v| *v) => {
+                                tracing::info!("Lifecycle pre-stop requested ea-daemon shutdown");
+                            }
+                        }
+                    })
+                    .await?;
+                diag.set_shutting_down();
+                Ok::<(), anyhow::Error>(())
+            })?;
         }
         Commands::SetPassword {
             data_dir,
@@ -143,7 +280,12 @@ async fn main() -> anyhow::Result<()> {
                 record.employee_id, record.id
             );
         }
-        Commands::Status { port, auth_token } => print_status(port, auth_token).await?,
+        Commands::Status { port, auth_token } => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(print_status(port, auth_token))?;
+        }
     }
 
     Ok(())
@@ -158,11 +300,11 @@ struct DaemonHealth {
 }
 
 async fn print_status(port: u16, auth_token: Option<String>) -> anyhow::Result<()> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(3))
-        .build()?;
+    let client = xai_grok_extra_ca::build_reqwest_client(|b| {
+        b.no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(3))
+    })?;
     let address = format!("http://127.0.0.1:{port}");
     let mut request = client.get(format!("{address}/api/health"));
     if let Some(token) = auth_token.filter(|token| !token.trim().is_empty()) {
@@ -191,10 +333,90 @@ async fn print_status(port: u16, auth_token: Option<String>) -> anyhow::Result<(
 }
 
 fn default_data_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".enterprise-agent")
+    xai_dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".enterprise-agent")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pidfile_excludes_duplicate_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("ea-daemon.pid");
+        let first = PidFile::acquire(&pid_path).unwrap();
+        assert!(first.is_some());
+        let second = PidFile::acquire(&pid_path).unwrap();
+        assert!(second.is_none());
+        drop(first);
+        let reacquired = PidFile::acquire(&pid_path).unwrap();
+        assert!(reacquired.is_some());
+    }
+
+    #[tokio::test]
+    async fn diag_and_lifecycle_server_reports_ready_statusz_and_pre_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let broker = build_lifecycle_broker(dir.path(), shutdown_tx).unwrap();
+        let diag = DiagHandle::new(Some("test-launch".to_string()));
+        let bound = xai_grok_diag_server::serve_with(
+            DiagListener::Tcp(0),
+            diag.clone(),
+            DiagServeOptions {
+                log_file: None,
+                extra_routes: broker.router(),
+            },
+        )
+        .await
+        .unwrap();
+        let port = bound.port.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let pre = client
+            .get(format!("http://127.0.0.1:{port}/ready"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pre.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+        diag.set_connected();
+        let ready = client
+            .get(format!("http://127.0.0.1:{port}/ready"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ready.status(), reqwest::StatusCode::OK);
+
+        let statusz: serde_json::Value = client
+            .get(format!("http://127.0.0.1:{port}/statusz"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(statusz["launch_id"], "test-launch");
+        assert!(statusz["version"].as_str().is_some());
+
+        let pre_stop_resp = client
+            .post(format!("http://127.0.0.1:{port}/lifecycle/pre-stop"))
+            .json(&serde_json::json!({
+                "v": 1,
+                "reason": "upgrade",
+                "disk": "kept",
+                "deadline_ms": 2000
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pre_stop_resp.status(), reqwest::StatusCode::OK);
+        tokio::time::timeout(Duration::from_secs(2), shutdown_rx.wait_for(|v| *v))
+            .await
+            .expect("pre-stop should trigger daemon shutdown watch")
+            .unwrap();
+    }
 }
 
 async fn shutdown_signal() {
