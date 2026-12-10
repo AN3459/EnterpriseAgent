@@ -20,8 +20,13 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+xai-circuit-breaker = { workspace = true }
+xai-grok-auth = { workspace = true }
 xai-grok-extra-ca = { workspace = true }
 xai-grok-image = { workspace = true }
+xai-grok-sampler = { workspace = true }
+xai-grok-sampling-types = { workspace = true }
 
 [dev-dependencies]
+axum = { workspace = true }
 tempfile = { workspace = true }

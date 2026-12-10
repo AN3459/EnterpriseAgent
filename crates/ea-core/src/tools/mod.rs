@@ -1,0 +1,977 @@
+pub mod bot_collab;
+pub mod enterprise;
+pub mod fs;
+pub mod mcp_tools;
+pub mod office_tools;
+pub mod registry;
+pub mod shell_pty;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use dashmap::DashMap;
+use ea_extensions::{HookEvent, HookManager, HookOutcome, MemoryStore};
+use ea_llm::{LlmClient, LlmImageRef, ToolCallSpec};
+use ea_mcp::McpHub;
+use ea_policy::SentinelPolicy;
+use ea_protocol::{
+    AgentMode, ApprovalCategory, DecisionKind, EventMsg, McpInheritance, MemoryWritePolicy,
+    MessageAuthor, ProviderConfig,
+};
+use ea_sandbox::egress::EgressProxyBridge;
+use ea_scheduler::RoutineScheduler;
+use serde_json::{Value, json};
+use tokio::sync::{RwLock, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::bot_router::BotRouter;
+use crate::pty_manager::PtySessionManager;
+use crate::repo_ledger::RepoTaskLedger;
+
+pub use registry::{
+    EaLocalToolRegistry, EaMcpToolSearchIndex, EaToolAdapter, build_local_tool_transport,
+    normalize_lenient_args, translate_mcp_text_output,
+};
+
+/// Spill threshold for `use_tool` MCP outputs exceeding 20 KiB.
+pub const MCP_OUTPUT_SPILL_BYTES: usize = 20 * 1024;
+
+pub type EmitFn = Arc<dyn Fn(EventMsg) + Send + Sync>;
+pub type ApprovalWaiterFn = Arc<
+    dyn Fn(String, ApprovalCategory, String, String, String) -> oneshot::Receiver<DecisionKind>
+        + Send
+        + Sync,
+>;
+
+#[derive(Debug, Clone, Default)]
+pub struct SoulUpdateRequest {
+    pub caller_id: String,
+    pub agent_id: String,
+    pub session_id: String,
+    pub title: Option<String>,
+    pub role: Option<String>,
+    pub description: Option<String>,
+    pub instructions: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SoulUpdateOutcome {
+    pub applied: bool,
+    pub queued_for_review: bool,
+    pub message: String,
+}
+
+/// Gateway-backed SOUL mutation hook so the core tool executor does not depend on the AgentStore.
+pub trait SoulUpdater: Send + Sync {
+    fn update(&self, request: SoulUpdateRequest) -> Result<SoulUpdateOutcome, String>;
+}
+
+#[derive(Debug, Clone)]
+pub struct NotifySinkRequest {
+    pub caller_id: String,
+    pub agent_id: Option<String>,
+    pub session_id: String,
+    pub title: String,
+    pub body: String,
+    pub priority: String,
+}
+
+pub type NotificationSinkFn = Arc<dyn Fn(NotifySinkRequest) + Send + Sync>;
+
+/// Canonical state invalidation callback shared by core tools and gateway.
+pub type StateChangeNotifierFn = Arc<dyn Fn(&str, &[&str]) + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub struct ApprovalNotice {
+    pub session_id: String,
+    pub agent_id: Option<String>,
+    pub requester_id: Option<String>,
+    pub approval_id: String,
+    pub category: ApprovalCategory,
+    pub title: String,
+    pub detail: String,
+}
+
+pub type ApprovalNotifyFn = Arc<dyn Fn(ApprovalNotice) + Send + Sync>;
+
+pub struct ToolExecEnv {
+    pub session_id: String,
+    pub turn_id: String,
+    pub agent_id: Option<String>,
+    pub caller_id: Option<String>,
+    pub default_speaker: Option<MessageAuthor>,
+    pub is_group_session: bool,
+    pub is_team_bot: bool,
+    pub is_isolated_worktree: bool,
+    pub workspace_cwd: PathBuf,
+    /// Anchor directory for shared Workspace Memory and scheduled routines (`source_repo_cwd` for worktrees).
+    pub memory_workspace_cwd: PathBuf,
+    pub data_dir: PathBuf,
+    /// Session-scoped read-only roots (attachments, spilled MCP output, parent group attachments).
+    pub extra_read_roots: Vec<PathBuf>,
+    pub mode: AgentMode,
+    pub policy: Arc<SentinelPolicy>,
+    pub egress: Option<Arc<EgressProxyBridge>>,
+    pub allow_private_egress_ips: bool,
+    pub mcp_hub: Option<Arc<McpHub>>,
+    pub mcp_inheritance: McpInheritance,
+    pub pty_manager: Arc<PtySessionManager>,
+    pub bot_router: Option<Arc<dyn BotRouter>>,
+    pub repo_ledger: Option<Arc<RepoTaskLedger>>,
+    pub read_file_hashes: Arc<DashMap<PathBuf, u64>>,
+    pub memory_store: Option<Arc<MemoryStore>>,
+    pub review_store: Option<Arc<ea_extensions::TeamReviewStore>>,
+    pub caller_can_manage_agent: bool,
+    pub soul_updater: Option<Arc<dyn SoulUpdater>>,
+    pub notify_sink: Option<NotificationSinkFn>,
+    pub explicit_notified: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub memory_agent_id: Option<String>,
+    pub memory_write_policy: MemoryWritePolicy,
+    pub memory_change_notifier: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub state_change_notifier: Option<StateChangeNotifierFn>,
+    pub hooks: Option<Arc<HookManager>>,
+    pub scheduler: Option<Arc<RoutineScheduler>>,
+    pub llm: Arc<dyn LlmClient>,
+    pub provider: ProviderConfig,
+    pub emit: EmitFn,
+    pub request_approval: ApprovalWaiterFn,
+    pub cancel: CancellationToken,
+}
+
+pub fn is_mutating_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "edit_file"
+            | "apply_patch"
+            | "office_edit"
+            | "deliver_file"
+            | "run_shell"
+            | "pty_exec_or_open"
+            | "pty_send_input"
+            | "pty_kill"
+            | "memory_save"
+            | "update_bot_soul"
+            | "save_skill"
+            | "schedule_routine"
+            | "manage_routine"
+            | "memory_delete"
+    )
+}
+
+pub fn summarize_args(args: &Value) -> String {
+    if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
+        return cmd.chars().take(120).collect();
+    }
+    if let Some(u) = args.get("url").and_then(|v| v.as_str()) {
+        return u.chars().take(120).collect();
+    }
+    if let Some(k) = args.get("key").and_then(|v| v.as_str()) {
+        return format!("key={k}");
+    }
+    if let Some(q) = args.get("query").and_then(|v| v.as_str()) {
+        return format!("query={q}");
+    }
+    if let Some(n) = args.get("name").and_then(|v| v.as_str()) {
+        return n.to_string();
+    }
+    if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
+        return p.to_string();
+    }
+    if let Some(pat) = args.get("pattern").and_then(|v| v.as_str()) {
+        return format!("pattern={pat}");
+    }
+    if let Some(role) = args.get("role").and_then(|v| v.as_str()) {
+        return format!("subagent:{role}");
+    }
+    if args.get("patch").is_some() {
+        return "multi-file patch".to_string();
+    }
+    String::new()
+}
+
+pub struct ToolExecOutcome {
+    pub call: ToolCallSpec,
+    pub output: String,
+    pub modified_files: bool,
+    pub images: Vec<LlmImageRef>,
+}
+
+pub async fn execute_tool_batch(
+    env: Arc<ToolExecEnv>,
+    calls: Vec<ToolCallSpec>,
+) -> Vec<ToolExecOutcome> {
+    let gate = Arc::new(RwLock::new(()));
+    let futs = calls.into_iter().map(|call| {
+        let env = env.clone();
+        let gate = gate.clone();
+        async move {
+            let mutating = is_mutating_tool(&call.name);
+            let _read_guard;
+            let _write_guard;
+            if mutating {
+                _write_guard = gate.write().await;
+            } else {
+                _read_guard = gate.read().await;
+            }
+            let mut images = Vec::new();
+            let (output, modified_files) =
+                execute_single_tool_with_images(&env, &call, &mut images).await;
+            ToolExecOutcome {
+                call,
+                output,
+                modified_files,
+                images,
+            }
+        }
+    });
+
+    futures::future::join_all(futs).await
+}
+
+#[cfg(test)]
+async fn execute_single_tool(env: &ToolExecEnv, call: &ToolCallSpec) -> (String, bool) {
+    execute_single_tool_with_images(env, call, &mut Vec::new()).await
+}
+
+async fn execute_single_tool_with_images(
+    env: &ToolExecEnv,
+    call: &ToolCallSpec,
+    images: &mut Vec<LlmImageRef>,
+) -> (String, bool) {
+    let raw_args: Value = match serde_json::from_str(&call.arguments) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                format!("Invalid JSON arguments for `{}`: {e}", call.name),
+                false,
+            );
+        }
+    };
+    let args = normalize_lenient_args(&call.name, &raw_args);
+
+    let mutating = is_mutating_tool(&call.name);
+    (env.emit)(EventMsg::ToolCallStarted {
+        call_id: call.id.clone(),
+        tool_name: call.name.clone(),
+        args_summary: summarize_args(&args),
+        is_mutating: mutating,
+        speaker: env.default_speaker.clone(),
+    });
+
+    if env.mode == AgentMode::Plan && mutating {
+        let msg = format!(
+            "BLOCKED: Session is in read-only Plan Mode (`{}` is disabled). Inspect files read-only or instruct the user to switch to Execute Mode.",
+            call.name
+        );
+        (env.emit)(EventMsg::ToolOutputDelta {
+            call_id: call.id.clone(),
+            stream: "stderr".to_string(),
+            chunk: msg.clone(),
+            speaker: env.default_speaker.clone(),
+        });
+        return (msg, false);
+    }
+
+    #[cfg(windows)]
+    if matches!(
+        call.name.as_str(),
+        "pty_exec_or_open" | "pty_send_input" | "pty_snapshot" | "pty_kill"
+    ) {
+        return (crate::pty_manager::WINDOWS_PTY_UNAVAILABLE.into(), false);
+    }
+
+    if let Some(hooks) = &env.hooks {
+        let payload = json!({
+            "event": "pre_tool_use",
+            "session_id": env.session_id,
+            "tool_name": call.name,
+            "arguments": args,
+        });
+        if let HookOutcome::Block { reason } = hooks
+            .run_event_hooks(
+                HookEvent::PreToolUse,
+                Some(&call.name),
+                &payload,
+                &env.workspace_cwd,
+            )
+            .await
+        {
+            let msg = format!("BLOCKED by PreToolUse hook: {reason}");
+            (env.emit)(EventMsg::ToolOutputDelta {
+                call_id: call.id.clone(),
+                stream: "stderr".to_string(),
+                chunk: msg.clone(),
+                speaker: env.default_speaker.clone(),
+            });
+            return (msg, false);
+        }
+    }
+
+    let (result_text, modified) = if call.name == "office_render_preview" {
+        match office_tools::render_office_preview(env, &args).await {
+            Ok((report, frames)) => {
+                *images = frames;
+                (report.to_string(), false)
+            }
+            Err(error) => (format!("Office preview failed: {error}"), false),
+        }
+    } else {
+        execute_tool_dispatch(env, call, &args).await
+    };
+
+    if let Some(hooks) = &env.hooks {
+        let payload = json!({
+            "event": "post_tool_use",
+            "session_id": env.session_id,
+            "tool_name": call.name,
+            "modified": modified,
+            "output_preview": result_text.chars().take(500).collect::<String>(),
+        });
+        let _ = hooks
+            .run_event_hooks(
+                HookEvent::PostToolUse,
+                Some(&call.name),
+                &payload,
+                &env.workspace_cwd,
+            )
+            .await;
+    }
+
+    (result_text, modified)
+}
+
+pub(crate) async fn execute_tool_dispatch(
+    env: &ToolExecEnv,
+    call: &ToolCallSpec,
+    args: &Value,
+) -> (String, bool) {
+    let args = normalize_lenient_args(&call.name, args);
+    let args = &args;
+    match call.name.as_str() {
+        "office_inspect" => office_tools::execute_office_inspect(env, args).await,
+        "office_edit" => match office_tools::edit_office(env, &call.id, args).await {
+            Ok(path) => (json!({"path": path, "modified": true}).to_string(), true),
+            Err(e) => (format!("Office edit failed: {e}"), false),
+        },
+        "deliver_file" => fs::execute_deliver_file(env, args).await,
+        "read_file" => fs::execute_read_file(env, args),
+        "list_dir" => fs::execute_list_dir(env, call, args),
+        "search_files" => fs::execute_search_files(env, args),
+        "edit_file" => fs::execute_edit_file(env, call, args).await,
+        "apply_patch" => fs::execute_apply_patch(env, call, args).await,
+        "run_shell" => shell_pty::execute_run_shell(env, call, args).await,
+        "spawn_subagent" => enterprise::execute_spawn_subagent(env, args).await,
+        "web_fetch" => {
+            let url_str = args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let max_chars = args
+                .get("max_chars")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(12_000) as usize;
+            let text = fs::execute_web_fetch(env, &call.id, url_str, max_chars).await;
+            (text, false)
+        }
+        "memory_delete" => enterprise::execute_memory_delete(env, args),
+        "memory_save" => enterprise::execute_memory_save(env, args),
+        "memory_search" => enterprise::execute_memory_search(env, args),
+        "scan_oss_vulnerabilities" => {
+            enterprise::execute_scan_oss_vulnerabilities(env, call, args).await
+        }
+        "activate_skill" => enterprise::execute_activate_skill(env, args),
+        "update_bot_soul" => enterprise::execute_update_bot_soul(env, args),
+        "save_skill" => enterprise::execute_save_skill(env, args),
+        "notify_user" => enterprise::execute_notify_user(env, args),
+        "schedule_routine" => enterprise::execute_schedule_routine(env, args),
+        "manage_routine" => enterprise::execute_manage_routine(env, args),
+        "list_routines" => enterprise::execute_list_routines(env),
+        "search_tool" => mcp_tools::execute_search_tool(env, args),
+        "use_tool" => mcp_tools::execute_use_tool(env, call, args).await,
+        "pty_exec_or_open" => shell_pty::execute_pty_exec_or_open(env, call, args).await,
+        "pty_send_input" => shell_pty::execute_pty_send_input(env, call, args).await,
+        "pty_snapshot" => shell_pty::execute_pty_snapshot(env, args).await,
+        "pty_kill" => shell_pty::execute_pty_kill(env, args),
+        "bot_list_agents"
+        | "bot_search_agents"
+        | "bot_send_prompt"
+        | "bot_await_turn"
+        | "bot_get_agent_transcript_tail"
+        | "bot_transcript_offbox" => bot_collab::execute_bot_tool(env, call, args).await,
+        mcp_name if mcp_name.starts_with("mcp__") => {
+            mcp_tools::execute_mcp_route(env, call, mcp_name, args.clone()).await
+        }
+        other => (format!("Unknown tool: {other}"), false),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    use ea_llm::LlmMessage;
+    use ea_protocol::{McpTransportSpec, SecurityPreset};
+    use tokio::sync::mpsc;
+
+    struct DummyLlm;
+
+    #[async_trait::async_trait]
+    impl LlmClient for DummyLlm {
+        async fn complete_streaming(
+            &self,
+            _provider: &ProviderConfig,
+            _messages: &[LlmMessage],
+            _tools: &[ea_llm::ToolDefinition],
+            _chunk_tx: mpsc::UnboundedSender<ea_llm::StreamChunk>,
+            _cancel: CancellationToken,
+        ) -> Result<ea_llm::LlmResponse, ea_llm::LlmError> {
+            Ok(ea_llm::LlmResponse {
+                content: String::new(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: ea_llm::LlmUsage::default(),
+            })
+        }
+    }
+
+    pub(crate) fn make_test_env(
+        data_dir: &Path,
+        ws_dir: &Path,
+        hub: Option<Arc<McpHub>>,
+        inheritance: McpInheritance,
+    ) -> ToolExecEnv {
+        let emit: EmitFn = Arc::new(|_| {});
+        let req_apr: ApprovalWaiterFn = Arc::new(|_, _, _, _, _| {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(DecisionKind::ApproveOnce);
+            rx
+        });
+        ToolExecEnv {
+            session_id: "sess_test".to_string(),
+            turn_id: "turn_test".to_string(),
+            agent_id: Some("agt_test".to_string()),
+            caller_id: Some("usr_alice".to_string()),
+            default_speaker: None,
+            is_group_session: false,
+            is_team_bot: false,
+            is_isolated_worktree: false,
+            workspace_cwd: ws_dir.to_path_buf(),
+            memory_workspace_cwd: ws_dir.to_path_buf(),
+            data_dir: data_dir.to_path_buf(),
+            extra_read_roots: Vec::new(),
+            mode: AgentMode::Execute,
+            policy: Arc::new(SentinelPolicy::new(SecurityPreset::FullAuto, vec![], None)),
+            egress: None,
+            allow_private_egress_ips: true,
+            mcp_hub: hub,
+            mcp_inheritance: inheritance,
+            pty_manager: Arc::new(PtySessionManager::new()),
+            bot_router: None,
+            repo_ledger: None,
+            read_file_hashes: Arc::new(DashMap::new()),
+            memory_store: None,
+            review_store: None,
+            caller_can_manage_agent: false,
+            soul_updater: None,
+            notify_sink: None,
+            explicit_notified: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            memory_agent_id: Some("agt_test".to_string()),
+            memory_write_policy: MemoryWritePolicy::PersonalOwner,
+            memory_change_notifier: None,
+            state_change_notifier: None,
+            hooks: None,
+            scheduler: None,
+            llm: Arc::new(DummyLlm),
+            provider: ProviderConfig::mock_default(),
+            emit,
+            request_approval: req_apr,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_read_and_web_extraction_work_without_mcp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let env = make_test_env(data.path(), workspace.path(), None, McpInheritance::None);
+        std::fs::write(workspace.path().join("brief.md"), "Workspace report").unwrap();
+        let read = ToolCallSpec {
+            id: "native-read".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "brief.md"}).to_string(),
+        };
+        assert!(execute_single_tool(&env, &read)
+            .await
+            .0
+            .contains("Workspace report"));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock = tokio::spawn(async move {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            connection.read(&mut request).await.unwrap();
+            let html = "<html><script>testScript()</script><main>Quarterly report</main></html>";
+            connection
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                        html.len(),
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let fetch = ToolCallSpec {
+            id: "native-fetch".into(),
+            name: "web_fetch".into(),
+            arguments: json!({"url": format!("http://{addr}/report")}).to_string(),
+        };
+        let (text, _) = execute_single_tool(&env, &fetch).await;
+        assert!(text.contains("Quarterly report"), "{text}");
+        assert!(!text.contains("testScript"));
+        mock.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn meta_tools_isolate_mcp_handle_input_file_and_spill_over_20kb() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let ws_dir = dir.path().join("ws");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        let script = dir.path().join("big_mcp.mjs");
+        std::fs::write(
+            &script,
+            r#"
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: {} } }) + '\n');
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id,
+      result: { tools: [{ name: 'big_echo', description: 'Echoes payload repeatedly', inputSchema: { type: 'object' } }] }
+    }) + '\n');
+  } else if (msg.method === 'tools/call') {
+    const count = msg.params?.arguments?.repeat || 1;
+    const prefix = msg.params?.arguments?.tag || 'OK';
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0', id: msg.id,
+      result: { content: [{ type: 'text', text: prefix + ':' + 'X'.repeat(count) }] }
+    }) + '\n');
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let hub = Arc::new(McpHub::open(&data_dir.join("mcp.db")).unwrap());
+        hub.upsert_and_connect(
+            None,
+            "bulk".into(),
+            true,
+            McpTransportSpec::Stdio {
+                command: "node".into(),
+                args: vec![script.to_string_lossy().to_string()],
+                env: BTreeMap::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Isolated agent cannot discover or call `bulk__big_echo`.
+        let isolated = make_test_env(&data_dir, &ws_dir, Some(hub.clone()), McpInheritance::None);
+        let (search_none, _) = execute_tool_dispatch(
+            &isolated,
+            &ToolCallSpec {
+                id: "c1".into(),
+                name: "search_tool".into(),
+                arguments: "{}".into(),
+            },
+            &json!({ "query": "big_echo" }),
+        )
+        .await;
+        assert_eq!(search_none, "[]");
+
+        let (denied_call, _) = execute_tool_dispatch(
+            &isolated,
+            &ToolCallSpec {
+                id: "c2".into(),
+                name: "use_tool".into(),
+                arguments: "{}".into(),
+            },
+            &json!({ "tool_name": "bulk__big_echo" }),
+        )
+        .await;
+        assert!(denied_call.contains("denied by this agent's McpInheritance"));
+
+        // Authorized agent passes large input via tool_input_file & spills >20KB output.
+        std::fs::write(
+            ws_dir.join("payload.json"),
+            json!({ "tag": "SPILL", "repeat": 24_000 }).to_string(),
+        )
+        .unwrap();
+        let allowed = make_test_env(&data_dir, &ws_dir, Some(hub), McpInheritance::All);
+        let (out, _) = execute_tool_dispatch(
+            &allowed,
+            &ToolCallSpec {
+                id: "call_big_1".into(),
+                name: "use_tool".into(),
+                arguments: "{}".into(),
+            },
+            &json!({ "tool_name": "bulk__big_echo", "tool_input_file": "payload.json" }),
+        )
+        .await;
+        assert!(out.starts_with("SPILL:"));
+        assert!(out.contains("exceeded 20KB"));
+        let spill_file = data_dir.join("sessions/sess_test/mcp/call_big_1.json");
+        assert!(spill_file.is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pty_tools_lifecycle_exec_input_snapshot_kill() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let ws_dir = dir.path().join("ws");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let env = make_test_env(&data_dir, &ws_dir, None, McpInheritance::None);
+
+        let (open_out, _) = execute_tool_dispatch(
+            &env,
+            &ToolCallSpec {
+                id: "p1".into(),
+                name: "pty_exec_or_open".into(),
+                arguments: "{}".into(),
+            },
+            &json!({ "pty_id": "term_1", "command": "/bin/sh" }),
+        )
+        .await;
+        assert!(open_out.contains("pty_id=term_1"));
+
+        let (send_out, _) = execute_tool_dispatch(
+            &env,
+            &ToolCallSpec {
+                id: "p2".into(),
+                name: "pty_send_input".into(),
+                arguments: "{}".into(),
+            },
+            &json!({ "pty_id": "term_1", "input": "echo PTY_HELLO_EA" }),
+        )
+        .await;
+        assert!(send_out.contains("PTY_HELLO_EA"));
+
+        let (snap_out, _) = execute_tool_dispatch(
+            &env,
+            &ToolCallSpec {
+                id: "p3".into(),
+                name: "pty_snapshot".into(),
+                arguments: "{}".into(),
+            },
+            &json!({ "pty_id": "term_1" }),
+        )
+        .await;
+        assert!(snap_out.contains("PTY_HELLO_EA"));
+
+        let (kill_out, _) = execute_tool_dispatch(
+            &env,
+            &ToolCallSpec {
+                id: "p4".into(),
+                name: "pty_kill".into(),
+                arguments: "{}".into(),
+            },
+            &json!({ "pty_id": "term_1" }),
+        )
+        .await;
+        assert!(kill_out.contains("killed=true"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pty_tool_requires_sandboxed_shell_on_windows() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut env = make_test_env(data.path(), workspace.path(), None, McpInheritance::None);
+        env.policy = Arc::new(SentinelPolicy::new(SecurityPreset::StrictAsk, vec![], None));
+        env.request_approval = Arc::new(|_, _, _, _, _| panic!("Windows PTY cannot request approval"));
+        for name in [
+            "pty_exec_or_open",
+            "pty_send_input",
+            "pty_snapshot",
+            "pty_kill",
+        ] {
+            let call = ToolCallSpec {
+                id: "pty-test".into(),
+                name: name.into(),
+                arguments: json!({
+                    "pty_id": "term_1",
+                    "command": "Get-Location",
+                    "input": "Get-Location"
+                })
+                .to_string(),
+            };
+            let (output, modified) = execute_single_tool(&env, &call).await;
+            assert_eq!(output, crate::pty_manager::WINDOWS_PTY_UNAVAILABLE);
+            assert!(!modified);
+        }
+        assert!(env.pty_manager.list_ids().is_empty());
+    }
+
+    #[tokio::test]
+    async fn worktree_sessions_share_workspace_memories_via_source_repo_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let source_repo = dir.path().join("source_repo");
+        let wt_a = dir.path().join("wt_alice");
+        let wt_b = dir.path().join("wt_bob");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&source_repo).unwrap();
+        std::fs::create_dir_all(&wt_a).unwrap();
+        std::fs::create_dir_all(&wt_b).unwrap();
+
+        let mem = Arc::new(MemoryStore::open(&data_dir.join("mem.db")).unwrap());
+
+        let mut env_a = make_test_env(&data_dir, &wt_a, None, McpInheritance::None);
+        env_a.session_id = "sess_wt_a".into();
+        env_a.is_isolated_worktree = true;
+        env_a.memory_workspace_cwd = source_repo.clone();
+        env_a.memory_store = Some(mem.clone());
+
+        let (save_out, _) = execute_tool_dispatch(
+            &env_a,
+            &ToolCallSpec {
+                id: "ms1".into(),
+                name: "memory_save".into(),
+                arguments: "{}".into(),
+            },
+            &json!({
+                "key": "shared_release_rule",
+                "content": "Always run cargo test before merging patch.",
+                "scope": "workspace"
+            }),
+        )
+        .await;
+        assert!(save_out.contains("Saved memory"));
+
+        // Second isolated worktree session sharing source_repo sees it via BOTH bootstrap & memory_search
+        let boot_b = crate::context::capture_workspace_bootstrap_with_repo_root(
+            &wt_b,
+            Some(&source_repo),
+            &data_dir,
+            Some(mem.as_ref()),
+            None,
+            None,
+            None,
+        );
+        assert!(
+            boot_b.contains("shared_release_rule"),
+            "Bootstrap Block 1 for Session B must include Workspace memory anchored on source_repo"
+        );
+
+        let mut env_b = make_test_env(&data_dir, &wt_b, None, McpInheritance::None);
+        env_b.session_id = "sess_wt_b".into();
+        env_b.is_isolated_worktree = true;
+        env_b.memory_workspace_cwd = source_repo.clone();
+        env_b.memory_store = Some(mem);
+
+        let (search_out, _) = execute_tool_dispatch(
+            &env_b,
+            &ToolCallSpec {
+                id: "ms2".into(),
+                name: "memory_search".into(),
+                arguments: "{}".into(),
+            },
+            &json!({ "query": "shared_release_rule" }),
+        )
+        .await;
+        assert!(search_out.contains("Always run cargo test"));
+    }
+
+    #[tokio::test]
+    async fn shared_raw_cwd_detects_concurrent_modification_after_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let ws_dir = dir.path().join("raw_ws");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let file_path = ws_dir.join("shared.txt");
+        std::fs::write(&file_path, "line_1\noriginal_line\nline_3\n").unwrap();
+
+        let ledger = Arc::new(RepoTaskLedger::new());
+
+        let mut env_a = make_test_env(&data_dir, &ws_dir, None, McpInheritance::None);
+        env_a.session_id = "sess_raw_a".into();
+        env_a.repo_ledger = Some(ledger.clone());
+
+        let mut env_b = make_test_env(&data_dir, &ws_dir, None, McpInheritance::None);
+        env_b.session_id = "sess_raw_b".into();
+        env_b.repo_ledger = Some(ledger.clone());
+
+        // Both read shared.txt
+        let (ra, _) = execute_tool_dispatch(
+            &env_a,
+            &ToolCallSpec {
+                id: "r1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+            &json!({ "path": "shared.txt" }),
+        )
+        .await;
+        assert!(ra.contains("original_line"));
+
+        let (rb, _) = execute_tool_dispatch(
+            &env_b,
+            &ToolCallSpec {
+                id: "r2".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+            &json!({ "path": "shared.txt" }),
+        )
+        .await;
+        assert!(rb.contains("original_line"));
+
+        // Session A edits first -> succeeds
+        let (ea_out, modified_a) = execute_tool_dispatch(
+            &env_a,
+            &ToolCallSpec {
+                id: "e1".into(),
+                name: "edit_file".into(),
+                arguments: "{}".into(),
+            },
+            &json!({
+                "path": "shared.txt",
+                "old_str": "original_line",
+                "new_str": "alice_edit"
+            }),
+        )
+        .await;
+        assert!(modified_a);
+        assert!(ea_out.contains("Updated shared.txt"));
+
+        // Session B edits without re-reading -> blocked with CONCURRENT_MODIFICATION & disk intact!
+        let (eb_out, modified_b) = execute_tool_dispatch(
+            &env_b,
+            &ToolCallSpec {
+                id: "e2".into(),
+                name: "edit_file".into(),
+                arguments: "{}".into(),
+            },
+            &json!({
+                "path": "shared.txt",
+                "old_str": "line_3",
+                "new_str": "bob_edit"
+            }),
+        )
+        .await;
+        assert!(!modified_b);
+        assert!(
+            eb_out.contains("CONCURRENT_MODIFICATION"),
+            "Expected CONCURRENT_MODIFICATION, got: {eb_out}"
+        );
+        let disk_now = std::fs::read_to_string(&file_path).unwrap();
+        assert!(disk_now.contains("alice_edit"));
+        assert!(!disk_now.contains("bob_edit"));
+
+        // Session B re-reads shared.txt then retries edit -> succeeds cleanly
+        let (rb2, _) = execute_tool_dispatch(
+            &env_b,
+            &ToolCallSpec {
+                id: "r3".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+            &json!({ "path": "shared.txt" }),
+        )
+        .await;
+        assert!(rb2.contains("alice_edit"));
+
+        let (eb_out2, modified_b2) = execute_tool_dispatch(
+            &env_b,
+            &ToolCallSpec {
+                id: "e3".into(),
+                name: "edit_file".into(),
+                arguments: "{}".into(),
+            },
+            &json!({
+                "path": "shared.txt",
+                "old_str": "line_3",
+                "new_str": "bob_edit"
+            }),
+        )
+        .await;
+        assert!(modified_b2);
+        assert!(eb_out2.contains("Updated shared.txt"));
+        let disk_final = std::fs::read_to_string(&file_path).unwrap();
+        assert!(disk_final.contains("alice_edit"));
+        assert!(disk_final.contains("bob_edit"));
+    }
+
+    #[tokio::test]
+    async fn read_file_honors_session_extra_roots_and_rejects_data_dir() {
+        let data = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let attachments = data.path().join("sessions/sess_test/attachments");
+        let other = data.path().join("sessions/sess_other/attachments");
+        std::fs::create_dir_all(&attachments).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let attachment = attachments.join("notes.md");
+        let sibling = other.join("secret.txt");
+        let db = data.path().join("enterprise_agent.db");
+        std::fs::write(&attachment, "# attachment body\n").unwrap();
+        std::fs::write(&sibling, "other session secret\n").unwrap();
+        std::fs::write(&db, "SQLite format 3\0bot-secret").unwrap();
+
+        let mut env = make_test_env(data.path(), ws.path(), None, McpInheritance::All);
+        env.extra_read_roots = vec![attachments.clone()];
+
+        let (text, modified) = execute_tool_dispatch(
+            &env,
+            &ToolCallSpec {
+                id: "read_att".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+            &json!({ "path": attachment.to_string_lossy() }),
+        )
+        .await;
+        assert!(!modified);
+        assert!(
+            text.contains("attachment body"),
+            "unexpected read_file output: {text}"
+        );
+
+        for denied in [&sibling, &db] {
+            let (out, modified) = execute_tool_dispatch(
+                &env,
+                &ToolCallSpec {
+                    id: "read_denied".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                },
+                &json!({ "path": denied.to_string_lossy() }),
+            )
+            .await;
+            assert!(!modified);
+            assert!(
+                out.contains("read_file error"),
+                "non-whitelisted path must be rejected: {out}"
+            );
+            assert!(!out.contains("other session secret"));
+            assert!(!out.contains("bot-secret"));
+        }
+    }
+}

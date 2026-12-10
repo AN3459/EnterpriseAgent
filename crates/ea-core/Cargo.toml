@@ -39,7 +39,8 @@ uuid = { workspace = true }
 xai-agent-lifecycle = { workspace = true }
 xai-chat-state = { workspace = true }
 xai-compaction-transcript = { workspace = true }
-xai-computer-hub-core = { path = "../../vendor/grok-build/xai-computer-hub-core" }
+xai-computer-hub-core = { workspace = true }
+xai-computer-hub-mcp-adapter = { workspace = true }
 xai-grok-compaction = { path = "../../vendor/grok-build/xai-grok-compaction" }
 xai-grok-file-lock = { workspace = true }
 xai-grok-image = { workspace = true }
@@ -49,4 +50,7 @@ xai-interjection-core = { path = "../../vendor/grok-build/xai-interjection-core"
 xai-message-delivery-core = { path = "../../vendor/grok-build/xai-message-delivery-core" }
 xai-prompt-queue = { path = "../../vendor/grok-build/xai-prompt-queue" }
 xai-token-estimation = { path = "../../vendor/grok-build/xai-token-estimation" }
+xai-tool-protocol = { workspace = true }
+xai-tool-runtime = { workspace = true }
+xai-tool-types = { workspace = true }
 zip = { workspace = true }

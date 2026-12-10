@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,6 +12,14 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use xai_circuit_breaker::{
+    BreakerConfig, CircuitBreakerRegistry, Outcome, default_failure_codes,
+};
+use xai_grok_auth::HttpAuth;
+use xai_grok_sampler::retry::{
+    RATE_LIMIT_RETRY_THRESHOLD, RetryDecision, classify_error, resolve_max_retries,
+};
+use xai_grok_sampling_types::SamplingError;
 
 use crate::LlmClient;
 use crate::think_split::ThinkTagSplitter;
@@ -85,8 +94,86 @@ fn encode_image(image: &LlmImageRef, remaining_bytes: u64) -> Option<(Value, u64
     ))
 }
 
+fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        xai_grok_extra_ca::build_reqwest_client(|b| {
+            b.connect_timeout(Duration::from_secs(15))
+                // Large local prefill on Mac Studio Qwen 3.8 Next can take time before first token.
+                .read_timeout(Duration::from_secs(300))
+        })
+        .expect("reqwest client")
+    })
+}
+
+struct BearerHttpAuth {
+    token: Option<String>,
+}
+
+impl HttpAuth for BearerHttpAuth {
+    fn apply(&self, builder: reqwest::RequestBuilder, _base_url: &str) -> reqwest::RequestBuilder {
+        match self.token.as_deref() {
+            Some(tok) => builder.bearer_auth(tok),
+            None => builder,
+        }
+    }
+}
+
+/// Detects repeated text blocks in SSE output to halt runaway doom-loops cleanly.
+struct LocalDoomLoopDetector {
+    recent_lines: std::collections::VecDeque<String>,
+    pending_line: String,
+    triggered: bool,
+}
+
+impl LocalDoomLoopDetector {
+    fn new() -> Self {
+        Self {
+            recent_lines: std::collections::VecDeque::with_capacity(8),
+            pending_line: String::new(),
+            triggered: false,
+        }
+    }
+
+    fn push_delta(&mut self, delta: &str) -> bool {
+        if self.triggered {
+            return true;
+        }
+        for ch in delta.chars() {
+            if ch == '\n' {
+                let line = std::mem::take(&mut self.pending_line).trim().to_string();
+                if line.len() >= 32 {
+                    self.recent_lines.push_back(line);
+                    if self.recent_lines.len() > 8 {
+                        self.recent_lines.pop_front();
+                    }
+                    if self.recent_lines.len() >= 6 {
+                        let tail = self.recent_lines.back();
+                        let repeats = self
+                            .recent_lines
+                            .iter()
+                            .rev()
+                            .take(6)
+                            .filter(|l| Some(*l) == tail)
+                            .count();
+                        if repeats >= 6 {
+                            self.triggered = true;
+                            return true;
+                        }
+                    }
+                }
+            } else {
+                self.pending_line.push(ch);
+            }
+        }
+        false
+    }
+}
+
 pub struct OpenAiCompatClient {
     client: reqwest::Client,
+    breakers: Arc<CircuitBreakerRegistry>,
+    max_retries_override: Option<u32>,
 }
 
 impl Default for OpenAiCompatClient {
@@ -97,13 +184,28 @@ impl Default for OpenAiCompatClient {
 
 impl OpenAiCompatClient {
     pub fn new() -> Self {
-        let client = xai_grok_extra_ca::build_reqwest_client(|b| {
-            b.connect_timeout(Duration::from_secs(15))
-                // Large local prefill on Mac Studio Qwen 3.8 Next can take time before first token.
-                .read_timeout(Duration::from_secs(300))
-        })
-        .expect("reqwest client");
-        Self { client }
+        Self {
+            client: shared_http_client().clone(),
+            breakers: Arc::new(CircuitBreakerRegistry::new(BreakerConfig {
+                failure_codes: default_failure_codes(),
+                min_samples: 4,
+                error_rate_threshold: 0.75,
+                open_duration: Duration::from_secs(15),
+                ..BreakerConfig::server()
+            })),
+            max_retries_override: None,
+        }
+    }
+
+    pub fn with_breaker_and_retries(
+        breaker_config: BreakerConfig,
+        max_retries_override: Option<u32>,
+    ) -> Self {
+        Self {
+            client: shared_http_client().clone(),
+            breakers: Arc::new(CircuitBreakerRegistry::new(breaker_config)),
+            max_retries_override,
+        }
     }
 }
 
@@ -324,37 +426,132 @@ impl LlmClient for OpenAiCompatClient {
         }
 
         let endpoint = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
+        let breaker = self.breakers.get(config.base_url.trim_end_matches('/'));
+        let auth = BearerHttpAuth {
+            token: api_key.map(ToOwned::to_owned),
+        };
+        let max_retries = self
+            .max_retries_override
+            .unwrap_or_else(|| resolve_max_retries(None).min(4));
+
         let mut include_vision = true;
+        let mut attempt: u32 = 0;
         let response = loop {
+            if let Some(ref cb) = breaker
+                && let Err(open) = cb.check()
+            {
+                return Err(LlmError::Transport(format!(
+                    "circuit breaker open for {}: {open}",
+                    config.base_url
+                )));
+            }
+
             let (payload, has_images) =
                 build_payload(config, messages, tools, true, include_vision);
-            let mut req = self.client.post(&endpoint).json(&payload);
+            let req = auth.apply(self.client.post(&endpoint).json(&payload), &config.base_url);
             drop(payload);
-            if let Some(key) = api_key {
-                req = req.bearer_auth(key);
-            }
-            let response = tokio::select! {
+            let send_res = tokio::select! {
                 _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-                resp = req.send() => resp.map_err(|e| LlmError::Transport(e.to_string()))?,
+                resp = req.send() => resp,
             };
-            if has_images && matches!(response.status().as_u16(), 400 | 422) {
+
+            let response = match send_res {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let is_timeout = err.is_timeout();
+                    let sampling_err = SamplingError::Http(err);
+                    if let Some(ref cb) = breaker {
+                        cb.record(Outcome::Failure);
+                    }
+                    match classify_error(
+                        &sampling_err,
+                        attempt,
+                        max_retries,
+                        RATE_LIMIT_RETRY_THRESHOLD,
+                    ) {
+                        RetryDecision::Retry { backoff }
+                        | RetryDecision::RetryWithBackoff { backoff, .. }
+                        | RetryDecision::RetryWithClientRebuild { backoff }
+                            if attempt < max_retries && !is_timeout =>
+                        {
+                            attempt += 1;
+                            let sleep_dur = backoff.min(Duration::from_secs(5));
+                            tokio::select! {
+                                _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+                                _ = tokio::time::sleep(sleep_dur) => continue,
+                            }
+                        }
+                        _ => return Err(LlmError::Transport(sampling_err.to_string())),
+                    }
+                }
+            };
+
+            let status = response.status();
+            if status.is_success() {
+                break response;
+            }
+            if has_images && matches!(status.as_u16(), 400 | 422) {
                 include_vision = false;
                 continue;
             }
-            break response;
-        };
 
-        let status = response.status();
-        if !status.is_success() {
+            let retry_after_secs = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let should_retry = response
+                .headers()
+                .get("x-should-retry")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<bool>().ok());
             let body = response
                 .text()
                 .await
                 .unwrap_or_else(|_| "<unreadable error body>".to_string());
-            return Err(LlmError::Http {
-                status: status.as_u16(),
-                body,
-            });
-        }
+            let sampling_err = SamplingError::Api {
+                status,
+                message: body.clone(),
+                model_metadata: None,
+                retry_after_secs,
+                should_retry,
+                error_code: None,
+            };
+            if let Some(ref cb) = breaker
+                && cb.is_failure_status(status.as_u16())
+            {
+                cb.record(Outcome::Failure);
+            }
+            match classify_error(
+                &sampling_err,
+                attempt,
+                max_retries,
+                max_retries.max(RATE_LIMIT_RETRY_THRESHOLD),
+            ) {
+                RetryDecision::RetryWithImageStrip if has_images => {
+                    include_vision = false;
+                    continue;
+                }
+                RetryDecision::Retry { backoff }
+                | RetryDecision::RetryWithBackoff { backoff, .. }
+                | RetryDecision::RetryWithClientRebuild { backoff }
+                    if attempt < max_retries =>
+                {
+                    attempt += 1;
+                    let sleep_dur = backoff.min(Duration::from_secs(5));
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+                        _ = tokio::time::sleep(sleep_dur) => continue,
+                    }
+                }
+                _ => {
+                    return Err(LlmError::Http {
+                        status: status.as_u16(),
+                        body,
+                    });
+                }
+            }
+        };
 
         let mut sse = response.bytes_stream().eventsource();
         let mut full_content = String::new();
@@ -362,6 +559,7 @@ impl LlmClient for OpenAiCompatClient {
         let mut tool_calls: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
         let mut usage = LlmUsage::default();
         let mut think_splitter = ThinkTagSplitter::new();
+        let mut doom_loop = LocalDoomLoopDetector::new();
 
         loop {
             let next_event = tokio::select! {
@@ -429,7 +627,16 @@ impl LlmClient for OpenAiCompatClient {
                 }
                 for t in t_parts {
                     full_content.push_str(&t);
-                    let _ = chunk_tx.send(StreamChunk::Text(t));
+                    let _ = chunk_tx.send(StreamChunk::Text(t.clone()));
+                    if doom_loop.push_delta(&t) {
+                        let note = "\n\n[Generation stopped: repetitive output loop detected.]";
+                        full_content.push_str(note);
+                        let _ = chunk_tx.send(StreamChunk::Text(note.to_string()));
+                        break;
+                    }
+                }
+                if doom_loop.triggered {
+                    break;
                 }
             }
 
@@ -482,6 +689,9 @@ impl LlmClient for OpenAiCompatClient {
             })
             .collect();
 
+        if let Some(ref cb) = breaker {
+            cb.record(Outcome::Success);
+        }
         Ok(LlmResponse {
             content: full_content,
             reasoning_content: if full_reasoning.is_empty() {
@@ -782,5 +992,147 @@ mod tests {
         let (encoded, _) = encode_image(&bmp_ref, MAX_IMAGE_BYTES).expect("bmp should transcode");
         let url = encoded["image_url"]["url"].as_str().unwrap();
         assert!(url.starts_with("data:image/png;base64,"));
+    }
+
+    #[tokio::test]
+    async fn retries_transient_503_and_429_and_trips_circuit_breaker() {
+        use axum::{
+            Router,
+            http::{HeaderMap, StatusCode},
+            routing::post,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Transient 503 then 429 Retry-After then SSE success
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let hits_c = hits_c.clone();
+                async move {
+                    let n = hits_c.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        let mut headers = HeaderMap::new();
+                        headers.insert("x-should-retry", "true".parse().unwrap());
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            headers,
+                            "temporary overload".to_string(),
+                        )
+                    } else if n == 1 {
+                        let mut headers = HeaderMap::new();
+                        headers.insert("retry-after", "1".parse().unwrap());
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            headers,
+                            "rate limited".to_string(),
+                        )
+                    } else {
+                        let mut headers = HeaderMap::new();
+                        headers.insert("content-type", "text/event-stream".parse().unwrap());
+                        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"<think>plan</think>Recovered ok\"}}]}\n\ndata: [DONE]\n\n";
+                        (StatusCode::OK, headers, sse.to_string())
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = OpenAiCompatClient::with_breaker_and_retries(
+            BreakerConfig {
+                failure_codes: default_failure_codes(),
+                min_samples: 6,
+                error_rate_threshold: 0.9,
+                open_duration: Duration::from_secs(30),
+                ..BreakerConfig::server()
+            },
+            Some(4),
+        );
+        let mut cfg = ProviderConfig::mock_default();
+        cfg.kind = ProviderKind::OpenAiCompat;
+        cfg.base_url = format!("http://{addr}/v1");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let resp = client
+            .complete_streaming(
+                &cfg,
+                &[LlmMessage::user("hello")],
+                &[],
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(resp.content, "Recovered ok");
+        assert_eq!(resp.reasoning_content.as_deref(), Some("plan"));
+        let mut streamed_text = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            if let StreamChunk::Text(t) = chunk {
+                streamed_text.push_str(&t);
+            }
+        }
+        assert_eq!(streamed_text, "Recovered ok");
+
+        // 2. Repeated 500s trip the per-endpoint circuit breaker and short-circuit immediately
+        let fail_hits = Arc::new(AtomicUsize::new(0));
+        let fail_hits_c = fail_hits.clone();
+        let fail_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let fail_hits_c = fail_hits_c.clone();
+                async move {
+                    fail_hits_c.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::INTERNAL_SERVER_ERROR, "upstream panic")
+                }
+            }),
+        );
+        let fail_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fail_addr = fail_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(fail_listener, fail_app).await.unwrap() });
+
+        let trip_client = OpenAiCompatClient::with_breaker_and_retries(
+            BreakerConfig {
+                failure_codes: default_failure_codes(),
+                min_samples: 2,
+                error_rate_threshold: 0.5,
+                open_duration: Duration::from_secs(30),
+                ..BreakerConfig::server()
+            },
+            Some(0),
+        );
+        cfg.base_url = format!("http://{fail_addr}/v1");
+        for _ in 0..2 {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let err = trip_client
+                .complete_streaming(
+                    &cfg,
+                    &[LlmMessage::user("fail")],
+                    &[],
+                    tx,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, LlmError::Http { status: 500, .. }));
+        }
+        assert_eq!(fail_hits.load(Ordering::SeqCst), 2);
+
+        // 3rd call is shed by open circuit breaker without hitting the HTTP server!
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let shed_err = trip_client
+            .complete_streaming(
+                &cfg,
+                &[LlmMessage::user("shed")],
+                &[],
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(shed_err, LlmError::Transport(ref msg) if msg.contains("circuit breaker open")));
+        assert_eq!(fail_hits.load(Ordering::SeqCst), 2);
     }
 }

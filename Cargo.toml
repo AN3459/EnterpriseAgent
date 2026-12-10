@@ -36,6 +36,9 @@ members = [
     "vendor/grok-build/xai-chat-state",
     "vendor/grok-build/xai-grok-session-events",
     "vendor/grok-build/xai-agent-lifecycle",
+    "vendor/grok-build/xai-grok-auth",
+    "vendor/grok-build/xai-grok-sampler",
+    "vendor/grok-build/xai-computer-hub-mcp-adapter",
     "crates/ea-protocol",
     "crates/ea-llm",
     "crates/ea-policy",
@@ -72,8 +75,10 @@ anyhow = "1"
 arc-swap = "1.7"
 assert_matches = "1.5.0"
 async-openai = { version = "0.33.0", features = ["responses"] }
+async-stream = "0.3"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["macros", "ws"] }
+axum-server = { version = "0.8", features = ["tls-rustls"] }
 backon = "1.6"
 backtrace = "0.3"
 base64 = "0.22"
@@ -97,6 +102,7 @@ indexmap = { version = "2", features = ["serde"] }
 libc = "0.2"
 log = { version = "0.4", features = ["kv", "kv_unstable"] }
 minijinja = "2.9"
+mockito = "1"
 nix = { version = "0.30", features = ["poll", "process", "signal", "sched", "term", "mount", "fs", "ioctl", "mman", "reboot", "user"] }
 notify = "8"
 oauth2 = "5"
@@ -110,6 +116,7 @@ rcgen = { version = "0.13", features = ["pem"] }
 reflink-copy = "0.1"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2"] }
+reqwest-middleware = "0.4"
 runfiles = "0.1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 rustls = { version = "0.23", features = ["aws-lc-rs"] }
@@ -149,8 +156,10 @@ xai-chat-state = { path = "vendor/grok-build/xai-chat-state" }
 xai-circuit-breaker = { path = "vendor/grok-build/xai-circuit-breaker" }
 xai-compaction-transcript = { path = "vendor/grok-build/xai-compaction-transcript" }
 xai-computer-hub-core = { path = "vendor/grok-build/xai-computer-hub-core" }
+xai-computer-hub-mcp-adapter = { path = "vendor/grok-build/xai-computer-hub-mcp-adapter" }
 xai-crash-handler = { path = "vendor/grok-build/xai-crash-handler" }
 xai-dirs = { path = "vendor/grok-build/xai-dirs" }
+xai-grok-auth = { path = "vendor/grok-build/xai-grok-auth" }
 xai-grok-compaction = { path = "vendor/grok-build/xai-grok-compaction" }
 xai-grok-diag-server = { path = "vendor/grok-build/xai-grok-diag-server" }
 xai-grok-extra-ca = { path = "vendor/grok-build/xai-grok-extra-ca" }
@@ -159,6 +168,7 @@ xai-grok-image = { path = "vendor/grok-build/xai-grok-image" }
 xai-grok-lifecycle = { path = "vendor/grok-build/xai-grok-lifecycle" }
 xai-grok-markdown-core = { path = "vendor/grok-build/xai-grok-markdown-core" }
 xai-grok-paths = { path = "vendor/grok-build/xai-grok-paths" }
+xai-grok-sampler = { path = "vendor/grok-build/xai-grok-sampler" }
 xai-grok-sampling-types = { path = "vendor/grok-build/xai-grok-sampling-types" }
 xai-grok-secrets = { path = "vendor/grok-build/xai-grok-secrets" }
 xai-grok-session-events = { path = "vendor/grok-build/xai-grok-session-events" }
@@ -176,3 +186,4 @@ xai-tool-types = { path = "vendor/grok-build/xai-tool-types" }
 xai-tracing-macros = { path = "vendor/grok-build/xai-tracing-macros" }
 xai-tty-utils = { path = "vendor/grok-build/xai-tty-utils" }
 ptyctl = { path = "vendor/grok-build/ptyctl" }
+zstd = "0.13"
