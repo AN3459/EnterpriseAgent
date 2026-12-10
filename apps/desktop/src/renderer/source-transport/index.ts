@@ -22,6 +22,7 @@ import type {
   AttachmentRef,
   CheckpointRecord,
   DecisionKind,
+  DeliveryMode,
   Event,
   MessageAuthor,
   PeerTaskSummary,
@@ -105,6 +106,15 @@ export interface CoordinatorSource {
       author?: MessageAuthor;
       attachments?: AttachmentRef[];
       replyToSeq?: number;
+      deliveryMode?: DeliveryMode;
+    },
+  ): Promise<unknown>;
+  sendSideQuestion?(
+    sessionId: string,
+    question: string,
+    options?: CallOptions & {
+      author?: MessageAuthor;
+      attachments?: AttachmentRef[];
     },
   ): Promise<unknown>;
   uploadSessionAttachment(
@@ -126,7 +136,11 @@ export interface CoordinatorSource {
     attachmentId: string,
     options?: CallOptions,
   ): Promise<{ deleted: boolean }>;
-  steerAgentRun(sessionId: string, message: string, options?: CallOptions): Promise<unknown>;
+  steerAgentRun(
+    sessionId: string,
+    message: string,
+    options?: CallOptions & { attachments?: AttachmentRef[] },
+  ): Promise<unknown>;
   interruptAgentRun(sessionId: string, options?: CallOptions): Promise<unknown>;
   configureSession(
     args: {
@@ -397,6 +411,21 @@ export function createCoordinatorSource(port: CoordinatorPortClient): Coordinato
           ...(opt?.attachments && opt.attachments.length > 0
             ? { attachments: opt.attachments }
             : {}),
+          ...(typeof opt?.replyToSeq === 'number' ? { replyToSeq: opt.replyToSeq } : {}),
+          ...(opt?.deliveryMode ? { deliveryMode: opt.deliveryMode } : {}),
+        },
+        opt,
+      ),
+    sendSideQuestion: (sessionId, question, opt) =>
+      port.call(
+        'sendSideQuestion',
+        {
+          sessionId,
+          question,
+          ...(opt?.author ? { author: opt.author } : {}),
+          ...(opt?.attachments && opt.attachments.length > 0
+            ? { attachments: opt.attachments }
+            : {}),
         },
         opt,
       ),
@@ -413,7 +442,17 @@ export function createCoordinatorSource(port: CoordinatorPortClient): Coordinato
     deleteSessionAttachment: (sessionId, attachmentId, opt) =>
       port.call('deleteSessionAttachment', { sessionId, attachmentId }, opt),
     steerAgentRun: (sessionId, message, opt) =>
-      port.call('steerAgentRun', { sessionId, message }, opt),
+      port.call(
+        'steerAgentRun',
+        {
+          sessionId,
+          message,
+          ...(opt?.attachments && opt.attachments.length > 0
+            ? { attachments: opt.attachments }
+            : {}),
+        },
+        opt,
+      ),
     interruptAgentRun: (sessionId, opt) => port.call('interruptAgentRun', { sessionId }, opt),
     configureSession: (args, opt) => port.call('configureSession', args, opt),
     rollBackConversation: (sessionId, checkpointId, opt) =>

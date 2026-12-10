@@ -30,11 +30,26 @@ use xai_token_estimation::usage_percentage_truncated_u8;
 use crate::bot_router::BotRouter;
 use crate::context::{
     assemble_messages_for_call_with_peers,
-    estimate_history_tokens, maybe_compact_history, tool_definitions_for_session_with_filter,
+    estimate_history_tokens, maybe_compact_history_with_archive,
+    tool_definitions_for_session_with_filter,
 };
 use crate::pty_manager::PtySessionManager;
 use crate::repo_ledger::RepoTaskLedger;
+use crate::side_call::{
+    SIDE_QUESTION_INSTRUCTION, archive_compacted_segment, llm_messages_to_conversation_items,
+    pop_trailing_tool_run,
+};
 use crate::tools::{ApprovalWaiterFn, EmitFn, ToolExecEnv, execute_tool_batch};
+use xai_agent_lifecycle::{
+    ExtensionRegistryBuilder, TurnAbortInput, TurnAbortReason, TurnDoneInput, TurnStartInput,
+};
+use xai_chat_state::{ChatStateActor, ChatStateHandle, NullChatPersistence};
+use xai_grok_sampling_types::SamplingConfig;
+use xai_grok_session_events::types::{
+    EVENT_SCHEMA_VERSION, Event as SessionEvent, InterjectionSource, RedirectKind,
+    SessionRelationship, ToolCompletedSource, ToolOutcome, TurnOutcomeLabel,
+};
+use xai_grok_session_events::EventWriter;
 
 pub struct SessionRuntimeConfig {
     pub data_dir: PathBuf,
@@ -107,7 +122,12 @@ pub struct SessionHandle {
     eq_tx: broadcast::Sender<Event>,
     pending_approvals: Arc<DashMap<String, oneshot::Sender<DecisionKind>>>,
     active_turn_cancel: Arc<Mutex<Option<CancellationToken>>>,
-    interjections: Arc<InterjectionBuffer<()>>,
+    interjections: Arc<InterjectionBuffer<AttachmentRef>>,
+    live_history: Arc<RwLock<Vec<LlmMessage>>>,
+    chat_state: ChatStateHandle,
+    bootstrap: String,
+    llm: Arc<dyn LlmClient>,
+    default_speaker: Option<MessageAuthor>,
     pty_manager: Arc<PtySessionManager>,
     rollout_path: PathBuf,
     checkpoints: Arc<Mutex<Vec<CheckpointRecord>>>,
@@ -171,7 +191,7 @@ impl SessionHandle {
         let (eq_tx, _) = broadcast::channel::<Event>(512);
         let pending_approvals = Arc::new(DashMap::<String, oneshot::Sender<DecisionKind>>::new());
         let active_turn_cancel = Arc::new(Mutex::new(None));
-        let interjections = Arc::new(InterjectionBuffer::<()>::new());
+        let interjections = Arc::new(InterjectionBuffer::<AttachmentRef>::new());
         let pty_manager = Arc::new(PtySessionManager::new());
         let checkpoints = Arc::new(Mutex::new(Vec::<CheckpointRecord>::new()));
         let subagents = Arc::new(DashMap::<String, SubagentRecord>::new());
@@ -345,6 +365,50 @@ impl SessionHandle {
 
         let live_agent_profile = Arc::new(RwLock::new(runtime_cfg.agent_profile.clone()));
         let lifetime = CancellationToken::new();
+
+        let (cwd_boot, memory_workspace_cwd_boot) = {
+            let m = meta_arc.lock();
+            let mem_cwd = m.source_repo_cwd.clone().unwrap_or_else(|| m.cwd.clone());
+            (m.cwd.clone(), mem_cwd)
+        };
+        let mut bootstrap = crate::context::capture_workspace_bootstrap_for_policy(
+            &cwd_boot,
+            Some(&memory_workspace_cwd_boot),
+            &runtime_cfg.data_dir,
+            runtime_cfg.memory_store.as_deref(),
+            runtime_cfg.agent_profile.as_ref(),
+            runtime_cfg.group_roster_block.as_deref(),
+            runtime_cfg.caller_profile.as_ref(),
+            runtime_cfg.memory_agent_id.as_deref(),
+            &runtime_cfg.memory_write_policy,
+        );
+        let connector_agent_id_boot = meta_arc.lock().agent_id.clone();
+        let initial_connectors = integration_summary(
+            runtime_cfg.mcp_hub.as_deref(),
+            connector_agent_id_boot.as_deref(),
+            runtime_cfg.agent_profile.as_ref(),
+        );
+        if let Some(summary) = &initial_connectors {
+            bootstrap.push_str("\n\n");
+            bootstrap.push_str(summary);
+        }
+
+        let history_path = session_dir.join("history.json");
+        let initial_history = load_session_history(&history_path);
+        let live_history = Arc::new(RwLock::new(initial_history.clone()));
+        let (chat_ev_tx, mut chat_ev_rx) = mpsc::unbounded_channel();
+        let chat_state = ChatStateActor::spawn(
+            llm_messages_to_conversation_items(&initial_history),
+            SamplingConfig::default(),
+            Box::new(NullChatPersistence),
+            chat_ev_tx,
+            lifetime.child_token(),
+        );
+        tokio::spawn(async move {
+            while chat_ev_rx.recv().await.is_some() {}
+        });
+        let event_writer = EventWriter::open(&session_dir);
+
         let handle = Self {
             meta: meta_arc.clone(),
             is_group_session: is_group,
@@ -354,6 +418,11 @@ impl SessionHandle {
             pending_approvals: pending_approvals.clone(),
             active_turn_cancel: active_turn_cancel.clone(),
             interjections: interjections.clone(),
+            live_history: live_history.clone(),
+            chat_state: chat_state.clone(),
+            bootstrap: bootstrap.clone(),
+            llm: llm.clone(),
+            default_speaker: runtime_cfg.default_speaker.clone(),
             pty_manager: pty_manager.clone(),
             rollout_path,
             checkpoints: checkpoints.clone(),
@@ -370,9 +439,9 @@ impl SessionHandle {
             meta_arc,
             is_group,
             runtime_cfg.default_speaker,
-            runtime_cfg.group_roster_block,
             runtime_cfg.caller_profile,
             runtime_cfg.data_dir,
+            session_dir,
             extra_read_roots,
             runtime_cfg.allow_private_egress_ips,
             policy,
@@ -402,6 +471,11 @@ impl SessionHandle {
             pending_approvals,
             active_turn_cancel,
             interjections,
+            live_history,
+            chat_state,
+            event_writer,
+            bootstrap,
+            initial_connectors,
             llm,
             emit_raw,
             on_meta_update,
@@ -515,6 +589,10 @@ impl SessionHandle {
         self.is_group_session
     }
 
+    pub fn chat_state(&self) -> &ChatStateHandle {
+        &self.chat_state
+    }
+
     pub fn has_pending_approval(&self, approval_id: &str) -> bool {
         self.pending_approvals.contains_key(approval_id)
     }
@@ -557,8 +635,80 @@ impl SessionHandle {
         }
     }
 
+    /// Pushes a mid-turn Steer interjection (text + optional attachments) to drain at the next safe tool boundary.
+    pub fn push_interjection(&self, text: String, attachments: Vec<AttachmentRef>) {
+        self.interjections.push(PendingInterjection { text, attachments });
+    }
+
+    /// Drains any unconsumed mid-turn interjections (e.g. when a turn completes right before draining).
+    pub fn drain_unconsumed_interjections(&self) -> Vec<PendingInterjection<AttachmentRef>> {
+        self.interjections.drain_all()
+    }
+
+    /// Returns a lock-free snapshot of the session's message history for read-only `/btw` side calls.
+    pub fn snapshot_history(&self) -> Vec<LlmMessage> {
+        self.live_history.read().clone()
+    }
+
+    /// Executes an instantaneous zero-tool `/btw` side question against a lock-free snapshot of the
+    /// session history (stripping any trailing incomplete tool calls) without interrupting active turns.
+    pub async fn ask_side_question(
+        &self,
+        question: String,
+        attachments: Vec<AttachmentRef>,
+        author: Option<MessageAuthor>,
+        live_status_context: Option<String>,
+    ) -> anyhow::Result<String> {
+        let question_id = format!("btw_{}", &Uuid::new_v4().to_string()[..8]);
+        (self.emit)(EventMsg::SideQuestionStarted {
+            question_id: question_id.clone(),
+            question: question.clone(),
+            author,
+        });
+
+        let (mode, provider) = {
+            let m = self.meta.lock();
+            (m.mode, m.provider.clone())
+        };
+        let mut history_snap = self.snapshot_history();
+        pop_trailing_tool_run(&mut history_snap);
+
+        let mut assembled = assemble_messages_for_call_with_peers(
+            &self.bootstrap,
+            &history_snap,
+            mode,
+            None,
+        );
+        let mut body = format!("<side_question>{SIDE_QUESTION_INSTRUCTION}</side_question>");
+        if let Some(status) = live_status_context.as_deref().filter(|s| !s.trim().is_empty()) {
+            body.push_str(&format!("\n\n<team_bot_live_status>\n{}\n</team_bot_live_status>", status.trim()));
+        }
+        let user_text = format_user_turn_with_attachments(&question, &attachments);
+        body.push_str(&format!("\n\n{user_text}"));
+        let images = extract_vision_images_from_attachments(&attachments);
+        assembled.push(LlmMessage::user_with_images(body, images));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let cancel = self.lifetime.child_token();
+        let resp = self
+            .llm
+            .complete_streaming(&provider, &assembled, &[], tx, cancel)
+            .await
+            .map_err(|e| anyhow::anyhow!("side-call failed: {e}"))?;
+
+        let answer = resp.content.trim().to_string();
+        (self.emit)(EventMsg::SideQuestionAnswered {
+            question_id,
+            question,
+            answer: answer.clone(),
+            speaker: self.default_speaker.clone(),
+        });
+        Ok(answer)
+    }
+
     /// Submits an operation to the Session Actor.
-    /// Control-plane operations (`ApprovalDecision`, `Interrupt`, `Steer`) bypass turn blocking immediately!
+    /// Control-plane operations (`ApprovalDecision`, `Interrupt`, `Steer`, `SideQuestion`) bypass turn blocking immediately!
     pub fn submit(&self, sub: Submission) -> anyhow::Result<()> {
         match &sub.op {
             Op::ApprovalDecision {
@@ -585,10 +735,27 @@ impl SessionHandle {
                 }
                 Ok(())
             }
-            Op::Steer { message } => {
-                self.interjections.push(PendingInterjection {
-                    text: message.clone(),
-                    attachments: Vec::new(),
+            Op::Steer {
+                message,
+                attachments,
+            } => {
+                self.push_interjection(message.clone(), attachments.clone());
+                Ok(())
+            }
+            Op::SideQuestion {
+                question,
+                attachments,
+                author,
+                ..
+            } => {
+                let handle = self.clone();
+                let q = question.clone();
+                let atts = attachments.clone();
+                let auth = author.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = handle.ask_side_question(q, atts, auth, None).await {
+                        handle.emit_error(err.to_string());
+                    }
                 });
                 Ok(())
             }
@@ -694,9 +861,9 @@ async fn run_session_actor(
     meta: Arc<Mutex<SessionMeta>>,
     is_group_session: bool,
     default_speaker: Option<MessageAuthor>,
-    group_roster_block: Option<String>,
     caller_profile: Option<PrincipalRecord>,
     data_dir: PathBuf,
+    session_dir: PathBuf,
     extra_read_roots: Vec<PathBuf>,
     allow_private_egress_ips: bool,
     policy: Arc<SentinelPolicy>,
@@ -725,12 +892,17 @@ async fn run_session_actor(
     checkpoints: Arc<Mutex<Vec<CheckpointRecord>>>,
     pending_approvals: Arc<DashMap<String, oneshot::Sender<DecisionKind>>>,
     active_turn_cancel: Arc<Mutex<Option<CancellationToken>>>,
-    interjections: Arc<InterjectionBuffer<()>>,
+    interjections: Arc<InterjectionBuffer<AttachmentRef>>,
+    live_history: Arc<RwLock<Vec<LlmMessage>>>,
+    chat_state: ChatStateHandle,
+    event_writer: EventWriter,
+    bootstrap: String,
+    initial_connectors: Option<String>,
     llm: Arc<dyn LlmClient>,
     emit: EmitFn,
     on_meta_update: Arc<dyn Fn(&SessionMeta) + Send + Sync>,
 ) {
-    let (cwd, session_id, memory_workspace_cwd, is_isolated_worktree) = {
+    let (cwd, _session_id, memory_workspace_cwd, is_isolated_worktree) = {
         let m = meta.lock();
         let mem_cwd = m.source_repo_cwd.clone().unwrap_or_else(|| m.cwd.clone());
         (
@@ -743,25 +915,9 @@ async fn run_session_actor(
     let canonical_repo_cwd = RepoTaskLedger::canonical_repo_key(&memory_workspace_cwd);
     let approval_agent_id = agent_profile.as_ref().map(|a| a.id.clone());
     let approval_notify = approval_notify.clone();
-    let history_path = data_dir.join("sessions").join(&session_id).join("history.json");
-    let mut bootstrap = crate::context::capture_workspace_bootstrap_for_policy(
-        &cwd,
-        Some(&memory_workspace_cwd),
-        &data_dir,
-        memory_store.as_deref(),
-        agent_profile.as_ref(),
-        group_roster_block.as_deref(),
-        caller_profile.as_ref(),
-        memory_agent_id.as_deref(),
-        &memory_write_policy,
-    );
+    let history_path = session_dir.join("history.json");
     let connector_agent_id = meta.lock().agent_id.clone();
-    let initial_connectors = integration_summary(mcp_hub.as_deref(), connector_agent_id.as_deref(), agent_profile.as_ref());
-    if let Some(summary) = &initial_connectors {
-        bootstrap.push_str("\n\n");
-        bootstrap.push_str(summary);
-    }
-    let boot_templates = crate::office::templates::context_summary(&data_dir,connector_agent_id.as_deref());
+    let boot_templates = crate::office::templates::context_summary(&data_dir, connector_agent_id.as_deref());
     let initial_profile_hash = profile_fingerprint(agent_profile.as_ref());
     let initial_memory_block = current_memory_block(
         memory_store.as_deref(),
@@ -775,7 +931,9 @@ async fn run_session_actor(
     let initial_skills_block =
         ea_extensions::SkillRegistry::format_catalog_block(&data_dir, &cwd).unwrap_or_default();
     let initial_skills_hash = stable_text_hash(&initial_skills_block);
-    let mut history: Vec<LlmMessage> = load_session_history(&history_path);
+    let mut history: Vec<LlmMessage> = live_history.read().clone();
+    let mut turn_number: u64 = 0;
+    let lifecycle_registry = ExtensionRegistryBuilder::new().build();
     let mut last_tree_sha: Option<String> = None;
     let read_file_hashes: Arc<DashMap<PathBuf, u64>> = Arc::new(DashMap::new());
 
@@ -818,6 +976,7 @@ async fn run_session_actor(
                     reasoning_content: None,
                     tool_calls: vec![],
                 });
+                sync_history_state(&history, &live_history, &chat_state);
                 save_session_history(&history_path, &history);
                 continue;
             }
@@ -900,9 +1059,21 @@ async fn run_session_actor(
                         notify(snapshot.agent_id.as_deref().unwrap_or("*"), &["memoryFacts", "teamSummary", "memoryDoc"]);
                     }
                 }
-                if let Some((before, after, summary)) =
-                    maybe_compact_history(true, &bootstrap, &mut history, &prov, llm.as_ref(), cancel).await
+                if let Some((before, after, summary, compacted)) =
+                    maybe_compact_history_with_archive(
+                        true,
+                        &bootstrap,
+                        &mut history,
+                        &prov,
+                        llm.as_ref(),
+                        cancel,
+                    )
+                    .await
                 {
+                    if let Err(err) = archive_compacted_segment(&session_dir, &compacted, &summary) {
+                        tracing::debug!(error = %err, "failed to archive compacted segment");
+                    }
+                    sync_history_state(&history, &live_history, &chat_state);
                     save_session_history(&history_path, &history);
                     (emit)(EventMsg::ContextCompacted {
                         before_tokens: before,
@@ -944,6 +1115,7 @@ async fn run_session_actor(
                     reasoning_content: None,
                     tool_calls: vec![],
                 });
+                sync_history_state(&history, &live_history, &chat_state);
                 save_session_history(&history_path, &history);
                 (emit)(EventMsg::TurnCompleted {
                     turn_id,
@@ -966,8 +1138,10 @@ async fn run_session_actor(
                 client_turn_id,
                 display_text,
                 initiator,
+                delivery_mode: _,
             } => {
                 let turn_id = format!("turn_{}", &Uuid::new_v4().to_string()[..8]);
+                turn_number = turn_number.saturating_add(1);
                 let turn_started_at = std::time::Instant::now();
                 let cancel = lifetime.child_token();
                 *active_turn_cancel.lock() = Some(cancel.clone());
@@ -983,6 +1157,20 @@ async fn run_session_actor(
                         m.caller_display_name.clone(),
                     )
                 };
+                event_writer.emit(SessionEvent::TurnStarted {
+                    session_id: session_id.clone(),
+                    turn_number,
+                    model_id: provider.model.clone(),
+                    yolo_mode: meta.lock().security == SecurityPreset::AutoSafe,
+                    conversation_message_count: history.len(),
+                    session_relationship: SessionRelationship::Primary,
+                    schema_version: EVENT_SCHEMA_VERSION.to_string(),
+                    redirect_kind: None,
+                });
+                let start_input = TurnStartInput::new(initiator.as_deref() != Some("user") && initiator.is_some());
+                for c in lifecycle_registry.turn_lifecycle_contributors() {
+                    c.on_turn_start(&start_input).await;
+                }
                 // Group workers keep an anonymous Block 1 but carry the current human speaker per
                 // turn; tools must resolve `user` memory and SOUL RBAC against that speaker.
                 let turn_caller_id = author
@@ -1041,6 +1229,7 @@ async fn run_session_actor(
                 let llm_user_content = format_user_turn_with_attachments(&prompt, &attachments);
                 let images = extract_vision_images_from_attachments(&attachments);
                 history.push(LlmMessage::user_with_images(llm_user_content, images));
+                sync_history_state(&history, &live_history, &chat_state);
 
                 let mut total_usage = TurnUsage {
                     prompt_tokens: 0,
@@ -1112,20 +1301,31 @@ async fn run_session_actor(
                     })
                 };
 
-                for _step in 0..32 {
+                for step in 0..32usize {
                     if cancel.is_cancelled() {
                         end_status = TurnEndStatus::Interrupted;
                         break;
                     }
+                    event_writer.emit(SessionEvent::LoopStarted {
+                        loop_index: step as u32,
+                    });
 
                     // Drain any mid-turn Steer interjections safely before next LLM step.
                     let steers = drain_formatted(&interjections, std::convert::identity);
                     for s in steers {
+                        event_writer.emit(SessionEvent::Interjected {
+                            source: InterjectionSource::Direct,
+                            image_count: s.attachments.len() as u32,
+                            redirect_kind: RedirectKind::Interjection,
+                        });
                         (emit)(EventMsg::SteerApplied {
                             message: s.text.clone(),
                         });
-                        history.push(LlmMessage::user(s.text));
+                        let formatted = format_user_turn_with_attachments(&s.text, &s.attachments);
+                        let imgs = extract_vision_images_from_attachments(&s.attachments);
+                        history.push(LlmMessage::user_with_images(formatted, imgs));
                     }
+                    sync_history_state(&history, &live_history, &chat_state);
 
                     // Silently auto-compact when crossing 72% context window and persist right away.
                     if let Some(memory) = &memory_store {
@@ -1141,7 +1341,7 @@ async fn run_session_actor(
                             &memory_write_policy,
                         );
                     }
-                    if let Some((before, after, summary)) = maybe_compact_history(
+                    if let Some((before, after, summary, compacted)) = maybe_compact_history_with_archive(
                         false,
                         &bootstrap,
                         &mut history,
@@ -1151,6 +1351,10 @@ async fn run_session_actor(
                     )
                     .await
                     {
+                        if let Err(err) = archive_compacted_segment(&session_dir, &compacted, &summary) {
+                            tracing::debug!(error = %err, "failed to archive compacted segment");
+                        }
+                        sync_history_state(&history, &live_history, &chat_state);
                         save_session_history(&history_path, &history);
                         (emit)(EventMsg::ContextCompacted {
                             before_tokens: before,
@@ -1296,6 +1500,7 @@ async fn run_session_actor(
                         reasoning_content: resp.reasoning_content,
                         tool_calls: calls.clone(),
                     });
+                    sync_history_state(&history, &live_history, &chat_state);
 
                     if calls.is_empty() {
                         break;
@@ -1349,10 +1554,31 @@ async fn run_session_actor(
                         cancel: cancel.clone(),
                     });
 
+                    let tool_start = std::time::Instant::now();
+                    for call in &calls {
+                        event_writer.emit(SessionEvent::ToolStarted {
+                            tool_name: call.name.clone(),
+                        });
+                    }
                     let results = execute_tool_batch(exec_env, calls).await;
+                    let tool_elapsed_ms = tool_start.elapsed().as_millis() as u64;
                     let mut frames = Vec::new();
                     for result in results {
                         workspace_touched |= result.modified_files;
+                        let is_err = result.output.starts_with("Error:")
+                            || result.output.starts_with("error:");
+                        event_writer.emit(SessionEvent::ToolCompleted {
+                            tool_name: result.call.name.clone(),
+                            duration_ms: tool_elapsed_ms,
+                            outcome: if is_err {
+                                ToolOutcome::Error
+                            } else {
+                                ToolOutcome::Success
+                            },
+                            tool_call_id: result.call.id.clone(),
+                            source: ToolCompletedSource::Shell,
+                            rewriting_hook: None,
+                        });
                         history.push(LlmMessage::Tool {
                             tool_call_id: result.call.id,
                             name: result.call.name,
@@ -1367,6 +1593,7 @@ async fn run_session_actor(
                             frames,
                         ));
                     }
+                    sync_history_state(&history, &live_history, &chat_state);
                 }
 
                 if workspace_touched {
@@ -1462,6 +1689,30 @@ async fn run_session_actor(
                         priority: "success".to_string(),
                     });
                 }
+                let outcome_label = match &end_status {
+                    TurnEndStatus::Completed => TurnOutcomeLabel::Completed,
+                    TurnEndStatus::Interrupted => TurnOutcomeLabel::Cancelled,
+                    TurnEndStatus::Failed { .. } => TurnOutcomeLabel::Error,
+                };
+                event_writer.emit(SessionEvent::TurnEnded {
+                    outcome: outcome_label,
+                    cancellation_category: None,
+                    cancellation_context: None,
+                });
+                match &end_status {
+                    TurnEndStatus::Completed => {
+                        for c in lifecycle_registry.turn_lifecycle_contributors() {
+                            c.on_turn_done(&TurnDoneInput).await;
+                        }
+                    }
+                    TurnEndStatus::Interrupted => {
+                        let abort_input = TurnAbortInput::new(TurnAbortReason::Interrupted);
+                        for c in lifecycle_registry.turn_lifecycle_contributors() {
+                            c.on_turn_abort(&abort_input).await;
+                        }
+                    }
+                    TurnEndStatus::Failed { .. } => {}
+                }
                 (emit)(EventMsg::TurnCompleted {
                     turn_id,
                     usage: total_usage,
@@ -1472,9 +1723,21 @@ async fn run_session_actor(
                     let _ = completion.send(end_status);
                 }
             }
-            Op::CreateSession { .. } | Op::Steer { .. } | Op::Interrupt => {}
+            Op::CreateSession { .. }
+            | Op::Steer { .. }
+            | Op::Interrupt
+            | Op::SideQuestion { .. } => {}
         }
     }
+}
+
+fn sync_history_state(
+    history: &[LlmMessage],
+    live_history: &RwLock<Vec<LlmMessage>>,
+    chat_state: &ChatStateHandle,
+) {
+    *live_history.write() = history.to_vec();
+    chat_state.replace_conversation(llm_messages_to_conversation_items(history));
 }
 
 trait SessionMetaExt {

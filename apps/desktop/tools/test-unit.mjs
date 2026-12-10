@@ -15,6 +15,7 @@ const domSuites = [
   'team-bot-queue-visibility.test.tsx',
   'team-bot-delete-and-chat-flow.test.tsx',
   'create-team-bot-import-and-password.test.tsx',
+  'busy-delivery-capsules.test.tsx',
 ];
 const testFiles = [
   ...readdirSync('tests')

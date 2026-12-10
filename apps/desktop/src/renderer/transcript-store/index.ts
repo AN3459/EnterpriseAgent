@@ -97,6 +97,17 @@ export type TranscriptItem =
       reportSessionId?: string;
       timestampMs?: number;
     }
+  | {
+      id: string;
+      kind: 'side-question';
+      questionId: string;
+      question: string;
+      answer?: string;
+      author?: MessageAuthor;
+      status: 'running' | 'completed';
+      elapsedMs?: number;
+      timestampMs?: number;
+    }
   | { id: string; kind: 'compacted'; beforeTokens: number; afterTokens: number; summary: string }
   | { id: string; kind: 'error'; message: string };
 
@@ -512,6 +523,58 @@ export function reduceSessionEvent(
           },
         ],
       };
+
+    case 'side_question_started':
+      return {
+        ...prev,
+        maxSeq,
+        items: [
+          ...prev.items,
+          {
+            id: `btw-${msg.question_id}`,
+            kind: 'side-question',
+            questionId: msg.question_id,
+            question: msg.question,
+            author: msg.author ?? undefined,
+            status: 'running',
+            timestampMs: ev.timestamp_ms,
+          },
+        ],
+      };
+
+    case 'side_question_answered': {
+      const hasExisting = prev.items.some(
+        (item) => item.kind === 'side-question' && item.questionId === msg.question_id,
+      );
+      return {
+        ...prev,
+        maxSeq,
+        items: hasExisting
+          ? prev.items.map((item) =>
+              item.kind === 'side-question' && item.questionId === msg.question_id
+                ? {
+                    ...item,
+                    answer: msg.answer,
+                    status: 'completed' as const,
+                    elapsedMs: msg.elapsed_ms,
+                  }
+                : item,
+            )
+          : [
+              ...prev.items,
+              {
+                id: `btw-${msg.question_id}`,
+                kind: 'side-question',
+                questionId: msg.question_id,
+                question: msg.question,
+                answer: msg.answer,
+                status: 'completed' as const,
+                elapsedMs: msg.elapsed_ms,
+                timestampMs: ev.timestamp_ms,
+              },
+            ],
+      };
+    }
 
     case 'context_compacted':
       // Silent background compaction: advance count & seq without interrupting the chat stream

@@ -341,6 +341,7 @@ pub async fn import_memory(
             client_turn_id: Some(format!("mem_import_{}", uuid::Uuid::new_v4())),
             display_text: Some(visible_rich_text),
             initiator: Some("memory_import".to_string()),
+            delivery_mode: None,
         },
     };
     state

@@ -176,6 +176,7 @@ async fn submit(
                 client_turn_id: None,
                 display_text: None,
                 initiator: None,
+                delivery_mode: None,
             },
         })
         .send()

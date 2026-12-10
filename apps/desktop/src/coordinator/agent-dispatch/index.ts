@@ -11,6 +11,7 @@ import type {
   AttachmentRef,
   CheckpointRecord,
   DecisionKind,
+  DeliveryMode,
   MessageAuthor,
   PeerTaskSummary,
   ProviderConfig,
@@ -132,6 +133,10 @@ export function createCoordinatorHandlers(deps: {
         args.author && typeof args.author === 'object'
           ? (args.author as MessageAuthor)
           : undefined;
+      const deliveryMode =
+        typeof args.deliveryMode === 'string' && args.deliveryMode.length > 0
+          ? (args.deliveryMode as DeliveryMode)
+          : undefined;
       const submissionId = `sub_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
       const submission = {
         id: submissionId,
@@ -148,6 +153,7 @@ export function createCoordinatorHandlers(deps: {
           ...(typeof args.replyToSeq === 'number' && Number.isFinite(args.replyToSeq)
             ? { reply_to_seq: args.replyToSeq }
             : {}),
+          ...(deliveryMode ? { delivery_mode: deliveryMode } : {}),
         },
       };
       if (!ws.sendSubmission(sessionId, submission)) {
@@ -229,10 +235,49 @@ export function createCoordinatorHandlers(deps: {
     steerAgentRun: async (args, signal) => {
       const sessionId = reqStr(args, 'sessionId');
       const message = reqStr(args, 'message');
+      const attachments = Array.isArray(args.attachments)
+        ? (args.attachments as AttachmentRef[])
+        : [];
       const submission = {
         id: `str_${Date.now()}`,
         session_id: sessionId,
-        op: { type: 'steer' as const, message },
+        op: {
+          type: 'steer' as const,
+          message,
+          ...(attachments.length > 0 ? { attachments } : {}),
+        },
+      };
+      if (!ws.sendSubmission(sessionId, submission)) {
+        await http.post(
+          `/api/sessions/${encodeURIComponent(sessionId)}/submit`,
+          submission,
+          signal,
+        );
+      }
+      return { accepted: true };
+    },
+
+    sendSideQuestion: async (args, signal) => {
+      const sessionId = reqStr(args, 'sessionId');
+      const question = reqStr(args, 'question');
+      const attachments = Array.isArray(args.attachments)
+        ? (args.attachments as AttachmentRef[])
+        : [];
+      const author =
+        args.author && typeof args.author === 'object'
+          ? (args.author as MessageAuthor)
+          : undefined;
+      const submissionId = `btw_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      const submission = {
+        id: submissionId,
+        session_id: sessionId,
+        op: {
+          type: 'side_question' as const,
+          question,
+          client_turn_id: submissionId,
+          ...(attachments.length > 0 ? { attachments } : {}),
+          ...(author ? { author } : {}),
+        },
       };
       if (!ws.sendSubmission(sessionId, submission)) {
         await http.post(

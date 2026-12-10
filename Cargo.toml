@@ -31,6 +31,11 @@ members = [
     "vendor/grok-build/xai-grok-workspace-daemon",
     "vendor/grok-build/xai-tracing-macros",
     "vendor/grok-build/xai-test-utils",
+    "vendor/grok-build/xai-grok-sampling-types",
+    "vendor/grok-build/xai-compaction-transcript",
+    "vendor/grok-build/xai-chat-state",
+    "vendor/grok-build/xai-grok-session-events",
+    "vendor/grok-build/xai-agent-lifecycle",
     "crates/ea-protocol",
     "crates/ea-llm",
     "crates/ea-policy",
@@ -65,6 +70,8 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 alacritty_terminal = "0.26.0"
 anyhow = "1"
 arc-swap = "1.7"
+assert_matches = "1.5.0"
+async-openai = { version = "0.33.0", features = ["responses"] }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["macros", "ws"] }
 backon = "1.6"
@@ -86,6 +93,7 @@ http = "1"
 httparse = "1"
 ignore = "0.4"
 image = { version = "0.25.10", default-features = false }
+indexmap = { version = "2", features = ["serde"] }
 libc = "0.2"
 log = { version = "0.4", features = ["kv", "kv_unstable"] }
 minijinja = "2.9"
@@ -136,10 +144,14 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 webpki-roots = "0.26"
 windows = { version = "0.61", features = ["Win32_Security", "Win32_Security_Authorization", "Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Console", "Win32_System_Pipes"] }
 zbus = "5"
+xai-agent-lifecycle = { path = "vendor/grok-build/xai-agent-lifecycle" }
+xai-chat-state = { path = "vendor/grok-build/xai-chat-state" }
 xai-circuit-breaker = { path = "vendor/grok-build/xai-circuit-breaker" }
+xai-compaction-transcript = { path = "vendor/grok-build/xai-compaction-transcript" }
 xai-computer-hub-core = { path = "vendor/grok-build/xai-computer-hub-core" }
 xai-crash-handler = { path = "vendor/grok-build/xai-crash-handler" }
 xai-dirs = { path = "vendor/grok-build/xai-dirs" }
+xai-grok-compaction = { path = "vendor/grok-build/xai-grok-compaction" }
 xai-grok-diag-server = { path = "vendor/grok-build/xai-grok-diag-server" }
 xai-grok-extra-ca = { path = "vendor/grok-build/xai-grok-extra-ca" }
 xai-grok-file-lock = { path = "vendor/grok-build/xai-grok-file-lock" }
@@ -147,13 +159,17 @@ xai-grok-image = { path = "vendor/grok-build/xai-grok-image" }
 xai-grok-lifecycle = { path = "vendor/grok-build/xai-grok-lifecycle" }
 xai-grok-markdown-core = { path = "vendor/grok-build/xai-grok-markdown-core" }
 xai-grok-paths = { path = "vendor/grok-build/xai-grok-paths" }
+xai-grok-sampling-types = { path = "vendor/grok-build/xai-grok-sampling-types" }
 xai-grok-secrets = { path = "vendor/grok-build/xai-grok-secrets" }
+xai-grok-session-events = { path = "vendor/grok-build/xai-grok-session-events" }
 xai-grok-workspace-daemon = { path = "vendor/grok-build/xai-grok-workspace-daemon" }
+xai-interjection-core = { path = "vendor/grok-build/xai-interjection-core" }
 xai-message-delivery-core = { path = "vendor/grok-build/xai-message-delivery-core" }
 xai-prompt-queue = { path = "vendor/grok-build/xai-prompt-queue" }
 xai-sqlite-journal = { path = "vendor/grok-build/xai-sqlite-journal" }
 xai-system-power = { path = "vendor/grok-build/xai-system-power" }
 xai-test-utils = { path = "vendor/grok-build/xai-test-utils" }
+xai-token-estimation = { path = "vendor/grok-build/xai-token-estimation" }
 xai-tool-protocol = { path = "vendor/grok-build/xai-tool-protocol" }
 xai-tool-runtime = { path = "vendor/grok-build/xai-tool-runtime" }
 xai-tool-types = { path = "vendor/grok-build/xai-tool-types" }

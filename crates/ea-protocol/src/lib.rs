@@ -294,6 +294,17 @@ pub struct AttachmentRef {
     pub office_count: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryMode {
+    #[default]
+    Auto,
+    Btw,
+    Steer,
+    Queue,
+    InterruptAndSend,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Op {
@@ -325,9 +336,24 @@ pub enum Op {
         /// `user` | `template_import` | `memory_import` | `kickstart`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         initiator: Option<String>,
+        /// Busy-state delivery routing hint (`auto` | `btw` | `steer` | `queue` | `interrupt_and_send`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery_mode: Option<DeliveryMode>,
     },
     Steer {
         message: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<AttachmentRef>,
+    },
+    /// Fast read-only `/btw` side question bypassing the work queue without interrupting active turns.
+    SideQuestion {
+        question: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<AttachmentRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<MessageAuthor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_turn_id: Option<String>,
     },
     ApprovalDecision {
         approval_id: String,
@@ -474,6 +500,19 @@ pub enum EventMsg {
     },
     SteerApplied {
         message: String,
+    },
+    SideQuestionStarted {
+        question_id: String,
+        question: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<MessageAuthor>,
+    },
+    SideQuestionAnswered {
+        question_id: String,
+        question: String,
+        answer: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speaker: Option<MessageAuthor>,
     },
     ReasoningDelta {
         delta: String,
@@ -1356,11 +1395,24 @@ pub struct TeamBotDuplicateTask {
     pub subscribed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamBotCompletedTaskSummary {
+    pub queue_id: String,
+    pub caller_display_name: String,
+    pub prompt_summary: String,
+    pub status: String,
+    pub finished_at_ms: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamBotQueueSnapshot {
     pub shared_workspace_cwd: String,
     pub active: Option<TeamBotQueueItemView>,
     pub queued: Vec<TeamBotQueueItemView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_completed: Vec<TeamBotCompletedTaskSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_operations: Vec<String>,
 }
 
 /// Aggregated background work snapshot for a Bot/Team Bot.

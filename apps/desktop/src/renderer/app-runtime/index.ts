@@ -26,6 +26,7 @@ import type {
   BatchPromoteMemoriesResponse,
   DaemonConfig,
   DecisionKind,
+  DeliveryMode,
   HookRuleRecord,
   HostDaemonDiagnostics,
   McpDoctorReport,
@@ -1224,6 +1225,7 @@ export class AppRuntime {
       workspaceCwd?: string;
       replyToSeq?: number;
       preferredSessionId?: string;
+      deliveryMode?: DeliveryMode;
     },
   ): Promise<void> {
     const text = prompt.trim();
@@ -1307,11 +1309,38 @@ export class AppRuntime {
     const targetAgent = freshState.agents.find((a) =>
       a.id === (targetSession?.agent_id ?? options?.targetAgentId ?? freshState.selectedAgentId),
     );
+    const isTeamBotSession = Boolean(
+      !targetSession?.source_repo_cwd &&
+      (targetSession?.agent_kind === 'team_bot' || targetAgent?.kind === 'team_bot'),
+    );
+    const requestedDeliveryMode = options?.deliveryMode ?? 'auto';
+    const isSlashBtw = text.startsWith('/btw ');
+    if ((requestedDeliveryMode === 'btw' || isSlashBtw) && coord.sendSideQuestion) {
+      const cleanQuestion = isSlashBtw ? text.slice('/btw '.length).trimStart() : text;
+      if (!cleanQuestion) return;
+      await coord.sendSideQuestion(sessionId!, cleanQuestion, {
+        author,
+        attachments: uploadedRefs.length > 0 ? uploadedRefs : undefined,
+      });
+      return;
+    }
+
+    if (requestedDeliveryMode === 'steer' && isTeamBotSession) {
+      await coord.sendPrompt(sessionId!, text, {
+        mentionedAgentIds: options?.mentionedAgentIds,
+        author,
+        attachments: uploadedRefs.length > 0 ? uploadedRefs : undefined,
+        replyToSeq: options?.replyToSeq,
+        deliveryMode: 'steer',
+      });
+      return;
+    }
+
     if (
+      requestedDeliveryMode !== 'queue' &&
       shouldSendAsSteer({
         isGroupChat: sessionIsGroup(targetSession),
-        isTeamBot: !targetSession?.source_repo_cwd &&
-          (targetSession?.agent_kind === 'team_bot' || targetAgent?.kind === 'team_bot'),
+        isTeamBot: isTeamBotSession,
         hasNewAttachments: uploadedRefs.length > 0,
         turnActive: this.transcripts.getOrCreate(sessionId!).get().turnActive,
       })
@@ -1324,6 +1353,7 @@ export class AppRuntime {
       author,
       attachments: uploadedRefs.length > 0 ? uploadedRefs : undefined,
       replyToSeq: options?.replyToSeq,
+      ...(requestedDeliveryMode !== 'auto' ? { deliveryMode: requestedDeliveryMode } : {}),
     });
   }
 

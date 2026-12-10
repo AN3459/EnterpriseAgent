@@ -5,6 +5,7 @@ pub mod office;
 pub mod pty_manager;
 pub mod repo_ledger;
 pub mod session;
+pub mod side_call;
 pub mod tools;
 pub mod vuln_scan;
 

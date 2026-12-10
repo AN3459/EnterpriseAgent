@@ -146,6 +146,7 @@ fn submit_initial_prompt(
                     client_turn_id: None,
                     display_text: None,
                     initiator: None,
+                    delivery_mode: None,
                 },
             },
         )

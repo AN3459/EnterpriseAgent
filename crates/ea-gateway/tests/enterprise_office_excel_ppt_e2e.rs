@@ -320,6 +320,7 @@ async fn office_workflow_upload_patch_render_deliver_and_preview() -> anyhow::Re
                 client_turn_id: None,
                 display_text: None,
                 initiator: None,
+                delivery_mode: None,
             },
         })
         .send()

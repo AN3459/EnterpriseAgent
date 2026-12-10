@@ -352,10 +352,20 @@ export interface TeamBotQueueItemView {
   can_cancel: boolean;
 }
 
+export interface TeamBotCompletedTaskSummary {
+  queue_id: string;
+  caller_display_name: string;
+  prompt_summary: string;
+  status: string;
+  finished_at_ms: number;
+}
+
 export interface TeamBotQueueSnapshot {
   shared_workspace_cwd: string;
   active?: TeamBotQueueItemView | null;
   queued: TeamBotQueueItemView[];
+  recent_completed?: TeamBotCompletedTaskSummary[];
+  allowed_operations?: string[];
 }
 
 export interface TeamBotDuplicateTask {
@@ -602,6 +612,8 @@ export interface StagedAttachment extends PickedAttachmentPayload {
   error?: string;
 }
 
+export type DeliveryMode = 'auto' | 'btw' | 'steer' | 'queue' | 'interrupt_and_send';
+
 export type Op =
   | {
       type: 'configure_session';
@@ -619,8 +631,16 @@ export type Op =
       client_turn_id?: string | null;
       display_text?: string | null;
       initiator?: string | null;
+      delivery_mode?: DeliveryMode | null;
     }
-  | { type: 'steer'; message: string }
+  | { type: 'steer'; message: string; attachments?: AttachmentRef[] }
+  | {
+      type: 'side_question';
+      question: string;
+      attachments?: AttachmentRef[];
+      author?: MessageAuthor | null;
+      client_turn_id?: string | null;
+    }
   | { type: 'approval_decision'; approval_id: string; decision: DecisionKind }
   | { type: 'interrupt' }
   | { type: 'undo_to_checkpoint'; checkpoint_id: string }
@@ -668,6 +688,20 @@ export type EventMsg =
     }
   | { type: 'turn_dequeued'; queue_id: string; reason: string; client_turn_id?: string | null }
   | { type: 'steer_applied'; message: string }
+  | {
+      type: 'side_question_started';
+      question_id: string;
+      question: string;
+      author?: MessageAuthor | null;
+    }
+  | {
+      type: 'side_question_answered';
+      question_id: string;
+      question: string;
+      answer: string;
+      speaker?: MessageAuthor | null;
+      elapsed_ms?: number;
+    }
   | { type: 'reasoning_delta'; delta: string; speaker?: MessageAuthor | null }
   | { type: 'text_delta'; delta: string; speaker?: MessageAuthor | null }
   | { type: 'assistant_attachment_delivered'; attachment: AttachmentRef; label?: string | null; speaker?: MessageAuthor | null }

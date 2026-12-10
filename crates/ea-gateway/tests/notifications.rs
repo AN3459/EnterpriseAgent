@@ -342,6 +342,7 @@ async fn notify_user_tool_and_approval_urgent_notification_e2e() {
                 client_turn_id: None,
                 display_text: None,
                 initiator: None,
+                delivery_mode: None,
             },
         })
         .unwrap();

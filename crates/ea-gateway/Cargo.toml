@@ -44,6 +44,9 @@ xai-grok-extra-ca = { workspace = true }
 xai-grok-file-lock = { workspace = true }
 xai-grok-markdown-core = { workspace = true }
 xai-grok-secrets = { workspace = true }
+xai-interjection-core = { workspace = true }
+xai-message-delivery-core = { workspace = true }
+xai-prompt-queue = { workspace = true }
 xai-sqlite-journal = { workspace = true }
 
 [dev-dependencies]

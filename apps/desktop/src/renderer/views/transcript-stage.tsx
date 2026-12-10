@@ -16,6 +16,7 @@ import type {
   AgentProfile,
   AttachmentPreviewPayload,
   AttachmentRef,
+  DeliveryMode,
   PickedAttachmentPayload,
   StagedAttachment,
 } from '../../shared/ea-types.js';
@@ -103,6 +104,7 @@ export const TranscriptStage: React.FC = () => {
   const [stagedAttachments, setStagedAttachments] = useState<StagedAttachment[]>([]);
   const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [deliveryMode, setDeliveryMode] = useState<DeliveryMode>('auto');
   const [replyTarget, setReplyTarget] = useState<ReplyTarget | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [justCompleted, setJustCompleted] = useState(false);
@@ -198,6 +200,18 @@ export const TranscriptStage: React.FC = () => {
   }, [state.selectedSessionId]);
 
   const isRunning = Boolean(transcript?.turnActive);
+  const isTeamBotBusy = Boolean(
+    activeAgent?.kind === 'team_bot' &&
+    !activeSession?.source_repo_cwd &&
+    teamBotQueue?.active,
+  );
+  const showBusyDelivery = isRunning || isTeamBotBusy;
+
+  useEffect(() => {
+    if (!showBusyDelivery) {
+      setDeliveryMode('auto');
+    }
+  }, [showBusyDelivery]);
   const lastItem = transcript?.items.at(-1);
   const hasStreamingText = Boolean(
     isRunning && lastItem?.kind === 'assistant-turn' && lastItem.text.trim().length > 0,
@@ -459,6 +473,7 @@ export const TranscriptStage: React.FC = () => {
         mentionedAgentIds: mentionedAgentIds.length > 0 ? mentionedAgentIds : undefined,
         stagedAttachments: filesToSend,
         replyToSeq: replyTarget?.seq,
+        deliveryMode: showBusyDelivery ? deliveryMode : undefined,
       });
     } catch (err) {
       runtime.setError(err instanceof Error ? err.message : String(err));
@@ -1025,6 +1040,40 @@ export const TranscriptStage: React.FC = () => {
                   break;
                 }
 
+                case 'side-question': {
+                  rowContent = (
+                    <div
+                      className="sand-side-question-card sand-transcript-row"
+                      ref={(el) => {
+                        if (el) rowRefs.current.set(item.id, el);
+                        else rowRefs.current.delete(item.id);
+                      }}
+                    >
+                      <div className="sand-side-question-card__header">
+                        <span className="sand-side-question-card__badge">
+                          {t('composer.sideQuestionBadge')}
+                        </span>
+                        {item.elapsedMs !== undefined && (
+                          <span className="sand-side-question-card__meta">
+                            {`${item.elapsedMs}ms`}
+                          </span>
+                        )}
+                      </div>
+                      <div className="sand-side-question-card__question">{item.question}</div>
+                      {item.status === 'running' ? (
+                        <div className="sand-side-question-card__pending">
+                          {t('composer.sideQuestionPending')}
+                        </div>
+                      ) : item.answer ? (
+                        <div className="sand-side-question-card__answer">
+                          <MarkdownContent content={item.answer} />
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                  break;
+                }
+
                 case 'assistant-turn': {
                   const liveStatus = resolveAssistantActivityLabel(item);
                   const agentSpeaker = item.speaker?.kind === 'agent' ? item.speaker : null;
@@ -1418,6 +1467,10 @@ export const TranscriptStage: React.FC = () => {
         activeModelLabel={activeModelLabel}
         canConfigureModels={isSysAdmin}
         onOpenModelSettings={() => runtime.openModal({ kind: 'settings', section: 'models' })}
+        showBusyDelivery={showBusyDelivery}
+        deliveryMode={deliveryMode}
+        onDeliveryModeChange={setDeliveryMode}
+        allowedOperations={isTeamBot ? teamBotQueue?.allowed_operations : undefined}
         onInsertMentionChar={
           isGroupRoom
             ? () => {

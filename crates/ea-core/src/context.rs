@@ -1026,6 +1026,20 @@ pub async fn maybe_compact_history(
     llm: &dyn LlmClient,
     cancel: CancellationToken,
 ) -> Option<(u64, u64, String)> {
+    let (before, after, summary, _) =
+        maybe_compact_history_with_archive(force, bootstrap, history, provider, llm, cancel)
+            .await?;
+    Some((before, after, summary))
+}
+
+pub async fn maybe_compact_history_with_archive(
+    force: bool,
+    bootstrap: &str,
+    history: &mut Vec<LlmMessage>,
+    provider: &ProviderConfig,
+    llm: &dyn LlmClient,
+    cancel: CancellationToken,
+) -> Option<(u64, u64, String, Vec<LlmMessage>)> {
     let before_tokens = estimate_history_tokens(bootstrap, history);
     // Proactively compact at 72% context window so continuous conversations stay seamless without prompting.
     if !force && !exceeds_threshold(before_tokens, provider.context_window, 72) {
@@ -1042,9 +1056,9 @@ pub async fn maybe_compact_history(
         return None;
     }
 
-    let to_compact = &history[..plan.split_idx];
+    let compacted_slice = history[..plan.split_idx].to_vec();
     let mut transcript = String::new();
-    for msg in to_compact {
+    for msg in &compacted_slice {
         match msg {
             LlmMessage::User { content, .. } => {
                 transcript.push_str(&format!("[USER]\n{content}\n\n"));
@@ -1093,7 +1107,7 @@ pub async fn maybe_compact_history(
     *history = new_history;
 
     let after_tokens = estimate_history_tokens(bootstrap, history);
-    Some((before_tokens, after_tokens, summary_text))
+    Some((before_tokens, after_tokens, summary_text, compacted_slice))
 }
 
 #[cfg(test)]

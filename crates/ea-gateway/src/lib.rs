@@ -41,10 +41,9 @@ use ea_mcp::McpHub;
 use ea_policy::AuditStore;
 use ea_protocol::{
     AgentKind, AgentMode, AgentProfile, AuditRecord, CheckpointRecord, DaemonConfig, DecisionKind,
-    Event, EventMsg, MessageAuthor, NotificationPriority, NotificationRecord, Op, ProviderConfig,
-    RoutineRecord, SecurityPreset, SessionMeta, UserPushEvent,
-    Submission,
-    TurnEndStatus, now_ms,
+    DeliveryMode, Event, EventMsg, MessageAuthor, NotificationPriority, NotificationRecord, Op,
+    ProviderConfig, RoutineRecord, SecurityPreset, SessionMeta, Submission, TurnEndStatus,
+    UserPushEvent, now_ms,
 };
 use ea_scheduler::{RoutineExecutor, RoutineScheduler};
 use futures_util::{SinkExt, StreamExt};
@@ -826,12 +825,18 @@ impl GatewayState {
             return Err("DeliverProactiveMessage is internal-only".to_string());
         }
 
-        // Zero-trust client author: every human turn is stamped from the authenticated token.
-        if let Op::UserTurn { author, initiator, .. } = &mut sub.op {
-            *author = Some(authoritative_author.clone());
-            if initiator.as_deref() == Some("bot_callback") {
-                *initiator = None;
+        // Zero-trust client author: every human turn or side question is stamped from the authenticated token.
+        match &mut sub.op {
+            Op::UserTurn { author, initiator, .. } => {
+                *author = Some(authoritative_author.clone());
+                if initiator.as_deref() == Some("bot_callback") {
+                    *initiator = None;
+                }
             }
+            Op::SideQuestion { author, .. } => {
+                *author = Some(authoritative_author.clone());
+            }
+            _ => {}
         }
 
         // 1:1 private chats and task threads are owned by exactly one employee. Approval decisions
@@ -840,6 +845,7 @@ impl GatewayState {
             &sub.op,
             Op::UserTurn { .. }
                 | Op::Steer { .. }
+                | Op::SideQuestion { .. }
                 | Op::UndoToCheckpoint { .. }
                 | Op::CompactNow
                 | Op::Interrupt
@@ -871,7 +877,10 @@ impl GatewayState {
         }
         if let Some(agent) = &bound_agent {
             let role = agent.effective_role_for(&caller);
-            if agent.kind == AgentKind::TeamBot && role.is_none() && matches!(sub.op, Op::UserTurn { .. }) {
+            if agent.kind == AgentKind::TeamBot
+                && role.is_none()
+                && matches!(sub.op, Op::UserTurn { .. } | Op::SideQuestion { .. })
+            {
                 return Err("Team Bot is not visible to this employee".into());
             }
             let viewer_read_only = role == Some(ea_protocol::BotAccessRole::Viewer);
@@ -966,16 +975,75 @@ impl GatewayState {
             }
         }
 
-        if let Op::UserTurn { attachments, .. } = &mut sub.op {
-            *attachments = attachments::resolve_turn_attachments(
-                &self.data_dir,
-                &meta.session_id,
+        match &mut sub.op {
+            Op::UserTurn { attachments, .. } | Op::SideQuestion { attachments, .. } => {
+                *attachments = attachments::resolve_turn_attachments(
+                    &self.data_dir,
+                    &meta.session_id,
+                    attachments,
+                )
+                .map_err(|error| {
+                    handle.emit_error(error.clone());
+                    error
+                })?;
+            }
+            _ => {}
+        }
+
+        // Instantaneous read-only `/btw` side question bypasses both Team Bot queues and group room waiting.
+        let btw_payload = match &sub.op {
+            Op::SideQuestion {
+                question,
                 attachments,
-            )
-            .map_err(|error| {
-                handle.emit_error(error.clone());
-                error
-            })?;
+                author,
+                ..
+            } => Some((question.clone(), attachments.clone(), author.clone())),
+            Op::UserTurn {
+                prompt,
+                attachments,
+                author,
+                delivery_mode,
+                ..
+            } if *delivery_mode == Some(DeliveryMode::Btw)
+                || prompt.trim_start().starts_with("/btw ") =>
+            {
+                let trimmed = prompt.trim_start();
+                let clean_q = trimmed
+                    .strip_prefix("/btw ")
+                    .map(str::trim_start)
+                    .unwrap_or(trimmed)
+                    .to_string();
+                Some((clean_q, attachments.clone(), author.clone()))
+            }
+            _ => None,
+        };
+        if let Some((question, attachments, author)) = btw_payload {
+            let live_status_context = bound_agent.as_ref().and_then(|agent| {
+                (agent.kind == AgentKind::TeamBot).then(|| {
+                    self.team_bot_queues
+                        .snapshot(self, agent, &caller)
+                        .ok()
+                        .map(|snap| {
+                            format!(
+                                "Team Bot `@{}`, active={:?}, queued_count={}",
+                                agent.handle,
+                                snap.active.as_ref().map(|a| &a.caller_display_name),
+                                snap.queued.len()
+                            )
+                        })
+                })
+                .flatten()
+            });
+            let handle_c = handle.clone();
+            tokio::spawn(async move {
+                if let Err(err) = handle_c
+                    .ask_side_question(question, attachments, author, live_status_context)
+                    .await
+                {
+                    handle_c.emit_error(err.to_string());
+                }
+            });
+            return Ok(());
         }
 
         if is_group
@@ -1014,14 +1082,94 @@ impl GatewayState {
         if let Some(agent) = meta.agent_id.as_deref().and_then(|id| self.agent_store.get(id).ok().flatten())
             && agent.kind == AgentKind::TeamBot && meta.source_repo_cwd.is_none()
         {
-            if matches!(sub.op, Op::Steer { .. })
-                && (!handle.is_turn_active() || !self.team_bot_queues.active_in_session(&agent.id, &meta.session_id))
-            {
-                return Err("A Team Bot turn must be active in this session before it can be steered".into());
+            match &sub.op {
+                Op::Steer {
+                    message,
+                    attachments,
+                } => {
+                    return match self.team_bot_queues.submit_steer(
+                        self,
+                        &agent,
+                        handle,
+                        &caller,
+                        message.clone(),
+                        attachments.clone(),
+                        true,
+                    ) {
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err(
+                            "A Team Bot turn must be active in this session before it can be steered"
+                                .into(),
+                        ),
+                        Err(err) => {
+                            let msg = err.to_string();
+                            handle.emit_error(msg.clone());
+                            Err(msg)
+                        }
+                    };
+                }
+                Op::UserTurn {
+                    prompt,
+                    attachments,
+                    delivery_mode,
+                    ..
+                } => match delivery_mode {
+                    Some(DeliveryMode::InterruptAndSend) => {
+                        if handle.is_turn_active()
+                            && self.team_bot_queues.active_in_session(&agent.id, &meta.session_id)
+                        {
+                            handle.shutdown();
+                        }
+                        return self
+                            .team_bot_queues
+                            .submit(self, &agent, handle, &caller, sub, None)
+                            .map_err(|error| error.to_string());
+                    }
+                    Some(DeliveryMode::Steer) if self.team_bot_queues.is_busy(&agent.id) => {
+                        if let Ok(true) = self.team_bot_queues.submit_steer(
+                            self,
+                            &agent,
+                            handle,
+                            &caller,
+                            prompt.clone(),
+                            attachments.clone(),
+                            false,
+                        ) {
+                            return Ok(());
+                        }
+                        return self
+                            .team_bot_queues
+                            .submit(self, &agent, handle, &caller, sub, None)
+                            .map_err(|error| error.to_string());
+                    }
+                    _ => {
+                        return self
+                            .team_bot_queues
+                            .submit(self, &agent, handle, &caller, sub, None)
+                            .map_err(|error| error.to_string());
+                    }
+                },
+                _ => {}
             }
-            if matches!(sub.op, Op::UserTurn { .. }) {
-                return self.team_bot_queues.submit(self, &agent, handle, &caller, sub, None)
-                    .map_err(|error| error.to_string());
+        }
+        if let Op::UserTurn {
+            prompt,
+            attachments,
+            delivery_mode: Some(mode),
+            ..
+        } = &sub.op
+        {
+            match mode {
+                DeliveryMode::Steer if handle.is_turn_active() => {
+                    sub.op = Op::Steer {
+                        message: prompt.clone(),
+                        attachments: attachments.clone(),
+                    };
+                }
+                DeliveryMode::InterruptAndSend if handle.is_turn_active() => {
+                    handle.shutdown();
+                }
+                _ => {}
             }
         }
         handle.submit(sub).map_err(|e| e.to_string())
@@ -1067,6 +1215,7 @@ impl RoutineExecutor for GatewayState {
                     client_turn_id: None,
                     display_text: None,
                     initiator: None,
+                    delivery_mode: None,
                 },
             };
 
@@ -2105,6 +2254,7 @@ mod tests {
                 client_turn_id: None,
                 display_text: None,
                 initiator: None,
+                delivery_mode: None,
             },
         };
         socket
@@ -2534,6 +2684,7 @@ mod tests {
                         client_turn_id: None,
                         display_text: None,
                         initiator: None,
+                        delivery_mode: None,
                     },
                 })
                 .unwrap()
@@ -2633,6 +2784,7 @@ mod tests {
                         client_turn_id: None,
                         display_text: None,
                         initiator: None,
+                        delivery_mode: None,
                     },
                 })
                 .unwrap()
@@ -2801,6 +2953,7 @@ mod tests {
                         client_turn_id: None,
                         display_text: None,
                         initiator: None,
+                        delivery_mode: None,
                     },
                 })
                 .unwrap()
@@ -2917,6 +3070,7 @@ mod tests {
                         client_turn_id: None,
                         display_text: None,
                         initiator: None,
+                        delivery_mode: None,
                     },
                 })
                 .unwrap()
@@ -3171,6 +3325,7 @@ mod tests {
                         client_turn_id: None,
                         display_text: None,
                         initiator: None,
+                        delivery_mode: None,
                     },
                 })
                 .unwrap()
@@ -3225,6 +3380,7 @@ mod tests {
                         client_turn_id: None,
                         display_text: None,
                         initiator: None,
+                        delivery_mode: None,
                     },
                 })
                 .unwrap()
@@ -3266,6 +3422,7 @@ mod tests {
                         client_turn_id: None,
                         display_text: None,
                         initiator: None,
+                        delivery_mode: None,
                     },
                 })
                 .unwrap()
@@ -3753,6 +3910,7 @@ mod tests {
                         client_turn_id: None,
                         display_text: None,
                         initiator: None,
+                        delivery_mode: None,
                     },
                 })
                 .unwrap()
@@ -3853,6 +4011,7 @@ mod tests {
                         client_turn_id: None,
                         display_text: None,
                         initiator: None,
+                        delivery_mode: None,
                     },
                 })
                 .unwrap()
@@ -4200,6 +4359,7 @@ mod tests {
                     client_turn_id: None,
                     display_text: None,
                     initiator: None,
+                    delivery_mode: None,
                 },
             })
             .unwrap();
@@ -4258,6 +4418,7 @@ mod tests {
                         client_turn_id: None,
                         display_text: None,
                         initiator: None,
+                        delivery_mode: None,
                     },
                 })
                 .unwrap()
@@ -4405,6 +4566,7 @@ mod tests {
                         client_turn_id: None,
                         display_text: None,
                         initiator: None,
+                        delivery_mode: None,
                     },
                 })
                 .unwrap()
@@ -4432,6 +4594,7 @@ mod tests {
                         client_turn_id: None,
                         display_text: None,
                         initiator: None,
+                        delivery_mode: None,
                     },
                 })
                 .unwrap()
@@ -4709,6 +4872,7 @@ mod tests {
                         client_turn_id: None,
                         display_text: None,
                         initiator: None,
+                        delivery_mode: None,
                     },
                 })
                 .unwrap()
@@ -4752,6 +4916,7 @@ mod tests {
                         client_turn_id: None,
                         display_text: None,
                         initiator: None,
+                        delivery_mode: None,
                     },
                 })
                 .unwrap()

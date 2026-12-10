@@ -460,6 +460,7 @@ impl BotRouter for GatewayBotRouter {
                 client_turn_id: Some(my_client_turn_id.clone()),
                 display_text: None,
                 initiator: None,
+                delivery_mode: None,
             },
         }, None).map_err(|error| BotRouterError::Internal(error.to_string()))?;
 
@@ -632,7 +633,7 @@ impl BotRouter for GatewayBotRouter {
                     let _ = sender_h.submit(Submission {
                         id: format!("cb_str_{delivery_id_c}"),
                         session_id: sender_session_id,
-                        op: Op::Steer { message: callback },
+                        op: Op::Steer { message: callback, attachments: Vec::new() },
                     });
                 } else {
                     let submission = Submission {
@@ -647,6 +648,7 @@ impl BotRouter for GatewayBotRouter {
                             client_turn_id: None,
                             display_text: None,
                             initiator: Some("bot_callback".to_string()),
+                            delivery_mode: None,
                         },
                     };
                     let meta = sender_h.meta.lock().clone();

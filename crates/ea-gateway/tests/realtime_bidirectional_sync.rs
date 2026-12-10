@@ -86,6 +86,7 @@ async fn submit(client: &Client, base: &str, sid: &str, prompt: &str) {
         client_turn_id: None,
         display_text: None,
         initiator: None,
+        delivery_mode: None,
     };
     let resp = client
         .post(format!("{base}/api/sessions/{sid}/submit"))

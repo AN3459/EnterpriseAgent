@@ -1150,80 +1150,167 @@ async fn run_single_group_member_turn(
             client_turn_id: Some(my_client_turn_id.clone()),
             display_text: None,
             initiator: None,
+            delivery_mode: None,
         },
     };
+    let team_bot_busy = member.kind == AgentKind::TeamBot
+        && worker_h.meta.lock().source_repo_cwd.is_none()
+        && state.team_bot_queues.is_busy(&member.id);
+    let queued_in_busy_team_bot = team_bot_busy
+        && !state.team_bot_queues.active_in_session(&member.id, &worker_sid);
     state.team_bot_queues.submit(&state, &member, &worker_h, &principal, submission, Some(&summary_prompt))?;
-
-    let mut active_turn_id: Option<String> = None;
-    let mut final_usage = TurnUsage {
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        estimated_context_pct: 0,
-        cached_tokens: 0,
-    };
-    let mut text_acc = String::new();
-
-    let watch = async {
-        loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    if ev.seq <= baseline_seq {
-                        continue;
-                    }
-                    match ev.msg {
-                        EventMsg::TurnStarted {
-                            turn_id,
-                            client_turn_id,
-                            ..
-                        } => {
-                            if active_turn_id.is_none()
-                                && client_turn_id.as_deref() == Some(my_client_turn_id.as_str())
-                            {
-                                active_turn_id = Some(turn_id);
-                            }
-                        }
-                        EventMsg::TurnCompleted { turn_id, usage, .. } => {
-                            if active_turn_id.as_deref() == Some(turn_id.as_str()) {
-                                final_usage = usage;
-                                break;
-                            }
-                        }
-                        EventMsg::TurnDequeued { reason, client_turn_id, .. }
-                            if reason == "cancelled" && client_turn_id.as_deref() == Some(&my_client_turn_id) =>
-                        {
-                            anyhow::bail!("Group member task was cancelled");
-                        }
-                        other => {
-                            if active_turn_id.is_some() && ev.turn_id.as_ref().is_none_or(|id| active_turn_id.as_ref() == Some(id)) {
-                                if let EventMsg::TextDelta { ref delta, .. } = other {
-                                    text_acc.push_str(delta);
-                                }
-                                bridge_worker_event_into_room(
-                                    &state,
-                                    &room_handle,
-                                    &worker_sid,
-                                    other,
-                                    &speaker,
-                                    &caller_id,
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-        Ok::<_, anyhow::Error>(())
-    };
-    if member.kind == AgentKind::TeamBot && worker_h.meta.lock().source_repo_cwd.is_none() {
-        watch.await?;
-    } else {
-        tokio::time::timeout(Duration::from_secs(300), watch).await??;
+    if team_bot_busy && !queued_in_busy_team_bot {
+        room_handle.emit_event_msg(EventMsg::GroupMemberSettlement {
+            agent_id: member.id.clone(),
+            handle: member.handle.clone(),
+            name: member.name.clone(),
+            status: "queued".to_string(),
+            detail: Some("queued behind active room turn".to_string()),
+        });
     }
 
+    let watch = {
+        let state = state.clone();
+        let room_handle = room_handle.clone();
+        let worker_sid = worker_sid.clone();
+        let speaker = speaker.clone();
+        let caller_id = caller_id.clone();
+        let my_client_turn_id = my_client_turn_id.clone();
+        async move {
+            let mut active_turn_id: Option<String> = None;
+            let mut final_usage = TurnUsage {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                estimated_context_pct: 0,
+                cached_tokens: 0,
+            };
+            let mut text_acc = String::new();
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        if ev.seq <= baseline_seq {
+                            continue;
+                        }
+                        match ev.msg {
+                            EventMsg::TurnStarted {
+                                turn_id,
+                                client_turn_id,
+                                ..
+                            } => {
+                                if active_turn_id.is_none()
+                                    && client_turn_id.as_deref() == Some(my_client_turn_id.as_str())
+                                {
+                                    active_turn_id = Some(turn_id);
+                                }
+                            }
+                            EventMsg::TurnCompleted { turn_id, usage, .. } => {
+                                if active_turn_id.as_deref() == Some(turn_id.as_str()) {
+                                    final_usage = usage;
+                                    break;
+                                }
+                            }
+                            EventMsg::TurnDequeued {
+                                reason,
+                                client_turn_id,
+                                ..
+                            } if reason == "cancelled"
+                                && client_turn_id.as_deref() == Some(&my_client_turn_id) =>
+                            {
+                                anyhow::bail!("Group member task was cancelled");
+                            }
+                            other => {
+                                if active_turn_id.is_some()
+                                    && ev
+                                        .turn_id
+                                        .as_ref()
+                                        .is_none_or(|id| active_turn_id.as_ref() == Some(id))
+                                {
+                                    if let EventMsg::TextDelta { ref delta, .. } = other {
+                                        text_acc.push_str(delta);
+                                    }
+                                    bridge_worker_event_into_room(
+                                        &state,
+                                        &room_handle,
+                                        &worker_sid,
+                                        other,
+                                        &speaker,
+                                        &caller_id,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            Ok::<_, anyhow::Error>((final_usage, text_acc.trim().to_string()))
+        }
+    };
+    if queued_in_busy_team_bot {
+        room_handle.emit_event_msg(EventMsg::GroupMemberSettlement {
+            agent_id: member.id.clone(),
+            handle: member.handle.clone(),
+            name: member.name.clone(),
+            status: "queued".to_string(),
+            detail: Some("queued for busy team bot".to_string()),
+        });
+        let state_bg = state.clone();
+        let room_bg = room_handle.clone();
+        let member_bg = member.clone();
+        tokio::spawn(async move {
+            let Ok((_, trimmed)) = watch.await else {
+                return;
+            };
+            let room_sid = room_bg.meta.lock().session_id.clone();
+            let status = if trimmed.eq_ignore_ascii_case("[PASS]") {
+                "pass"
+            } else {
+                "completed"
+            };
+            if status != "pass" && !trimmed.is_empty() {
+                let event_seq = room_bg.meta.lock().last_seq;
+                append_room_message(
+                    &state_bg,
+                    &room_sid,
+                    event_seq,
+                    "agent",
+                    &member_bg.id,
+                    &member_bg.handle,
+                    &member_bg.name,
+                    &trimmed,
+                );
+            }
+            room_bg.emit_event_msg(EventMsg::GroupMemberSettlement {
+                agent_id: member_bg.id.clone(),
+                handle: member_bg.handle.clone(),
+                name: member_bg.name.clone(),
+                status: status.to_string(),
+                detail: (status == "pass").then(|| "silent acknowledgement".to_string()),
+            });
+            state_bg
+                .room_member_cursors
+                .insert((room_sid, member_bg.id.clone()), context_cursor);
+        });
+        return Ok((
+            TurnUsage {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                estimated_context_pct: 0,
+                cached_tokens: 0,
+            },
+            String::new(),
+        ));
+    }
+
+    let (final_usage, trimmed) =
+        if member.kind == AgentKind::TeamBot && worker_h.meta.lock().source_repo_cwd.is_none() {
+            watch.await?
+        } else {
+            tokio::time::timeout(Duration::from_secs(300), watch).await??
+        };
+
     let room_sid = room_handle.meta.lock().session_id.clone();
-    let trimmed = text_acc.trim();
     let status = if trimmed.eq_ignore_ascii_case("[PASS]") {
         "pass"
     } else {
@@ -1239,7 +1326,7 @@ async fn run_single_group_member_turn(
             &member.id,
             &member.handle,
             &member.name,
-            trimmed,
+            &trimmed,
         );
     }
     room_handle.emit_event_msg(EventMsg::GroupMemberSettlement {
@@ -1252,5 +1339,5 @@ async fn run_single_group_member_turn(
     state
         .room_member_cursors
         .insert((room_sid, member.id.clone()), context_cursor);
-    Ok((final_usage, trimmed.to_string()))
+    Ok((final_usage, trimmed))
 }
