@@ -1,10 +1,15 @@
 pub mod checkpoint;
+pub mod code_graph;
 pub mod fs_tools;
+pub mod fuzzy;
+pub mod hunks;
 pub mod patch;
+pub mod watch;
 
 use std::path::{Component, Path, PathBuf};
 
 pub use xai_grok_paths::{AbsPathBuf, RelPathBuf, normalize_lexically};
+pub use xai_grok_workspace_types as wire;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkspaceError {

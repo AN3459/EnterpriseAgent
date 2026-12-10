@@ -6,6 +6,7 @@ pub mod seatbelt;
 mod windows;
 
 pub use seatbelt::{run_sandboxed_shell, run_sandboxed_shell_with_git};
+pub use xai_grok_sandbox as grok_sandbox;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -16,7 +17,9 @@ pub fn shell_sandbox_status() -> &'static str {
     return windows::status();
 
     #[cfg(not(windows))]
-    if cfg!(target_os = "macos") && std::path::Path::new("/usr/bin/sandbox-exec").is_file() {
+    if cfg!(target_os = "macos")
+        && std::path::Path::new(xai_grok_sandbox::command::detect::SANDBOX_EXEC).is_file()
+    {
         "macos-seatbelt"
     } else {
         "unavailable"

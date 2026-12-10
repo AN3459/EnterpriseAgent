@@ -114,6 +114,21 @@ pub fn static_tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "code_graph_search".to_string(),
+            description: "Navigate symbols using the Tree-sitter codebase graph (find definitions, references, goto_definition, or budgeted Git repo status).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["definitions", "references", "goto_definition", "goto_references", "repo_status"], "description": "Navigation operation." },
+                    "symbol": { "type": "string", "description": "Symbol name for `definitions` or `references`." },
+                    "path": { "type": "string", "description": "Workspace-relative file path for `goto_definition` / `goto_references`." },
+                    "line": { "type": "integer", "description": "1-indexed line number for position queries." },
+                    "col": { "type": "integer", "description": "1-indexed column number for position queries." }
+                },
+                "required": ["action"]
+            }),
+        },
+        ToolDefinition {
             name: "edit_file".to_string(),
             description: "Replace an exact unique string occurrence inside a workspace file.".to_string(),
             parameters: json!({

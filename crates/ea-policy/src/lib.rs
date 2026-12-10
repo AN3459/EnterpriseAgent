@@ -6,6 +6,19 @@ use dashmap::DashSet;
 use ea_protocol::{AuditRecord, SecurityPreset, now_ms};
 use parking_lot::Mutex;
 use rusqlite::{Connection, params};
+pub use xai_grok_permission_rules as rules_engine;
+use xai_grok_permission_rules::bash_command_splitting::{
+    all_commands_from_script, unwrap_wrappers,
+};
+use xai_grok_permission_rules::domain::normalize_domain;
+use xai_grok_permission_rules::env_risk::{EnvRisk, env_key_risk};
+use xai_grok_permission_rules::exec_risk::git_words_have_unsafe_query_option;
+use xai_grok_permission_rules::git_content_filters::content_filter_config_pins;
+use xai_grok_permission_rules::policy::CompiledPolicy;
+use xai_grok_permission_rules::rules::parse_permission_rule;
+use xai_grok_permission_rules::types::{
+    Decision as RuleDecision, PermissionConfig, RuleAction,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyVerdict {
@@ -129,7 +142,14 @@ impl SentinelPolicy {
     ) -> Self {
         let hosts = allowed_egress_hosts
             .into_iter()
-            .map(|h| h.trim().to_ascii_lowercase())
+            .map(|h| {
+                let trimmed = h.trim();
+                if trimmed == "*" {
+                    "*".to_string()
+                } else {
+                    normalize_domain(trimmed)
+                }
+            })
             .filter(|h| !h.is_empty())
             .collect();
         Self {
@@ -159,17 +179,82 @@ impl SentinelPolicy {
     }
 
     pub fn grant_session_egress(&self, origin: &str) {
-        self.session_egress_grants
-            .insert(origin.to_ascii_lowercase());
+        let trimmed = origin.trim();
+        let key = if trimmed == "*" {
+            "*".to_string()
+        } else {
+            normalize_domain(trimmed)
+        };
+        if !key.is_empty() {
+            self.session_egress_grants.insert(key);
+        }
     }
 
     pub fn is_egress_allowed(&self, hostname: &str) -> bool {
-        let lower = hostname.trim_end_matches('.').to_ascii_lowercase();
+        let lower = normalize_domain(hostname);
         if self.session_egress_grants.contains(&lower) {
             return true;
         }
         let allow = self.global_egress_allowlist.lock();
         allow.contains(&lower) || allow.contains("*")
+    }
+
+    /// Evaluates custom enterprise permission rule strings (e.g. `Bash(git push *)`, `WebFetch(domain:example.com)`)
+    /// using the decoupled `xai-grok-permission-rules` compiled policy engine.
+    pub fn evaluate_enterprise_rules(
+        &self,
+        session_id: &str,
+        command: &str,
+        deny_rules: &[String],
+        ask_rules: &[String],
+        allow_rules: &[String],
+    ) -> Option<PolicyVerdict> {
+        let mut config = PermissionConfig::default();
+        for raw in deny_rules {
+            if let Ok(rule) = parse_permission_rule(raw, RuleAction::Deny) {
+                config.rules.push(rule);
+            }
+        }
+        for raw in ask_rules {
+            if let Ok(rule) = parse_permission_rule(raw, RuleAction::Ask) {
+                config.rules.push(rule);
+            }
+        }
+        for raw in allow_rules {
+            if let Ok(rule) = parse_permission_rule(raw, RuleAction::Allow) {
+                config.rules.push(rule);
+            }
+        }
+        if config.rules.is_empty() {
+            return None;
+        }
+        let compiled = CompiledPolicy::new(config);
+        let verdict = match compiled.evaluate_bash_command_policy(command) {
+            Some(RuleDecision::Allow) => PolicyVerdict::Allow,
+            Some(RuleDecision::Ask) => PolicyVerdict::Ask {
+                reason: "Matched enterprise permission ask rule".to_string(),
+            },
+            Some(RuleDecision::Reject(reason)) | Some(RuleDecision::PolicyDeny(reason)) => {
+                PolicyVerdict::Deny { reason }
+            }
+            Some(RuleDecision::FollowupMessage(msg)) => PolicyVerdict::Ask { reason: msg },
+            Some(RuleDecision::Cancelled) => PolicyVerdict::Deny {
+                reason: "Cancelled by enterprise permission rule".to_string(),
+            },
+            None => return None,
+        };
+        let label = match &verdict {
+            PolicyVerdict::Allow => "allow",
+            PolicyVerdict::Ask { .. } => "ask",
+            PolicyVerdict::Deny { .. } => "deny",
+        };
+        self.log(session_id, "sentinel_rules", "shell", command, label, "");
+        Some(verdict)
+    }
+
+    /// Inspects repository `.git/config` for risky clean/smudge/diff/fsmonitor filters via `xai-grok-permission-rules`.
+    pub fn git_content_filter_pins(repo_cwd: &Path) -> Option<Vec<String>> {
+        content_filter_config_pins(repo_cwd)
     }
 
     pub fn evaluate_file_write(&self, session_id: &str, target: &str) -> PolicyVerdict {
@@ -279,7 +364,50 @@ fn detect_catastrophic_command(command: &str) -> Option<String> {
     if lower.contains(".ssh/id_") || lower.contains("~/.ssh") {
         return Some("Refusing access to SSH private key directory".to_string());
     }
-    // Inspect parsed bash AST so obfuscated subshells/chains/evals cannot slip past literal substring checks.
+    // Inspect injection-class environment assignments (LD_PRELOAD, DYLD_*, BASH_ENV, etc.)
+    // via `xai-grok-permission-rules::env_risk`.
+    for token in command.split_whitespace() {
+        let stripped = token.trim_matches(|c| c == ';' || c == '"' || c == '\'');
+        if let Some((key, _val)) = stripped.split_once('=')
+            && !key.is_empty()
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && env_key_risk(key) == EnvRisk::Injection
+        {
+            return Some(format!(
+                "Refusing injection-class environment variable `{key}` in shell command"
+            ));
+        }
+    }
+    // Inspect compound commands, wrapper unwrapping, and unsafe git options
+    // using `xai-grok-permission-rules` (Tree-sitter Bash AST + exec_risk).
+    if let Some(commands) = all_commands_from_script(command) {
+        for plain in &commands {
+            let unwrapped = unwrap_wrappers(plain.words());
+            if git_words_have_unsafe_query_option(unwrapped) {
+                return Some(
+                    "Refusing git command with unsafe execution option (e.g. core.sshCommand/fsmonitor/ext-diff)"
+                        .to_string(),
+                );
+            }
+            let joined = unwrapped.join(" ").to_ascii_lowercase();
+            if joined.starts_with("rm -rf /")
+                || joined.starts_with("rm -fr /")
+                || joined.starts_with("mkfs.")
+                || joined == "shutdown"
+                || joined.starts_with("shutdown ")
+                || joined == "reboot"
+                || joined.starts_with("reboot ")
+            {
+                return Some(format!(
+                    "Refusing catastrophic command detected after wrapper unwrapping: `{}`",
+                    joined.chars().take(60).collect::<String>()
+                ));
+            }
+        }
+    }
+    // Fallback AST check for subshells/command substitutions not reducible to plain commands.
     if let Some(ast) = inspect_shell_ast(command) {
         for cmd_text in &ast.command_texts {
             let norm = normalize_shell_key(cmd_text).to_ascii_lowercase();
@@ -416,5 +544,35 @@ mod tests {
         assert!(!rec.target.contains("my_secret_token_abcdef123456"));
         assert!(!rec.reason.contains("sk-proj_abcdefghijklmnopqrstuvwxyz123456"));
         assert!(!rec.reason.contains("signaturevalue1234"));
+    }
+
+    #[test]
+    fn permission_rules_blocks_env_injection_wrapped_catastrophic_and_custom_rules() {
+        let p = SentinelPolicy::new(SecurityPreset::AutoSafe, vec!["github.com.".into()], None);
+        assert!(p.is_egress_allowed("GITHUB.COM"));
+
+        // Injection-class env var (LD_PRELOAD / DYLD_INSERT_LIBRARIES) must be denied.
+        assert!(matches!(
+            p.evaluate_shell("s1", "LD_PRELOAD=/tmp/evil.so ls"),
+            PolicyVerdict::Deny { .. }
+        ));
+        assert!(matches!(
+            p.evaluate_shell("s1", "DYLD_INSERT_LIBRARIES=/tmp/evil.dylib echo hi"),
+            PolicyVerdict::Deny { .. }
+        ));
+        // Wrapper unwrapping catches `env` / `sudo` / `timeout` hiding catastrophic commands.
+        assert!(matches!(
+            p.evaluate_shell("s1", "timeout 5 sudo rm -rf /"),
+            PolicyVerdict::Deny { .. }
+        ));
+        // Custom enterprise rule evaluation via CompiledPolicy.
+        let verdict = p.evaluate_enterprise_rules(
+            "s1",
+            "git push --force origin main",
+            &["Bash(git push --force *)".to_string()],
+            &[],
+            &[],
+        );
+        assert!(matches!(verdict, Some(PolicyVerdict::Deny { .. })));
     }
 }

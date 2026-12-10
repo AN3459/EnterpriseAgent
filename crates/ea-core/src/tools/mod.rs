@@ -357,6 +357,7 @@ pub(crate) async fn execute_tool_dispatch(
         "read_file" => fs::execute_read_file(env, args),
         "list_dir" => fs::execute_list_dir(env, call, args),
         "search_files" => fs::execute_search_files(env, args),
+        "code_graph_search" => fs::execute_code_graph_search(env, args),
         "edit_file" => fs::execute_edit_file(env, call, args).await,
         "apply_patch" => fs::execute_apply_patch(env, call, args).await,
         "run_shell" => shell_pty::execute_run_shell(env, call, args).await,

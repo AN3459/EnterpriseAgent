@@ -209,6 +209,17 @@ impl WorktreeGuard {
         }
 
         if canonical.join(".git").exists() {
+            let created = xai_fast_worktree::WorktreeBuilder::new(&canonical, &wt_path)
+                .working_tree_mode(xai_fast_worktree::WorkingTreeMode::CleanTracked)
+                .create();
+            if created.is_ok() {
+                return Ok(Self {
+                    path: wt_path,
+                    is_git_worktree: true,
+                    parent_repo: canonical,
+                });
+            }
+            let _ = std::fs::remove_dir_all(&wt_path);
             let out = detached_git()
                 .current_dir(&canonical)
                 .args(["worktree", "add", "--detach"])
@@ -237,11 +248,13 @@ impl WorktreeGuard {
 impl Drop for WorktreeGuard {
     fn drop(&mut self) {
         if self.is_git_worktree {
-            let _ = detached_git()
-                .current_dir(&self.parent_repo)
-                .args(["worktree", "remove", "--force"])
-                .arg(&self.path)
-                .output();
+            if xai_fast_worktree::remove_worktree(&self.path).is_err() {
+                let _ = detached_git()
+                    .current_dir(&self.parent_repo)
+                    .args(["worktree", "remove", "--force"])
+                    .arg(&self.path)
+                    .output();
+            }
         } else {
             let _ = std::fs::remove_dir_all(&self.path);
         }
@@ -265,6 +278,13 @@ pub fn create_persistent_session_worktree(
     }
 
     if canonical.join(".git").exists() {
+        let created = xai_fast_worktree::WorktreeBuilder::new(&canonical, &wt_path)
+            .working_tree_mode(xai_fast_worktree::WorkingTreeMode::CleanTracked)
+            .create();
+        if created.is_ok() {
+            return Ok(wt_path);
+        }
+        let _ = std::fs::remove_dir_all(&wt_path);
         let out = detached_git()
             .current_dir(&canonical)
             .args(["worktree", "add", "--detach"])

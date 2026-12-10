@@ -3,6 +3,11 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+pub use xai_grok_workspace_types as workspace_wire;
+pub use xai_prompt_queue as prompt_queue_wire;
+pub use xai_tool_protocol as tool_protocol_wire;
+pub use xai_tool_types as tool_types_wire;
+
 /// Execution mode for a session. In `Plan` mode, all mutating tools are blocked
 /// in code while preserving the static prompt/tool prefix for KV cache hits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -224,7 +224,8 @@ impl GatewayState {
         Ok(state)
     }
 
-    /// Starts the background Cron/Interval routine loop and connects enabled MCP servers.
+    /// Starts the background Cron/Interval routine loop, connects enabled MCP servers,
+    /// and watches `data_dir` via `xai-fsnotify` for `SOUL.md` / `MEMORY.md` / `SKILL.md` hot reloads.
     pub fn start_background_services(self: &Arc<Self>) {
         let exec: Arc<dyn RoutineExecutor> = self.clone();
         self.scheduler.clone().start_loop(exec);
@@ -233,6 +234,37 @@ impl GatewayState {
         tokio::spawn(async move {
             hub.refresh_all_enabled().await;
         });
+
+        let weak = Arc::downgrade(self);
+        let data_dir = self.data_dir.clone();
+        if let Ok(watcher) = ea_workspace::watch::WorkspaceWatcher::start(data_dir, 150) {
+            let mut rx = watcher.subscribe();
+            tokio::spawn(async move {
+                let _keep_alive = watcher;
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) => {
+                            if let ea_workspace::watch::FsEvent::FilesChanged { paths, .. } = ev {
+                                let hot_doc = paths.iter().any(|p| {
+                                    matches!(
+                                        p.file_name().and_then(|n| n.to_str()),
+                                        Some("SOUL.md" | "MEMORY.md" | "SKILL.md")
+                                    )
+                                });
+                                if hot_doc {
+                                    let Some(state) = weak.upgrade() else {
+                                        break;
+                                    };
+                                    state.notify_agent_state_changed("*", &["brain_docs", "skills"]);
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+        }
     }
 
     pub fn is_authorized(&self, headers: &HeaderMap, query_token: Option<&str>) -> bool {
@@ -1501,6 +1533,10 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/api/auth/logout", post(routes_ext::logout_handler))
         .route("/api/config", get(get_config_handler).put(put_config_handler))
         .route("/api/workspaces", get(routes_ext::list_server_workspaces))
+        .route(
+            "/api/workspaces/files",
+            get(routes_ext::search_workspace_files_handler),
+        )
         .route(
             "/api/principals",
             get(routes_ext::list_principals).post(routes_ext::upsert_principal),

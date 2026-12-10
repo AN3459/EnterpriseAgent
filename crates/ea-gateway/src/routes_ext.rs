@@ -2979,6 +2979,58 @@ pub async fn list_server_workspaces(
     Ok(Json(collect_server_workspaces(&state)))
 }
 
+#[derive(Deserialize)]
+pub struct WorkspaceFileSearchQuery {
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub q: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub dirs_only: Option<bool>,
+}
+
+/// `GET /api/workspaces/files`: fast `@file` fuzzy search powered by `xai-fuzzy-file-search`.
+pub async fn search_workspace_files_handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(query): Query<WorkspaceFileSearchQuery>,
+) -> Result<Json<Vec<ea_workspace::fuzzy::WorkspaceFuzzyMatch>>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let root = if let Some(raw) = query.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = PathBuf::from(raw);
+        let canonical = dunce::canonicalize(&candidate)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid workspace path: {e}")))?;
+        let data = dunce::canonicalize(&state.data_dir).unwrap_or_else(|_| state.data_dir.clone());
+        let allowed_managed = canonical.starts_with(data.join("workspaces"));
+        if !allowed_managed && canonical.starts_with(&data) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Cannot search daemon-private data directory".to_string(),
+            ));
+        }
+        canonical
+    } else {
+        let managed = state.data_dir.join("workspaces");
+        let _ = std::fs::create_dir_all(&managed);
+        dunce::canonicalize(&managed).unwrap_or(managed)
+    };
+
+    let q = query.q;
+    let limit = query.limit.unwrap_or(40).clamp(1, 200);
+    let dirs_only = query.dirs_only.unwrap_or(false);
+    let hits = tokio::task::spawn_blocking(move || {
+        ea_workspace::fuzzy::search_workspace_files(&root, &q, limit, dirs_only)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(hits))
+}
+
 // --- Agent Session Spawning, Worktree Diff & Submission RBAC ---
 
 #[derive(Deserialize)]

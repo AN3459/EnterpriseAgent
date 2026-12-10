@@ -12,8 +12,8 @@ use xai_grok_egress_proxy::{
     Decider, Decision, EgressProxy, EgressProxyHandle, EgressProxyOptions, HeaderInjector,
     ProxyCredential,
 };
-use xai_sandbox_net::command::{CallId, CommandTag};
-use xai_sandbox_net::{WebsiteAction, WebsiteOrigin, WebsitePolicy};
+use xai_grok_sandbox::command::{CallId, CommandTag};
+use xai_grok_sandbox::{WebsiteAction, WebsiteOrigin, WebsitePolicy};
 
 use crate::SandboxError;
 

@@ -11,16 +11,58 @@ use tokio::sync::Mutex as AsyncMutex;
 const UNMERGED_TTL_MS: i64 = 2 * 60 * 60 * 1_000;
 
 /// Registry tracking active and unmerged teammate sessions per canonical Git repository root,
-/// alongside per-repository async write mutexes (`RawDirWriteLock`) for unisolated workspaces.
+/// alongside per-repository async write mutexes (`RawDirWriteLock`) and line-level `HunkTrackerActor`s.
 #[derive(Default)]
 pub struct RepoTaskLedger {
     claims: DashMap<PathBuf, DashMap<String, PeerTaskSummary>>,
     raw_dir_locks: DashMap<PathBuf, Arc<AsyncMutex<()>>>,
+    hunk_trackers: DashMap<PathBuf, Arc<ea_workspace::hunks::WorkspaceHunkTracker>>,
 }
 
 impl RepoTaskLedger {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attaches or returns a line-level `WorkspaceHunkTracker` (`xai-hunk-tracker`) for `repo_cwd`.
+    pub fn ensure_hunk_tracker(
+        &self,
+        repo_cwd: &Path,
+        session_id: &str,
+    ) -> Option<ea_workspace::hunks::HunkTrackerHandle> {
+        let key = Self::canonical_repo_key(repo_cwd);
+        if let Some(existing) = self.hunk_trackers.get(&key) {
+            return Some(existing.handle());
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return None;
+        }
+        let (tracker, mut rx) = ea_workspace::hunks::WorkspaceHunkTracker::spawn(
+            session_id.to_string(),
+            key.clone(),
+            ea_workspace::hunks::TrackingMode::AllDirty,
+        );
+        tokio::spawn(async move {
+            while rx.recv().await.is_some() {}
+        });
+        let handle = tracker.handle();
+        self.hunk_trackers.insert(key, Arc::new(tracker));
+        Some(handle)
+    }
+
+    /// Records an agent file modification into the repository's `HunkTrackerActor` (if active).
+    pub fn record_hunk_write(
+        &self,
+        repo_cwd: &Path,
+        session_id: &str,
+        file_path: PathBuf,
+        new_content: String,
+        prompt_index: usize,
+        previous_content: Option<String>,
+    ) {
+        if let Some(handle) = self.ensure_hunk_tracker(repo_cwd, session_id) {
+            handle.record_agent_write(file_path, new_content, prompt_index, previous_content);
+        }
     }
 
     /// Resolves symlinks (such as `/var` vs `/private/var` on macOS) so all sessions targeting

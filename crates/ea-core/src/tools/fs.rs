@@ -116,6 +116,93 @@ pub(crate) fn execute_search_files(env: &ToolExecEnv, args: &Value) -> (String, 
     }
 }
 
+pub(crate) fn execute_code_graph_search(env: &ToolExecEnv, args: &Value) -> (String, bool) {
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("definitions")
+        .trim();
+    if action == "repo_status" {
+        let summary = ea_workspace::code_graph::inspect_repo_status_budgeted(&env.workspace_cwd);
+        return (
+            serde_json::to_string_pretty(&summary).unwrap_or_else(|e| e.to_string()),
+            false,
+        );
+    }
+    let graph = match ea_workspace::code_graph::WorkspaceCodeGraph::build(&env.workspace_cwd) {
+        Ok(g) => g,
+        Err(e) => return (format!("code_graph_search index error: {e}"), false),
+    };
+    match action {
+        "definitions" => {
+            let symbol = args.get("symbol").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if symbol.is_empty() {
+                return ("code_graph_search error: `symbol` is required for `definitions`".to_string(), false);
+            }
+            let hits = graph.find_definitions(symbol);
+            (
+                serde_json::to_string_pretty(&json!({
+                    "action": "definitions",
+                    "symbol": symbol,
+                    "hits": hits,
+                }))
+                .unwrap_or_default(),
+                false,
+            )
+        }
+        "references" => {
+            let symbol = args.get("symbol").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if symbol.is_empty() {
+                return ("code_graph_search error: `symbol` is required for `references`".to_string(), false);
+            }
+            let hits = graph.find_references(symbol);
+            (
+                serde_json::to_string_pretty(&json!({
+                    "action": "references",
+                    "symbol": symbol,
+                    "hits": hits,
+                }))
+                .unwrap_or_default(),
+                false,
+            )
+        }
+        "goto_definition" | "goto_references" => {
+            let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let line = args.get("line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let col = args.get("col").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let resolved = match ea_workspace::resolve_workspace_path(&env.workspace_cwd, raw_path, false) {
+                Ok(p) => p,
+                Err(e) => return (format!("code_graph_search path error: {e}"), false),
+            };
+            let res = if action == "goto_definition" {
+                graph.goto_definition(&resolved, line, col)
+            } else {
+                graph.goto_references(&resolved, line, col, true)
+            };
+            match res {
+                Ok(nav) => {
+                    let locations: Vec<Value> = nav
+                        .locations
+                        .into_iter()
+                        .map(|loc| json!({ "path": loc.path, "line": loc.line, "symbol": loc.symbol }))
+                        .collect();
+                    (
+                        serde_json::to_string_pretty(&json!({
+                            "action": action,
+                            "symbol": nav.symbol,
+                            "locations": locations,
+                        }))
+                        .unwrap_or_default(),
+                        false,
+                    )
+                }
+                Err(e) => (format!("code_graph_search error: {e}"), false),
+            }
+        }
+        other => (format!("code_graph_search error: unknown action `{other}`"), false),
+    }
+}
+
 pub(crate) async fn execute_edit_file(
     env: &ToolExecEnv,
     call: &ToolCallSpec,
@@ -137,9 +224,26 @@ pub(crate) async fn execute_edit_file(
         return (conflict_msg, false);
     }
 
+    let prev_content = ea_workspace::resolve_workspace_path(&env.workspace_cwd, path, true)
+        .ok()
+        .and_then(|p| std::fs::read_to_string(&p).ok());
+
     match ea_workspace::fs_tools::edit_file_exact(&env.workspace_cwd, path, old_str, new_str) {
         Ok((rel, diff)) => {
             refresh_hash_for_rel(env, &rel);
+            if let Some(ledger) = &env.repo_ledger
+                && let Ok(full) = ea_workspace::resolve_workspace_path(&env.workspace_cwd, &rel, false)
+                && let Ok(new_content) = std::fs::read_to_string(&full)
+            {
+                ledger.record_hunk_write(
+                    &env.workspace_cwd,
+                    &env.session_id,
+                    full,
+                    new_content,
+                    0,
+                    prev_content,
+                );
+            }
             drop(_raw_guard);
             (env.emit)(EventMsg::FileDiffApplied {
                 call_id: call.id.clone(),

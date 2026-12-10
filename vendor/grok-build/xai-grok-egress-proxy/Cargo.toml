@@ -13,7 +13,7 @@ rand = { workspace = true }
 subtle = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-xai_grok_sandbox = { package = "xai-sandbox-net", path = "../xai-sandbox-net" }
+xai-grok-sandbox = { path = "../xai-grok-sandbox" }
 
 [lints]
 workspace = true

@@ -10,6 +10,7 @@ anyhow = { workspace = true }
 chrono = { workspace = true }
 dunce = { workspace = true }
 ea-protocol = { path = "../ea-protocol" }
+gix = { workspace = true }
 ignore = { workspace = true }
 reflink-copy = { workspace = true }
 regex = { workspace = true }
@@ -17,8 +18,17 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 similar = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
 uuid = { workspace = true }
+xai-codebase-graph = { workspace = true }
+xai-fast-worktree = { workspace = true }
+xai-fsnotify = { workspace = true }
+xai-fuzzy-file-search = { workspace = true }
+xai-gix-status = { workspace = true }
 xai-grok-paths = { workspace = true }
+xai-grok-workspace-types = { workspace = true }
+xai-hunk-tracker = { workspace = true }
 xai-tty-utils = { workspace = true }
 
 [dev-dependencies]

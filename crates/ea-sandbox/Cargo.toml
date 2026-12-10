@@ -24,7 +24,7 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 xai-grok-egress-proxy = { path = "../../vendor/grok-build/xai-grok-egress-proxy" }
 xai-grok-extra-ca = { workspace = true }
-xai-sandbox-net = { path = "../../vendor/grok-build/xai-sandbox-net" }
+xai-grok-sandbox = { workspace = true }
 xai-tty-utils = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

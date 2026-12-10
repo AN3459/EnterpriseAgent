@@ -1,0 +1,25 @@
+[package]
+license = "Apache-2.0"
+name = "xai-grok-permission-rules"
+version = "0.1.0"
+edition.workspace = true
+description = "Decoupled permission rule engine (Bash AST splitting, env/exec/git-filter risk, compiled rule evaluation)"
+
+[dependencies]
+dunce = { workspace = true }
+git2 = { version = "0.20", default-features = false, features = ["vendored-libgit2"] }
+glob = "0.3"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tree-sitter = { workspace = true }
+tree-sitter-bash = { workspace = true }
+url = { workspace = true }
+xai-grok-paths = { path = "../xai-grok-paths" }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true

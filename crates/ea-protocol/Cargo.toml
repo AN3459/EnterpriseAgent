@@ -11,3 +11,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
 url = { workspace = true }
+xai-grok-workspace-types = { workspace = true }
+xai-prompt-queue = { workspace = true }
+xai-tool-protocol = { workspace = true }
+xai-tool-types = { workspace = true }

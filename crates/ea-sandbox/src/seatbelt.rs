@@ -237,6 +237,26 @@ pub fn build_seatbelt_sbpl_with_reads(
     let git_hooks = sbpl_escape(&workspace_canon.join(".git/hooks").to_string_lossy());
     let git_config = sbpl_escape(&workspace_canon.join(".git/config").to_string_lossy());
     let vscode = sbpl_escape(&workspace_canon.join(".vscode").to_string_lossy());
+    // Also protect custom git hooks / worktree metadata discovered by `xai-grok-sandbox` (`GitConfigEnv`).
+    let mut extra_write_denies = String::new();
+    let git_env = xai_grok_sandbox::command::GitConfigEnv::from_host();
+    let _ = git_env;
+    if let Ok(git_file) = std::fs::read_to_string(workspace_canon.join(".git"))
+        && let Some(rest) = git_file.trim().strip_prefix("gitdir:")
+    {
+        let raw_dir = PathBuf::from(rest.trim());
+        let resolved = if raw_dir.is_absolute() {
+            raw_dir
+        } else {
+            workspace_canon.join(raw_dir)
+        };
+        let canon_gitdir = canon_or_self(&resolved);
+        let esc_hooks = sbpl_escape(&canon_gitdir.join("hooks").to_string_lossy());
+        let esc_cfg = sbpl_escape(&canon_gitdir.join("config").to_string_lossy());
+        extra_write_denies.push_str(&format!(
+            " (subpath \"{esc_hooks}\") (literal \"{esc_cfg}\")"
+        ));
+    }
 
     let mut read_exemptions = format!("         (allow file-read* (subpath \"{ws}\"))\n");
     let mut seen_exemptions = std::collections::HashSet::new();
@@ -287,7 +307,7 @@ pub fn build_seatbelt_sbpl_with_reads(
          (deny file-read* (subpath \"{ssh}\") (subpath \"{aws}\") (subpath \"{gnupg}\") (subpath \"{data}\"))\n\
 {read_exemptions}\
          (allow file-write* (subpath \"{ws}\") (subpath \"{tmp}\") (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n\
-         (deny file-write* (subpath \"{git_hooks}\") (literal \"{git_config}\") (subpath \"{vscode}\"))\n\
+         (deny file-write* (subpath \"{git_hooks}\") (literal \"{git_config}\") (subpath \"{vscode}\"){extra_write_denies})\n\
          (deny file-read* file-write* (literal \"{db}\") (literal \"{db}-wal\") (literal \"{db}-shm\") (literal \"{mcp_credentials}\") (subpath \"{runtime}\"))\n\
          {net_rule}\n"
     )
@@ -324,6 +344,20 @@ fn configure_child_env(
         && path.is_absolute() && path.is_file()
     {
         cmd.env("EA_OFFICE_PYTHON", path);
+    }
+
+    // Defense-in-depth env filter powered by `xai-grok-sandbox::command::env::EnvGlobs`:
+    // ensure no secret-shaped variables ever leak into child commands even if added later.
+    if let Ok(secret_globs) = xai_grok_sandbox::command::env::EnvGlobs::new(vec![
+        "*_API_KEY".to_string(),
+        "*_SECRET*".to_string(),
+        "EA_BROKER_HEADER_*".to_string(),
+    ]) {
+        for (k, _) in std::env::vars_os() {
+            if secret_globs.is_match(&k) {
+                cmd.env_remove(&k);
+            }
+        }
     }
 
     if let Some((_addr, proxy_url)) = proxy {

@@ -16,6 +16,7 @@ shlex = { workspace = true }
 thiserror = { workspace = true }
 tree-sitter = { workspace = true }
 tree-sitter-bash = { workspace = true }
+xai-grok-permission-rules = { workspace = true }
 xai-grok-secrets = { workspace = true }
 xai-sqlite-journal = { workspace = true }
 
