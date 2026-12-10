@@ -108,7 +108,7 @@ impl Drop for FsNotifyHandle {
     }
 }
 
-const WATCHER_INIT_TIMEOUT_SECS: u64 = 10;
+const WATCHER_INIT_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Debug, Clone)]
 pub(crate) struct StartProgress {

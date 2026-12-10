@@ -22,6 +22,7 @@ ea-sandbox = { path = "../ea-sandbox" }
 ea-scheduler = { path = "../ea-scheduler" }
 ea-workspace = { path = "../ea-workspace" }
 futures = { workspace = true }
+htmd = { workspace = true }
 parking_lot = { workspace = true }
 ptyctl = { path = "../../vendor/grok-build/ptyctl" }
 regex = { workspace = true }
@@ -44,6 +45,7 @@ xai-computer-hub-mcp-adapter = { workspace = true }
 xai-grok-compaction = { path = "../../vendor/grok-build/xai-grok-compaction" }
 xai-grok-file-lock = { workspace = true }
 xai-grok-image = { workspace = true }
+xai-grok-mermaid = { workspace = true }
 xai-grok-sampling-types = { workspace = true }
 xai-grok-session-events = { workspace = true }
 xai-interjection-core = { path = "../../vendor/grok-build/xai-interjection-core" }
@@ -53,4 +55,5 @@ xai-token-estimation = { path = "../../vendor/grok-build/xai-token-estimation" }
 xai-tool-protocol = { workspace = true }
 xai-tool-runtime = { workspace = true }
 xai-tool-types = { workspace = true }
+xai-workflow = { workspace = true }
 zip = { workspace = true }

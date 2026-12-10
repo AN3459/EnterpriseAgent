@@ -129,6 +129,19 @@ pub fn static_tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "render_mermaid".to_string(),
+            description: "Render a Mermaid diagram directly to a PNG image in pure Rust (suitable for PPT slides, reports, or file delivery).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "Mermaid diagram source (e.g. flowchart, sequenceDiagram, xychart)." },
+                    "output_path": { "type": "string", "description": "Workspace-relative output PNG path (e.g. architecture.png)." },
+                    "theme": { "type": "string", "enum": ["light", "dark"], "description": "Color theme (default: light)." }
+                },
+                "required": ["source", "output_path"]
+            }),
+        },
+        ToolDefinition {
             name: "edit_file".to_string(),
             description: "Replace an exact unique string occurrence inside a workspace file.".to_string(),
             parameters: json!({

@@ -11,6 +11,7 @@ pub mod channel_routes;
 pub mod bot_router_impl;
 pub mod group_room;
 pub mod routes_ext;
+pub mod session_search;
 pub mod connector_routes;
 mod memory_routes;
 mod notifications;
@@ -65,6 +66,7 @@ pub struct GatewayState {
     pub config: RwLock<DaemonConfig>,
     pub sessions: DashMap<String, SessionHandle>,
     pub session_store: Arc<SessionStore>,
+    pub session_search: Arc<session_search::GatewaySessionSearch>,
     pub agent_store: Arc<AgentStore>,
     pub audit_store: Arc<AuditStore>,
     pub mcp_hub: Arc<McpHub>,
@@ -167,6 +169,7 @@ impl GatewayState {
         let config = load_or_init_config(&data_dir)?;
         let db_path = data_dir.join("enterprise_agent.db");
         let session_store = Arc::new(SessionStore::open(&db_path)?);
+        let session_search = Arc::new(session_search::GatewaySessionSearch::open(&data_dir)?);
         let agent_store = Arc::new(AgentStore::open(&db_path)?);
         seed_default_agents_and_skills(&agent_store, &data_dir)?;
         ea_core::office::templates::seed(&data_dir)?;
@@ -191,6 +194,7 @@ impl GatewayState {
             config: RwLock::new(config),
             sessions: DashMap::new(),
             session_store,
+            session_search,
             agent_store,
             audit_store,
             mcp_hub,
@@ -1536,6 +1540,18 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route(
             "/api/workspaces/files",
             get(routes_ext::search_workspace_files_handler),
+        )
+        .route(
+            "/api/sessions/search",
+            get(routes_ext::search_sessions_handler),
+        )
+        .route(
+            "/api/diagnostics/export",
+            post(routes_ext::export_diagnostics_archive_handler),
+        )
+        .route(
+            "/api/ecosystem/plugins/scan",
+            get(routes_ext::scan_plugin_marketplace_handler),
         )
         .route(
             "/api/principals",

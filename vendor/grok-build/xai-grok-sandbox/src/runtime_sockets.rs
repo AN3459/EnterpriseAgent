@@ -101,8 +101,9 @@ fn runtime_socket_deny_paths_for_context_with_policy(
 pub(crate) fn materialize_runtime_socket_deny_paths_from(
     candidates: impl IntoIterator<Item = PathBuf>,
 ) -> io::Result<Vec<PathBuf>> {
+    let candidates: Vec<PathBuf> = candidates.into_iter().collect();
     let mut paths = Vec::new();
-    for candidate in candidates {
+    for candidate in &candidates {
         let with_context = |error: io::Error| {
             io::Error::new(
                 error.kind(),
@@ -144,6 +145,24 @@ pub(crate) fn materialize_runtime_socket_deny_paths_from(
             Err(error) => return Err(with_context(error)),
         };
         if metadata.file_type().is_symlink() {
+            // Allow system compatibility symlinks (e.g. macOS Docker Desktop
+            // `/var/run/docker.sock -> $HOME/.docker/run/docker.sock`) ONLY when
+            // the symlink target matches a distinct non-symlink candidate in the policy.
+            let resolved_target = dunce::canonicalize(&path)
+                .ok()
+                .or_else(|| std::fs::read_link(&path).ok());
+            let target_in_policy = resolved_target.is_some_and(|target| {
+                candidates.iter().any(|other| {
+                    other != candidate
+                        && !std::fs::symlink_metadata(other)
+                            .is_ok_and(|m| m.file_type().is_symlink())
+                        && (other == &target
+                            || dunce::canonicalize(other).ok().as_ref() == Some(&target))
+                })
+            });
+            if target_in_policy {
+                continue;
+            }
             return Err(with_context(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "endpoint is a symlink",

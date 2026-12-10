@@ -3416,3 +3416,154 @@ pub(crate) fn sanitize_handle(name: &str) -> String {
         trimmed
     }
 }
+
+#[derive(Deserialize)]
+pub struct SessionSearchQuery {
+    pub q: String,
+    pub cwd: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// Full-text BM25 search across sessions backed by `xai-grok-session-search`,
+/// enforcing strict multi-tenant RBAC session visibility for the authenticated caller.
+pub async fn search_sessions_handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(query): Query<SessionSearchQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let q = query.q.trim();
+    if q.is_empty() {
+        return Ok(Json(json!({ "query": "", "results": [] })));
+    }
+    // Lazily ensure caller-visible sessions are indexed in FTS5 before querying.
+    let all_sessions = state
+        .session_store
+        .list()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut visible_ids = std::collections::HashSet::new();
+    for meta in &all_sessions {
+        if state.can_read_session(&caller, meta) {
+            visible_ids.insert(meta.session_id.clone());
+            let rollout_path = state
+                .data_dir
+                .join("sessions")
+                .join(&meta.session_id)
+                .join("rollout.jsonl");
+            let body = std::fs::read_to_string(&rollout_path).unwrap_or_default();
+            let redacted = xai_grok_secrets::redact_secrets(&body);
+            let _ = state.session_search.upsert_session(
+                &meta.session_id,
+                &meta.cwd.to_string_lossy(),
+                &meta.title,
+                meta.updated_at_ms / 1000,
+                &redacted,
+            );
+        }
+    }
+
+    let limit = query.limit.unwrap_or(20).clamp(1, 50);
+    let hits = state
+        .session_search
+        .search_visible(q, query.cwd.as_deref(), limit, |sid| {
+            visible_ids.contains(sid)
+        })
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(json!({
+        "query": q,
+        "count": hits.len(),
+        "results": hits,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct ExportDiagnosticsRequest {
+    pub session_id: String,
+    #[serde(default)]
+    pub include_base64: bool,
+}
+
+/// Exports a secret-redacted session trace archive (`.tar.gz`) using `xai-grok-feedback::build_session_archive`
+/// + `xai-grok-secrets::redact_secrets` for enterprise IT support diagnostics.
+pub async fn export_diagnostics_archive_handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Json(req): Json<ExportDiagnosticsRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let meta = state
+        .session_store
+        .get(&req.session_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "session not found".to_string()))?;
+    if !state.can_read_session(&caller, &meta) {
+        return Err((StatusCode::FORBIDDEN, "session access denied".to_string()));
+    }
+
+    let session_dir = state.data_dir.join("sessions").join(&meta.session_id);
+    // Stage a secret-redacted copy into an isolated temp directory before archiving.
+    let staging = tempfile::tempdir()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if session_dir.is_dir() {
+        for entry in std::fs::read_dir(&session_dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && let Some(name) = path.file_name()
+                && let Ok(text) = std::fs::read_to_string(&path)
+            {
+                let redacted = xai_grok_secrets::redact_secrets(&text);
+                let _ = std::fs::write(staging.path().join(name), redacted.as_bytes());
+            }
+        }
+    }
+    let archive_bytes = xai_grok_feedback::build_session_archive(staging.path(), &meta.session_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut payload = json!({
+        "session_id": meta.session_id,
+        "archive_bytes": archive_bytes.len(),
+        "format": "tar.gz",
+        "redacted": true,
+    });
+    if req.include_base64 {
+        use base64::Engine;
+        payload["archive_base64"] =
+            json!(base64::engine::general_purpose::STANDARD.encode(&archive_bytes));
+    }
+    Ok(Json(payload))
+}
+
+#[derive(Deserialize)]
+pub struct PluginScanQuery {
+    pub dir: PathBuf,
+}
+
+/// Scans an enterprise plugin marketplace directory via `xai-grok-plugin-marketplace`.
+pub async fn scan_plugin_marketplace_handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    Query(query): Query<PluginScanQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    if !caller.system_role.can_configure_system() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "admin permission required to scan plugin marketplaces".to_string(),
+        ));
+    }
+    let entries = ea_extensions::scan_enterprise_plugin_marketplace(&query.dir);
+    Ok(Json(json!({
+        "dir": query.dir.to_string_lossy(),
+        "count": entries.len(),
+        "plugins": entries,
+    })))
+}

@@ -419,12 +419,60 @@ fn is_private_ip_addr(ip: std::net::IpAddr) -> bool {
 }
 
 fn strip_html_to_text(html: &str) -> String {
+    if let Ok(converter) = htmd::HtmlToMarkdown::builder()
+        .skip_tags(vec!["script", "style", "noscript"])
+        .build()
+        .convert(html)
+    {
+        let trimmed = converter.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
     let re_script = Regex::new(r"(?is)<(script|style)[^>]*>.*?</(script|style)>").unwrap();
     let without_scripts = re_script.replace_all(html, " ");
     let re_tags = Regex::new(r"(?s)<[^>]+>").unwrap();
     let plain = re_tags.replace_all(&without_scripts, " ");
     let re_ws = Regex::new(r"[ \t\r\n]+").unwrap();
     re_ws.replace_all(&plain, " ").trim().to_string()
+}
+
+pub(super) fn execute_render_mermaid(env: &ToolExecEnv, args: &Value) -> (String, bool) {
+    let source = args
+        .get("source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if source.is_empty() {
+        return ("render_mermaid requires non-empty `source`".to_string(), false);
+    }
+    let output_rel = args
+        .get("output_path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("diagram.png")
+        .trim();
+    let dark_theme = matches!(
+        args.get("theme").and_then(|v| v.as_str()),
+        Some("dark" | "Dark")
+    );
+    let resolved = match ea_workspace::resolve_workspace_path(&env.workspace_cwd, output_rel, true) {
+        Ok(p) => p,
+        Err(e) => return (format!("render_mermaid path error: {e}"), false),
+    };
+    match crate::office::render::render_mermaid_to_png(source, &resolved, dark_theme) {
+        Ok((width, height)) => (
+            json!({
+                "ok": true,
+                "path": ea_workspace::relative_display(&env.workspace_cwd, &resolved),
+                "width_px": width,
+                "height_px": height,
+                "engine": "xai-grok-mermaid-pure-rust"
+            })
+            .to_string(),
+            true,
+        ),
+        Err(e) => (format!("render_mermaid error: {e}"), false),
+    }
 }
 
 pub(crate) fn content_blake3_u64(bytes: &[u8]) -> u64 {

@@ -1,0 +1,217 @@
+//! Rhai-scripted dynamic workflow runner powered by `xai-workflow`.
+//! Provides deterministic, budgeted multi-step automation with explicit scratch storage and JSONL journals.
+
+use std::path::PathBuf;
+
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use xai_workflow::{
+    BudgetState, HostError, Journal, WorkflowHostRequest, WorkflowOutcome, WorkflowRunParams,
+    run_workflow, validate_script,
+};
+
+/// Result of running a Rhai workflow script in EnterpriseAgent.
+#[derive(Debug)]
+pub struct EnterpriseWorkflowExecution {
+    pub outcome: WorkflowOutcome,
+    pub phases: Vec<String>,
+    pub logs: Vec<String>,
+}
+
+/// Executes a Rhai workflow script with an explicit scratch directory, optional JSONL journal path,
+/// and agent-call budget cap.
+pub async fn run_enterprise_workflow(
+    script: &str,
+    args: serde_json::Value,
+    scratch_dir: PathBuf,
+    journal_path: Option<PathBuf>,
+    max_agent_calls: u64,
+    cancel: CancellationToken,
+) -> anyhow::Result<EnterpriseWorkflowExecution> {
+    let script_owned = script.to_string();
+    let args_for_validate = args.clone();
+    let (val_tx, val_rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("ea-rhai-validate".to_string())
+        .spawn(move || {
+            let res = validate_script(&script_owned, Some(args_for_validate));
+            let _ = val_tx.send(res);
+        })?;
+    val_rx
+        .await
+        .map_err(|_| anyhow::anyhow!("workflow validation thread exited unexpectedly"))?
+        .map_err(|e| anyhow::anyhow!("workflow validation failed: {e}"))?;
+    std::fs::create_dir_all(&scratch_dir)?;
+
+    let journal = match journal_path {
+        Some(path) if path.exists() => Journal::load(path)?,
+        other => Journal::new(other),
+    };
+
+    let (host_tx, mut host_rx) = mpsc::unbounded_channel::<WorkflowHostRequest>();
+    let scratch_for_host = scratch_dir.clone();
+    let host_handle = tokio::spawn(async move {
+        let mut reserved: u64 = 0;
+        let mut spent: u64 = 0;
+        let mut phases = Vec::new();
+        let mut logs = Vec::new();
+        while let Some(req) = host_rx.recv().await {
+            match req {
+                WorkflowHostRequest::ReserveAgentCalls { count, reply } => {
+                    if spent.saturating_add(reserved).saturating_add(count) > max_agent_calls {
+                        let _ = reply.send(Err(HostError::AgentCallQuotaExceeded {
+                            requested: count,
+                            maximum: max_agent_calls,
+                        }));
+                    } else {
+                        reserved = reserved.saturating_add(count);
+                        let _ = reply.send(Ok(()));
+                    }
+                }
+                WorkflowHostRequest::ReleaseAgentCalls { count, reply } => {
+                    reserved = reserved.saturating_sub(count);
+                    let _ = reply.send(Ok(()));
+                }
+                WorkflowHostRequest::BudgetQuery { reply } => {
+                    let remaining = Some(max_agent_calls.saturating_sub(spent + reserved));
+                    let _ = reply.send(Ok(BudgetState {
+                        total: Some(max_agent_calls),
+                        spent,
+                        reserved,
+                        remaining,
+                    }));
+                }
+                WorkflowHostRequest::Phase { title, .. } => {
+                    phases.push(title);
+                }
+                WorkflowHostRequest::Log { message, .. } => {
+                    logs.push(message);
+                }
+                WorkflowHostRequest::Telemetry { .. } => {}
+                WorkflowHostRequest::WriteScratchFile {
+                    name,
+                    content,
+                    reply,
+                } => {
+                    let safe_name = name.replace(['/', '\\', '\0'], "_");
+                    let path = scratch_for_host.join(&safe_name);
+                    match std::fs::write(&path, &content) {
+                        Ok(()) => {
+                            let _ = reply.send(Ok(path.to_string_lossy().to_string()));
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(HostError::Failed(e.to_string())));
+                        }
+                    }
+                }
+                WorkflowHostRequest::ReadScratchFile { name, reply } => {
+                    let safe_name = name.replace(['/', '\\', '\0'], "_");
+                    let path = scratch_for_host.join(&safe_name);
+                    match std::fs::read_to_string(&path) {
+                        Ok(text) => {
+                            let _ = reply.send(Ok(text));
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(HostError::Failed(e.to_string())));
+                        }
+                    }
+                }
+                WorkflowHostRequest::SpawnAgent { opts, reply } => {
+                    spent = spent.saturating_add(1);
+                    reserved = reserved.saturating_sub(1);
+                    let _ = reply.send(Err(HostError::Unsupported(format!(
+                        "inline subagent spawn `{}` requires gateway session host",
+                        opts.label.unwrap_or_else(|| "unnamed".to_string())
+                    ))));
+                }
+                WorkflowHostRequest::RenderTemplate { name, reply, .. } => {
+                    let _ = reply.send(Err(HostError::Unsupported(format!(
+                        "template `{name}` not registered"
+                    ))));
+                }
+                WorkflowHostRequest::GitDiffSince { reply, .. } => {
+                    let _ = reply.send(Ok(String::new()));
+                }
+            }
+        }
+        (phases, logs)
+    });
+
+    let params = WorkflowRunParams {
+        script: script.to_string(),
+        args,
+        journal,
+        host_tx,
+        cancel,
+        max_ops: WorkflowRunParams::DEFAULT_MAX_OPS,
+    };
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("ea-rhai-workflow".to_string())
+        .spawn(move || {
+            let outcome = run_workflow(params);
+            let _ = done_tx.send(outcome);
+        })?;
+    let outcome = done_rx
+        .await
+        .map_err(|_| anyhow::anyhow!("workflow thread exited without returning outcome"))?;
+    let (phases, logs) = host_handle.await.unwrap_or_default();
+
+    Ok(EnterpriseWorkflowExecution {
+        outcome,
+        phases,
+        logs,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn executes_rhai_workflow_with_scratch_files_and_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+            let meta = #{ name: "enterprise-demo", description: "Enterprise workflow smoke" };
+            phase("prepare");
+            log("starting enterprise workflow");
+            let p = write_scratch_file("report.txt", "quarterly ok");
+            let body = read_scratch_file("report.txt");
+            complete(#{ path: p, body: body, sum: args.a + args.b });
+        "#;
+        let exec = run_enterprise_workflow(
+            script,
+            serde_json::json!({ "a": 19, "b": 23 }),
+            dir.path().join("scratch"),
+            Some(dir.path().join("journal.jsonl")),
+            8,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(exec.phases, vec!["prepare"]);
+        assert_eq!(exec.logs, vec!["starting enterprise workflow"]);
+        match exec.outcome {
+            WorkflowOutcome::Completed { result: val } => {
+                assert_eq!(val["body"], "quarterly ok");
+                assert_eq!(val["sum"], 42);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn renders_mermaid_diagram_to_valid_png_pure_rust() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("arch.png");
+        let (w, h) = crate::office::render::render_mermaid_to_png(
+            "flowchart LR\n  Client --> Gateway --> Daemon",
+            &out,
+            false,
+        )
+        .unwrap();
+        assert!(w > 0 && h > 0);
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+}

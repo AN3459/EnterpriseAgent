@@ -55,6 +55,9 @@ enum Commands {
         /// Disable OS sleep assertion while the daemon is serving.
         #[arg(long, env = "EA_ALLOW_SLEEP")]
         allow_sleep: bool,
+        /// Optional enterprise OTLP traces endpoint (disabled by default for air-gapped safety).
+        #[arg(long, env = "EA_OTEL_ENDPOINT")]
+        otel_endpoint: Option<String>,
     },
     /// Reset the password of an existing employee in the local data directory.
     SetPassword {
@@ -114,16 +117,82 @@ fn build_lifecycle_broker(
     Ok(broker)
 }
 
+struct OtelNoopHttpAuth;
+
+impl xai_grok_auth::HttpAuth for OtelNoopHttpAuth {
+    fn apply(&self, builder: reqwest::RequestBuilder, _base_url: &str) -> reqwest::RequestBuilder {
+        builder
+    }
+}
+
+fn init_tracing(otel_endpoint: Option<&str>) {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let env_filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,tower_http=warn"));
+    let fmt_layer = tracing_subscriber::fmt::layer();
+
+    if let Some(endpoint) = otel_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        let creds = Arc::new(xai_grok_auth::StaticAuthCredentialProvider::new(
+            Box::new(OtelNoopHttpAuth),
+            None,
+        ));
+        let otel_layer = xai_grok_otel::provider::build_otel_layer(
+            xai_grok_otel::config::OtelClientInfo {
+                client_name: "enterprise-agent-daemon",
+                client_version: env!("CARGO_PKG_VERSION"),
+                service_version: env!("CARGO_PKG_VERSION"),
+                app_entrypoint: "ea-daemon",
+            },
+            xai_grok_otel::config::OtelLayerConfig {
+                credentials: creds,
+                token_header_value: String::new(),
+                alpha_test_key: None,
+                exporter: xai_grok_otel::config::OtelExporterConfig {
+                    traces_url: endpoint.to_string(),
+                    extra_headers: Vec::new(),
+                    export_interval: Some(Duration::from_secs(10)),
+                    timeout: Some(Duration::from_secs(5)),
+                    enabled: true,
+                },
+            },
+            xai_grok_otel::provider::OtelProviderMode::Server,
+            Arc::new(|| true),
+            Arc::new(|spans| {
+                for span in spans.iter_mut() {
+                    for attr in span.attributes.iter_mut() {
+                        let raw = attr.value.as_str().into_owned();
+                        let redacted = xai_grok_secrets::redact_secrets(&raw);
+                        if redacted != raw {
+                            attr.value = redacted.into_owned().into();
+                        }
+                    }
+                }
+            }),
+        );
+        let _ = tracing_subscriber::registry()
+            .with(env_filter)
+            .with(fmt_layer)
+            .with(otel_layer)
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::registry()
+            .with(env_filter)
+            .with(fmt_layer)
+            .try_init();
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     xai_grok_extra_ca::ensure_default_crypto_provider();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info,tower_http=warn")),
-        )
-        .init();
-
     let cli = Cli::parse();
+    let otel_ep = match &cli.command {
+        Commands::Serve { otel_endpoint, .. } => otel_endpoint.as_deref(),
+        _ => None,
+    };
+    init_tracing(otel_ep);
+
     match cli.command {
         Commands::Serve {
             host,
@@ -135,6 +204,7 @@ fn main() -> anyhow::Result<()> {
             diag_port,
             diag_socket,
             allow_sleep,
+            otel_endpoint: _,
         } => {
             let resolved_data = data_dir.unwrap_or_else(default_data_dir);
             let crash_dir = resolved_data.join("crashes");

@@ -1064,6 +1064,108 @@ fn map_mem_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
     })
 }
 
+impl MemoryStore {
+    /// Searches memories visible to `(workspace_cwd, agent_id, caller_id)` using
+    /// `xai-grok-memory` keyword query expansion and Maximal Marginal Relevance (MMR) diversity re-ranking,
+    /// while strictly preserving the three-tier multi-tenant memory RBAC visibility scope.
+    pub fn search_ranked_scoped(
+        &self,
+        query: &str,
+        workspace_cwd: Option<&Path>,
+        agent_id: Option<&str>,
+        caller_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<MemoryRecord>> {
+        let candidates = self.list_for_context_scoped(workspace_cwd, agent_id, caller_id, 200)?;
+        if candidates.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let keywords = xai_grok_memory::query_expansion::extract_keywords(query);
+        let query_lower = query.trim().to_ascii_lowercase();
+        if keywords.is_empty() && query_lower.is_empty() {
+            return Ok(candidates.into_iter().take(limit).collect());
+        }
+
+        let mut scored: Vec<(usize, f64, xai_grok_memory::SearchResult)> = Vec::new();
+        for (idx, rec) in candidates.iter().enumerate() {
+            let haystack = format!("{} {} {}", rec.key, rec.content, rec.tags.join(" "))
+                .to_ascii_lowercase();
+            let mut hits = 0usize;
+            for kw in &keywords {
+                if haystack.contains(&kw.to_ascii_lowercase()) {
+                    hits += 1;
+                }
+            }
+            if hits == 0 && !query_lower.is_empty() && haystack.contains(&query_lower) {
+                hits = 1;
+            }
+            if hits == 0 {
+                continue;
+            }
+            let rel = (hits as f64) / (keywords.len().max(1) as f64);
+            let tier_boost = match rec.tier {
+                MemoryTier::Profile => 0.15,
+                MemoryTier::Log => 0.05,
+                MemoryTier::Journal => 0.0,
+            };
+            let score = (rel + tier_boost).min(1.0);
+            scored.push((
+                idx,
+                score,
+                xai_grok_memory::SearchResult {
+                    chunk_id: rec.id.clone(),
+                    path: rec.key.clone(),
+                    start_line: 0,
+                    end_line: 0,
+                    score,
+                    snippet: rec.content.clone(),
+                    source: scope_str(rec.scope).to_string(),
+                    created_at: rec.updated_at_ms / 1000,
+                },
+            ));
+        }
+
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut results: Vec<xai_grok_memory::SearchResult> =
+            scored.iter().map(|(_, _, r)| r.clone()).collect();
+        let relevance: Vec<f64> = scored.iter().map(|(_, s, _)| *s).collect();
+        xai_grok_memory::mmr::mmr_rerank(
+            &mut results,
+            &relevance,
+            &xai_grok_memory::MmrConfig::default(),
+        );
+
+        let mut by_id: std::collections::HashMap<String, MemoryRecord> = candidates
+            .into_iter()
+            .map(|r| (r.id.clone(), r))
+            .collect();
+        let mut out = Vec::with_capacity(limit.min(results.len()));
+        for r in results.into_iter().take(limit) {
+            if let Some(rec) = by_id.remove(&r.chunk_id) {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Chunks a long markdown memory document via `xai-grok-memory::chunker` for indexing/consolidation.
+    pub fn chunk_markdown_document(content: &str) -> Vec<xai_grok_memory::chunker::Chunk> {
+        xai_grok_memory::chunker::chunk_markdown(
+            content,
+            &xai_grok_memory::MemoryIndexConfig::default(),
+        )
+    }
+
+    /// Acquires the cross-process Dream memory consolidation lock under an explicit `data_dir`.
+    pub fn acquire_dream_lock(
+        data_dir: &Path,
+        stale_secs: u64,
+    ) -> std::io::Result<Option<xai_grok_memory::dream_lock::DreamLockGuard>> {
+        let lock = xai_grok_memory::dream_lock::DreamLock::new(data_dir);
+        lock.acquire(stale_secs)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1202,5 +1304,48 @@ mod tests {
             .upsert_team_context_summary("agt_team_sec", "## Summary", "mock")
             .unwrap();
         assert_eq!(updated.memory_version, 2);
+    }
+
+    #[test]
+    fn ranked_memory_search_uses_mmr_while_enforcing_tenant_rbac() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open(&dir.path().join("mem_mmr.db")).unwrap();
+        store
+            .upsert_detailed(
+                MemoryScope::User,
+                None,
+                Some("agt_team_sec"),
+                Some("usr_alice"),
+                "deploy_k8s_a",
+                "Kubernetes rollout uses helm blue-green strategy in prod",
+                vec!["k8s".into()],
+                MemoryTier::Profile,
+                now_ms(),
+            )
+            .unwrap();
+        store
+            .upsert_detailed(
+                MemoryScope::User,
+                None,
+                Some("agt_team_sec"),
+                Some("usr_bob"),
+                "deploy_k8s_bob",
+                "Bob private kubernetes rollout secret notes",
+                vec!["k8s".into()],
+                MemoryTier::Profile,
+                now_ms(),
+            )
+            .unwrap();
+
+        let alice_hits = store
+            .search_ranked_scoped("kubernetes rollout", None, Some("agt_team_sec"), Some("usr_alice"), 5)
+            .unwrap();
+        assert_eq!(alice_hits.len(), 1);
+        assert_eq!(alice_hits[0].key, "deploy_k8s_a");
+
+        let chunks = MemoryStore::chunk_markdown_document("# Title\n\n## Section A\nHello world\n");
+        assert!(!chunks.is_empty());
+        let guard = MemoryStore::acquire_dream_lock(dir.path(), 60).unwrap();
+        assert!(guard.is_some());
     }
 }

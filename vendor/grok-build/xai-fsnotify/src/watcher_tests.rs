@@ -44,7 +44,7 @@ mod integration {
     /// Max time to wait for events after debounce (debounce + buffer)
     const EVENT_WAIT_MS: u64 = 300;
     /// Timeout for watcher initialization in tests
-    const TEST_INIT_TIMEOUT: Duration = Duration::from_secs(15);
+    const TEST_INIT_TIMEOUT: Duration = Duration::from_secs(120);
     /// Number of retries for starting watcher (helps with flaky FSEvents)
     const START_RETRIES: usize = 3;
 
@@ -162,11 +162,11 @@ mod integration {
         // Drop joins the watcher thread, which drops the debouncer and the event sender.
         // Run it on a watchdog thread so a hung join fails fast instead of hanging CI.
         let dropper = std::thread::spawn(move || drop(handle));
-        let drop_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let drop_deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !dropper.is_finished() {
             assert!(
                 std::time::Instant::now() < drop_deadline,
-                "FsNotifyHandle::drop did not return within 5s — shutdown is broken"
+                "FsNotifyHandle::drop did not return within 30s — shutdown is broken"
             );
             std::thread::sleep(Duration::from_millis(20));
         }

@@ -21,7 +21,7 @@ mod xai_grok_config {
     use std::path::PathBuf;
 
     pub const USER_CONFIG_FILENAME: &str = "config.toml";
-    pub const MANAGED_CONFIG_FILENAME: &str = "managed-config.toml";
+    pub const MANAGED_CONFIG_FILENAME: &str = "managed_config.toml";
     pub const REQUIREMENTS_FILENAME: &str = "requirements.toml";
     pub const SANDBOX_CONFIG_FILENAME: &str = "sandbox.toml";
 

@@ -8,6 +8,7 @@ pub mod session;
 pub mod side_call;
 pub mod tools;
 pub mod vuln_scan;
+pub mod workflow;
 
 pub use bot_router::{
     BotBusyPolicy, BotDirectoryEntry, BotPromptMode, BotQuotaLease, BotQuotaTracker, BotRouter,

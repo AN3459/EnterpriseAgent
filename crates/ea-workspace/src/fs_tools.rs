@@ -15,6 +15,29 @@ pub fn read_file_lines(
     read_file_lines_with_roots(workspace_root, &[], path, start_line, end_line)
 }
 
+/// Decodes arbitrary enterprise text bytes (UTF-8 fast path, UTF-16 BOM, or GB18030/GBK/Shift-JIS fallback)
+/// via `encoding_rs` without producing mojibake on legacy CJK CSV/log/config files.
+pub fn decode_text_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return std::borrow::Cow::Borrowed(s.strip_prefix('\u{feff}').unwrap_or(s));
+    }
+    if let Some((enc, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
+        let (decoded, _, _) = enc.decode(&bytes[bom_len..]);
+        return decoded;
+    }
+    // Try GB18030 (superset of GBK/GB2312, common in enterprise Chinese Windows CSV/reports)
+    // and Shift_JIS before falling back to lossy UTF-8.
+    let (gb_text, _, gb_had_errors) = encoding_rs::GB18030.decode(bytes);
+    if !gb_had_errors {
+        return gb_text;
+    }
+    let (sjis_text, _, sjis_had_errors) = encoding_rs::SHIFT_JIS.decode(bytes);
+    if !sjis_had_errors {
+        return sjis_text;
+    }
+    String::from_utf8_lossy(bytes)
+}
+
 /// Reads bounded lines from a file inside `workspace_root` or an allowed external read root.
 pub fn read_file_lines_with_roots(
     workspace_root: &Path,
@@ -25,7 +48,7 @@ pub fn read_file_lines_with_roots(
 ) -> Result<String, WorkspaceError> {
     let full = resolve_readable_path(workspace_root, extra_read_roots, path)?;
     let bytes = std::fs::read(&full)?;
-    let content = String::from_utf8_lossy(&bytes);
+    let content = decode_text_bytes(&bytes);
     let lines: Vec<&str> = content.lines().collect();
     if lines.is_empty() {
         return Ok(format!("[empty file: {}]", relative_display(workspace_root, &full)));
@@ -183,4 +206,23 @@ pub fn unified_diff(rel_path: &str, old_text: &str, new_text: &str) -> String {
         .context_radius(3)
         .header(&format!("a/{rel_path}"), &format!("b/{rel_path}"))
         .to_string()
+}
+
+#[cfg(test)]
+mod encoding_tests {
+    use super::*;
+
+    #[test]
+    fn decode_text_bytes_handles_utf8_gbk_and_utf16_bom() {
+        assert_eq!(decode_text_bytes("hello 世界".as_bytes()), "hello 世界");
+
+        let (gbk_bytes, _, _) = encoding_rs::GBK.encode("部门,预算\n研发部,500万");
+        assert_eq!(decode_text_bytes(&gbk_bytes), "部门,预算\n研发部,500万");
+
+        let mut utf16le = vec![0xFF, 0xFE];
+        for ch in "OK".encode_utf16() {
+            utf16le.extend_from_slice(&ch.to_le_bytes());
+        }
+        assert_eq!(decode_text_bytes(&utf16le), "OK");
+    }
 }

@@ -22,9 +22,12 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 xai-crash-handler = { workspace = true }
 xai-dirs = { workspace = true }
+xai-grok-auth = { workspace = true }
 xai-grok-diag-server = { workspace = true }
 xai-grok-extra-ca = { workspace = true }
 xai-grok-lifecycle = { workspace = true }
+xai-grok-otel = { workspace = true }
+xai-grok-secrets = { workspace = true }
 xai-grok-workspace-daemon = { workspace = true }
 xai-system-power = { workspace = true }
 xai-tracing-macros = { workspace = true }

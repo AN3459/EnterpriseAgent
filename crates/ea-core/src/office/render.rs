@@ -446,6 +446,34 @@ pub fn read_frame(path: &Path, page: u32) -> Result<Frame> {
     })
 }
 
+/// Renders Mermaid diagram source to a PNG image completely in pure Rust (`xai-grok-mermaid`),
+/// requiring no headless browser, Node.js, or external network access.
+pub fn render_mermaid_to_png(
+    mermaid_source: &str,
+    output_path: &Path,
+    dark_theme: bool,
+) -> Result<(u32, u32)> {
+    let theme = if dark_theme {
+        xai_grok_mermaid::MermaidTheme::Dark
+    } else {
+        xai_grok_mermaid::MermaidTheme::Light
+    };
+    let engine = xai_grok_mermaid::default_engine();
+    let params = xai_grok_mermaid::RenderParams::for_os_viewer(theme, 960, 4096);
+    let rendered = xai_grok_mermaid::render_checked(
+        engine.as_ref(),
+        mermaid_source,
+        &params,
+        &xai_grok_mermaid::RenderLimits::default(),
+    )
+    .map_err(|e| anyhow::anyhow!("Mermaid render failed: {e}"))?;
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(output_path, &rendered.png)?;
+    Ok((rendered.width_px, rendered.height_px))
+}
+
 const PYTHON_RASTER: &str = r#"
 import pathlib, sys
 import pypdfium2 as pdfium

@@ -107,9 +107,14 @@ fn temp_runtime_root(tag: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "grok-runtime-sockets-{tag}-{}-{nanos}",
-        std::process::id()
+    // Use a short canonical base so Unix domain socket paths stay within macOS SUN_LEN (104 bytes)
+    // and parent aliases match canonicalized paths without `/var` vs `/private/var` skew.
+    let base = dunce::canonicalize("/tmp").unwrap_or_else(|_| std::env::temp_dir());
+    let short_tag: String = tag.chars().take(8).collect();
+    let root = base.join(format!(
+        "grs-{short_tag}-{}-{:x}",
+        std::process::id(),
+        nanos & 0xffff_ffff
     ));
     std::fs::create_dir_all(&root).unwrap();
     root

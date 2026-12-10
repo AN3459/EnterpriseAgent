@@ -14,6 +14,34 @@ use uuid::Uuid;
 
 use crate::cron_expr::CronExpr;
 
+/// Prefix marking a routine prompt as a Rhai workflow script backed by `xai-workflow`.
+pub const RHAI_WORKFLOW_PREFIX: &str = "rhai:";
+
+/// Returns `true` when a routine prompt is a Rhai workflow script.
+pub fn is_rhai_workflow_prompt(prompt: &str) -> bool {
+    prompt.trim_start().starts_with(RHAI_WORKFLOW_PREFIX)
+}
+
+/// Validates a Rhai routine script using `xai-workflow::validate_script` before persistence or execution.
+/// Runs on a dedicated OS thread when called inside a Tokio runtime so `xai-workflow`'s
+/// internal `blocking_recv()` never panics.
+pub fn validate_rhai_routine_script(
+    prompt_or_script: &str,
+) -> anyhow::Result<xai_workflow::ValidationReport> {
+    let script = prompt_or_script
+        .trim_start()
+        .strip_prefix(RHAI_WORKFLOW_PREFIX)
+        .unwrap_or(prompt_or_script)
+        .to_string();
+    let handle = std::thread::Builder::new()
+        .name("ea-rhai-validate".to_string())
+        .spawn(move || xai_workflow::validate_script(&script, None))?;
+    handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("Rhai workflow validator thread panicked"))?
+        .map_err(|e| anyhow::anyhow!("invalid Rhai workflow routine script: {e}"))
+}
+
 #[async_trait]
 pub trait RoutineExecutor: Send + Sync {
     async fn execute_routine(
@@ -502,5 +530,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sid2, "sess_mock_2");
+    }
+
+    #[test]
+    fn validates_rhai_workflow_routine_scripts() {
+        let valid = "rhai:\nlet meta = #{ name: \"nightly-audit\", description: \"Nightly audit\" };\ncomplete(#{ ok: true });";
+        assert!(is_rhai_workflow_prompt(valid));
+        assert!(validate_rhai_routine_script(valid).is_ok());
+        assert!(validate_rhai_routine_script("rhai:\nlet = ;;;").is_err());
     }
 }

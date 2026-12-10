@@ -10,11 +10,10 @@ pub const SANDBOX_CONFIG_FILENAME: &str = "sandbox.toml";
 
 pub const TRUST_BOUNDARY_FILENAMES: &[&str] = &[
     "config.toml",
-    "settings.json",
-    "managed-settings.json",
+    "trusted_folders.toml",
+    "managed_config.toml",
     "requirements.toml",
     "sandbox.toml",
-    "enterprise_agent.db",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -202,12 +201,33 @@ pub fn missing_configured_sources(sources: &[GlobalHookSource]) -> Vec<PathBuf> 
         .collect()
 }
 
+fn check_not_hardlinked(path: &Path) -> Result<(), GlobalHookSourceError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).map_err(|source| GlobalHookSourceError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if meta.nlink() > 1 {
+            return Err(GlobalHookSourceError::HardLinkedHookFile {
+                path: path.to_path_buf(),
+                nlink: meta.nlink(),
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 pub fn validated_hook_json_files_for_sources(
     sources: &[GlobalHookSource],
 ) -> Result<Vec<PathBuf>, GlobalHookSourceError> {
     let mut files = Vec::new();
     for src in sources {
         if src.path.is_file() {
+            check_not_hardlinked(&src.path)?;
             files.push(src.path.clone());
         } else if src.path.is_dir()
             && let Ok(entries) = std::fs::read_dir(&src.path)
@@ -215,6 +235,7 @@ pub fn validated_hook_json_files_for_sources(
             for entry in entries.flatten() {
                 let p = entry.path();
                 if p.extension().and_then(|e| e.to_str()) == Some("json") && p.is_file() {
+                    check_not_hardlinked(&p)?;
                     files.push(p);
                 }
             }
