@@ -21,3 +21,4 @@
 17. [TEAM_BOT_CREATION_BULK_USER_IMPORT_AND_PASSWORD_CHANGE_DEV_GUIDE.md](TEAM_BOT_CREATION_BULK_USER_IMPORT_AND_PASSWORD_CHANGE_DEV_GUIDE.md) — 新建 Team Bot 完整入口（模板/自定义向导）、Excel/CSV 批量导入企业员工与全员自助修改密码开发指南
 18. [ENTERPRISE_OFFICE_EXCEL_AND_PPT_CAPABILITIES_DEV_GUIDE.md](ENTERPRISE_OFFICE_EXCEL_AND_PPT_CAPABILITIES_DEV_GUIDE.md) — 企业级 Excel 与 PPT 深度理解（结构地图与公式透视）、100% 样式保真修改、受控 Python 沙盒、企业 `.pptx` 母版库、无头 LibreOffice 多模态视觉自检与客户端在线交互预览开发指南
 19. [GROK_BUILD_CRATES_FULL_ADOPTION_REFACTOR_DEV_GUIDE.md](GROK_BUILD_CRATES_FULL_ADOPTION_REFACTOR_DEV_GUIDE.md) — `grok-build` 全量 107 个 Crates 解析、非 TUI 组件“应用尽用、去自研轮子”映射矩阵、Team Bot 忙碌态 `/btw` + `OperationSet` 重构与五阶段底座演进开发指南
+20. [DEPARTMENT_LEADER_TEAM_BOT_AND_INFERENCE_SCHEDULING_DEV_GUIDE.md](DEPARTMENT_LEADER_TEAM_BOT_AND_INFERENCE_SCHEDULING_DEV_GUIDE.md) — 部门 Leader 与专业 Team Bot、部门服务身份与岗位授权、个人 Agent 下线、全局推理调度、持久任务、Skill 与 Workflow、主动聊天及双机试点验收指南
