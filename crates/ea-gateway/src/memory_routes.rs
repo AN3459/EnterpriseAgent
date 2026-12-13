@@ -637,7 +637,13 @@ pub async fn dream(
             .await
         {
             Ok(response) if !response.content.trim().is_empty() => response.content.trim().to_string(),
-            _ => deterministic,
+            _ => {
+                if let Ok(previous)=state.memory_store.get_team_context_summary(&agent.id,0)
+                    && !previous.prose.trim().is_empty(){
+                    return Ok(Json(previous))
+                }
+                deterministic
+            },
         }
     };
     let model = provider.model.clone();

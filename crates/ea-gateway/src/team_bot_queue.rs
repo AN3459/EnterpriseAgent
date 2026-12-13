@@ -80,7 +80,7 @@ struct TaskKey {
     repository_hosts: HashSet<String>,
     issues: HashSet<String>,
     tokens: HashSet<String>,
-    technical: HashSet<String>,
+    repair: bool,
 }
 
 struct Patterns {
@@ -110,7 +110,7 @@ impl TaskKey {
         while let Some(prefix) = PATTERNS.greeting.find(clean) {
             clean = &clean[prefix.end()..];
         }
-        let normalized = clean.chars().filter(|c| c.is_alphanumeric()).collect();
+        let normalized = clean.split_whitespace().collect::<Vec<_>>().join(" ");
         let cves = PATTERNS
             .cve
             .find_iter(clean)
@@ -154,19 +154,7 @@ impl TaskKey {
             .map(|m| m[1].to_string())
             .collect();
         let tokens = tokenize_for_overlap(clean);
-        let technical = tokens
-            .iter()
-            .filter(|token| {
-                token.is_ascii()
-                    && (token.contains(['-', '_', '.'])
-                        || token.bytes().any(|b| b.is_ascii_digit())
-                        || matches!(
-                            token.as_str(),
-                            "lodash" | "numpy" | "react" | "serde" | "openssl" | "log4j" | "axios"
-                        ))
-            })
-            .cloned()
-            .collect();
+        let repair = ["修复", "patch", "fix"].iter().any(|term| clean.contains(term));
         Self {
             normalized,
             cves,
@@ -174,7 +162,7 @@ impl TaskKey {
             repository_hosts,
             issues,
             tokens,
-            technical,
+            repair,
         }
     }
 
@@ -192,20 +180,16 @@ impl TaskKey {
             return Match::Different;
         }
         if (!self.normalized.is_empty() && self.normalized == other.normalized)
-            || !self.cves.is_disjoint(&other.cves)
-            || (!self.repositories.is_disjoint(&other.repositories)
-                && !self.issues.is_disjoint(&other.issues))
+            || (self.repair && other.repair && !self.cves.is_disjoint(&other.cves)
+                && (!self.repositories.is_disjoint(&other.repositories)
+                    || self.tokens.intersection(&other.tokens).any(|t|t.contains('-') && !t.starts_with("cve-"))))
         {
             return Match::Same;
         }
         let overlap = self.tokens.intersection(&other.tokens).count();
         let union = self.tokens.len() + other.tokens.len() - overlap;
         let similarity = overlap as f64 / union.max(1) as f64;
-        if similarity >= 0.50
-            || (similarity >= 0.32 && self.technical.intersection(&other.technical).count() >= 2)
-        {
-            Match::Same
-        } else if similarity >= 0.15 {
+        if similarity >= 0.15 {
             Match::Ambiguous
         } else {
             Match::Different
@@ -289,11 +273,13 @@ async fn detect_duplicate_task(
 
     let verdict: Verdict = serde_json::from_str(&result.ok()?.ok()?.content).ok()?;
     let id = verdict.matched_queue_id?;
-    (verdict.same_task
+    if verdict.same_task
         && eligible
             .iter()
-            .any(|(candidate_id, _)| **candidate_id == id))
-    .then_some(id)
+            .any(|(candidate_id, _)| **candidate_id == id) {
+        tracing::info!(related_queue_id=%id, "possible related task, preserving independent submission");
+    }
+    None
 }
 
 impl Task {
@@ -604,7 +590,11 @@ impl TeamBotWorkCoordinator {
     ) -> anyhow::Result<()> {
         let meta = handle.meta.lock().clone();
         let purpose = ea_llm::Run::current().map_or(ea_llm::Purpose::Main, |r| r.context.purpose);
-        let mut run = ea_llm::Run::child(purpose);
+        let mut run = if purpose==ea_llm::Purpose::Delegation {
+            ea_llm::Run::current().expect("delegation scope")
+        } else {ea_llm::Run::child(purpose)};
+        run.context.department_id=Some(caller.department.clone());
+        run.context.principal_id=Some(caller.id.clone());
         if agent.kind != AgentKind::TeamBot || meta.source_repo_cwd.is_some() {
             return run.enter(|| handle.submit(submission));
         }

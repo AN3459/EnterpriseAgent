@@ -132,6 +132,8 @@ impl TestServer {
         let llm = Arc::new(BusyDeliveryLlm::new());
         let state =
             GatewayState::initialize_with_llm(data.path().to_path_buf(), None, llm.clone()).unwrap();
+        // This fixture expects a side stream while the main stream holds a permit.
+        state.inference_scheduler.configure(ea_protocol::InferenceConfig { max_in_flight: 2, ..Default::default() });
         state.config.write().provider = ProviderConfig::mock_default();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -428,4 +430,19 @@ async fn same_sender_queued_prompts_merge_while_different_senders_stay_isolated_
     let snap = server.work(ALICE).await;
     assert_eq!(snap.recent_completed.len(), 5);
     assert_eq!(snap.recent_completed[0].prompt_summary, "Quick task 4");
+}
+
+#[tokio::test]
+async fn progress_reads_authorized_queue_without_sampling() {
+    let server = TestServer::start().await;
+    let alice = server.session(ALICE).await;
+    assert_eq!(
+        server.submit_op(&alice, ALICE, json!({"type":"side_question","question":"进度？"})).await,
+        StatusCode::OK
+    );
+    server.wait_event(&alice.session_id, |events| {
+        events.iter().any(|event| matches!(&event.msg, EventMsg::SideQuestionAnswered { answer, .. } if answer.contains("queued_count=0")))
+    }).await;
+    assert!(server.llm.calls.lock().await.is_empty());
+    assert!(server.llm.side_calls.lock().await.is_empty());
 }

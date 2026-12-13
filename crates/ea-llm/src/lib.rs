@@ -1,3 +1,4 @@
+pub mod scheduler;
 pub mod accounting;
 pub use accounting::{InferenceContext, Purpose, Run};
 pub mod mock;
@@ -20,6 +21,8 @@ pub use types::{
 /// Provider-agnostic streaming completion interface.
 #[async_trait]
 pub trait LlmClient: Send + Sync {
+    fn context_limit(&self,provider:&ProviderConfig)->u64 { provider.context_window }
+
     async fn metered(
         &self,
         purpose: Purpose,

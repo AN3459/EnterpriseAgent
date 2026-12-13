@@ -100,6 +100,10 @@ pub struct LlmResponse {
 
 #[derive(Debug, thiserror::Error)]
 pub enum LlmError {
+    #[error("queue_full: retry later")]
+    QueueFull,
+    #[error("budget_exceeded: {0}")]
+    Budget(&'static str),
     #[error("request cancelled")]
     Cancelled,
     #[error("missing API key for provider {0}")]

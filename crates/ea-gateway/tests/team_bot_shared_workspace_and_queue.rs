@@ -117,6 +117,7 @@ impl LlmClient for QueueLlm {
                 line.starts_with("T1:")
                     || line.starts_with("T2:")
                     || line.starts_with("T3:")
+                    || line.starts_with("inspect workspace file")
                     || line.starts_with("HOLD ")
                     || line.contains("CVE-")
                     || line.starts_with("routine audit")
@@ -592,19 +593,15 @@ async fn team_bot_semantic_classifier_only_receives_eligible_redacted_projection
     server
         .submit(&bob, BOB, "alpha beta epsilon zeta eta")
         .await;
-    server.wait_turns(&bob.session_id, 1).await;
-    assert!(server.work(BOB).await.queued.is_empty());
-    assert_eq!(server.llm.semantic_requests.lock().await.len(), 1);
-    server
-        .submit(&bob, BOB, "alpha beta omega lambda password=private-value")
-        .await;
-    assert_eq!(
-        server.wait_queue(|q| q.queued.len() == 1).await.queued[0].prompt_summary,
-        "[REDACTED]"
-    );
-    assert_eq!(server.llm.semantic_requests.lock().await.len(), 1);
+    server.wait_queue(|q| q.queued.len()==1).await;
+    assert!(server.llm.semantic_requests.lock().await.is_empty());
+    let second_alice = server.session(ALICE).await;
+    server.submit(&second_alice, ALICE, "alpha beta omega lambda password=private-value").await;
+    let queued=server.wait_queue(|q|q.queued.len()==2).await.queued;
+    assert_eq!(queued[1].prompt_summary,"[REDACTED]");
+    assert!(server.llm.semantic_requests.lock().await.is_empty());
     server.llm.gate.add_permits(1);
-    server.wait_turns(&bob.session_id, 2).await;
+    server.wait_turns(&bob.session_id, 1).await;
 }
 
 #[tokio::test]
@@ -694,6 +691,7 @@ async fn approval_keeps_the_shared_slot_and_exposes_its_live_status() {
         .unwrap()
         .error_for_status()
         .unwrap();
+    server.state.config.write().provider.kind = ProviderKind::OpenAiCompat;
     let [alice, bob] = [server.session(ALICE).await, server.session(BOB).await];
     server.submit(&alice, ALICE, "seed workspace file").await;
     let snapshot = server
@@ -716,8 +714,11 @@ async fn approval_keeps_the_shared_slot_and_exposes_its_live_status() {
         })
         .unwrap();
 
-    server.submit(&bob, BOB, T3).await;
+    // The shared workspace stays reserved, but the global sampler can classify.
+    assert_eq!(server.state.inference_scheduler.snapshot().running, 0);
+    server.submit(&bob, BOB, "inspect workspace file").await;
     server.wait_queue(|q| q.queued.len() == 1).await;
+    assert_eq!(server.llm.semantic_requests.lock().await.len(),1);
     let read_only: TeamBotQueueSnapshot = server
         .client
         .get(format!("{}/api/agents/{BOT}/queue", server.base))
@@ -741,5 +742,5 @@ async fn approval_keeps_the_shared_slot_and_exposes_its_live_status() {
     })).await.error_for_status().unwrap();
     server.wait_turns(&bob.session_id, 1).await;
     assert!(bob.cwd.join("oss-repo/patched.txt").is_file());
-    assert_eq!(*server.llm.calls.lock().await, ["seed workspace file", T3]);
+    assert_eq!(*server.llm.calls.lock().await, ["seed workspace file", "inspect workspace file"]);
 }

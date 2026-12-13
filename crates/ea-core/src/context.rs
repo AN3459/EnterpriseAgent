@@ -484,6 +484,13 @@ pub fn tool_definitions_for_session_with_filter(
     static_tool_definitions()
 }
 
+pub(crate) fn fixed_schema(mut tools:Vec<ToolDefinition>,review:bool)->Vec<ToolDefinition>{
+    if review {
+        tools.retain(|t|matches!(t.name.as_str(),"read_file"|"list_dir"|"search_files"));
+    }
+    tools
+}
+
 /// Captures block 1 (`AGENTS.md` + directory tree + `<active_memory>` + `<available_skills>`) once at session creation.
 pub fn capture_workspace_bootstrap_with_ext(
     workspace_cwd: &Path,
@@ -1069,14 +1076,15 @@ pub async fn maybe_compact_history_with_archive(
     cancel: CancellationToken,
 ) -> Option<(u64, u64, String, Vec<LlmMessage>)> {
     let before_tokens = estimate_history_tokens(bootstrap, history);
+    let window=llm.context_limit(provider);
     // Proactively compact at 72% context window so continuous conversations stay seamless without prompting.
-    if !force && !exceeds_threshold(before_tokens, provider.context_window, 72) {
+    if !force && !exceeds_threshold(before_tokens, window, 72) {
         return None;
     }
 
     let items: Vec<MsgCompactionItem<'_>> = history.iter().map(MsgCompactionItem).collect();
     let counts: Vec<u32> = history.iter().map(estimate_msg_tokens).collect();
-    let keep_budget = u32::try_from((provider.context_window / 4).max(4_000)).unwrap_or(32_000);
+    let keep_budget = u32::try_from((window / 4).max(4_000)).unwrap_or(32_000);
     let min_compactable = if force { 100 } else { 1_000 };
 
     let plan = select_turns_to_compact(&counts, &items, keep_budget, min_compactable)?;
@@ -1141,6 +1149,14 @@ pub async fn maybe_compact_history_with_archive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_zero_review_template_is_stable(){
+        let schema=||fixed_schema(static_tool_definitions(),true);
+        assert!(!schema().is_empty());
+        assert_eq!(serde_json::to_vec(&schema()).unwrap(),serde_json::to_vec(&schema()).unwrap());
+        assert_eq!(fixed_schema(static_tool_definitions(),false),static_tool_definitions());
+    }
 
     #[test]
     fn block_zero_tool_definitions_are_byte_identical_across_agents_and_filters() {

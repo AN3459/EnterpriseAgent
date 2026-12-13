@@ -24,7 +24,7 @@ pub(crate) async fn execute_spawn_subagent(env: &ToolExecEnv, args: &Value) -> (
         .get("isolation")
         .and_then(|v| v.as_str())
         .unwrap_or("readonly");
-    run_subagent(env, role, prompt, isolation).await
+    ea_llm::Run::child(ea_llm::Purpose::Subagent).scope(run_subagent(env, role, prompt, isolation)).await
 }
 
 pub(crate) fn execute_memory_delete(env: &ToolExecEnv, args: &Value) -> (String, bool) {
@@ -835,13 +835,13 @@ async fn run_subagent(
     let mut final_text = String::new();
     for _step in 0..8 {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let Ok(resp) = env
+        let resp = match env
             .llm
             .metered(ea_llm::Purpose::Subagent, &env.provider, &msgs, &tools, tx, env.cancel.clone())
-            .await
-        else {
-            break;
-        };
+            .await {
+                Ok(resp)=>resp,
+                Err(error)=>return (error.to_string(),false),
+            };
         let calls = resp.tool_calls.clone();
         msgs.push(LlmMessage::Assistant {
             content: resp.content.clone(),

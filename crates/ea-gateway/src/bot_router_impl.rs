@@ -448,7 +448,8 @@ impl BotRouter for GatewayBotRouter {
         let my_client_turn_id = format!("bot_ct_{delivery_id}");
 
         let caller = state.agent_store.resolve_principal(&req.caller_principal_id);
-        state.team_bot_queues.submit(&state, &target, &target_handle, &caller, Submission {
+        let delegation=ea_llm::Run::child(ea_llm::Purpose::Delegation);
+        delegation.enter(||state.team_bot_queues.submit(&state, &target, &target_handle, &caller, Submission {
             id: format!("bot_sub_{delivery_id}"),
             session_id: target_sid.clone(),
             op: Op::UserTurn {
@@ -462,7 +463,7 @@ impl BotRouter for GatewayBotRouter {
                 initiator: Some("bot_delegation".into()),
                 delivery_mode: None,
             },
-        }, None).map_err(|error| BotRouterError::Internal(error.to_string()))?;
+        }, None)).map_err(|error| BotRouterError::Internal(error.to_string()))?;
 
         let mode = req.mode;
         let target_id_c = target.id.clone();

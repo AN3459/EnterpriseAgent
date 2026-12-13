@@ -70,7 +70,16 @@ impl Ledger {
     }
 }
 
+#[derive(Default)]
+struct Budget {
+    calls: u32,
+    generated: u64,
+    retries: u32,
+    children: HashSet<Uuid>,
+}
 struct Root {
+    budget: Mutex<Budget>,
+    cancel: tokio_util::sync::CancellationToken,
     id: Uuid,
     start: Instant,
     ledger: Mutex<Ledger>,
@@ -88,6 +97,9 @@ impl Drop for Root {
 #[derive(Clone)]
 pub struct Run {
     root: Arc<Root>,
+    resume: Arc<std::sync::atomic::AtomicBool>,
+    depth: u32,
+    pub(crate) compression_source: Option<Purpose>,
     local: Arc<Mutex<Ledger>>,
     pub context: InferenceContext,
 }
@@ -101,7 +113,12 @@ impl Run {
     pub fn new(purpose: Purpose) -> Self {
         let id = Uuid::new_v4();
         Self {
+            depth: 0,
+            compression_source: None,
+            resume: Arc::default(),
             root: Arc::new(Root {
+                budget: Mutex::default(),
+                cancel: Default::default(),
                 id,
                 start: Instant::now(),
                 ledger: Mutex::default(),
@@ -132,6 +149,10 @@ impl Run {
             return Self::new(purpose);
         };
         run.local = Arc::default();
+        run.resume = Arc::default();
+        if matches!(purpose, Purpose::Subagent | Purpose::Delegation) {
+            run.depth += 1;
+        }
         run.context.run_id = Uuid::new_v4();
         run.context.purpose = purpose;
         run
@@ -145,6 +166,66 @@ impl Run {
         RUN.scope(self.clone(), future)
     }
 
+    pub fn resume_after_approval(&self) {
+        self.resume
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub(crate) fn take_resume(&self) -> bool {
+        self.resume.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+    pub fn cancellation(&self) -> tokio_util::sync::CancellationToken {
+        self.root.cancel.clone()
+    }
+    pub fn cancel(&self) {
+        self.root.cancel.cancel();
+    }
+    pub(crate) fn deadline(&self) -> Instant {
+        let end = self.root.start + std::time::Duration::from_secs(3600);
+        self.context.deadline.map_or(end, |d| d.min(end))
+    }
+    pub(crate) fn reserve(&self, tokens: &mut u32, max_children: u32) -> Result<(), LlmError> {
+        let mut b = self.root.budget.lock().unwrap();
+        if self.depth > 4 {
+            return Err(LlmError::Budget("depth"));
+        }
+        if matches!(
+            self.context.purpose,
+            Purpose::Subagent | Purpose::Delegation
+        ) && !b.children.contains(&self.context.run_id)
+        {
+            if b.children.len() >= max_children as usize {
+                return Err(LlmError::Budget("children"));
+            }
+            b.children.insert(self.context.run_id);
+        }
+        if b.calls >= 64 {
+            return Err(LlmError::Budget("calls"));
+        }
+        *tokens = (*tokens).min(65536u64.saturating_sub(b.generated) as u32);
+        if *tokens == 0 {
+            return Err(LlmError::Budget("generation"));
+        }
+        b.calls += 1;
+        b.generated += u64::from(*tokens);
+        Ok(())
+    }
+    pub(crate) fn settle(&self, reserved: u32, actual: u64) {
+        // An interrupted or unreported stream retains its reservation.
+        if CALL
+            .try_with(|c| {
+                let o = c.lock().unwrap();
+                o.attempts > 0 && !o.reported
+            })
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let mut b = self.root.budget.lock().unwrap();
+        b.generated = b
+            .generated
+            .saturating_sub(reserved.into())
+            .saturating_add(actual);
+    }
     pub fn usage(&self) -> TurnUsage {
         self.local.lock().unwrap().usage.clone()
     }
@@ -161,6 +242,7 @@ impl Run {
 
 #[derive(Default)]
 pub(crate) struct Observation {
+    queue_ms: u64,
     attempts: u32,
     sent: Option<i64>,
     reasoning: Option<i64>,
@@ -170,14 +252,26 @@ pub(crate) struct Observation {
     cached: bool,
 }
 
-pub(crate) fn sent() {
-    let _ = CALL.try_with(|cell| {
+pub(crate) fn queued(wait: std::time::Duration) {
+    let _ = CALL.try_with(|c| c.lock().unwrap().queue_ms = wait.as_millis() as u64);
+}
+pub(crate) fn sent() -> Result<(), LlmError> {
+    CALL.try_with(|cell| {
         let mut obs = cell.lock().unwrap();
+        if obs.attempts>0{
+            RUN.with(|run|{
+                let mut b=run.root.budget.lock().unwrap();
+                if b.retries>=8{return Err(LlmError::Budget("retries"))}
+                b.retries+=1;
+                Ok(())
+            })?;
+        }
         obs.attempts += 1;
         let at = now_ms();
         obs.sent.get_or_insert(at);
         RUN.with(|run| tracing::info!(call_id=%run.context.call_id, attempt=obs.attempts, sent_ms=at, "inference HTTP send"));
-    });
+        Ok(())
+    }).unwrap_or(Ok(()))
 }
 
 pub(crate) fn reported(usage: &serde_json::Value) {
@@ -240,7 +334,7 @@ impl Guard {
             "reported"
         };
         tracing::info!(context=?c, status, source, cached, usage=?step, images=self.images,
-            model_queue_ms=0, attempts=obs.attempts, retries=obs.attempts.saturating_sub(1),
+            model_queue_ms=obs.queue_ms, attempts=obs.attempts, retries=obs.attempts.saturating_sub(1),
             sent_ms=?obs.sent, first_reasoning_ms=?obs.reasoning, first_text_ms=?obs.text,
             first_tool_ms=?obs.tool, end_ms=now_ms(), elapsed_ms=self.start.elapsed().as_millis() as u64,
             "inference call");
@@ -263,6 +357,9 @@ pub async fn measure(
 ) -> Result<LlmResponse, LlmError> {
     let mut run = Run::current().unwrap_or_else(|| Run::new(Purpose::Background));
     let primary = purpose == Purpose::Main;
+    if purpose == Purpose::Compression {
+        run.compression_source = Some(run.context.purpose);
+    }
     if !primary {
         run.context.purpose = purpose;
     }

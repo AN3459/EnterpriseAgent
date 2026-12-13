@@ -450,7 +450,7 @@ impl LlmClient for OpenAiCompatClient {
                 build_payload(config, messages, tools, true, include_vision);
             let req = auth.apply(self.client.post(&endpoint).json(&payload), &config.base_url);
             drop(payload);
-            crate::accounting::sent();
+            crate::accounting::sent()?;
             let send_res = tokio::select! {
                 _ = cancel.cancelled() => return Err(LlmError::Cancelled),
                 resp = req.send() => resp,
@@ -1068,9 +1068,11 @@ mod tests {
             "hello", vec![png_attachment(&files.path().join("sample.png"))],
         )];
         let run = crate::Run::new(crate::Purpose::Main);
+        let client=crate::scheduler::ScheduledLlmClient::new(Arc::new(client),Default::default());
         let resp = run.scope(client.metered(
             crate::Purpose::Main, &cfg, &messages, &[], tx, CancellationToken::new(),
         )).await.unwrap();
+        assert_eq!(client.snapshot().running,0);
         assert_eq!(run.total().calls, 1);
         assert_eq!(run.total().missing_usage_calls, 1);
         assert_eq!(run.total().last_step, None);

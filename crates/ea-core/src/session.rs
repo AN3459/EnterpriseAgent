@@ -665,12 +665,23 @@ impl SessionHandle {
             author,
         });
 
+        if attachments.is_empty() && matches!(question.trim().trim_end_matches(['?', '？']).to_lowercase().as_str(),
+            "进度" | "当前进度" | "进度如何" | "排位" | "status" | "progress" | "進捗" | "進捗状況")
+            && let Some(answer)=live_status_context.as_ref().filter(|s| !s.trim().is_empty()){
+            (self.emit)(EventMsg::SideQuestionAnswered{question_id,question,answer:answer.clone(),speaker:self.default_speaker.clone()});
+            return Ok(answer.clone());
+        }
         let (mode, provider) = {
             let m = self.meta.lock();
             (m.mode, m.provider.clone())
         };
         let mut history_snap = self.snapshot_history();
         pop_trailing_tool_run(&mut history_snap);
+        if history_snap.len()>12 {
+            let start=history_snap.len()-12;
+            let skip=history_snap[start..].iter().position(|m|matches!(m,LlmMessage::User{..})).unwrap_or(12);
+            history_snap.drain(..start+skip);
+        }
 
         let mut assembled = assemble_messages_for_call_with_peers(
             &self.bootstrap,
@@ -921,6 +932,12 @@ async fn run_session_actor(
     let history_path = session_dir.join("history.json");
     let connector_agent_id = meta.lock().agent_id.clone();
     let boot_templates = crate::office::templates::context_summary(&data_dir, connector_agent_id.as_deref());
+    // Snapshot the opt-in list once. Execution still uses the live permission checks.
+    let review=std::env::var("EA_REVIEW_TOOL_AGENTS").ok().is_some_and(|ids|
+        ids.split(',').any(|id|Some(id.trim())==connector_agent_id.as_deref()));
+    let allowed_mcp=agent_profile.as_ref().map(|a|a.mcp_server_ids.as_slice()).filter(|ids|!ids.is_empty());
+    let tools_schema=crate::context::fixed_schema(tool_definitions_for_session_with_filter(mcp_hub.as_deref(),allowed_mcp),review);
+    let schema_hash=blake3::hash(&serde_json::to_vec(&tools_schema).expect("tool schema"));
     let initial_profile_hash = profile_fingerprint(agent_profile.as_ref());
     let initial_memory_block = current_memory_block(
         memory_store.as_deref(),
@@ -1145,7 +1162,14 @@ async fn run_session_actor(
                 let turn_id = format!("turn_{}", &Uuid::new_v4().to_string()[..8]);
                 turn_number = turn_number.saturating_add(1);
                 let turn_started_at = std::time::Instant::now();
-                let cancel = lifetime.child_token();
+                let cancel = run.cancellation().child_token();
+                let linked_cancel=cancel.clone();
+                let linked_root=run.cancellation();
+                let shutdown=lifetime.clone();
+                let link=tokio::spawn(async move {
+                    tokio::select!{_=shutdown.cancelled()=>{},_=linked_cancel.cancelled()=>{}}
+                    linked_root.cancel();
+                });
                 *active_turn_cancel.lock() = Some(cancel.clone());
 
                 let (mode, provider, session_id, agent_id_snap, caller_id_snap, caller_name_snap) = {
@@ -1238,6 +1262,7 @@ async fn run_session_actor(
                 run.context.agent_id = agent_id_snap.clone();
                 run.context.principal_id = turn_caller_id.clone();
                 run.context.purpose = match initiator.as_deref() {
+                    Some("group_message") => ea_llm::Purpose::Group,
                     Some("routine") => ea_llm::Purpose::Routine,
                     Some("bot_delegation") => ea_llm::Purpose::Delegation,
                     Some("bot_callback") => ea_llm::Purpose::Callback,
@@ -1247,12 +1272,7 @@ async fn run_session_actor(
                 let mut context_pct = 0;
                 let mut workspace_touched = false;
                 let mut end_status = TurnEndStatus::Completed;
-                let allowed_mcp = agent_profile
-                    .as_ref()
-                    .filter(|a| !a.mcp_server_ids.is_empty())
-                    .map(|a| a.mcp_server_ids.as_slice());
-                let tools_schema =
-                    tool_definitions_for_session_with_filter(mcp_hub.as_deref(), allowed_mcp);
+                tracing::debug!(model=%provider.model,template_version=if review{"review-v1"}else{"full-v1"},schema_hash=%schema_hash,"session tool prefix");
 
                 let request_approval: ApprovalWaiterFn = {
                     let pending = pending_approvals.clone();
@@ -1283,6 +1303,7 @@ async fn run_session_actor(
                                 _ = outer_tx.closed() => None,
                             };
                             if let Some(run) = approval_run {
+                                if res.is_some(){run.resume_after_approval();}
                                 run.stage("approval", start.elapsed().as_millis() as u64,
                                     if res.is_some() { "resolved" } else { "cancelled" });
                             }
@@ -1359,8 +1380,12 @@ async fn run_session_actor(
                             &memory_write_policy,
                         );
                     }
+                    let mut input=provider.clone();
+                    input.max_output_tokens=0;
+                    let serialized=ea_llm::scheduler::estimate(&input,&history,&tools_schema)+bootstrap.len().div_ceil(3) as u64;
+                    let compact=serialized.saturating_mul(100)>llm.context_limit(&provider).saturating_mul(72);
                     if let Some((before, after, summary, compacted)) = run.scope(maybe_compact_history_with_archive(
-                        false,
+                        compact,
                         &bootstrap,
                         &mut history,
                         &provider,
@@ -1608,6 +1633,11 @@ async fn run_session_actor(
                         ));
                     }
                     sync_history_state(&history, &live_history, &chat_state);
+                    if step==31 {
+                        let error=ea_llm::LlmError::Budget("steps").to_string();
+                        (emit)(EventMsg::Error{message:error.clone()});
+                        end_status=TurnEndStatus::Failed{error};
+                    }
                 }
 
                 if workspace_touched {
@@ -1639,6 +1669,8 @@ async fn run_session_actor(
                 }
 
                 *active_turn_cancel.lock() = None;
+                link.abort();
+                if cancel.is_cancelled(){run.cancel();}
                 if let Some(ledger) = &repo_ledger {
                     ledger.finish_turn(&canonical_repo_cwd, &session_id, is_isolated_worktree);
                 }

@@ -357,13 +357,27 @@ pub fn group_member_speaker(agent: &AgentProfile) -> MessageAuthor {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct SummaryBatch {
+    cursor:u64,
+    turns:std::collections::VecDeque<String>,
+}
 fn spawn_group_llm_consolidation(
     state: Arc<GatewayState>,
     group_id: String,
     human_prompt: String,
     bot_replies: Vec<(String, String)>,
 ) {
+    let cursor={
+        let mut batch=state.group_batches.entry(group_id.clone()).or_default();
+        batch.cursor+=1;
+        let replies=bot_replies.iter().map(|(name,text)|format!("{name}: {text}")).collect::<Vec<_>>().join("\n");
+        batch.turns.push_back(format!("{human_prompt}\n{replies}").chars().take(4096).collect());
+        if batch.turns.len()>8 {batch.turns.pop_front();}
+        batch.cursor
+    };
     tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
         let scope = group_boro_scope_id(&group_id);
         let lock = state
             .dream_locks
@@ -371,6 +385,11 @@ fn spawn_group_llm_consolidation(
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone();
         let _guard = lock.lock().await;
+        let turns={
+            let batch=state.group_batches.get(&group_id).unwrap();
+            if batch.cursor!=cursor {return}
+            batch.turns.iter().cloned().collect::<Vec<_>>().join("\n")
+        };
         let cfg = state.config.read().provider.clone();
         let records = state
             .memory_store
@@ -381,13 +400,8 @@ fn spawn_group_llm_consolidation(
             .map(|r| format!("{} [{:?}]: {}", r.key, r.tier, r.content))
             .collect::<Vec<_>>()
             .join("\n");
-        let replies = bot_replies
-            .iter()
-            .map(|(name, text)| format!("{name}: {text}"))
-            .collect::<Vec<_>>()
-            .join("\n");
         let prompt = format!(
-            "你是群聊 Boro 的记忆整理器。请根据本轮最新群聊内容，增量更新该群的长期记忆：合并重复项；若群内推翻或修改了先前的方案/时间/负责人，请用最新结论替换旧结论；剔除寒暄噪音。\n已有记忆：\n{existing}\n\n本轮群聊：\n{human_prompt}\n{replies}\n\n只输出 JSON，结构为 {{\"summary\":\"...\",\"upserts\":[{{\"key\":\"...\",\"tier\":\"profile|log\",\"content\":\"...\"}}],\"obsolete_keys\":[]}}"
+            "你是群聊 Boro 的记忆整理器。请根据本轮最新群聊内容，增量更新该群的长期记忆：合并重复项；若群内推翻或修改了先前的方案/时间/负责人，请用最新结论替换旧结论；剔除寒暄噪音。\n已有记忆：\n{existing}\n\n本轮群聊：\n{turns}\n\n只输出 JSON，结构为 {{\"summary\":\"...\",\"upserts\":[{{\"key\":\"...\",\"tier\":\"profile|log\",\"content\":\"...\"}}],\"obsolete_keys\":[]}}"
         );
         let (chunk_tx, _chunk_rx) = mpsc::unbounded_channel();
         let mut run = ea_llm::Run::new(ea_llm::Purpose::GroupSummary);
@@ -411,6 +425,11 @@ fn spawn_group_llm_consolidation(
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&text[start..=end]) else {
             return;
         };
+        if value.get("upserts").and_then(|v| v.as_array()).is_none() || value.get("summary").and_then(|v|v.as_str()).is_none_or(|v|v.trim().is_empty()||ea_extensions::memory::contains_credential_pattern(v)){return}
+        let mut batch=state.group_batches.get_mut(&group_id).unwrap();
+        if batch.cursor!=cursor{return}
+        batch.turns.clear();
+        drop(batch);
         if let Some(obsolete) = value.get("obsolete_keys").and_then(|v| v.as_array()) {
             for key in obsolete.iter().filter_map(|v| v.as_str()) {
                 let _ = state.memory_store.delete_agent_memory_key(&scope, key);

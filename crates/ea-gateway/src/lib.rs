@@ -79,6 +79,7 @@ pub struct GatewayState {
     pub tasks: Arc<tasks::AgentTaskStore>,
     pub team_bot_queues: Arc<team_bot_queue::TeamBotWorkCoordinator>,
     pub llm: Arc<dyn LlmClient>,
+    pub inference_scheduler: Arc<ea_llm::scheduler::ScheduledLlmClient>,
     pub bot_router: Arc<GatewayBotRouter>,
     /// Tracks active and unmerged sessions per Git repo + per-repo `RawDirWriteLock` mutexes.
     pub repo_ledger: Arc<RepoTaskLedger>,
@@ -97,6 +98,7 @@ pub struct GatewayState {
     pub global_events_tx: tokio::sync::broadcast::Sender<Event>,
     pub global_event_seq: std::sync::atomic::AtomicU64,
     /// Per-agent Dream mutexes prevent concurrent summary rewrites.
+    group_batches: DashMap<String, group_room::SummaryBatch>,
     pub dream_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     pub self_weak: std::sync::Weak<GatewayState>,
     pub notifications: Arc<notifications::NotificationStore>,
@@ -168,6 +170,7 @@ impl GatewayState {
         std::fs::create_dir_all(&data_dir)?;
         let config = load_or_init_config(&data_dir)?;
         validate_policy(&config)?;
+        let inference_scheduler = Arc::new(ea_llm::scheduler::ScheduledLlmClient::new(llm,config.inference.clone()));
         let db_path = data_dir.join("enterprise_agent.db");
         let session_store = Arc::new(SessionStore::open(&db_path)?);
         let session_search = Arc::new(session_search::GatewaySessionSearch::open(&data_dir)?);
@@ -209,7 +212,8 @@ impl GatewayState {
             channels,
             tasks,
             team_bot_queues: Arc::default(),
-            llm,
+            llm: inference_scheduler.clone(),
+            inference_scheduler,
             bot_router: Arc::new(GatewayBotRouter::new(weak.clone())),
             repo_ledger: Arc::new(RepoTaskLedger::new()),
             group_pending_approvals: DashMap::new(),
@@ -224,6 +228,7 @@ impl GatewayState {
             global_events_tx: tokio::sync::broadcast::channel(256).0,
             global_event_seq: std::sync::atomic::AtomicU64::new(1),
             dream_locks: DashMap::new(),
+            group_batches: DashMap::new(),
             self_weak: weak.clone(),
         });
         Ok(state)
@@ -1832,6 +1837,11 @@ fn inherit_endpoint_key(provider: &mut ProviderConfig, previous: &ProviderConfig
 }
 
 fn validate_policy(cfg: &DaemonConfig) -> anyhow::Result<()> {
+    let limits=&cfg.inference;
+    anyhow::ensure!(limits.max_in_flight>0 && limits.max_pending>0 && limits.max_heavy_tasks_per_user>0
+        && limits.task_context_tokens>limits.task_output_tokens && limits.task_output_tokens>0
+        && limits.interactive_context_tokens>limits.interactive_output_tokens && limits.interactive_output_tokens>0,
+        "Invalid inference pool or token limits");
     // No production issuer, department authorization or approval isolation until P2/P3.
     anyhow::ensure!(cfg.enterprise == ea_protocol::EnterpriseConfig::default(),
         "Enterprise policies require department isolation and production authorization. Upgrade daemon before enabling.");
@@ -1945,6 +1955,7 @@ async fn put_config_handler(
 
     save_config(&state.data_dir, &incoming)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state.inference_scheduler.configure(incoming.inference.clone());
     *current = incoming.clone();
 
     // Propagate updated default provider/security to live sessions if desired?
