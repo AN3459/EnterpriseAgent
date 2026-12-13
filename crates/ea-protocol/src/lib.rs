@@ -1553,6 +1553,8 @@ pub struct TeamBotCompletedTaskSummary {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamBotQueueSnapshot {
+    #[serde(default)]
+    pub waiting_count: usize,
     pub shared_workspace_cwd: String,
     pub active: Option<TeamBotQueueItemView>,
     pub queued: Vec<TeamBotQueueItemView>,

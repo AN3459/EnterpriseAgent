@@ -50,10 +50,11 @@ struct BotQueue {
     epoch: u64,
     queued: VecDeque<Task>,
     delivery: MessageDeliveryLifecycle<String, String, TeamBotSteerPayload, (), String, u64>,
-    recent_completed: VecDeque<TeamBotCompletedTaskSummary>,
+    recent_completed: VecDeque<(String,TeamBotCompletedTaskSummary)>,
 }
 
 struct Task {
+    own_only: bool,
     run: ea_llm::Run,
     view: TeamBotQueueItemView,
     handle: SessionHandle,
@@ -292,7 +293,7 @@ impl Task {
     }
 
     fn can_duplicate(&self, other: &Self) -> bool {
-        if self.is_bot_callback || other.is_bot_callback || self.workspace != other.workspace {
+        if self.own_only || other.own_only || self.is_bot_callback || other.is_bot_callback || self.workspace != other.workspace {
             return false;
         }
         match (&self.submission.op, &other.submission.op) {
@@ -363,8 +364,8 @@ impl BotQueue {
             task.handle.emit_event_msg(EventMsg::TurnQueued {
                 queue_id: task.view.queue_id.clone(),
                 position,
-                active_caller_name: active.view.caller_display_name.clone(),
-                active_prompt_summary: active.view.prompt_summary.clone(),
+                active_caller_name: if task.own_only || active.own_only { String::new() } else { active.view.caller_display_name.clone() },
+                active_prompt_summary: if task.own_only || active.own_only { String::new() } else { active.view.prompt_summary.clone() },
                 user_prompt,
                 attachments,
                 author,
@@ -539,6 +540,9 @@ impl TeamBotWorkCoordinator {
             let Some(active) = &bot.active else {
                 return Ok(false);
             };
+            if active.own_only && (active.view.caller_id != caller.id || active.view.session_id != meta.session_id) {
+                anyhow::bail!("No active turn for this session");
+            }
             if require_active_session && active.view.session_id != meta.session_id {
                 anyhow::bail!(
                     "A Team Bot turn must be active in this session before it can be steered"
@@ -621,6 +625,7 @@ impl TeamBotWorkCoordinator {
         run.context.principal_id = Some(caller.id.clone());
         run.context.agent_id = Some(agent.id.clone());
         let task = Task {
+            own_only: meta.department_id.is_some(),
             run,
             view: TeamBotQueueItemView {
                 queue_id: format!("tbq_{}", Uuid::new_v4().simple()),
@@ -844,13 +849,13 @@ impl TeamBotWorkCoordinator {
                         TurnEndStatus::Interrupted => "interrupted",
                         TurnEndStatus::Failed { .. } => "failed",
                     };
-                    bot.recent_completed.push_front(TeamBotCompletedTaskSummary {
+                    bot.recent_completed.push_front((done_task.view.caller_id.clone(), TeamBotCompletedTaskSummary {
                         queue_id: done_task.view.queue_id.clone(),
                         caller_display_name: done_task.view.caller_display_name.clone(),
                         prompt_summary: done_task.view.prompt_summary.clone(),
                         status: status_str.to_string(),
                         finished_at_ms: now_ms(),
-                    });
+                    }));
                     bot.recent_completed.truncate(5);
                 }
 
@@ -874,7 +879,9 @@ impl TeamBotWorkCoordinator {
                         if let Some(c) = count.filter(|c| **c > 0) {
                             *c -= 1;
                             let client_turn_id = format!("tbct_{}", Uuid::new_v4());
+                            let own_only = payload.handle.meta.lock().department_id.is_some();
                             fallback_tasks.push(Task {
+                                own_only,
                                 run: ea_llm::Run::new(ea_llm::Purpose::Main),
                                 view: TeamBotQueueItemView {
                                     queue_id: format!("tbq_{}", Uuid::new_v4().simple()),
@@ -1012,7 +1019,8 @@ impl TeamBotWorkCoordinator {
         agent: &AgentProfile,
         caller: &PrincipalRecord,
     ) -> anyhow::Result<TeamBotQueueSnapshot> {
-        let (workspace, _) = state.resolve_team_bot_shared_workspace(agent)?;
+        let own_only = state.departments.department_of(&agent.id)?.is_some();
+        let workspace = if own_only { PathBuf::new() } else { state.resolve_team_bot_shared_workspace(agent)?.0 };
         let visible = agent.effective_role_for(caller).is_some();
         let mut snapshot = TeamBotQueueSnapshot {
             shared_workspace_cwd: workspace.to_string_lossy().into_owned(),
@@ -1029,10 +1037,15 @@ impl TeamBotWorkCoordinator {
                 allowed_operation_set_for(agent, caller, active_caller),
                 visible,
             );
-            snapshot.active = bot.active.as_ref().map(|task| task.view.clone());
+            if own_only && active_caller != Some(caller.id.as_str()) {
+                snapshot.allowed_operations = operation_names(OperationSet::QUEUE, visible);
+            }
+            snapshot.waiting_count = bot.queued.len() + bot.incoming.len();
+            snapshot.active = bot.active.as_ref().filter(|t| !own_only || t.view.caller_id == caller.id).map(|task| task.view.clone());
             snapshot.queued = bot
                 .queued
                 .iter()
+                .filter(|t| !own_only || t.view.caller_id == caller.id)
                 .map(|task| {
                     let mut view = task.view.clone();
                     view.can_cancel =
@@ -1040,7 +1053,7 @@ impl TeamBotWorkCoordinator {
                     view
                 })
                 .collect();
-            snapshot.recent_completed = bot.recent_completed.iter().cloned().collect();
+            snapshot.recent_completed = bot.recent_completed.iter().filter(|(owner,_)| !own_only || owner == &caller.id).map(|(_,view)|view.clone()).collect();
         }
         Ok(snapshot)
     }
@@ -1073,13 +1086,13 @@ impl TeamBotWorkCoordinator {
             let Some(index) = bot
                 .queued
                 .iter()
-                .position(|task| task.view.queue_id == queue_id)
+                .position(|task| task.view.queue_id == queue_id && (!task.own_only || task.view.caller_id == caller.id))
             else {
                 return Err(
                     if bot
                         .active
                         .as_ref()
-                        .is_some_and(|task| task.view.queue_id == queue_id)
+                        .is_some_and(|task| task.view.queue_id == queue_id && (!task.own_only || task.view.caller_id == caller.id))
                     {
                         StatusCode::CONFLICT
                     } else {

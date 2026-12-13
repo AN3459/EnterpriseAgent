@@ -37,9 +37,19 @@ impl Departments {
             tx.execute_batch(include_str!("organization_v1.sql"))?;
             tx.execute("INSERT INTO org_schema VALUES(1,?)", [now_ms()])?;
         }
+        tx.execute_batch(include_str!("department_artifacts.sql"))?;
         tx.commit()?;
         Ok(Self(Mutex::new(conn)))
     }
+    pub(super) fn artifacts(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        self.0.lock()
+    }
+    pub fn workspace_policy(&self, department: &str, agent: &str) -> Result<String> {
+        Ok(self.0.lock().query_row(
+            "SELECT workspace_policy FROM department_bots WHERE department_id=? AND agent_id=? AND status='active'",
+            params![department,agent],|r|r.get(0))?)
+    }
+
     pub fn has_jobs(&self) -> bool {
         self.0
             .lock()

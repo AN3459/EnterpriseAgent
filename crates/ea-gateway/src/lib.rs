@@ -22,6 +22,9 @@ mod soul_memory_docs;
 pub mod admin_routes;
 mod department_routes;
 mod departments;
+mod workspace_resolver;
+mod artifacts;
+use workspace_resolver::WorkspaceResolver;
 mod authz;
 mod identities;
 pub mod templates;
@@ -418,7 +421,9 @@ impl GatewayState {
         let explicit_cwd = cwd
             .as_deref()
             .filter(|path| !path.to_string_lossy().trim().is_empty());
-        let (base_cwd, managed_sandbox) = if let Some(agent) = team_bot
+        let (base_cwd, managed_sandbox) = if let (Some(dept),Some(agent)) = (&department_id,team_bot) {
+            WorkspaceResolver(self).department(dept,&agent.id,&caller.id,&session_id,true)?
+        } else if let Some(agent) = team_bot
             && (explicit_cwd.is_none() || explicit_cwd == agent.default_workspace_cwd.as_deref().map(Path::new))
         {
             self.resolve_team_bot_shared_workspace(agent)?
@@ -467,7 +472,7 @@ impl GatewayState {
 
         // Legacy worktree settings do not split a managed workspace. An explicit request can
         // still opt in once the Team Bot's managed directory actually contains a Git checkout.
-        let isolate_wt = if managed_sandbox {
+        let isolate_wt = if department_id.is_some() { false } else if managed_sandbox {
             team_bot.is_some() && use_worktree_override == Some(true) && base_cwd.join(".git").exists()
         } else {
             use_worktree_override.unwrap_or_else(|| agent_profile.as_ref().is_some_and(|a| a.isolate_worktree))
@@ -734,7 +739,7 @@ impl GatewayState {
         let cfg = self.config.read().clone();
         if !self.department_access(&meta, meta.caller_id.as_deref().unwrap_or_default()) { return None; }
         if meta.department_id.is_some() {
-            if !same_endpoint(&meta.provider, &cfg.provider) { return None; }
+            if !same_endpoint(&meta.provider, &cfg.provider) || !WorkspaceResolver(self).check(&meta) { return None; }
             meta.provider = cfg.provider.clone();
         } else {
             inherit_endpoint_key(&mut meta.provider, &cfg.provider);
@@ -932,7 +937,7 @@ impl GatewayState {
         let meta = handle.meta.lock().clone();
         let is_group = meta.agent_kind == Some(AgentKind::Group) || handle.is_group_session();
         let caller = self.agent_store.resolve_principal(caller_id);
-        if !self.department_access(&meta, caller_id)
+        if !self.department_access(&meta, caller_id) || !WorkspaceResolver(self).check(&meta)
             || (meta.department_id.is_some() && matches!(sub.op, Op::ConfigureSession { .. }))
         {
             return Err("Department session access denied".into());
@@ -1594,6 +1599,7 @@ fn backfill_legacy_session_owners(session_store: &SessionStore, agent_store: &Ag
 pub fn build_router(state: Arc<GatewayState>) -> Router {
     Router::new()
         .merge(department_routes::routes())
+        .merge(artifacts::routes())
         .merge(identities::routes())
         .route("/api/capabilities", get(capabilities_handler))
         .route("/api/health", get(health_handler))

@@ -1,0 +1,340 @@
+use ea_gateway::{GatewayState, build_router};
+use ea_llm::{LlmClient, LlmError, LlmMessage, LlmResponse, LlmUsage, StreamChunk};
+use ea_protocol::{ProviderConfig, SessionMeta};
+use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::{Semaphore, mpsc};
+use tokio_util::sync::CancellationToken;
+
+struct Hold(Semaphore);
+#[async_trait::async_trait]
+impl LlmClient for Hold {
+    async fn complete_streaming(
+        &self,
+        _: &ProviderConfig,
+        _: &[LlmMessage],
+        _: &[ea_llm::ToolDefinition],
+        tx: mpsc::UnboundedSender<StreamChunk>,
+        cancel: CancellationToken,
+    ) -> Result<LlmResponse, LlmError> {
+        tokio::select! {
+            p=self.0.acquire()=>p.unwrap().forget(),
+            _=cancel.cancelled()=>return Err(LlmError::Cancelled),
+        }
+        let _ = tx.send(StreamChunk::Text("Done".into()));
+        Ok(LlmResponse {
+            content: "Done".into(),
+            tool_calls: vec![],
+            reasoning_content: None,
+            usage: LlmUsage::default(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn private_directory_queue_and_rollout_are_scoped_before_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let hold = Arc::new(Hold(Semaphore::new(0)));
+    let state = GatewayState::initialize_with_llm(dir.path().into(), None, hold.clone()).unwrap();
+    state.config.write().provider = ProviderConfig::mock_default();
+    let db = rusqlite::Connection::open(dir.path().join("enterprise_agent.db")).unwrap();
+    db.execute_batch("INSERT INTO departments(id,name,owner_principal_id,created_at_ms,updated_at_ms)
+        VALUES('eng','Engineering','usr_alice',1,1);
+        INSERT INTO department_members(department_id,principal_id,role) VALUES('eng','usr_alice','admin'),('eng','usr_bob','member');
+        INSERT INTO department_bots(agent_id,department_id,job_code) VALUES('agt_team_sec_fixer','eng','dev');
+        UPDATE departments SET leader_agent_id='agt_team_sec_fixer',status='active' WHERE id='eng';").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api", listener.local_addr().unwrap());
+    let app = build_router(state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let bot = format!("{base}/agents/agt_team_sec_fixer");
+    let client = |id: &str| {
+        let token = state
+            .agent_store
+            .create_auth_session(id, false, "test")
+            .unwrap()
+            .session_token;
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert("x-ea-session-token", token.parse().unwrap());
+        reqwest::Client::builder()
+            .default_headers(h)
+            .build()
+            .unwrap()
+    };
+    let alice = client("usr_alice");
+    let bob = client("usr_bob");
+    let session = |client: reqwest::Client| {
+        let req = client.post(format!("{bot}/sessions")).json(&json!({}));
+        async move {
+            req.send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<SessionMeta>()
+                .await
+                .unwrap()
+        }
+    };
+    let a = session(alice.clone()).await;
+    let b = session(bob.clone()).await;
+    assert_ne!(a.cwd, b.cwd);
+    assert_ne!(a.cwd, session(alice.clone()).await.cwd);
+    std::fs::write(a.cwd.join("private.txt"), "A_ONLY").unwrap();
+    assert!(!b.cwd.join("private.txt").exists());
+    let search = format!("{base}/workspaces/files");
+    for query in [
+        json!({"session_id":a.session_id}),
+        json!({"cwd":a.cwd}),
+        json!({"q":"private"}),
+    ] {
+        assert_eq!(
+            bob.get(&search)
+                .query(&query)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    for (route, key) in [
+        ("repos/active-claims", "repo_cwd"),
+        ("memories", "workspace_cwd"),
+    ] {
+        assert_eq!(
+            bob.get(format!("{base}/{route}"))
+                .query(&[(key, &a.cwd)])
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    let own = alice
+        .get(&search)
+        .query(&[("session_id", a.session_id.as_str()), ("q", "private")])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(own.contains("private.txt"));
+    let uploaded: Value = alice
+        .post(format!("{base}/sessions/{}/attachments", a.session_id))
+        .json(&json!({"filename":"handoff.txt","data_base64":"aGFuZG9mZg=="}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let publish_url = format!("{base}/sessions/{}/artifacts", a.session_id);
+    let mut grant = json!({"attachment_id":uploaded["attachment_id"],"recipient_id":"usr_bob",
+        "expires_at_ms":ea_protocol::now_ms()+120000});
+    let handoff: Value = alice
+        .post(&publish_url)
+        .json(&grant)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!handoff.to_string().contains(&a.session_id));
+    assert!(handoff.get("storage_path").is_none());
+    let artifact = format!(
+        "{base}/artifacts/{}/versions",
+        handoff["artifact_id"].as_str().unwrap()
+    );
+    let v1 = format!("{artifact}/1");
+    assert_eq!(
+        bob.get(&v1)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "handoff"
+    );
+    let carol = client("usr_carol");
+    assert_eq!(carol.get(&v1).send().await.unwrap().status(), 404);
+    assert_eq!(
+        bob.get(format!("{base}/sessions/{}/attachments", a.session_id))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(bob.delete(&v1).send().await.unwrap().status(), 404);
+    grant["artifact_id"] = handoff["artifact_id"].clone();
+    grant["expected_version"] = json!(1);
+    alice
+        .post(&publish_url)
+        .json(&grant)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        alice
+            .post(&publish_url)
+            .json(&grant)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    alice
+        .delete(&v1)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(bob.get(&v1).send().await.unwrap().status(), 404);
+    let v2 = format!("{artifact}/2");
+    assert_eq!(bob.get(&v2).send().await.unwrap().status(), 200);
+    let source = uploaded["storage_path"].as_str().unwrap();
+    std::fs::write(source, "changed").unwrap();
+    assert_eq!(bob.get(&v2).send().await.unwrap().status(), 404);
+    std::fs::write(source, "handoff").unwrap();
+    let submit = |client: &reqwest::Client, s: &SessionMeta, prompt: &str| {
+        client.post(format!("{base}/sessions/{}/submit",s.session_id))
+        .json(&json!({"id":s.session_id,"session_id":s.session_id,"op":{"type":"user_turn","prompt":prompt}}))
+    };
+    submit(&alice, &a, "A_ONLY issue #101")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    submit(&bob, &b, "B_ONLY issue #101")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let queue = |client: reqwest::Client| {
+        let request = client.get(format!("{bot}/queue"));
+        async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let view = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let view = queue(bob.clone()).await;
+            if view["queued"][0]["position"] == 1 {
+                break view;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(view["active"].is_null());
+    assert_eq!(view["waiting_count"], 1);
+    assert_eq!(view["shared_workspace_cwd"], "");
+    assert!(view.to_string().contains("B_ONLY"));
+    assert!(!queue(alice.clone()).await.to_string().contains("B_ONLY"));
+    let rollout = std::fs::read_to_string(
+        dir.path()
+            .join("sessions")
+            .join(&b.session_id)
+            .join("rollout.jsonl"),
+    )
+    .unwrap();
+    for secret in ["A_ONLY", "usr_alice", "E1001", &a.session_id] {
+        assert!(!view.to_string().contains(secret));
+        assert!(!rollout.contains(secret));
+    }
+    hold.0.add_permits(4);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let v = queue(bob.clone()).await;
+            if v["recent_completed"].is_array() {
+                assert!(v.to_string().contains("B_ONLY") && !v.to_string().contains("A_ONLY"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Creating a child with an origin enqueues an additional turn. Keep
+    // it out of the two-person queue position assertion above.
+    let task: Value = alice
+        .post(format!("{bot}/tasks"))
+        .json(&json!({"parent_session_id":a.session_id,"title":"A_ONLY"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let child = state
+        .session_store
+        .get(task["thread_session_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_ne!(child.cwd, a.cwd);
+    assert_eq!(child.department_id, a.department_id);
+    assert_eq!(
+        bob.post(format!("{bot}/tasks"))
+            .json(&json!({"parent_session_id":a.session_id}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    #[cfg(unix)]
+    {
+        std::fs::rename(&b.cwd, b.cwd.with_extension("saved")).unwrap();
+        std::os::unix::fs::symlink(&a.cwd, &b.cwd).unwrap();
+        assert_eq!(
+            submit(&bob, &b, "redirect").send().await.unwrap().status(),
+            403
+        );
+    }
+    db.execute(
+        "UPDATE department_members SET status='inactive' WHERE principal_id='usr_bob'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(bob.get(&v2).send().await.unwrap().status(), 404);
+    for path in ["work", "queue", "tasks"] {
+        assert_eq!(
+            bob.get(format!("{bot}/{path}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+}

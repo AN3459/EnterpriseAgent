@@ -928,6 +928,22 @@ pub struct UpsertMemoryRequest {
     pub learned_at_ms: i64,
 }
 
+fn require_memory_scope(state: &GatewayState, caller: &PrincipalRecord, agent: Option<&str>, cwd: Option<&Path>)
+    -> Result<(), StatusCode> {
+    if !state.departments.has_jobs() { return Ok(()); }
+    if let Some(id) = agent
+        && let Some(dept) = state.departments.department_of(id).map_err(|_|StatusCode::FORBIDDEN)?
+        && !state.departments.active_member(&dept,id,&caller.id)
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if let Some(root)=cwd {
+        let meta=crate::WorkspaceResolver(state).readable(caller,None,Some(root)).ok_or(StatusCode::FORBIDDEN)?;
+        if agent.is_some() && meta.agent_id.as_deref()!=agent { return Err(StatusCode::FORBIDDEN); }
+    }
+    Ok(())
+}
+
 pub async fn list_memories(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -937,6 +953,7 @@ pub async fn list_memories(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let caller = resolve_caller_principal(&state, &headers).map_err(|(status, _)| status)?;
+    require_memory_scope(&state,&caller,q.agent_id.as_deref(),q.workspace_cwd.as_deref())?;
     if let Some(agent_id) = q.agent_id.as_deref() {
         let visible = state
             .agent_store
@@ -977,6 +994,8 @@ pub async fn upsert_memory(
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
     let caller = resolve_caller_principal(&state, &headers)?;
+    require_memory_scope(&state,&caller,req.agent_id.as_deref(),req.workspace_cwd.as_deref())
+        .map_err(|status|(status,"Memory access denied".to_string()))?;
     let mut req = req;
     if let Some(aid) = req.agent_id.clone()
         && let Ok(Some(target_agent)) = state.agent_store.get(&aid)
@@ -2997,11 +3016,15 @@ pub async fn list_server_workspaces(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
+    if state.departments.has_jobs() {
+        return Ok(Json(Vec::new()));
+    }
     Ok(Json(collect_server_workspaces(&state)))
 }
 
 #[derive(Deserialize)]
 pub struct WorkspaceFileSearchQuery {
+    pub session_id: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
@@ -3021,7 +3044,17 @@ pub async fn search_workspace_files_handler(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
-    let root = if let Some(raw) = query.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let scoped = state.departments.has_jobs();
+    let denied = || (StatusCode::FORBIDDEN, "Workspace access denied".to_string());
+    let authorized_root = || -> Result<PathBuf,(StatusCode,String)> {
+        let caller = crate::authz::signed(&state,&headers)?;
+        let meta = crate::WorkspaceResolver(&state).readable(&caller,query.session_id.as_deref(),query.cwd.as_deref().map(Path::new))
+            .ok_or_else(denied)?;
+        Ok(meta.cwd.clone())
+    };
+    let root = if scoped {
+        authorized_root()?
+    } else if let Some(raw) = query.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let candidate = PathBuf::from(raw);
         let canonical = dunce::canonicalize(&candidate)
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid workspace path: {e}")))?;
@@ -3043,12 +3076,19 @@ pub async fn search_workspace_files_handler(
     let q = query.q;
     let limit = query.limit.unwrap_or(40).clamp(1, 200);
     let dirs_only = query.dirs_only.unwrap_or(false);
+    let expected = root.clone();
     let hits = tokio::task::spawn_blocking(move || {
-        ea_workspace::fuzzy::search_workspace_files(&root, &q, limit, dirs_only)
+        let mut hits = ea_workspace::fuzzy::search_workspace_files(&root, &q, limit, dirs_only);
+        if scoped {
+            hits.retain(|hit| dunce::canonicalize(root.join(&hit.path))
+                .is_ok_and(|path| path.starts_with(&root)));
+        }
+        hits
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    if scoped && authorized_root()? != expected { return Err(denied()); }
     Ok(Json(hits))
 }
 
@@ -3146,10 +3186,17 @@ pub async fn list_repo_active_claims(
     if trimmed.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "repo_cwd is required".to_string()));
     }
-    let list = state.repo_ledger.list_for_repo(
+    let owner = if state.departments.has_jobs() {
+        let caller = crate::authz::signed(&state,&headers)?;
+        crate::WorkspaceResolver(&state).readable(&caller,None,Some(Path::new(trimmed)))
+            .ok_or((StatusCode::FORBIDDEN,"Workspace access denied".to_string()))?;
+        Some(caller.id)
+    } else { None };
+    let mut list = state.repo_ledger.list_for_repo(
         std::path::Path::new(trimmed),
         q.exclude_session_id.as_deref(),
     );
+    if let Some(id)=owner { list.retain(|claim|claim.caller_id.as_ref()==Some(&id)); }
     Ok(Json(list))
 }
 

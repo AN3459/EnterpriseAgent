@@ -153,6 +153,16 @@ fn submit_initial_prompt(
         .map_err(anyhow::Error::msg)
 }
 
+fn department_scope(state: &GatewayState, agent: &str, principal: &str)
+    -> Result<Option<String>,(StatusCode,String)> {
+    let denied = || (StatusCode::FORBIDDEN, "Department access denied".to_string());
+    let dept = state.departments.department_of(agent).map_err(|_| denied())?;
+    if dept.as_ref().is_some_and(|d| !state.departments.active_member(d,agent,principal)) {
+        return Err(denied());
+    }
+    Ok(dept)
+}
+
 pub async fn create_task_thread(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -172,13 +182,20 @@ pub async fn create_task_thread(
         return Err((StatusCode::FORBIDDEN, "agent is not visible".to_string()));
     }
 
+    let dept = department_scope(&state, &agent_id, &caller.id)?;
+    if dept.is_some() && req.cwd.is_some() {
+        return Err((StatusCode::BAD_REQUEST, "Department workspace is managed".into()));
+    }
     let parent_meta = if let Some(pid) = req.parent_session_id.as_deref() {
         let meta = state
             .session_store
             .get(pid)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
             .ok_or((StatusCode::NOT_FOUND, "parent session not found".to_string()))?;
-        if !state.can_read_session(&caller, &meta) {
+        if !state.can_read_session(&caller, &meta)
+            || dept != meta.department_id
+            || (dept.is_some() && meta.agent_id.as_deref() != Some(agent_id.as_str()))
+        {
             return Err((StatusCode::FORBIDDEN, "access denied to parent session".to_string()));
         }
         Some(meta)
@@ -221,13 +238,13 @@ pub async fn create_task_thread(
     let meta = state
         .create_session_for_agent(
             Some(format!("Task · {title}")),
-            cwd,
+            if dept.is_some() { None } else { cwd },
             None,
             None,
             None,
             Some(agent_id.clone()),
             Some(caller.id.clone()),
-            use_worktree,
+            if dept.is_some() { None } else { use_worktree },
         )
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -297,6 +314,7 @@ pub async fn list_task_threads(
     if !agent.is_visible_to_principal(&caller) {
         return Err((StatusCode::FORBIDDEN, "agent is not visible".to_string()));
     }
+    department_scope(&state, &agent_id, &caller.id)?;
     let rows = state
         .tasks
         .list_for_owner(&agent_id, &caller.id, q.include_recently_done)
@@ -316,6 +334,7 @@ pub async fn patch_task_thread(
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
     let caller = resolve_caller_principal(&state, &headers)?;
+    department_scope(&state, &agent_id, &caller.id)?;
     let existing = state
         .tasks
         .get(&task_id)
@@ -355,6 +374,7 @@ pub async fn get_agent_work(
         .get(&agent_id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
+    department_scope(&state, &agent.id, &caller.id)?;
     if !agent.is_visible_to_principal(&caller) {
         return Err((StatusCode::FORBIDDEN, "agent is not visible".to_string()));
     }
@@ -430,6 +450,7 @@ fn visible_team_bot(
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
         .filter(|agent| agent.kind == ea_protocol::AgentKind::TeamBot)
         .ok_or((StatusCode::NOT_FOUND, "Team Bot not found".into()))?;
+    department_scope(&state, &agent.id, &caller.id)?;
     if !agent.is_visible_to_principal(&caller) {
         return Err((StatusCode::FORBIDDEN, "agent is not visible".into()));
     }
