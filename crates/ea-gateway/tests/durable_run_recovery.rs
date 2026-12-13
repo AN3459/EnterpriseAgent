@@ -55,6 +55,8 @@ impl LlmClient for Probe {
                     return None;
                 };
                 content.lines().find_map(|line| match line.trim() {
+                    "hold until released" => Some("hold"),
+                    "ordinary queued" => Some("ordinary"),
                     "resume once" => Some("second"),
                     "never replay" | "patch once never replay" => Some("first"),
                     _ => None,
@@ -71,6 +73,14 @@ impl LlmClient for Probe {
             "{key}"
         )
         .unwrap();
+        if key == "hold" {
+            while !self.0.join("release").exists() {
+                tokio::select! {
+                    _=cancel.cancelled()=>return Err(LlmError::Cancelled),
+                    _=tokio::time::sleep(Duration::from_millis(10))=>{}
+                }
+            }
+        }
         if key == "first" {
             cancel.cancelled().await;
             return Err(LlmError::Cancelled);
@@ -190,6 +200,13 @@ async fn crash_during_running_and_queued_turns() {
         })
         .await
         .unwrap();
+        let steer = steer(&alice, &base, sid, "interrupt-note", "resume once", true)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
         let second: Value = submit(&alice, &base, sid, "b", "resume once")
             .await
             .error_for_status()
@@ -279,7 +296,7 @@ async fn crash_during_running_and_queued_turns() {
         );
         std::fs::write(
             dir.join("ids"),
-            serde_json::to_vec(&json!([sid, one, two, four, internal])).unwrap(),
+            serde_json::to_vec(&json!([sid, one, two, four, internal, steer["run_id"]])).unwrap(),
         )
         .unwrap();
         std::process::exit(73)
@@ -342,7 +359,7 @@ async fn crash_during_running_and_queued_turns() {
             db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
                 .get::<_, i64>(0))
                 .unwrap(),
-            5
+            6
         );
     }
     let resume = |run: &str, revision: i64| {
@@ -351,6 +368,10 @@ async fn crash_during_running_and_queued_turns() {
             .json(&json!({"request_key":"resume-key","expected_revision":revision}))
             .send()
     };
+    let uncertain = wait_state(&alice, &base, &ids[5], "needs_review").await;
+    assert_eq!(uncertain["link"], "uncertain");
+    assert_eq!(uncertain["parent_run_id"], ids[1]);
+    assert_eq!(resume(&ids[5], 2).await.unwrap().status(), 409);
     assert_eq!(resume(&ids[4], 2).await.unwrap().status(), 409);
     assert_eq!(
         wait_state(&alice, &base, &ids[4], "needs_review").await["revision"],
@@ -701,4 +722,167 @@ async fn expired_lease_fences_late_completion_and_unblocks_fifo() {
         .unwrap(),
         1
     );
+}
+
+async fn steer(
+    client: &Client,
+    base: &str,
+    sid: &str,
+    key: &str,
+    text: &str,
+    direct: bool,
+) -> reqwest::Response {
+    let op = if direct {
+        json!({"type":"steer","message":text})
+    } else {
+        json!({"type":"user_turn","client_turn_id":key,"prompt":text,"delivery_mode":"steer"})
+    };
+    client
+        .post(format!("{base}/sessions/{sid}/submit"))
+        .json(&json!({
+            "id":key,"session_id":sid,"op":op
+        }))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn steer_receipt_tracks_consumed_and_promoted_inputs() {
+    for consumed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        if consumed {
+            std::fs::write(dir.path().join("strict"), "approval").unwrap();
+        }
+        let (base, alice, bob) = start(dir.path(), true).await;
+        let session: SessionMeta = alice
+            .post(format!("{base}/agents/agt_team_sec_fixer/sessions"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sid = &session.session_id;
+        let parent = submit(
+            &alice,
+            &base,
+            sid,
+            "parent",
+            if consumed {
+                "patch once"
+            } else {
+                "hold until released"
+            },
+        )
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+        let id = parent["run_id"].as_str().unwrap();
+        if consumed {
+            wait_state(&alice, &base, id, "waiting_approval").await;
+        } else {
+            tokio::time::timeout(Duration::from_secs(6), async {
+                while !dir.path().join("dispatches").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            submit(&alice, &base, sid, "ordinary", "ordinary queued")
+                .await
+                .error_for_status()
+                .unwrap();
+        }
+        let note = steer(&alice, &base, sid, "note", "resume once", consumed)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let child = note["run_id"].as_str().unwrap();
+        assert_ne!(id, child);
+        assert_eq!(
+            wait_state(&alice, &base, child, "accepted").await["parent_run_id"],
+            id
+        );
+        assert_eq!(
+            bob.get(format!("{base}/runs/{child}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        assert_eq!(
+            steer(&alice, &base, sid, "note", "resume once", consumed)
+                .await
+                .json::<Value>()
+                .await
+                .unwrap(),
+            note
+        );
+        assert_eq!(
+            steer(&alice, &base, sid, "note", "changed", consumed)
+                .await
+                .status(),
+            409
+        );
+        if consumed {
+            let db = rusqlite::Connection::open(dir.path().join("enterprise_agent.db")).unwrap();
+            let approval: String = db
+                .query_row(
+                    "SELECT approval_id FROM approval_requests WHERE status='pending'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(decision(&alice, &base, sid, &approval).await, 200);
+        } else {
+            std::fs::write(dir.path().join("release"), "").unwrap();
+        }
+        let settled = wait_state(&alice, &base, child, "needs_review").await;
+        let original = wait_state(&alice, &base, id, "needs_review").await;
+        assert_eq!(
+            settled["link"],
+            if consumed { "interjected" } else { "fallback" }
+        );
+        assert_eq!(
+            settled["result"]["turn_id"] == original["result"]["turn_id"],
+            consumed
+        );
+        assert_eq!(
+            steer(&alice, &base, sid, "note", "resume once", consumed)
+                .await
+                .json::<Value>()
+                .await
+                .unwrap(),
+            note
+        );
+        if !consumed {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                while !std::fs::read_to_string(dir.path().join("dispatches"))
+                    .unwrap()
+                    .contains("ordinary")
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("dispatches")).unwrap(),
+            if consumed {
+                "second\n"
+            } else {
+                "hold\nsecond\nordinary\n"
+            }
+        );
+    }
 }

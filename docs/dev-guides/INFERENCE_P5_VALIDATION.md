@@ -29,3 +29,13 @@
 重启测试增加两项断言。伪造委派类型的同键员工请求命中原记录。把排队记录模拟为 callback 后，重启与手动恢复均不能按员工任务执行。这项注入不覆盖完整的委派回调链路。
 
 来源隔离回归通过 durable_run_recovery（4）、group_boro_and_brain_docs（6）、team_bot_shared_workspace_and_queue（8），共 18 项。
+
+## 插入消息与执行结果
+
+部门会话的 Steer 使用客户端回合 ID 或提交 ID 去重。两种提交方式均在进入内存缓冲前保存自己的 run、队列记录和父执行关系。查询结果增加 parent_run_id 和 link。
+
+- interjected 表示输入被当前回合取走，沿用该回合的状态和证据。取走并不意味着已完成业务验收。
+- fallback 表示未取走的输入按原顺序回到队首，沿用原请求键和执行 ID，独立记录结果。核对时同时比较文本与附件。
+- uncertain 表示进程退出或无法确认缓冲内容。禁止用 resume 重做该输入。当前仍只支持单网关。
+
+本轮 durable_run_recovery（5）、team_bot_busy_delivery_e2e（4）、team_bot_shared_workspace_and_queue（8）共 17 项通过，覆盖重复请求、内容冲突、跨员工访问、审批后同回合读取、独立队首回退和重启后拒绝重放。

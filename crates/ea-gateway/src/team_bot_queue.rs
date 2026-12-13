@@ -32,6 +32,7 @@ pub struct TeamBotWorkCoordinator {
 
 #[derive(Clone)]
 struct TeamBotSteerPayload {
+    durable: Option<(String,ea_llm::Run,Submission)>,
     message: String,
     attachments: Vec<AttachmentRef>,
     session_id: String,
@@ -523,11 +524,33 @@ impl TeamBotWorkCoordinator {
         agent: &AgentProfile,
         handle: &SessionHandle,
         caller: &PrincipalRecord,
-        message: String,
-        attachments: Vec<AttachmentRef>,
+        sub: &Submission,
         require_active_session: bool,
     ) -> anyhow::Result<bool> {
         let meta = handle.meta.lock().clone();
+        let (message,attachments) = match &sub.op {
+            Op::UserTurn { prompt,attachments,.. } => (prompt.clone(),attachments.clone()),
+            Op::Steer { message,attachments } => (message.clone(),attachments.clone()),
+            _ => anyhow::bail!("Invalid steer input"),
+        };
+        let mut input = sub.clone();
+        if meta.department_id.is_some() {
+            input.session_id.clone_from(&meta.session_id);
+            if require_active_session {
+                input.op = Op::UserTurn {
+                    prompt:message.clone(), attachments:attachments.clone(),
+                    author:Some(ea_protocol::MessageAuthor::from_principal(caller)),
+                    mentioned_agent_ids:Vec::new(),reply_to_seq:None,display_text:None,
+                    client_turn_id:Some(sub.id.clone()),initiator:None,delivery_mode:Some(DeliveryMode::Steer),
+                };
+            } else if let Op::UserTurn{client_turn_id,..}=&mut input.op
+                && client_turn_id.as_deref().is_none_or(|k|k.trim().is_empty()){
+                *client_turn_id=Some(sub.id.clone());
+            }
+            if state.executions.duplicate_input(&meta.session_id,&caller.id,&input)? {
+                return Ok(true);
+            }
+        }
         if agent.kind != AgentKind::TeamBot || meta.source_repo_cwd.is_some() {
             handle.push_interjection(message, attachments);
             return Ok(true);
@@ -561,8 +584,21 @@ impl TeamBotWorkCoordinator {
             }
             let active_queue_id = active.view.queue_id.clone();
             let active_handle = active.handle.clone();
+            let durable = if meta.department_id.is_some() {
+                let mut run=ea_llm::Run::new(ea_llm::Purpose::Main);
+                run.context.root_run_id=active.run.context.root_run_id;
+                run.context.agent_id=Some(agent.id.clone());
+                run.context.principal_id=Some(caller.id.clone());
+                run.context.department_id=meta.department_id.clone();
+                run.context.session_id=Some(meta.session_id.clone());
+                if !state.executions.accept(&meta,&caller.id,&input,&steer_id,&run,"human",Some(&active_queue_id))? {
+                    return Ok(true);
+                }
+                Some((steer_id.clone(),run,input))
+            } else {None};
             let binding = TurnBinding::new(active_queue_id, bot.epoch);
             let payload = TeamBotSteerPayload {
+                durable,
                 message: message.clone(),
                 attachments: attachments.clone(),
                 session_id: meta.session_id.clone(),
@@ -693,7 +729,7 @@ impl TeamBotWorkCoordinator {
             let mut bot = queue.lock();
             anyhow::ensure!(state.agent_store.get(&agent.id)?.is_some(), "This Team Bot was deleted");
             if task.durable && replay.is_none() {
-                if !state.executions.accept(&meta,&caller.id,&task.submission,&task.view.queue_id,&task.run,source)? {
+                if !state.executions.accept(&meta,&caller.id,&task.submission,&task.view.queue_id,&task.run,source,None)? {
                     return Ok(());
                 }
                 if matches!(task.submission.op,Op::UserTurn{delivery_mode:Some(DeliveryMode::InterruptAndSend),..})
@@ -907,9 +943,11 @@ impl TeamBotWorkCoordinator {
             }};
             if let Some(epoch)=lease {state.executions.finish(&active_queue_id,epoch,&end,&run);}
             let persisted_status = durable.then(|| state.executions.queue_status(&active_queue_id));
-            let unconsumed_interjections = handle.drain_unconsumed_interjections();
+
             let (completed, has_next) = {
                 let mut bot = queue.lock();
+                // Serialize the final drain with admission of new interjections.
+                let unconsumed_interjections = handle.drain_unconsumed_interjections();
                 let completed = bot.active.take();
                 if let Some(ref done_task) = completed {
                     let status_str = match &end {
@@ -927,7 +965,26 @@ impl TeamBotWorkCoordinator {
                     bot.recent_completed.truncate(5);
                 }
 
-                let binding = TurnBinding::new(active_queue_id, active_epoch);
+                let binding = TurnBinding::new(active_queue_id.clone(), active_epoch);
+                let mut promoted = HashSet::new();
+                if durable && lease.is_some() {
+                    // The buffer drains in FIFO batches. Only the exact suffix
+                    // can be promoted, including attachment identity.
+                    let pending=bot.delivery.pending_messages(&binding);
+                    let start=pending.len().saturating_sub(unconsumed_interjections.len());
+                    let tail=&pending[start..];
+                    let matched=tail.len()==unconsumed_interjections.len() &&
+                        tail.iter().zip(&unconsumed_interjections).all(|(message,item)|{
+                            let p=message.content();
+                            p.durable.is_some() && item.text==p.message && item.attachments==p.attachments
+                        });
+                    let ids:Vec<_>=tail.iter().filter_map(|m|m.content().durable.as_ref().map(|v|v.0.clone())).collect();
+                    if let Err(error)=state.executions.settle_steers(&active_queue_id,&ids,matched) {
+                        tracing::error!(%error,"Failed to settle linked inputs");
+                    } else if matched {
+                        promoted.extend(ids);
+                    }
+                }
                 if unconsumed_interjections.is_empty() {
                     let _ = bot.delivery.begin_delivery(&binding);
                     let _ = bot.delivery.finish_delivery(&binding, |_| Ok::<(), ()>(()));
@@ -943,12 +1000,16 @@ impl TeamBotWorkCoordinator {
                     let mut fallback_tasks = Vec::new();
                     for owned in transition.fallbacks {
                         let payload = owned.message().content().clone();
+                        if let Some((id,_,_))=&payload.durable
+                            && (!promoted.contains(id) || state.executions.queue_status(id)!="queued") {
+                            continue;
+                        }
                         let count = remaining_counts.get_mut(&payload.message);
                         if let Some(c) = count.filter(|c| **c > 0) {
                             *c -= 1;
                             let client_turn_id = format!("tbct_{}", Uuid::new_v4());
                             let own_only = payload.handle.meta.lock().department_id.is_some();
-                            fallback_tasks.push(Task {
+                            let mut fallback = Task {
                                 durable:false,
                                 own_only,
                                 run: ea_llm::Run::new(ea_llm::Purpose::Main),
@@ -987,7 +1048,14 @@ impl TeamBotWorkCoordinator {
                                 key: TaskKey::new(&payload.message),
                                 is_bot_callback: false,
                                 watchers: HashMap::new(),
-                            });
+                            };
+                            if let Some((id,run,submission))=payload.durable {
+                                fallback.durable=true;
+                                fallback.view.queue_id=id;
+                                fallback.run=run;
+                                fallback.submission=submission;
+                            }
+                            fallback_tasks.push(fallback);
                         }
                     }
                     for fb in fallback_tasks.into_iter().rev() {

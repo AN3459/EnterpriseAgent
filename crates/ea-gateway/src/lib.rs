@@ -1142,7 +1142,7 @@ impl GatewayState {
         }
 
         match &mut sub.op {
-            Op::UserTurn { attachments, .. } | Op::SideQuestion { attachments, .. } => {
+            Op::UserTurn { attachments, .. } | Op::SideQuestion { attachments, .. } | Op::Steer { attachments, .. } => {
                 *attachments = attachments::resolve_turn_attachments(
                     &self.data_dir,
                     &meta.session_id,
@@ -1249,17 +1249,13 @@ impl GatewayState {
             && agent.kind == AgentKind::TeamBot && meta.source_repo_cwd.is_none()
         {
             match &sub.op {
-                Op::Steer {
-                    message,
-                    attachments,
-                } => {
+                Op::Steer { .. } => {
                     return match self.team_bot_queues.submit_steer(
                         self,
                         &agent,
                         handle,
                         &caller,
-                        message.clone(),
-                        attachments.clone(),
+                        &sub,
                         true,
                     ) {
                         Ok(true) => Ok(()),
@@ -1274,12 +1270,7 @@ impl GatewayState {
                         }
                     };
                 }
-                Op::UserTurn {
-                    prompt,
-                    attachments,
-                    delivery_mode,
-                    ..
-                } => match delivery_mode {
+                Op::UserTurn { delivery_mode, .. } => match delivery_mode {
                     Some(DeliveryMode::InterruptAndSend) => {
                         if meta.department_id.is_none() && handle.is_turn_active()
                             && self.team_bot_queues.active_in_session(&agent.id, &meta.session_id)
@@ -1297,8 +1288,7 @@ impl GatewayState {
                             &agent,
                             handle,
                             &caller,
-                            prompt.clone(),
-                            attachments.clone(),
+                            &sub,
                             false,
                         ) {
                             return Ok(());

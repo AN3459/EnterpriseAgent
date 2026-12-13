@@ -41,9 +41,10 @@ async fn status(
 ) -> Result<Json<Value>, StatusCode> {
     authorized(&s, &h, &id)?;
     s.executions.db.lock().query_row(
- "SELECT state,revision,task_id,created_at_ms,updated_at_ms,result_json FROM task_runs WHERE run_id=?",[&id],
+ "SELECT state,revision,task_id,created_at_ms,updated_at_ms,result_json,l.parent_run_id,l.kind FROM task_runs LEFT JOIN run_links l USING(run_id) WHERE task_runs.run_id=?",[&id],
  |r|Ok(Json(json!({"run_id":id,"state":r.get::<_,String>(0)?,"revision":r.get::<_,i64>(1)?,
  "task_id":r.get::<_,Option<String>>(2)?,"created_at_ms":r.get::<_,i64>(3)?,"updated_at_ms":r.get::<_,i64>(4)?,
+ "parent_run_id":r.get::<_,Option<String>>(6)?,"link":r.get::<_,Option<String>>(7)?,
  "result":r.get::<_,Option<String>>(5)?.and_then(|v|serde_json::from_str::<Value>(&v).ok())})))).map_err(|_|StatusCode::NOT_FOUND)
 }
 async fn steps(
@@ -101,7 +102,8 @@ fn apply(s: &GatewayState, id: &str, req: &Command, operation: &str) -> Result<b
         "resume"=>"UPDATE task_runs SET state='queued',revision=revision+1,updated_at_ms=?1,deadline=?1+3600000
                    WHERE run_id=?2 AND revision=?3 AND state='needs_review' AND source='human'
                    AND EXISTS(SELECT 1 FROM queue_entries WHERE run_id=?2 AND lease_epoch=0 AND lease_owner IS NULL)
-                   AND NOT EXISTS(SELECT 1 FROM run_steps WHERE run_id=?2 AND state='running')",
+                   AND NOT EXISTS(SELECT 1 FROM run_steps WHERE run_id=?2 AND state='running')
+                   AND NOT EXISTS(SELECT 1 FROM run_links WHERE run_id=?2 AND kind!='fallback')",
         _=>return Err(StatusCode::BAD_REQUEST)
     };
     if tx

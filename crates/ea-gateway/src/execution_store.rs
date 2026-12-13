@@ -11,6 +11,9 @@ pub(crate) struct ExecutionStore {
     pub(super) owner: String,
 }
 pub(crate) fn request_key(sub: &Submission) -> Option<String> {
+    if matches!(sub.op, Op::Steer { .. }) {
+        return Some(sub.id.clone());
+    }
     let Op::UserTurn { client_turn_id, .. } = &sub.op else {
         return None;
     };
@@ -30,7 +33,11 @@ impl ExecutionStore {
         tx.execute_batch(include_str!("execution.sql"))?;
         // Only never-started inputs are safe to replay. An interrupted write or a
         // lost approval channel needs reconciliation before any further execution.
-        tx.execute("UPDATE task_runs SET state='needs_review', revision=revision+1, updated_at_ms=? WHERE state IN ('running','waiting_approval','verifying') OR (state='queued' AND deadline<=?)",params![now_ms(),now_ms()])?;
+        tx.execute("UPDATE task_runs SET state='needs_review', revision=revision+1, updated_at_ms=? WHERE state IN ('accepted','running','waiting_approval','verifying') OR (state='queued' AND deadline<=?)",params![now_ms(),now_ms()])?;
+        tx.execute(
+            "UPDATE run_links SET kind='uncertain' WHERE kind='steer'",
+            [],
+        )?;
         tx.execute(
             "UPDATE connector_receipts SET status='unknown' WHERE status='in_flight'",
             [],
@@ -44,11 +51,34 @@ impl ExecutionStore {
     }
     pub fn retain_session(&self, id: &str) -> bool {
         self.db.lock().query_row("SELECT EXISTS(SELECT 1 FROM task_runs r WHERE session_id=? AND
- (state IN ('queued','running','waiting_approval','needs_review') OR EXISTS(SELECT 1 FROM delivery_outbox o WHERE o.run_id=r.run_id AND o.state='pending')))",[id],|r|r.get(0)).unwrap_or(true)
+ (state IN ('accepted','queued','running','waiting_approval','needs_review') OR EXISTS(SELECT 1 FROM delivery_outbox o WHERE o.run_id=r.run_id AND o.state='pending')))",[id],|r|r.get(0)).unwrap_or(true)
     }
     pub fn lookup(&self, sid: &str, actor: &str, key: &str) -> Option<String> {
         self.db.lock().query_row("SELECT run_id FROM task_runs WHERE session_id=? AND requester_id=? AND source='human' AND request_key=?",params![sid,actor,key],|r|r.get(0)).ok()
     }
+    pub fn duplicate_input(
+        &self,
+        sid: &str,
+        caller: &str,
+        sub: &Submission,
+    ) -> anyhow::Result<bool> {
+        let key = request_key(sub).ok_or_else(|| anyhow::anyhow!("Missing request key"))?;
+        let previous=self.db.lock().query_row(
+            "SELECT input_digest FROM task_runs WHERE session_id=? AND requester_id=? AND source='human' AND request_key=?",
+            params![sid,caller,key],|r|r.get::<_,String>(0)).optional()?;
+        let Some(previous) = previous else {
+            return Ok(false);
+        };
+        anyhow::ensure!(
+            previous
+                == blake3::hash(&serde_json::to_vec(&sub.op)?)
+                    .to_hex()
+                    .as_str(),
+            "request_key_conflict"
+        );
+        Ok(true)
+    }
+    #[allow(clippy::too_many_arguments)]
     pub fn accept(
         &self,
         meta: &SessionMeta,
@@ -57,6 +87,7 @@ impl ExecutionStore {
         queue: &str,
         run: &ea_llm::Run,
         source: &str,
+        parent: Option<&str>,
     ) -> anyhow::Result<bool> {
         let key = request_key(sub).ok_or_else(|| anyhow::anyhow!("Missing request key"))?;
         anyhow::ensure!(
@@ -79,11 +110,19 @@ impl ExecutionStore {
         let id = run.context.run_id.to_string();
         let now = now_ms();
         tx.execute("INSERT INTO task_runs(run_id,root_run_id,task_id,session_id,requester_id,agent_id,department_id,project_id,source,request_key,input_digest,payload_json,state,deadline,created_at_ms,updated_at_ms)
- VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)",params![id,run.context.root_run_id.to_string(),meta.task_id,meta.session_id,caller,meta.agent_id,meta.department_id,meta.project_id,source,key,digest,serde_json::to_string(sub)?,now+3600000,now,now])?;
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![id,run.context.root_run_id.to_string(),meta.task_id,meta.session_id,caller,meta.agent_id,meta.department_id,meta.project_id,source,key,digest,serde_json::to_string(sub)?,if parent.is_some() {"accepted"} else {"queued"},now+3600000,now,now])?;
         tx.execute(
             "INSERT INTO queue_entries(queue_id,run_id,lane_id) VALUES(?,?,?)",
             params![queue, id, meta.agent_id],
         )?;
+        if let Some(parent) = parent {
+            let linked=tx.execute("INSERT INTO run_links(run_id,parent_run_id,kind)
+                SELECT ?1,r.run_id,'steer' FROM task_runs r JOIN queue_entries q USING(run_id)
+                WHERE q.queue_id=?2 AND r.session_id=?3 AND r.requester_id=?4
+                AND r.state IN ('running','waiting_approval') AND q.lease_owner=?5 AND q.lease_until>?6 AND r.deadline>?6",
+                params![id,parent,meta.session_id,caller,self.owner,now])?;
+            anyhow::ensure!(linked == 1, "Steer target is no longer active");
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -181,5 +220,54 @@ impl ExecutionStore {
         if !self.transition(queue, epoch, "running", state, Some(evidence.clone())) {
             self.transition(queue, epoch, "waiting_approval", state, Some(evidence));
         }
+    }
+}
+
+impl ExecutionStore {
+    // If a worker disappears before reporting which inputs it drained, startup
+    // treats every unresolved link as uncertain. Never replay an inferred write.
+    pub fn settle_steers(
+        &self,
+        parent: &str,
+        remaining: &[String],
+        matched: bool,
+    ) -> anyhow::Result<()> {
+        let mut db = self.db.lock();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (id,status,has_result):(String,String,bool)=tx.query_row(
+            "SELECT r.run_id,state,result_json IS NOT NULL FROM task_runs r JOIN queue_entries q USING(run_id) WHERE q.queue_id=?",
+            [parent],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+        let now = now_ms();
+        if matched && has_result {
+            for queue in remaining {
+                let changed = tx.execute(
+                    "UPDATE run_links SET kind='fallback' WHERE parent_run_id=? AND kind='steer'
+                    AND run_id=(SELECT run_id FROM queue_entries WHERE queue_id=?)",
+                    params![id, queue],
+                )?;
+                anyhow::ensure!(changed == 1, "Invalid fallback binding");
+            }
+        }
+        tx.execute(
+            "UPDATE run_links SET kind=? WHERE parent_run_id=? AND kind='steer'",
+            params![
+                if matched && has_result {
+                    "interjected"
+                } else {
+                    "uncertain"
+                },
+                id
+            ],
+        )?;
+        tx.execute("UPDATE task_runs SET state=CASE
+                WHEN l.kind='fallback' THEN 'queued'
+                WHEN l.kind='interjected' THEN ?1
+                WHEN ?1='cancelled' THEN 'cancelled' ELSE 'needs_review' END,
+                revision=revision+1,updated_at_ms=?2,
+                result_json=CASE WHEN l.kind='interjected' THEN (SELECT result_json FROM task_runs WHERE run_id=?3) END
+            FROM run_links l WHERE task_runs.run_id=l.run_id AND l.parent_run_id=?3 AND task_runs.state='accepted'",
+            params![status,now,id])?;
+        tx.commit()?;
+        Ok(())
     }
 }

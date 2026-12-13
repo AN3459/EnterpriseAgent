@@ -51,3 +51,10 @@ CREATE TABLE IF NOT EXISTS run_commands(
  operation TEXT NOT NULL, expected_revision INTEGER NOT NULL, accepted_at_ms INTEGER NOT NULL,
  PRIMARY KEY(run_id,request_key)
 );
+CREATE TABLE IF NOT EXISTS run_links(
+ run_id TEXT PRIMARY KEY REFERENCES task_runs(run_id),
+ parent_run_id TEXT NOT NULL REFERENCES task_runs(run_id),
+ kind TEXT NOT NULL CHECK(kind IN ('steer','fallback','interjected','uncertain')),
+ CHECK(run_id<>parent_run_id)
+);
+CREATE INDEX IF NOT EXISTS linked_inputs ON run_links(parent_run_id,kind);

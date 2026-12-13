@@ -11,7 +11,7 @@ impl GatewayState {
                     let db = self.executions.db.lock();
                     let mut stmt = db.prepare(
                         "SELECT q.queue_id FROM queue_entries q JOIN task_runs r USING(run_id)
-                    WHERE r.state='queued' ORDER BY q.enqueue_seq",
+                    LEFT JOIN run_links l USING(run_id) WHERE r.state='queued' ORDER BY CASE WHEN l.kind='fallback' THEN 0 ELSE 1 END,q.enqueue_seq",
                     )?;
                     stmt.query_map([], |r| r.get::<_, String>(0))?
                         .collect::<rusqlite::Result<Vec<_>>>()?
