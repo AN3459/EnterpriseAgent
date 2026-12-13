@@ -125,7 +125,9 @@ fn setup(dir: &Path, seed: bool) -> Arc<GatewayState> {
     state
 }
 async fn start(dir: &Path, seed: bool) -> (String, Client, Client) {
-    let state = setup(dir, seed);
+    serve(setup(dir, seed)).await
+}
+async fn serve(state: Arc<GatewayState>) -> (String, Client, Client) {
     let client = |who: &str| {
         let token = state
             .agent_store
@@ -1098,4 +1100,140 @@ async fn terminal_race_and_budget_errors_have_one_delivery_each() {
         )
         .unwrap();
     assert_eq!(counts, (3, 3));
+}
+
+#[tokio::test]
+async fn callbacks_require_a_live_delivery_and_parent() {
+    use ea_core::{BotBusyPolicy, BotPromptMode, BotRouter, BotSendPromptRequest};
+    let sender = "agt_team_sec_fixer";
+    let target = "agt_team_release_steward";
+    for mode in ["cancel", "expired", "normal"] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = setup(dir.path(), true);
+        let db = rusqlite::Connection::open(dir.path().join("enterprise_agent.db")).unwrap();
+        db.execute(
+            "INSERT INTO department_bots(agent_id,department_id,job_code) VALUES(?,'eng','qa')",
+            [target],
+        )
+        .unwrap();
+        let (base, alice, _) = serve(state.clone()).await;
+        let session: SessionMeta = alice
+            .post(format!("{base}/agents/{sender}/sessions"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sid = &session.session_id;
+        let res = submit(&alice, &base, sid, "parent", "hold until released")
+            .await
+            .json::<Value>()
+            .await
+            .unwrap();
+        let parent = res["run_id"].as_str().unwrap();
+        wait_state(&alice, &base, parent, "running").await;
+        // Enter the same trusted run scope that the core tool would inherit.
+        let mut scope = ea_llm::Run::new(ea_llm::Purpose::Main);
+        scope.context.run_id = parent.parse().unwrap();
+        scope.context.root_run_id = scope.context.run_id;
+        scope.context.session_id = Some(sid.clone());
+        scope.context.principal_id = Some("usr_alice".into());
+        let delivery = scope
+            .scope(state.bot_router.send_prompt(BotSendPromptRequest {
+                sender_session_id: sid.clone(),
+                sender_agent_id: Some(sender.into()),
+                sender_attempt_id: "attempt".into(),
+                caller_principal_id: "usr_alice".into(),
+                sender_workspace_cwd: session.cwd.clone(),
+                target_agent: target.into(),
+                prompt: "hold until released".into(),
+                mode: BotPromptMode::Async,
+                on_busy: BotBusyPolicy::Queue,
+                paths: vec![],
+                timeout_secs: 60,
+                room_session_id: None,
+            }))
+            .await
+            .unwrap();
+        let child: String = db
+            .query_row(
+                "SELECT child_run_id FROM run_deliveries WHERE delivery_id=? AND parent_run_id=?",
+                rusqlite::params![delivery.delivery_id, parent],
+                |r| r.get(0),
+            )
+            .unwrap();
+        wait_state(&alice, &base, &child, "running").await;
+        if mode == "cancel" {
+            assert_eq!(
+                alice
+                    .post(format!("{base}/runs/{parent}/cancel"))
+                    .json(&json!({"expected_revision":2}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                204
+            );
+        } else if mode == "expired" {
+            db.execute("UPDATE run_deliveries SET deadline=0", [])
+                .unwrap();
+        }
+        std::fs::write(dir.path().join("release"), "").unwrap();
+        let mut wrong = scope.clone();
+        wrong.context.principal_id = Some("usr_bob".into());
+        assert!(
+            wrong
+                .scope(
+                    state
+                        .bot_router
+                        .await_turn(sender, &delivery.delivery_id, 1)
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            scope
+                .scope(
+                    state
+                        .bot_router
+                        .await_turn(target, &delivery.delivery_id, 1)
+                )
+                .await
+                .is_err()
+        );
+        let result = scope
+            .scope(
+                state
+                    .bot_router
+                    .await_turn(sender, &delivery.delivery_id, 6),
+            )
+            .await
+            .unwrap();
+        if mode == "normal" {
+            assert_eq!(result.status, "completed");
+            tokio::time::timeout(Duration::from_secs(6),async{
+                loop{
+                    let consumed:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM run_deliveries d JOIN task_runs c ON c.run_id=d.callback_run_id
+                        WHERE d.status='consumed' AND c.source='callback' AND c.state='needs_review')",[],|r|r.get(0)).unwrap();
+                    if consumed{break;}
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+        } else {
+            assert_eq!(result.status, "interrupted");
+            assert!(result.reply.unwrap_or_default().is_empty());
+        }
+        let count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM task_runs WHERE source='callback'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, if mode == "normal" { 1 } else { 0 });
+    }
 }

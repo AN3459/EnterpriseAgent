@@ -59,3 +59,20 @@ CREATE TABLE IF NOT EXISTS run_links(
 );
 CREATE INDEX IF NOT EXISTS linked_inputs ON run_links(parent_run_id,kind);
 CREATE INDEX IF NOT EXISTS runs_by_task ON task_runs(task_id,requester_id,session_id);
+CREATE TABLE IF NOT EXISTS run_deliveries(
+ delivery_id TEXT PRIMARY KEY,
+ parent_run_id TEXT NOT NULL REFERENCES task_runs(run_id),
+ child_run_id TEXT UNIQUE NOT NULL REFERENCES task_runs(run_id),
+ callback_run_id TEXT UNIQUE REFERENCES task_runs(run_id),
+ deadline INTEGER NOT NULL, mode TEXT NOT NULL,
+ status TEXT NOT NULL DEFAULT 'dispatched'
+);
+CREATE INDEX IF NOT EXISTS run_delivery_parent ON run_deliveries(parent_run_id);
+CREATE TRIGGER IF NOT EXISTS invalidate_run_delivery AFTER UPDATE OF state ON task_runs
+WHEN NEW.state IN ('cancelled','interrupted','failed','budget_exceeded')
+  OR (NEW.state='needs_review' AND NEW.result_json IS NULL)
+BEGIN
+ UPDATE run_deliveries SET status='invalidated'
+ WHERE (parent_run_id=NEW.run_id OR child_run_id=NEW.run_id)
+ AND status IN ('dispatched','queued');
+END;

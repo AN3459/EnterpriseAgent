@@ -329,6 +329,23 @@ impl BotRouter for GatewayBotRouter {
     ) -> Result<BotSendPromptResult, BotRouterError> {
         let state = self.upgrade_state()?;
         let target = self.resolve_target_agent(&state, &req.caller_principal_id, &req.target_agent)?;
+        let sender_meta=state.sessions.get(&req.sender_session_id).map(|h|h.meta.lock().clone());
+        let scoped=sender_meta.as_ref().is_some_and(|m|m.department_id.is_some());
+        let parent = if scoped {
+            let meta=sender_meta.as_ref().unwrap();
+            let caller=state.agent_store.resolve_principal(&req.caller_principal_id);
+            let run=ea_llm::Run::current().ok_or_else(||BotRouterError::Unauthorized("Missing sender execution".into()))?;
+            if meta.agent_id!=req.sender_agent_id || meta.caller_id.as_deref()!=Some(&caller.id)
+                || !state.can_read_session(&caller,meta) || !crate::WorkspaceResolver(&state).check(meta)
+                || req.sender_workspace_cwd!=meta.cwd || meta.project_id.is_some()
+                || req.room_session_id.is_some() || target.id==meta.agent_id.as_deref().unwrap_or_default()
+                || state.departments.department_of(&target.id).map_err(|e|BotRouterError::Internal(e.to_string()))?!=meta.department_id
+                || matches!(req.on_busy,BotBusyPolicy::Supersede)
+            {
+                return Err(BotRouterError::Unauthorized("Unsupported delegation scope".into()));
+            }
+            Some(run.context.run_id.to_string())
+        } else {None};
         let sender_key = req
             .sender_agent_id
             .as_deref()
@@ -459,7 +476,10 @@ impl BotRouter for GatewayBotRouter {
 
         let caller = state.agent_store.resolve_principal(&req.caller_principal_id);
         let delegation=ea_llm::Run::child(ea_llm::Purpose::Delegation);
-        delegation.enter(||state.team_bot_queues.submit(&state, &target, &target_handle, &caller, Submission {
+        let binding=parent.map(|parent|crate::run_deliveries::Delegation{
+            parent,session:&req.sender_session_id,delivery:&delivery_id,mode:mode_label,timeout_secs:req.timeout_secs,
+        });
+        if let Err(error)=delegation.enter(||state.team_bot_queues.submit_inner(&state, &target, &target_handle, &caller, Submission {
             id: format!("bot_sub_{delivery_id}"),
             session_id: target_sid.clone(),
             op: Op::UserTurn {
@@ -473,7 +493,11 @@ impl BotRouter for GatewayBotRouter {
                 initiator: Some("bot_delegation".into()),
                 delivery_mode: None,
             },
-        }, None)).map_err(|error| BotRouterError::Internal(error.to_string()))?;
+        }, None,None,binding.as_ref())) {
+            self.deliveries.remove(&delivery_id);
+            self.async_tasks.remove(&delivery_id);
+            return Err(BotRouterError::Internal(error.to_string()));
+        }
 
         let mode = req.mode;
         let target_id_c = target.id.clone();
@@ -488,6 +512,7 @@ impl BotRouter for GatewayBotRouter {
         let tracked_c = tracked.clone();
         let async_tasks_c = self.async_tasks.clone();
         let requested_by_c = req.caller_principal_id.clone();
+        let sender_key_c=sender_key.to_owned();
 
         let callback = ea_llm::Run::child(ea_llm::Purpose::Callback);
         tokio::spawn(callback.scope(async move {
@@ -616,6 +641,17 @@ impl BotRouter for GatewayBotRouter {
                 });
             }
 
+            if scoped && final_status=="completed" {
+                let eligible=if let Some(st)=state_weak.upgrade(){
+                    st.executions.child_finished(&delivery_id_c).await
+                        && st.authorize_delivery(&delivery_id_c,&sender_key_c).is_ok()
+                }else{false};
+                if !eligible {
+                    final_status="interrupted".into();
+                    text_acc.clear();
+                    final_err=Some("Delivery expired or invalidated".into());
+                }
+            }
             if let Some(mut row) = async_tasks_c.get_mut(&delivery_id_c) {
                 row.status = final_status.clone();
                 row.updated_at_ms = now_ms();
@@ -633,7 +669,7 @@ impl BotRouter for GatewayBotRouter {
             let _ = tracked_c.tx.send(Some(result));
 
             // Async mode wakes sender at safe-point (`Steer` if active turn, `UserTurn` if idle).
-            if mode == BotPromptMode::Async
+            if mode == BotPromptMode::Async && (!scoped || final_status=="completed")
                 && let Some(st) = state_weak.upgrade()
                 && let Some(sender_h) = st.ensure_session_loaded(&sender_session_id).await
             {
@@ -710,7 +746,7 @@ impl BotRouter for GatewayBotRouter {
 
     async fn await_turn(
         &self,
-        _caller_agent_id: &str,
+        caller_agent_id: &str,
         delivery_id: &str,
         timeout_secs: u64,
     ) -> Result<BotTurnResult, BotRouterError> {
@@ -722,6 +758,8 @@ impl BotRouter for GatewayBotRouter {
                 BotRouterError::TargetNotFound(format!("Unknown delivery_id `{delivery_id}`"))
             })?;
 
+        let state=self.upgrade_state()?;
+        state.authorize_delivery(delivery_id,caller_agent_id)?;
         let mut rx = tracked.rx.clone();
         if let Some(done) = rx.borrow().clone() {
             return Ok(done);
@@ -740,7 +778,10 @@ impl BotRouter for GatewayBotRouter {
         };
 
         match tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), wait_fut).await {
-            Ok(Some(res)) => Ok(res),
+            Ok(Some(res)) => {
+                state.authorize_delivery(delivery_id,caller_agent_id)?;
+                Ok(res)
+            },
             Ok(None) => Err(BotRouterError::Internal(
                 "delivery watcher dropped before completion".to_string(),
             )),

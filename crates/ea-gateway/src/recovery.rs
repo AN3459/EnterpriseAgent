@@ -79,7 +79,15 @@ impl GatewayState {
             .ensure_session_loaded(&sid)
             .await
             .ok_or_else(|| anyhow::anyhow!("Unavailable session"))?;
-        self.team_bot_queues
-            .submit_inner(self, &profile, &handle, &caller, sub, None, Some(id))
+        self.team_bot_queues.submit_inner(
+            self,
+            &profile,
+            &handle,
+            &caller,
+            sub,
+            None,
+            Some(id),
+            None,
+        )
     }
 }

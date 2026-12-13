@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 pub(crate) struct ExecutionStore {
     pub db: Mutex<Connection>,
+    pub(super) settled: tokio::sync::Notify,
     pub recovered: tokio::sync::OnceCell<()>,
     pub(super) owner: String,
 }
@@ -46,6 +47,7 @@ impl ExecutionStore {
         Ok(Self {
             db: Mutex::new(db),
             owner: Uuid::new_v4().to_string(),
+            settled: Default::default(),
             recovered: Default::default(),
         })
     }
@@ -88,6 +90,7 @@ impl ExecutionStore {
         run: &ea_llm::Run,
         source: &str,
         parent: Option<&str>,
+        delegation: Option<&crate::run_deliveries::Delegation<'_>>,
     ) -> anyhow::Result<bool> {
         let key = request_key(sub).ok_or_else(|| anyhow::anyhow!("Missing request key"))?;
         anyhow::ensure!(
@@ -115,6 +118,11 @@ impl ExecutionStore {
             "INSERT INTO queue_entries(queue_id,run_id,lane_id) VALUES(?,?,?)",
             params![queue, id, meta.agent_id],
         )?;
+        if let Some(link) = delegation {
+            link.bind(&tx, &id, &self.owner)?;
+        } else if source == "callback" {
+            crate::run_deliveries::bind_callback(&tx, &id, &key)?;
+        }
         if let Some(parent) = parent {
             let linked=tx.execute("INSERT INTO run_links(run_id,parent_run_id,kind)
                 SELECT ?1,r.run_id,'steer' FROM task_runs r JOIN queue_entries q USING(run_id)
@@ -131,6 +139,9 @@ impl ExecutionStore {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now_ms();
         if tx.execute("UPDATE task_runs SET state='running',revision=revision+1,updated_at_ms=?1 WHERE run_id=(SELECT run_id FROM queue_entries WHERE queue_id=?2) AND state='queued' AND deadline>?1",params![now,queue])?!=1{return Ok(None)}
+        if !crate::run_deliveries::claim_callback(&tx, queue)? {
+            return Ok(None);
+        }
         let epoch=tx.query_row("UPDATE queue_entries SET lease_owner=?,lease_epoch=lease_epoch+1,lease_until=? WHERE queue_id=? AND lease_owner IS NULL RETURNING lease_epoch",params![self.owner,now+3660000,queue],|r|r.get(0))?;
         tx.commit()?;
         Ok(Some(epoch))
@@ -220,6 +231,7 @@ impl ExecutionStore {
         if !self.transition(queue, epoch, "running", state, Some(evidence.clone())) {
             self.transition(queue, epoch, "waiting_approval", state, Some(evidence));
         }
+        self.settled.notify_waiters();
     }
 }
 

@@ -591,7 +591,7 @@ impl TeamBotWorkCoordinator {
                 run.context.principal_id=Some(caller.id.clone());
                 run.context.department_id=meta.department_id.clone();
                 run.context.session_id=Some(meta.session_id.clone());
-                if !state.executions.accept(&meta,&caller.id,&input,&steer_id,&run,"human",Some(&active_queue_id))? {
+                if !state.executions.accept(&meta,&caller.id,&input,&steer_id,&run,"human",Some(&active_queue_id),None)? {
                     return Ok(true);
                 }
                 Some((steer_id.clone(),run,input))
@@ -629,7 +629,7 @@ impl TeamBotWorkCoordinator {
         submission: Submission,
         summary_prompt: Option<&str>,
     ) -> anyhow::Result<()> {
-        self.submit_inner(state,agent,handle,caller,submission,summary_prompt,None)
+        self.submit_inner(state,agent,handle,caller,submission,summary_prompt,None,None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -642,6 +642,7 @@ impl TeamBotWorkCoordinator {
         mut submission: Submission,
         summary_prompt: Option<&str>,
         replay: Option<&str>,
+        delegation: Option<&crate::run_deliveries::Delegation<'_>>,
     ) -> anyhow::Result<()> {
         let meta = handle.meta.lock().clone();
         let purpose = ea_llm::Run::current().map_or(ea_llm::Purpose::Main, |r| r.context.purpose);
@@ -729,7 +730,7 @@ impl TeamBotWorkCoordinator {
             let mut bot = queue.lock();
             anyhow::ensure!(state.agent_store.get(&agent.id)?.is_some(), "This Team Bot was deleted");
             if task.durable && replay.is_none() {
-                if !state.executions.accept(&meta,&caller.id,&task.submission,&task.view.queue_id,&task.run,source,None)? {
+                if !state.executions.accept(&meta,&caller.id,&task.submission,&task.view.queue_id,&task.run,source,None,delegation)? {
                     return Ok(());
                 }
                 if matches!(task.submission.op,Op::UserTurn{delivery_mode:Some(DeliveryMode::InterruptAndSend),..})

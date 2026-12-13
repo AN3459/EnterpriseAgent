@@ -8,6 +8,7 @@ mod execution_store;
 mod execution_service;
 mod recovery;
 mod run_approvals;
+mod run_deliveries;
 pub mod review_routes;
 pub mod group_routes;
 pub mod channels;
