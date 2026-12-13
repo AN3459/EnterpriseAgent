@@ -24,6 +24,7 @@ mod department_routes;
 mod departments;
 mod workspace_resolver;
 mod project_workspace;
+mod knowledge;
 mod artifacts;
 use workspace_resolver::WorkspaceResolver;
 mod authz;
@@ -1616,6 +1617,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .merge(department_routes::routes())
         .merge(artifacts::routes())
         .merge(project_workspace::routes())
+        .merge(knowledge::routes())
         .merge(identities::routes())
         .route("/api/capabilities", get(capabilities_handler))
         .route("/api/health", get(health_handler))

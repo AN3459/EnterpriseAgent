@@ -39,6 +39,7 @@ impl Departments {
         }
         tx.execute_batch(include_str!("department_artifacts.sql"))?;
         tx.execute_batch(include_str!("project_workspace.sql"))?;
+        tx.execute_batch(include_str!("knowledge.sql"))?;
         tx.commit()?;
         Ok(Self(Mutex::new(conn)))
     }

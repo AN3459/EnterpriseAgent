@@ -363,6 +363,12 @@ pub(crate) fn execute_memory_search(env: &ToolExecEnv, args: &Value) -> (String,
     };
     let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
     let target_agent = env.memory_agent_id.as_deref().or(env.agent_id.as_deref());
+    // Do not put the knowledge body in a persisted tool result. Material
+    // is supplied separately on the next authorized model call.
+    let references = env.caller_id.as_deref().and_then(|viewer|
+        mem.knowledge_for_session(&env.session_id,viewer,query).ok()).unwrap_or_default()
+        .into_iter().map(|r| serde_json::json!({"entry_id":r["entry_id"],"version":r["version"],"source_ref":r["source_ref"]}))
+        .collect::<Vec<_>>();
     match mem.search_for_context_scoped(
         query,
         Some(&env.memory_workspace_cwd),
@@ -370,7 +376,7 @@ pub(crate) fn execute_memory_search(env: &ToolExecEnv, args: &Value) -> (String,
         env.caller_id.as_deref(),
         30,
     ) {
-        Ok(list) if list.is_empty() => ("No matching memories found.".to_string(), false),
+
         Ok(list) => {
             let strict = !matches!(env.memory_write_policy, MemoryWritePolicy::PersonalOwner);
             let list: Vec<_> = list
@@ -382,14 +388,14 @@ pub(crate) fn execute_memory_search(env: &ToolExecEnv, args: &Value) -> (String,
                 })
                 .take(15)
                 .collect();
-            if list.is_empty() {
-                return ("No matching memories found.".to_string(), false);
+            let mut lines = list.into_iter()
+                .map(|m|format!("[{:?}] `{}`: {}",m.scope,m.key,m.content))
+                .collect::<Vec<_>>();
+            if !references.is_empty() {
+                lines.push(serde_json::json!({"knowledge_references":references}).to_string());
             }
-            let out = list
-                .into_iter()
-                .map(|m| format!("[{:?}] `{}`: {}", m.scope, m.key, m.content))
-                .collect::<Vec<_>>()
-                .join("\n");
+            if lines.is_empty() {return ("No matching memories found.".to_string(),false);}
+            let out=lines.join("\n");
             (out, false)
         }
         Err(e) => (format!("memory_search error: {e}"), false),

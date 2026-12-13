@@ -367,18 +367,21 @@ impl MemoryStore {
         let user_agent = if aid.is_empty() { "*" } else { aid };
         let user_exact = format!("user:{viewer}:{user_agent}");
         let user_star = format!("user:{viewer}:*");
+        let scoped_job: bool = !aid.is_empty()
+            && conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='department_bots')",[],|r| r.get::<_,bool>(0))?
+            && conn.query_row("SELECT EXISTS(SELECT 1 FROM department_bots WHERE agent_id=?)",[aid],|r|r.get::<_,bool>(0))?;
         let limit_i64 = i64::try_from(limit.min(500)).unwrap_or(100);
         let mut stmt = conn.prepare(&format!(
             "SELECT {MEMORY_COLUMNS}
              FROM memories
-             WHERE scope = 'global'
-                OR (scope = 'workspace' AND workspace_cwd = ?1)
+             WHERE (scope = 'global' AND ?7=0)
+                OR (scope = 'workspace' AND workspace_cwd = ?1 AND ?1<>'')
                 OR (scope = 'agent' AND agent_id = ?2)
                 OR (scope = 'user' AND ?3 <> '' AND (workspace_cwd = ?4 OR workspace_cwd = ?5))
              ORDER BY updated_at_ms DESC LIMIT ?6"
         ))?;
         let rows = stmt.query_map(
-            params![ws_canon, aid, viewer, user_exact, user_star, limit_i64],
+            params![ws_canon, aid, viewer, user_exact, user_star, limit_i64, scoped_job],
             map_mem_row,
         )?;
         let mut out = Vec::new();
@@ -1347,5 +1350,28 @@ mod tests {
         assert!(!chunks.is_empty());
         let guard = MemoryStore::acquire_dream_lock(dir.path(), 60).unwrap();
         assert!(guard.is_some());
+    }
+}
+
+impl MemoryStore {
+    /// Only the gateway can issue a session with matching employee, job and
+    /// project bindings. Do not mix unclassified Global rows into this result.
+    pub fn knowledge_for_session(&self, session: &str, principal: &str, query: &str) -> anyhow::Result<Vec<serde_json::Value>> {
+        let conn = self.conn.lock();
+        if !conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='view' AND name='session_knowledge')",[],|r|r.get::<_,bool>(0))? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id,scope_kind,topic,content,source_ref,version,digest,valid_until FROM session_knowledge
+             WHERE session_id=?1 AND principal_id=?2 AND valid_until>?3
+             AND (?4='' OR instr(lower(topic),lower(?4))>0 OR instr(lower(content),lower(?4))>0)
+             ORDER BY instr(lower(topic),lower(?4))>0 DESC, scope_kind DESC, version DESC,id LIMIT 8")?;
+        let rows = stmt.query_map(params![session,principal,now_ms(),query.trim()],|r|Ok(serde_json::json!({
+            "entry_id":r.get::<_,String>(0)?,"scope":r.get::<_,String>(1)?,
+            "topic":r.get::<_,String>(2)?,"content":r.get::<_,String>(3)?,
+            "source_ref":r.get::<_,String>(4)?,"version":r.get::<_,i64>(5)?,
+            "digest":r.get::<_,String>(6)?,"valid_until":r.get::<_,i64>(7)?
+        })))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }

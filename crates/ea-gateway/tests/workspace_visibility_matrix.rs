@@ -587,3 +587,229 @@ async fn two_jobs_conflict_then_publish_a_reviewed_merge_and_revoke() {
     assert_eq!(preview(&a).send().await.unwrap().status(), 403);
     assert!(!state.sessions.contains_key(&b.session_id));
 }
+
+struct KnowledgeProbe(mpsc::UnboundedSender<String>);
+#[async_trait::async_trait]
+impl LlmClient for KnowledgeProbe {
+    async fn complete_streaming(
+        &self,
+        _: &ProviderConfig,
+        messages: &[LlmMessage],
+        _: &[ea_llm::ToolDefinition],
+        tx: mpsc::UnboundedSender<StreamChunk>,
+        _: CancellationToken,
+    ) -> Result<LlmResponse, LlmError> {
+        let _ = self.0.send(
+            messages
+                .iter()
+                .filter_map(|m| match m {
+                    LlmMessage::User { content, .. } => Some(content.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        let _ = tx.send(StreamChunk::Text("Done".into()));
+        Ok(LlmResponse {
+            content: "Done".into(),
+            tool_calls: vec![],
+            reasoning_content: None,
+            usage: LlmUsage::default(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn reviewed_knowledge_is_rechecked_on_each_call_without_copying_into_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let state =
+        GatewayState::initialize_with_llm(dir.path().into(), None, Arc::new(KnowledgeProbe(tx)))
+            .unwrap();
+    state.config.write().provider = ProviderConfig::mock_default();
+    let db = rusqlite::Connection::open(dir.path().join("enterprise_agent.db")).unwrap();
+    db.execute_batch("INSERT INTO departments(id,name,owner_principal_id,created_at_ms,updated_at_ms)
+ VALUES('eng','Engineering','usr_alice',1,1);
+ INSERT INTO department_members(department_id,principal_id,role) VALUES('eng','usr_alice','admin'),('eng','usr_bob','member');
+ INSERT INTO department_bots(agent_id,department_id,job_code) VALUES('agt_team_sec_fixer','eng','dev');
+ UPDATE departments SET leader_agent_id='agt_team_sec_fixer',status='active' WHERE id='eng';").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api", listener.local_addr().unwrap());
+    let app = build_router(state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = |id: &str| {
+        let token = state
+            .agent_store
+            .create_auth_session(id, false, "test")
+            .unwrap()
+            .session_token;
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert("x-ea-session-token", token.parse().unwrap());
+        reqwest::Client::builder()
+            .default_headers(h)
+            .build()
+            .unwrap()
+    };
+    let alice = client("usr_alice");
+    let bob = client("usr_bob");
+    let session = |client: &reqwest::Client| {
+        client
+            .post(format!("{base}/agents/agt_team_sec_fixer/sessions"))
+            .json(&json!({}))
+    };
+    let a: SessionMeta = session(&alice)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let b: SessionMeta = session(&bob)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let own = format!("{base}/sessions/{}/knowledge", b.session_id);
+    let admin = format!("{base}/sessions/{}/knowledge", a.session_id);
+    let proposal = |body: &str| {
+        bob.post(&own).json(&json!({"topic":"release","content":body,"source_ref":"doc_7","valid_until":ea_protocol::now_ms()+120000}))
+    };
+    let v: Value = proposal("REFERENCE_V1")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = v["entry_id"].as_str().unwrap();
+    let req = json!({"action":"publish","digest":v["digest"]});
+    assert_eq!(
+        bob.put(format!("{own}/{id}"))
+            .json(&req)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        alice
+            .put(format!("{admin}/{id}"))
+            .json(&json!({"action":"publish","digest":"bad"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        bob.get(&own).send().await.unwrap().text().await.unwrap(),
+        "[]"
+    );
+    assert_eq!(
+        bob.get(format!("{own}/reviews"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert!(
+        alice
+            .get(format!("{admin}/reviews"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+            .contains("REFERENCE_V1")
+    );
+    alice
+        .put(format!("{admin}/{id}"))
+        .json(&req)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let submit = |key: &str| {
+        bob.post(format!("{base}/sessions/{}/submit", b.session_id))
+            .json(
+                &json!({"id":key,"session_id":b.session_id,"op":{"type":"user_turn","prompt":key}}),
+            )
+    };
+    submit("first")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(4), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.contains("REFERENCE_V1"));
+    let v2: Value = proposal("REFERENCE_V2")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let review2 = format!("{admin}/{}", v2["entry_id"].as_str().unwrap());
+    alice
+        .put(&review2)
+        .json(&json!({"action":"publish","digest":v2["digest"]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let hits = bob
+        .get(format!("{own}?q=release"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(hits.contains("REFERENCE_V2") && !hits.contains("REFERENCE_V1"));
+    alice
+        .put(&review2)
+        .json(&json!({"action":"revoke","digest":v2["digest"]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    submit("second")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(4), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(next.contains("second") && !next.contains("REFERENCE_V"));
+    let rollout = std::fs::read_to_string(
+        dir.path()
+            .join("sessions")
+            .join(&b.session_id)
+            .join("rollout.jsonl"),
+    )
+    .unwrap();
+    assert!(!rollout.contains("REFERENCE_V"));
+}
