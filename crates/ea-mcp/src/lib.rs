@@ -1,6 +1,7 @@
 pub mod builtins;
 pub mod config_discovery;
 pub mod credentials;
+pub mod department;
 pub mod http;
 pub mod mcp_http_client;
 pub mod stdio;

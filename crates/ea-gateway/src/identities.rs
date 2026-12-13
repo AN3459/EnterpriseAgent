@@ -31,7 +31,14 @@ fn key(s: &str) -> bool {
         && s.bytes()
             .all(|v| v.is_ascii_alphanumeric() || b"._-:".contains(&v))
 }
-pub struct Identities(Mutex<Connection>);
+struct ActiveService {
+    identity: String,
+    server: String,
+    revision: i64,
+    client: Arc<ea_mcp::department::DepartmentHttp>,
+}
+
+pub struct Identities(Mutex<Connection>, dashmap::DashMap<String, ActiveService>);
 impl Identities {
     pub(crate) fn open(path: &std::path::Path) -> anyhow::Result<Self> {
         let mut c = xai_sqlite_journal::JournalMode::for_db_path(path).open(path)?;
@@ -39,7 +46,7 @@ impl Identities {
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("identities.sql"))?;
         tx.commit()?;
-        Ok(Self(Mutex::new(c)))
+        Ok(Self(Mutex::new(c), Default::default()))
     }
 }
 
@@ -121,6 +128,9 @@ async fn disable_identity(
     tx.execute("UPDATE department_connectors SET status='disabled',revision=revision+1 WHERE identity_id=? AND status='active'",[&identity]).map_err(storage)?;
     tx.execute("UPDATE connector_grants SET status='revoked',revision=revision+1 WHERE status='active' AND connector_id IN (SELECT connector_id FROM department_connectors WHERE identity_id=?)",[&identity]).map_err(storage)?;
     tx.commit().map_err(storage)?;
+    s.identities
+        .1
+        .retain(|_, service| service.identity != identity);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -333,11 +343,33 @@ impl GatewayState {
         F: FnOnce(String, String, Value) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<String>>,
     {
+        self.dispatch_bound(
+            requester,
+            ctx,
+            args,
+            approval_id,
+            |binding, action, args| dispatch(binding.server, action, args),
+        )
+        .await
+    }
+
+    async fn dispatch_bound<F, Fut>(
+        &self,
+        requester: &HeaderMap,
+        ctx: &ExecutionContext,
+        args: Value,
+        approval_id: Option<&str>,
+        dispatch: F,
+    ) -> Result<String>
+    where
+        F: FnOnce(authz::Binding, String, Value) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<String>>,
+    {
         let actor = signed(self, requester)?;
         if !key(&ctx.request_id) || !key(&ctx.task_id) {
             return Err(denied());
         }
-        let server = {
+        let verified = {
             let mut c = self.identities.0.lock();
             let tx = c
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -356,7 +388,7 @@ impl GatewayState {
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,'in_flight',?)",
                 params![ctx.request_id,actor.id,ctx.department_id,ctx.agent_id,ctx.task_id,binding.identity,ctx.connector_id,ctx.action,ctx.resource,approval_id,digest,now]).map_err(storage)?;
             tx.commit().map_err(storage)?;
-            binding.server
+            binding
         };
         // Keep raw arguments and transport details out of the general audit feed.
         if self
@@ -385,7 +417,7 @@ impl GatewayState {
                 .map_err(storage)?;
             return Err(denied());
         }
-        let result = dispatch(server, ctx.action.clone(), args).await;
+        let result = dispatch(verified, ctx.action.clone(), args).await;
         let hash = result
             .as_ref()
             .ok()
@@ -407,5 +439,115 @@ impl GatewayState {
             )
             .map_err(storage)?;
         result.map_err(|_| (StatusCode::BAD_GATEWAY, "connector_result_unknown".into()))
+    }
+}
+
+impl GatewayState {
+    /// Called by a trusted IT credential broker after it verifies the account.
+    /// No REST endpoint accepts raw secrets. After restart credentials must be
+    /// supplied again. Failure before the compare-and-swap keeps the old client.
+    pub async fn rotate_department_http(
+        &self,
+        admin: &HeaderMap,
+        department: &str,
+        connector: &str,
+        expected_revision: i64,
+        verified_account: &str,
+        token: String,
+        expires_at_ms: i64,
+    ) -> Result<()> {
+        require_it(self, admin)?;
+        let (identity, server): (String,String) = self.identities.0.lock().query_row(
+            "SELECT i.identity_id,k.mcp_server_id FROM department_connectors k
+             JOIN service_identities i ON i.identity_id=k.identity_id AND i.department_id=k.department_id
+             JOIN departments d ON d.id=k.department_id
+             WHERE k.department_id=? AND k.connector_id=? AND k.revision=? AND i.external_ref=?
+             AND i.status='active' AND k.status='active' AND d.status='active'",
+             params![department,connector,expected_revision,verified_account],|r|Ok((r.get(0)?,r.get(1)?))
+        ).map_err(|_|denied())?;
+        let client = self
+            .mcp_hub
+            .connect_department_http(department, &server, verified_account, token, expires_at_ms)
+            .await
+            .map_err(|_| denied())?;
+        require_it(self, admin)?;
+        let mut conn = self.identities.0.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        {
+            let mut stmt = tx
+                .prepare("SELECT action FROM connector_ceiling WHERE connector_id=?")
+                .map_err(storage)?;
+            let mut actions = stmt
+                .query_map([connector], |r| r.get::<_, String>(0))
+                .map_err(storage)?;
+            if !actions.all(|a| a.is_ok_and(|action| client.supports(&action))) {
+                return Err(denied());
+            }
+        }
+        if tx.execute("UPDATE department_connectors SET revision=revision+1 WHERE connector_id=?1 AND department_id=?2
+            AND revision=?3 AND status='active' AND identity_id=?4 AND mcp_server_id=?5
+            AND EXISTS(SELECT 1 FROM departments WHERE id=?2 AND status='active')
+            AND EXISTS(SELECT 1 FROM service_identities WHERE identity_id=?4 AND status='active')
+            AND EXISTS(SELECT 1 FROM mcp_servers WHERE id=?5 AND enabled=1 AND owner_kind='department' AND owner_id=?2)",
+            params![connector,department,expected_revision,identity,server]).map_err(storage)?!=1 {return Err(denied());}
+        tx.commit().map_err(storage)?;
+        self.identities.1.insert(
+            connector.to_owned(),
+            ActiveService {
+                identity,
+                server,
+                revision: expected_revision + 1,
+                client: Arc::new(client),
+            },
+        );
+        Ok(())
+    }
+
+    /// Return only a receipt digest. Untrusted server text must never be
+    /// forwarded into a rollout or treated as a workflow instruction.
+    pub async fn execute_department_http(
+        &self,
+        requester: &HeaderMap,
+        ctx: &ExecutionContext,
+        args: Value,
+        approval_id: Option<&str>,
+    ) -> Result<String> {
+        if !args.is_object()
+            || !self
+                .identities
+                .1
+                .get(&ctx.connector_id)
+                .is_some_and(|s| s.client.supports(&ctx.action))
+        {
+            return Err(denied());
+        }
+        self.dispatch_bound(
+            requester,
+            ctx,
+            args,
+            approval_id,
+            |binding, action, payload| async move {
+                let client = self
+                    .identities
+                    .1
+                    .get(&ctx.connector_id)
+                    .filter(|s| {
+                        s.identity == binding.identity
+                            && s.server == binding.server
+                            && s.revision == binding.versions[3]
+                    })
+                    .map(|s| s.client.clone())
+                    .ok_or_else(|| anyhow::anyhow!("Connector changed"))?;
+                let result = client
+                    .submit(&action, &ctx.resource, &ctx.request_id, payload)
+                    .await?;
+                Ok(blake3::hash(&serde_json::to_vec(&result)?)
+                    .to_hex()
+                    .to_string())
+            },
+        )
+        .await
     }
 }

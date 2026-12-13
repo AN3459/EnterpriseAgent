@@ -212,6 +212,37 @@ async fn reauthorize_at_dispatch_and_bind_approval_to_exact_request() {
         .await
         .unwrap();
     let cid = connector["connector_id"].as_str().unwrap();
+    // None of these cases may initiate service discovery or change a binding.
+    for (who, revision, account, expiry) in [
+        (&bob, 1, "service_ref", now_ms() + 60_000),
+        (&alice, 2, "service_ref", now_ms() + 60_000),
+        (&alice, 1, "wrong_account", now_ms() + 60_000),
+        (&alice, 1, "service_ref", 0),
+    ] {
+        assert!(
+            state
+                .rotate_department_http(
+                    who,
+                    "eng",
+                    cid,
+                    revision,
+                    account,
+                    "mock_only".into(),
+                    expiry
+                )
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(
+        c.query_row(
+            "SELECT revision FROM department_connectors WHERE connector_id=?",
+            [cid],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
     let grants = format!("{url}/eng/connectors/{cid}/grants");
     let grant:Value=admin.post(&grants).json(&json!({"agent_id":"agt_team_sec_fixer","action":"update","resource":"repo1","leader_only":true,"expires_at_ms":now_ms()+120000})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     let gid = grant["grant_id"].as_str().unwrap();
@@ -237,6 +268,12 @@ async fn reauthorize_at_dispatch_and_bind_approval_to_exact_request() {
         async { Ok("external-receipt".to_string()) }
     };
     let args = json!({"value":"original"});
+    assert!(
+        state
+            .execute_department_http(&bob, &ctx, args.clone(), None)
+            .await
+            .is_err()
+    );
     assert!(
         state
             .approve_connector_action(&bob, &alice, &ctx, &args)
