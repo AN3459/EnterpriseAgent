@@ -641,7 +641,9 @@ impl BotRouter for GatewayBotRouter {
                     "<bot_reply from=\"@{}\" agent_id=\"{}\" delivery_id=\"{}\" status=\"{}\">\n{}\n</bot_reply>",
                     target_handle_name, target_id_c, delivery_id_c, final_status, text_acc
                 );
-                if sender_h.is_turn_active() {
+                // Department callbacks must enter the durable queue even while the
+                // sender is busy. Their stable delivery ID is the admission key.
+                if sender_h.is_turn_active() && sender_h.meta.lock().department_id.is_none() {
                     let _ = sender_h.submit(Submission {
                         id: format!("cb_str_{delivery_id_c}"),
                         session_id: sender_session_id,

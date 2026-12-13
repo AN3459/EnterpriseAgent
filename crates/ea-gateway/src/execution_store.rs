@@ -56,6 +56,7 @@ impl ExecutionStore {
         sub: &Submission,
         queue: &str,
         run: &ea_llm::Run,
+        source: &str,
     ) -> anyhow::Result<bool> {
         let key = request_key(sub).ok_or_else(|| anyhow::anyhow!("Missing request key"))?;
         anyhow::ensure!(
@@ -67,14 +68,18 @@ impl ExecutionStore {
             .to_string();
         let mut db = self.db.lock();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(previous)=tx.query_row("SELECT input_digest FROM task_runs WHERE session_id=? AND requester_id=? AND source='human' AND request_key=?",params![meta.session_id,caller,key],|r|r.get::<_,String>(0)).optional()?{
- anyhow::ensure!(previous==digest,"request_key_conflict");
- return Ok(false);
- }
+        if let Some(previous) = tx.query_row(
+            "SELECT input_digest FROM task_runs WHERE session_id=? AND requester_id=? AND source=? AND request_key=?",
+            params![meta.session_id,caller,source,key],
+            |r|r.get::<_,String>(0)
+        ).optional()? {
+            anyhow::ensure!(previous==digest,"request_key_conflict");
+            return Ok(false);
+        }
         let id = run.context.run_id.to_string();
         let now = now_ms();
         tx.execute("INSERT INTO task_runs(run_id,root_run_id,task_id,session_id,requester_id,agent_id,department_id,project_id,source,request_key,input_digest,payload_json,state,deadline,created_at_ms,updated_at_ms)
- VALUES(?,?,?,?,?,?,?,?,'human',?,?,?,'queued',?,?,?)",params![id,run.context.root_run_id.to_string(),meta.task_id,meta.session_id,caller,meta.agent_id,meta.department_id,meta.project_id,key,digest,serde_json::to_string(sub)?,now+3600000,now,now])?;
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)",params![id,run.context.root_run_id.to_string(),meta.task_id,meta.session_id,caller,meta.agent_id,meta.department_id,meta.project_id,source,key,digest,serde_json::to_string(sub)?,now+3600000,now,now])?;
         tx.execute(
             "INSERT INTO queue_entries(queue_id,run_id,lane_id) VALUES(?,?,?)",
             params![queue, id, meta.agent_id],

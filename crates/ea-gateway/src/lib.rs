@@ -980,7 +980,7 @@ impl GatewayState {
         match &mut sub.op {
             Op::UserTurn { author, initiator, .. } => {
                 *author = Some(authoritative_author.clone());
-                if initiator.as_deref() == Some("bot_callback") {
+                if meta.department_id.is_some() || initiator.as_deref() == Some("bot_callback") {
                     *initiator = None;
                 }
             }

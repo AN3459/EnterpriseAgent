@@ -636,6 +636,15 @@ impl TeamBotWorkCoordinator {
             submission.session_id.clone_from(&meta.session_id);
         }
         client_turn_id.get_or_insert_with(|| format!("tbct_{}", Uuid::new_v4()));
+        // Only trusted internal producers set these values. The employee
+        // submission boundary clears client-supplied initiators.
+        let source = match (summary_prompt, initiator.as_deref()) {
+            (Some(_), _) => "group",
+            (_, Some("bot_callback")) => "callback",
+            (_, Some("bot_delegation")) => "delegation",
+            (_, Some("routine")) => "routine",
+            _ => "human",
+        };
         let task_prompt = summary_prompt.unwrap_or_else(|| {
             if prompt.starts_with("<thread_origin ") {
                 return prompt
@@ -684,7 +693,7 @@ impl TeamBotWorkCoordinator {
             let mut bot = queue.lock();
             anyhow::ensure!(state.agent_store.get(&agent.id)?.is_some(), "This Team Bot was deleted");
             if task.durable && replay.is_none() {
-                if !state.executions.accept(&meta,&caller.id,&task.submission,&task.view.queue_id,&task.run)? {
+                if !state.executions.accept(&meta,&caller.id,&task.submission,&task.view.queue_id,&task.run,source)? {
                     return Ok(());
                 }
                 if matches!(task.submission.op,Op::UserTurn{delivery_mode:Some(DeliveryMode::InterruptAndSend),..})

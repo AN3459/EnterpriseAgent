@@ -236,6 +236,23 @@ async fn crash_during_running_and_queued_turns() {
                 status
             );
         }
+        let spoofed = alice.post(format!("{base}/sessions/{sid}/submit")).json(&json!({
+            "id":"spoof","session_id":sid,
+            "op":{"type":"user_turn","client_turn_id":"b","prompt":"resume once","initiator":"bot_delegation"}
+        })).send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+        assert_eq!(spoofed["run_id"], two);
+        let callback = submit(
+            &alice,
+            &base,
+            sid,
+            "callback-key",
+            "must not recover as employee",
+        )
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+        let internal = callback["run_id"].as_str().unwrap();
         let expired = submit(&alice, &base, sid, "d", "resume once")
             .await
             .json::<Value>()
@@ -243,6 +260,15 @@ async fn crash_during_running_and_queued_turns() {
             .unwrap();
         let four = expired["run_id"].as_str().unwrap();
         let db = rusqlite::Connection::open(dir.join("enterprise_agent.db")).unwrap();
+        // Simulate a callback that was waiting for the same busy lane at exit.
+        assert_eq!(
+            db.execute(
+                "UPDATE task_runs SET source='callback' WHERE run_id=? AND state='queued'",
+                [internal]
+            )
+            .unwrap(),
+            1
+        );
         assert_eq!(
             db.execute(
                 "UPDATE task_runs SET deadline=0 WHERE run_id=? AND state='queued'",
@@ -253,7 +279,7 @@ async fn crash_during_running_and_queued_turns() {
         );
         std::fs::write(
             dir.join("ids"),
-            serde_json::to_vec(&json!([sid, one, two, four])).unwrap(),
+            serde_json::to_vec(&json!([sid, one, two, four, internal])).unwrap(),
         )
         .unwrap();
         std::process::exit(73)
@@ -316,7 +342,7 @@ async fn crash_during_running_and_queued_turns() {
             db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
                 .get::<_, i64>(0))
                 .unwrap(),
-            4
+            5
         );
     }
     let resume = |run: &str, revision: i64| {
@@ -325,6 +351,11 @@ async fn crash_during_running_and_queued_turns() {
             .json(&json!({"request_key":"resume-key","expected_revision":revision}))
             .send()
     };
+    assert_eq!(resume(&ids[4], 2).await.unwrap().status(), 409);
+    assert_eq!(
+        wait_state(&alice, &base, &ids[4], "needs_review").await["revision"],
+        2
+    );
     assert_eq!(resume(&ids[1], 3).await.unwrap().status(), 409);
     assert_eq!(resume(&ids[3], 1).await.unwrap().status(), 409);
     assert_eq!(resume(&ids[3], 2).await.unwrap().status(), 202);

@@ -21,3 +21,11 @@
 部门执行使用 RunState、RunEvidence、RunFailure，兼容原 TurnEndStatus。记录回合 ID、调用消耗、可用的前后检查点、工具名与输入输出摘要。工具错误沿用核心现有的输出前缀判断，摘要不能证明测试通过。结果无独立验收证据时保持 verified=false，近期队列展示数据库实际状态。尚未接入研发与办公专用验收器。
 
 本增量分批运行 durable_run_recovery（4）、team_bot_busy_delivery_e2e（4）、team_bot_shared_workspace_and_queue（8）、notifications（3）和 department_connector_rbac（3），共 22 项通过。租约测试初版模拟模型把历史提示识别为当前请求，改为匹配完整输入行后复跑通过，保留了实际派发顺序、版本和事件数断言。
+
+## 来源隔离
+
+员工提交时由网关清除客户端指定的内部发起类型。部门队列区分 human、group、routine、delegation、callback，并按来源隔离请求键。回调沿用 delivery ID 派生的提交键，忙碌时也经过队列。恢复只接受带有员工身份的普通用户输入。后台请求缺乏可恢复的父任务或调度上下文时进入人工核对。
+
+重启测试增加两项断言。伪造委派类型的同键员工请求命中原记录。把排队记录模拟为 callback 后，重启与手动恢复均不能按员工任务执行。这项注入不覆盖完整的委派回调链路。
+
+来源隔离回归通过 durable_run_recovery（4）、group_boro_and_brain_docs（6）、team_bot_shared_workspace_and_queue（8），共 18 项。

@@ -35,7 +35,7 @@ impl GatewayState {
         let (sid,owner,agent,payload,digest,department,project)=self.executions.db.lock().query_row(
             "SELECT r.session_id,r.requester_id,r.agent_id,r.payload_json,r.input_digest,r.department_id,r.project_id
              FROM task_runs r JOIN queue_entries q USING(run_id)
-             WHERE q.queue_id=? AND r.state='queued' AND q.lease_epoch=0",
+             WHERE q.queue_id=? AND r.state='queued' AND q.lease_epoch=0 AND r.source='human'",
             [id],|r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
             r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?)))?;
         let sub: Submission = serde_json::from_str(&payload)?;
@@ -72,7 +72,7 @@ impl GatewayState {
             "Access revoked"
         );
         anyhow::ensure!(
-            matches!(&sub.op,Op::UserTurn{attachments,..} if attachments.is_empty()),
+            matches!(&sub.op,Op::UserTurn{attachments,author:Some(_),initiator:None,..} if attachments.is_empty()),
             "Review attached inputs before replay"
         );
         let handle = self
