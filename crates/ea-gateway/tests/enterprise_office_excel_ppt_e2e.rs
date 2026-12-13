@@ -321,6 +321,7 @@ async fn office_workflow_upload_patch_render_deliver_and_preview() -> anyhow::Re
                 display_text: None,
                 initiator: None,
                 delivery_mode: None,
+                in_reply_to_message_id: None,
             },
         })
         .send()

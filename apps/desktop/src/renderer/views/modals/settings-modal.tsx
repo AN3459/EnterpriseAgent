@@ -52,6 +52,18 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
   const currentPrincipal = state.authSession?.principal ?? null;
   const isSysAdmin = canConfigureSystem(currentPrincipal);
   const canCreate = canCreateTeamBot(currentPrincipal);
+  const isDeptAdmin = Boolean(
+    currentPrincipal &&
+      (state.departments ?? []).some(
+        (d) =>
+          d.status === 'active' &&
+          (d.can_manage ||
+            d.owner_principal_id === currentPrincipal.id ||
+            d.members.some(
+              (m) => m.principal_id === currentPrincipal.id && m.role === 'admin',
+            )),
+      ),
+  );
 
   const visibleNavItems = NAV_ITEMS.filter((item) => {
     if (
@@ -62,7 +74,8 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
     ) {
       return true;
     }
-    return item.id === 'principals' || item.id === 'office' ? canCreate : isSysAdmin;
+    if (item.id === 'principals') return canCreate || isDeptAdmin;
+    return item.id === 'office' ? canCreate : isSysAdmin;
   });
 
   const resolvedSection: SettingsSectionId = visibleNavItems.some((n) => n.id === initialSection)

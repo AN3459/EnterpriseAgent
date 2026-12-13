@@ -376,6 +376,7 @@ pub async fn inbound_channel_event(
             display_text: None,
             initiator: Some("channel_message".to_string()),
             delivery_mode: None,
+            in_reply_to_message_id: None,
         },
     };
     state

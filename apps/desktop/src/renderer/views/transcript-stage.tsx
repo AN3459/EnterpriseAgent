@@ -154,6 +154,12 @@ export const TranscriptStage: React.FC = () => {
     state.sessions.find((s) => s.session_id === state.selectedSessionId) ?? null;
 
   const currentPrincipal = state.authSession?.principal ?? null;
+  const activeProactiveReply =
+    state.replyToProactiveMessage &&
+    (!state.replyToProactiveMessage.sessionId ||
+      state.replyToProactiveMessage.sessionId === activeSession?.session_id)
+      ? state.replyToProactiveMessage
+      : null;
   const isSysAdmin = canConfigureSystem(currentPrincipal);
   const isTeamBot = activeAgent?.kind === 'team_bot';
   const teamBotQueue = useAgentWork(isTeamBot ? activeAgent.id : undefined)?.queue;
@@ -473,6 +479,7 @@ export const TranscriptStage: React.FC = () => {
         mentionedAgentIds: mentionedAgentIds.length > 0 ? mentionedAgentIds : undefined,
         stagedAttachments: filesToSend,
         replyToSeq: replyTarget?.seq,
+        inReplyToMessageId: promptText ? undefined : activeProactiveReply?.messageId,
         deliveryMode: showBusyDelivery ? deliveryMode : undefined,
       });
     } catch (err) {
@@ -1024,6 +1031,7 @@ export const TranscriptStage: React.FC = () => {
                 }
 
                 case 'proactive': {
+                  const meta = item.proactiveMeta;
                   rowContent = (
                     <div
                       className="sand-proactive-delivery-badge"
@@ -1032,9 +1040,38 @@ export const TranscriptStage: React.FC = () => {
                         else rowRefs.current.delete(item.id);
                       }}
                     >
-                      {item.title
-                        ? t('notifications.proactiveDelivery', { title: item.title })
-                        : t('notifications.proactiveUpdate')}
+                      <span>
+                        {item.title
+                          ? t('notifications.proactiveDelivery', { title: item.title })
+                          : t('notifications.proactiveUpdate')}
+                      </span>
+                      {meta && (
+                        <span className="sand-proactive-meta-pill">
+                          {t('notifications.proactiveMetaBadge', {
+                            runId: meta.run_id ?? meta.message_id,
+                            step: meta.step_key ?? meta.action_kind,
+                          })}
+                        </span>
+                      )}
+                      {meta?.reply_required && (
+                        <button
+                          type="button"
+                          className="sand-btn"
+                          data-size="sm"
+                          data-testid="proactive-reply-btn"
+                          onClick={() => {
+                            runtime.setReplyToProactiveMessage({
+                              messageId: meta.message_id,
+                              runId: meta.run_id ?? meta.message_id,
+                              stepKey: meta.step_key ?? meta.action_kind,
+                              sessionId: activeSession?.session_id ?? null,
+                            });
+                            textareaRef.current?.focus();
+                          }}
+                        >
+                          {t('notifications.proactiveReplyAction')}
+                        </button>
+                      )}
                     </div>
                   );
                   break;
@@ -1425,6 +1462,23 @@ export const TranscriptStage: React.FC = () => {
               ))}
             </div>
           </div>
+        </div>
+      )}
+
+      {activeProactiveReply && (
+        <div className="sand-proactive-reply-bar" data-testid="proactive-reply-banner">
+          <span>
+            {t('notifications.proactiveReplyingHint', {
+              runId: activeProactiveReply.runId,
+              step: activeProactiveReply.stepKey,
+            })}
+          </span>
+          <IconButton
+            icon="close"
+            size="sm"
+            label={t('notifications.proactiveCancelReply')}
+            onClick={() => runtime.setReplyToProactiveMessage(null)}
+          />
         </div>
       )}
 

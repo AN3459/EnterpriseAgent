@@ -107,6 +107,7 @@ export interface CoordinatorSource {
       attachments?: AttachmentRef[];
       replyToSeq?: number;
       deliveryMode?: DeliveryMode;
+      inReplyToMessageId?: string | null;
     },
   ): Promise<unknown>;
   sendSideQuestion?(
@@ -413,6 +414,7 @@ export function createCoordinatorSource(port: CoordinatorPortClient): Coordinato
             : {}),
           ...(typeof opt?.replyToSeq === 'number' ? { replyToSeq: opt.replyToSeq } : {}),
           ...(opt?.deliveryMode ? { deliveryMode: opt.deliveryMode } : {}),
+          ...(opt?.inReplyToMessageId ? { inReplyToMessageId: opt.inReplyToMessageId } : {}),
         },
         opt,
       ),

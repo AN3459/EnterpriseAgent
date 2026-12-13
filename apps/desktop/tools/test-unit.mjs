@@ -16,6 +16,7 @@ const domSuites = [
   'team-bot-delete-and-chat-flow.test.tsx',
   'create-team-bot-import-and-password.test.tsx',
   'busy-delivery-capsules.test.tsx',
+  'p7-departments-ops-proactive.test.tsx',
 ];
 const testFiles = [
   ...readdirSync('tests')

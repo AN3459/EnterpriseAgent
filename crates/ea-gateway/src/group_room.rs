@@ -931,6 +931,7 @@ pub fn spawn_group_user_turn(
             display_text: None,
             initiator: Some("group_message".to_string()),
             duplicate_task: None,
+            proactive_meta: None,
         });
         let human_event_seq = room_handle.meta.lock().last_seq;
         let (human_id, human_name) = match &resolved_author {
@@ -1194,6 +1195,7 @@ async fn run_single_group_member_turn(
             display_text: None,
             initiator: None,
             delivery_mode: None,
+            in_reply_to_message_id: None,
         },
     };
     let team_bot_busy = member.kind == AgentKind::TeamBot

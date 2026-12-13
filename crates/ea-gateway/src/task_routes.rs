@@ -167,6 +167,7 @@ fn submit_initial_prompt(
                     display_text: None,
                     initiator: None,
                     delivery_mode: None,
+                    in_reply_to_message_id: None,
                 },
             },
         )

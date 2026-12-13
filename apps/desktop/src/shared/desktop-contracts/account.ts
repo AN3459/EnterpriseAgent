@@ -12,10 +12,12 @@ import {
   rpcString,
 } from '../ipc/schema.js';
 import type {
+  AdminOpsOverview,
   AdminSystemOverview,
   AgentProfile,
   AuthSessionInfo,
   BulkImportUsersResult,
+  DepartmentView,
   EmployeeSheetResult,
   DaemonConfig,
   PrincipalRecord,
@@ -94,6 +96,38 @@ export function createAccountMethods() {
       principalId: nonBlankString,
     }),
     getAdminSystemOverview: rpcMethod<AdminSystemOverview>().noArgs,
+    getAdminOpsOverview: rpcMethod<AdminOpsOverview>().noArgs,
+    listDepartments: rpcMethod<DepartmentView[]>().noArgs,
+    createDepartment: rpcMethod<DepartmentView>().args({
+      name: nonBlankString,
+      owner_principal_id: nonBlankString,
+    }),
+    patchDepartment: rpcMethod<DepartmentView>().args({
+      departmentId: nonBlankString,
+      expected_revision: rpcNumber(),
+      name: rpcOptional(rpcString()),
+      status: rpcOptional(rpcString()),
+    }),
+    setDepartmentLeader: rpcMethod<DepartmentView>().args({
+      departmentId: nonBlankString,
+      expected_revision: rpcNumber(),
+      agent_id: agentIdField,
+      reason: nonBlankString,
+    }),
+    putDepartmentMember: rpcMethod<DepartmentView>().args({
+      departmentId: nonBlankString,
+      principalId: nonBlankString,
+      expected_revision: rpcNumber(),
+      role: nonBlankString,
+      active: rpcBoolean(),
+      is_primary: rpcOptional(rpcBoolean()),
+    }),
+    bindDepartmentBot: rpcMethod<DepartmentView>().args({
+      departmentId: nonBlankString,
+      agentId: agentIdField,
+      expected_revision: rpcNumber(),
+      job_code: nonBlankString,
+    }),
     patchUserRoleAndProfile: rpcMethod<PrincipalRecord>().args({
       userId: nonBlankString,
       system_role: rpcOptional(systemRoleField),

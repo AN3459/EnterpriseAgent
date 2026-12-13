@@ -35,6 +35,7 @@ export function planNotificationDelivery(input: {
     input.kind === 'reminder' ||
     input.kind === 'routine_report' ||
     input.kind === 'team_bot_task_status' ||
+    input.kind === 'proactive_action_required' ||
     input.kind === 'approval_required' ||
     input.kind === 'system' ||
     input.kind === 'connector_approval_required';

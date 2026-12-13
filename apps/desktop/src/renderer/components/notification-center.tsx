@@ -10,6 +10,7 @@ type Translate = ReturnType<typeof useI18n>['t'];
 function kindLabel(kind: string, t: Translate): string {
   if (kind === 'approval_required' || kind === 'connector_approval_required')
     return t('notifications.typeApproval');
+  if (kind === 'proactive_action_required') return t('notifications.proactiveActionTitle');
   if (kind === 'routine_report') return t('notifications.typeReport');
   if (kind === 'reminder') return t('notifications.typeReminder');
   return t('notifications.typeSystem');

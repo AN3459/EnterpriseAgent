@@ -29,6 +29,8 @@ import type {
   MemoryRecord,
   NotificationInbox,
   NotificationRecord,
+  ProactiveMessageRecord,
+  ProactiveResponseResult,
   SessionMeta,
   TeamContextSummaryView,
   SidebarSectionConfig,
@@ -343,6 +345,17 @@ export function createBotMethods() {
       reviewId: nonBlankString,
       decision: rpcString(),
       note: rpcOptional(rpcString()),
+    }),
+    listProactiveMessages: rpcMethod<ProactiveMessageRecord[]>().args({
+      limit: rpcOptional(rpcNumber()),
+    }),
+    respondProactiveMessage: rpcMethod<ProactiveResponseResult>().args({
+      messageId: nonBlankString,
+      response_key: rpcOptional(rpcString()),
+      action: rpcOptional(rpcString()),
+      reply_text: rpcString(),
+      expected_revision: rpcOptional(rpcNumber()),
+      selected_item_keys: rpcOptional(rpcArray(rpcString())),
     }),
     listAgentChannels: rpcMethod<ChannelInstallation[]>().args({ agentId: agentIdField }),
     connectAgentChannel: rpcMethod<ChannelInstallation>().args({

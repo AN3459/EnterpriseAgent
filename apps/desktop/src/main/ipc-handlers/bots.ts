@@ -27,6 +27,8 @@ import type {
   MemoryRecord,
   NotificationInbox,
   NotificationRecord,
+  ProactiveMessageRecord,
+  ProactiveResponseResult,
   SessionMeta,
   TeamReviewItem,
 } from '../../shared/ea-types.js';
@@ -418,6 +420,20 @@ export function createBotHandlers(host: MainHandlerHost) {
       http.post<{ delivered: boolean; agent_id: string; session_id: string }>(
         `/api/sessions/${encodeURIComponent(sessionId)}/group-turns/${encodeURIComponent(agentId)}/cancel`,
         { reason },
+      ),
+
+    listProactiveMessages: async ({ limit }: MainArguments<'listProactiveMessages'>) =>
+      http.get<ProactiveMessageRecord[]>(
+        limit ? `/api/proactive-messages?limit=${encodeURIComponent(String(limit))}` : '/api/proactive-messages',
+      ),
+
+    respondProactiveMessage: async ({
+      messageId,
+      ...body
+    }: MainArguments<'respondProactiveMessage'>) =>
+      http.post<ProactiveResponseResult>(
+        `/api/proactive-messages/${encodeURIComponent(messageId)}/responses`,
+        body,
       ),
   };
 }

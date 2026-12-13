@@ -4336,6 +4336,10 @@ code,
 }
 
 .sand-proactive-delivery-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
   align-self: center;
   margin: 10px auto 2px;
   padding: 4px 12px;
@@ -4345,6 +4349,37 @@ code,
   color: var(--sand-text-secondary);
   font-size: 11px;
   letter-spacing: 0.01em;
+}
+
+.sand-proactive-meta-pill {
+  padding: 1px 6px;
+  border-radius: var(--sand-radius-full);
+  background: var(--sand-bg-tertiary);
+  color: var(--sand-text-primary);
+  font-size: 10.5px;
+}
+
+.sand-proactive-reply-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 auto 6px;
+  padding: 6px 12px;
+  max-width: 820px;
+  width: calc(100% - 24px);
+  border-radius: var(--sand-radius-lg);
+  border: 1px solid var(--sand-border-primary-translucent);
+  background: var(--sand-bg-secondary);
+  color: var(--sand-text-primary);
+  font-size: 12px;
+}
+
+.sand-skill-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .sand-delivery-capsules {

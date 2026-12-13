@@ -6,6 +6,7 @@
 import { formatLocalizedNotification } from '../../shared/i18n/notification-copy.js';
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import type {
+  AdminOpsOverview,
   AgentKind,
   AgentMode,
   AgentProfile,
@@ -27,6 +28,7 @@ import type {
   DaemonConfig,
   DecisionKind,
   DeliveryMode,
+  DepartmentView,
   HookRuleRecord,
   HostDaemonDiagnostics,
   McpDoctorReport,
@@ -42,6 +44,8 @@ import type {
   NotificationToast,
   PeerTaskSummary,
   PrincipalRecord,
+  ProactiveMessageRecord,
+  ProactiveResponseResult,
   ProviderConfig,
   RoutineRecord,
   RoutineTrigger,
@@ -125,7 +129,18 @@ export interface StateRevisions {
   integrations: number;
   connectors: number;
   work: number;
+  departments: number;
+  workflows: number;
+  proactiveMessages: number;
+  ops: number;
   byAgent: Record<string, number>;
+}
+
+export interface ReplyToProactiveTarget {
+  messageId: string;
+  runId: string;
+  stepKey: string;
+  sessionId?: string | null;
 }
 
 export interface AppStateSnapshot {
@@ -144,6 +159,10 @@ export interface AppStateSnapshot {
   endpointSettings: DaemonEndpointSettings | null;
   agents: AgentProfile[];
   sessions: SessionMeta[];
+  departments: DepartmentView[];
+  proactiveMessages: ProactiveMessageRecord[];
+  replyToProactiveMessage: ReplyToProactiveTarget | null;
+  adminOpsOverview: AdminOpsOverview | null;
   selectedAgentId: string | null;
   selectedSessionId: string | null;
   skills: SkillRecord[];
@@ -222,6 +241,10 @@ export class AppRuntime {
       endpointSettings: null,
       agents: [],
       sessions: [],
+      departments: [],
+      proactiveMessages: [],
+      replyToProactiveMessage: null,
+      adminOpsOverview: null,
       selectedAgentId: null,
       selectedSessionId: null,
       skills: [],
@@ -255,6 +278,10 @@ export class AppRuntime {
         integrations: 0,
         connectors: 0,
         work: 0,
+        departments: 0,
+        workflows: 0,
+        proactiveMessages: 0,
+        ops: 0,
         byAgent: {},
       },
       modal: null,
@@ -436,6 +463,10 @@ export class AppRuntime {
       ...prev,
       agents: [],
       sessions: [],
+      departments: [],
+      proactiveMessages: [],
+      replyToProactiveMessage: null,
+      adminOpsOverview: null,
       sessionAttachments: {},
       notifications: [],
       unreadNotificationCount: 0,
@@ -466,6 +497,10 @@ export class AppRuntime {
         integrations: 0,
         connectors: 0,
         work: 0,
+        departments: 0,
+        workflows: 0,
+        proactiveMessages: 0,
+        ops: 0,
         byAgent: {},
       },
       errorBanner: null,
@@ -973,6 +1008,53 @@ export class AppRuntime {
       daemonConfig,
       daemonStatus,
     }));
+    await Promise.all([
+      this.refreshDepartments().catch(() => []),
+      this.refreshProactiveMessages().catch(() => []),
+    ]);
+  }
+
+  async refreshDepartments(): Promise<DepartmentView[]> {
+    const list = await this.mainRpc.listDepartments?.().catch(() => null);
+    if (!list) return [];
+    this.appStore.update((prev) => ({ ...prev, departments: list }));
+    return list;
+  }
+
+  async refreshProactiveMessages(input?: {
+    status?: string;
+    department_id?: string;
+  }): Promise<ProactiveMessageRecord[]> {
+    const list = await this.mainRpc.listProactiveMessages?.(input ?? {}).catch(() => null);
+    if (!list) return [];
+    this.appStore.update((prev) => ({ ...prev, proactiveMessages: list }));
+    return list;
+  }
+
+  async refreshAdminOpsOverview(): Promise<AdminOpsOverview | null> {
+    const overview = await this.mainRpc.getAdminOpsOverview?.().catch(() => null);
+    if (!overview) return null;
+    this.appStore.update((prev) => ({ ...prev, adminOpsOverview: overview }));
+    return overview;
+  }
+
+  setReplyToProactiveMessage(target: ReplyToProactiveTarget | null): void {
+    this.appStore.update((prev) => ({ ...prev, replyToProactiveMessage: target }));
+  }
+
+  async respondToProactiveMessage(
+    messageId: string,
+    body: {
+      reply_text: string;
+      response_key?: string;
+      action?: string;
+      expected_revision?: number;
+      selected_item_keys?: string[];
+    },
+  ): Promise<ProactiveResponseResult | null> {
+    const result = (await this.mainRpc.respondProactiveMessage?.({ messageId, ...body })) ?? null;
+    await this.refreshProactiveMessages().catch(() => []);
+    return result;
   }
 
   async refreshAgentRoutines(agentId: string): Promise<RoutineRecord[]> {
@@ -1255,6 +1337,7 @@ export class AppRuntime {
       targetAgentId?: string;
       workspaceCwd?: string;
       replyToSeq?: number;
+      inReplyToMessageId?: string;
       preferredSessionId?: string;
       deliveryMode?: DeliveryMode;
     },
@@ -1274,8 +1357,16 @@ export class AppRuntime {
       : state.selectedSessionId;
     if (!preferredSessionValid && (!sessionId || options?.targetAgentId)) {
       const targetId = options?.targetAgentId ?? state.selectedAgentId;
+      const teamFallbackId = resolveTeamEntry(
+        state.agents,
+        state.sessions,
+        state.authSession?.principal.id,
+        state.authSession?.server?.primary_leader_agent_id,
+      );
       const agent =
-        state.agents.find((a) => a.id === targetId) ?? resolvePrimaryBoroAgent(state.agents);
+        state.agents.find((a) => a.id === targetId) ??
+        resolvePrimaryBoroAgent(state.agents) ??
+        (teamFallbackId ? state.agents.find((a) => a.id === teamFallbackId) : undefined);
       if (!agent) {
         throw new Error(translate(getActiveLocale(), 'app.errors.boroUnavailable'));
       }
@@ -1345,6 +1436,13 @@ export class AppRuntime {
       (targetSession?.agent_kind === 'team_bot' || targetAgent?.kind === 'team_bot'),
     );
     const requestedDeliveryMode = options?.deliveryMode ?? 'auto';
+    const activeProactiveTarget = freshState.replyToProactiveMessage;
+    const inReplyToMessageId =
+      options?.inReplyToMessageId ??
+      (activeProactiveTarget &&
+      (!activeProactiveTarget.sessionId || activeProactiveTarget.sessionId === sessionId)
+        ? activeProactiveTarget.messageId
+        : undefined);
     const isSlashBtw = text.startsWith('/btw ');
     if ((requestedDeliveryMode === 'btw' || isSlashBtw) && coord.sendSideQuestion) {
       const cleanQuestion = isSlashBtw ? text.slice('/btw '.length).trimStart() : text;
@@ -1356,7 +1454,7 @@ export class AppRuntime {
       return;
     }
 
-    if (requestedDeliveryMode === 'steer' && isTeamBotSession) {
+    if (requestedDeliveryMode === 'steer' && isTeamBotSession && !inReplyToMessageId) {
       await coord.sendPrompt(sessionId!, text, {
         mentionedAgentIds: options?.mentionedAgentIds,
         author,
@@ -1368,6 +1466,7 @@ export class AppRuntime {
     }
 
     if (
+      !inReplyToMessageId &&
       requestedDeliveryMode !== 'queue' &&
       shouldSendAsSteer({
         isGroupChat: sessionIsGroup(targetSession),
@@ -1384,8 +1483,12 @@ export class AppRuntime {
       author,
       attachments: uploadedRefs.length > 0 ? uploadedRefs : undefined,
       replyToSeq: options?.replyToSeq,
+      ...(inReplyToMessageId ? { inReplyToMessageId } : {}),
       ...(requestedDeliveryMode !== 'auto' ? { deliveryMode: requestedDeliveryMode } : {}),
     });
+    if (inReplyToMessageId) {
+      this.appStore.update((prev) => ({ ...prev, replyToProactiveMessage: null }));
+    }
   }
 
   /**
@@ -1491,7 +1594,18 @@ export class AppRuntime {
   async openPrimaryChat(): Promise<void> {
     const state = this.appStore.get();
     const boro = resolvePrimaryBoroAgent(state.agents);
-    if (!boro) return;
+    if (!boro) {
+      const entryId = resolveTeamEntry(
+        state.agents,
+        state.sessions,
+        state.authSession?.principal.id,
+        state.authSession?.server?.primary_leader_agent_id,
+      );
+      if (entryId) {
+        await this.selectAgent(entryId);
+      }
+      return;
+    }
     const primarySession = state.sessions.find(
       (s) =>
         s.agent_id === boro.id &&
@@ -1902,6 +2016,19 @@ export class AppRuntime {
     } else if (notification.kind === 'team_bot_task_status' && notification.agent_id) {
       await this.selectAgent(notification.agent_id).catch(() => {});
     }
+    if (notification.proactive_message_id) {
+      const existing = this.appStore
+        .get()
+        .proactiveMessages.find((m) => m.message_id === notification.proactive_message_id);
+      if (!existing || existing.reply_required) {
+        this.setReplyToProactiveMessage({
+          messageId: notification.proactive_message_id,
+          runId: existing?.run_id ?? notification.run_id ?? '',
+          stepKey: existing?.step_key ?? 'reply',
+          sessionId: notification.target_session_id ?? null,
+        });
+      }
+    }
   }
 
   async markNotificationRead(id: string): Promise<void> {
@@ -2005,6 +2132,7 @@ export class AppRuntime {
     const known = new Set([
       'routines', 'memoryFacts', 'teamSummary', 'memoryDoc', 'soulProfile', 'soulDoc',
       'skills', 'secrets', 'reviews', 'tasks', 'artifacts', 'sessions', 'integrations', 'connectors', 'work', 'queue', 'agentCatalog',
+      'departments', 'workflows', 'proactiveMessages', 'ops',
     ]);
     const supported = [...new Set(families.filter((family) => known.has(family)))];
     if (supported.length === 0) return;
@@ -2104,6 +2232,16 @@ export class AppRuntime {
       bump({ integrations: 1 });
       void this.refreshGlobalIntegrations();
     }
+    if (supported.includes('departments')) {
+      bump({ departments: 1 });
+      void this.refreshDepartments().catch(() => {});
+    }
+    if (supported.includes('workflows')) bump({ workflows: 1 });
+    if (supported.includes('proactiveMessages')) {
+      bump({ proactiveMessages: 1 });
+      void this.refreshProactiveMessages().catch(() => {});
+    }
+    if (supported.includes('ops')) bump({ ops: 1 });
   }
 
   private refreshMemorySlot(agentId: string): void {

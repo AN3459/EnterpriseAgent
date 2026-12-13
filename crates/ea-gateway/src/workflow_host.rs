@@ -752,6 +752,7 @@ impl WorkflowHost for GatewayWorkflowHost {
                             display_text: None,
                             initiator: Some("bot_delegation".into()),
                             delivery_mode: None,
+                            in_reply_to_message_id: None,
                         },
                     },
                     None,

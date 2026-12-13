@@ -151,6 +151,47 @@ export function createAccountHandlers(host: MainHandlerHost) {
 
     getAdminSystemOverview: async () => http.get<AdminSystemOverview>('/api/admin/overview'),
 
+    getAdminOpsOverview: async () =>
+      http.get<import('../../shared/ea-types.js').AdminOpsOverview>('/api/admin/ops/overview'),
+
+    listDepartments: async () =>
+      http.get<import('../../shared/ea-types.js').DepartmentView[]>('/api/departments'),
+
+    createDepartment: async (args: MainArguments<'createDepartment'>) =>
+      http.post<import('../../shared/ea-types.js').DepartmentView>('/api/departments', args),
+
+    patchDepartment: async ({ departmentId, ...body }: MainArguments<'patchDepartment'>) =>
+      http.patch<import('../../shared/ea-types.js').DepartmentView>(
+        `/api/departments/${encodeURIComponent(departmentId)}`,
+        body,
+      ),
+
+    setDepartmentLeader: async ({ departmentId, ...body }: MainArguments<'setDepartmentLeader'>) =>
+      http.put<import('../../shared/ea-types.js').DepartmentView>(
+        `/api/departments/${encodeURIComponent(departmentId)}/leader`,
+        body,
+      ),
+
+    putDepartmentMember: async ({
+      departmentId,
+      principalId,
+      ...body
+    }: MainArguments<'putDepartmentMember'>) =>
+      http.put<import('../../shared/ea-types.js').DepartmentView>(
+        `/api/departments/${encodeURIComponent(departmentId)}/members/${encodeURIComponent(principalId)}`,
+        body,
+      ),
+
+    bindDepartmentBot: async ({
+      departmentId,
+      agentId,
+      ...body
+    }: MainArguments<'bindDepartmentBot'>) =>
+      http.put<import('../../shared/ea-types.js').DepartmentView>(
+        `/api/departments/${encodeURIComponent(departmentId)}/bots/${encodeURIComponent(agentId)}`,
+        body,
+      ),
+
     patchUserRoleAndProfile: async ({
       userId,
       ...body

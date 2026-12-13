@@ -30,12 +30,26 @@ impl NotificationStore {
                  target_session_id TEXT,
                  report_session_id TEXT,
                  routine_id TEXT,
+                 proactive_message_id TEXT,
+                 run_id TEXT,
                  read_at_ms INTEGER,
                  created_at_ms INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_notifications_recipient
                  ON notifications(recipient_principal_id, created_at_ms DESC);",
         )?;
+        for col in ["proactive_message_id", "run_id"] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('notifications') WHERE name=?1)",
+                    [col],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if !exists {
+                conn.execute(&format!("ALTER TABLE notifications ADD COLUMN {col} TEXT"), [])?;
+            }
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -55,6 +69,38 @@ impl NotificationStore {
         report_session_id: Option<&str>,
         routine_id: Option<&str>,
     ) -> anyhow::Result<NotificationRecord> {
+        self.insert_with_proactive(
+            recipient_principal_id,
+            kind,
+            priority,
+            title,
+            body,
+            agent_id,
+            agent_name,
+            target_session_id,
+            report_session_id,
+            routine_id,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_with_proactive(
+        &self,
+        recipient_principal_id: &str,
+        kind: &str,
+        priority: NotificationPriority,
+        title: &str,
+        body: &str,
+        agent_id: Option<&str>,
+        agent_name: Option<&str>,
+        target_session_id: Option<&str>,
+        report_session_id: Option<&str>,
+        routine_id: Option<&str>,
+        proactive_message_id: Option<&str>,
+        run_id: Option<&str>,
+    ) -> anyhow::Result<NotificationRecord> {
         let clean_title = xai_grok_secrets::redact_secrets(title);
         let clean_body = xai_grok_secrets::redact_secrets(body);
         let rec = NotificationRecord {
@@ -69,6 +115,8 @@ impl NotificationStore {
             target_session_id: target_session_id.map(ToString::to_string),
             report_session_id: report_session_id.map(ToString::to_string),
             routine_id: routine_id.map(ToString::to_string),
+            proactive_message_id: proactive_message_id.map(ToString::to_string),
+            run_id: run_id.map(ToString::to_string),
             read_at_ms: None,
             created_at_ms: now_ms(),
         };
@@ -76,8 +124,9 @@ impl NotificationStore {
         conn.execute(
             "INSERT INTO notifications (
                id, recipient_principal_id, kind, priority, title, body, agent_id, agent_name,
-               target_session_id, report_session_id, routine_id, read_at_ms, created_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12)",
+               target_session_id, report_session_id, routine_id, proactive_message_id, run_id,
+               read_at_ms, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14)",
             params![
                 rec.id,
                 rec.recipient_principal_id,
@@ -90,6 +139,8 @@ impl NotificationStore {
                 rec.target_session_id,
                 rec.report_session_id,
                 rec.routine_id,
+                rec.proactive_message_id,
+                rec.run_id,
                 rec.created_at_ms,
             ],
         )?;
@@ -117,7 +168,7 @@ impl NotificationStore {
             let mut stmt = conn.prepare(
                 "SELECT id, recipient_principal_id, kind, priority, title, body, agent_id,
                         agent_name, target_session_id, report_session_id, routine_id,
-                        read_at_ms, created_at_ms
+                        proactive_message_id, run_id, read_at_ms, created_at_ms
                  FROM notifications WHERE recipient_principal_id = ?1 AND read_at_ms IS NULL
                  ORDER BY created_at_ms DESC LIMIT ?2",
             )?;
@@ -128,7 +179,7 @@ impl NotificationStore {
             let mut stmt = conn.prepare(
                 "SELECT id, recipient_principal_id, kind, priority, title, body, agent_id,
                         agent_name, target_session_id, report_session_id, routine_id,
-                        read_at_ms, created_at_ms
+                        proactive_message_id, run_id, read_at_ms, created_at_ms
                  FROM notifications WHERE recipient_principal_id = ?1
                  ORDER BY created_at_ms DESC LIMIT ?2",
             )?;
@@ -216,8 +267,10 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NotificationRecord> {
         target_session_id: row.get(8).ok().flatten(),
         report_session_id: row.get(9).ok().flatten(),
         routine_id: row.get(10).ok().flatten(),
-        read_at_ms: row.get(11).ok().flatten(),
-        created_at_ms: row.get(12)?,
+        proactive_message_id: row.get(11).ok().flatten(),
+        run_id: row.get(12).ok().flatten(),
+        read_at_ms: row.get(13).ok().flatten(),
+        created_at_ms: row.get(14)?,
     })
 }
 

@@ -84,3 +84,65 @@ it.each([
     }
   },
 );
+
+it.each(['zh-CN', 'en-US', 'ja-JP'] as const)(
+  'renders proactive_action_required notification at system level in %s',
+  async (locale) => {
+    setActiveLocale(locale);
+    const showNativeNotification = vi.fn(async () => ({ delivered: true }));
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('grokDesktop', { isSmokeTest: false, mainRpc: { showNativeNotification } });
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+
+    const proactiveRecord: NotificationRecord = {
+      id: 'notif_proactive_1',
+      recipient_principal_id: 'usr_bob',
+      kind: 'proactive_action_required',
+      priority: 'urgent',
+      title: '',
+      body: 'Confirm database migration order',
+      target_session_id: 'sess_dm_leader',
+      proactive_message_id: 'pmsg_99',
+      run_id: 'run_42',
+      created_at_ms: Date.now(),
+    };
+
+    const runtime = new AppRuntime();
+    runtime.boot = async () => {};
+    runtime.appStore.update((state) => ({
+      ...state,
+      selectedSessionId: 'sess_dm_leader',
+      notificationCenterOpen: true,
+      notifications: [proactiveRecord],
+    }));
+
+    const container = document.createElement('div');
+    const view = createRoot(container);
+    try {
+      await act(async () => {
+        view.render(
+          <AppRuntimeProvider runtime={runtime}>
+            <NotificationCenter />
+          </AppRuntimeProvider>,
+        );
+        await runtime['deliverNotification'](proactiveRecord, 1);
+      });
+      const expectedTitle = translate(locale, 'notifications.proactiveActionTitle');
+      expect(showNativeNotification).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: expectedTitle,
+          body: 'Confirm database migration order',
+        }),
+      );
+      expect(container.querySelector('.sand-notification-kind')?.textContent).toBe(expectedTitle);
+      expect(container.querySelector('.sand-notification-card strong')?.textContent).toBe(
+        expectedTitle,
+      );
+    } finally {
+      await act(async () => {
+        view.unmount();
+      });
+    }
+  },
+);

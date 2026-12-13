@@ -343,6 +343,7 @@ async fn notify_user_tool_and_approval_urgent_notification_e2e() {
                 display_text: None,
                 initiator: None,
                 delivery_mode: None,
+                in_reply_to_message_id: None,
             },
         })
         .unwrap();

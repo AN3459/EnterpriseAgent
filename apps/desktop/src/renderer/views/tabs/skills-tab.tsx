@@ -118,12 +118,34 @@ export const SkillsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
         ) : (
           state.skills.map((skill) => {
             const label = skill.title || skill.name;
+            const metaTags = [
+              skill.version ? t('adminConsole.skillVersionLabel', { version: skill.version }) : null,
+              skill.revoked ? t('adminConsole.skillRevokedBadge') : null,
+              skill.allowed_job_codes && skill.allowed_job_codes.length > 0
+                ? t('adminConsole.skillJobScopeLabel', { jobs: skill.allowed_job_codes.join(', ') })
+                : null,
+              skill.scope === 'workspace' ? t('tabs.skills.workspace') : null,
+            ].filter(Boolean);
             return (
               <React.Fragment key={skill.name}>
                 <CardItem
-                  title={label}
+                  title={
+                    <span className="sand-skill-title-row">
+                      <span>{label}</span>
+                      {skill.version && (
+                        <span className="sand-lead-pill" data-testid={`skill-version-${skill.name}`}>
+                          {t('adminConsole.skillVersionLabel', { version: skill.version })}
+                        </span>
+                      )}
+                      {skill.revoked && (
+                        <span className="sand-standing-lock-badge" data-testid={`skill-revoked-${skill.name}`}>
+                          {t('adminConsole.skillRevokedBadge')}
+                        </span>
+                      )}
+                    </span>
+                  }
                   description={
-                    skill.scope === 'workspace' ? (
+                    metaTags.length > 0 ? (
                       <>
                         {skill.description && (
                           <>
@@ -131,7 +153,7 @@ export const SkillsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
                             <br />
                           </>
                         )}
-                        {t('tabs.skills.workspace')}
+                        <span>{metaTags.join(' · ')}</span>
                       </>
                     ) : (
                       skill.description
@@ -142,7 +164,7 @@ export const SkillsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
                       <input
                         type="checkbox"
                         aria-label={t('tabs.skills.enable', { name: label })}
-                        disabled={!editable || busy}
+                        disabled={!editable || busy || Boolean(skill.revoked)}
                         checked={agent.skill_names.includes(skill.name)}
                         onChange={() => void toggleSkill(skill.name)}
                       />

@@ -1,8 +1,10 @@
 import React from 'react';
 import type {
+  AdminOpsOverview,
   AdminSystemOverview,
   AdminUserSummary,
   AgentProfile,
+  DepartmentView,
   PrincipalRecord,
   SystemRole,
 } from '../../../shared/ea-types.js';
@@ -19,7 +21,7 @@ import { canConfigureSystem, canCreateTeamBot } from '../../bot-config-navigatio
 import { BulkUserImportDialog } from './bulk-user-import-dialog.js';
 import { profileSaveError } from './profile-save-error.js';
 
-type Tab = 'users' | 'bots' | 'groups';
+type Tab = 'users' | 'bots' | 'groups' | 'departments' | 'ops';
 
 const PROFILE_FIELDS = [
   ['display_name', 'adminConsole.adminDisplayName'],
@@ -67,11 +69,37 @@ export const AdminConsolePanel: React.FC = () => {
   const state = useAppState();
   const { t } = useI18n();
   const [overview, setOverview] = React.useState<AdminSystemOverview | null>(null);
+  const [departments, setDepartments] = React.useState<DepartmentView[]>(() => state.departments ?? []);
+  const [opsOverview, setOpsOverview] = React.useState<AdminOpsOverview | null>(
+    () => state.adminOpsOverview ?? null,
+  );
   const principal = state.authSession?.principal;
   const systemAdmin = canConfigureSystem(principal);
   const canCreate = canCreateTeamBot(principal);
-  const [selectedTab, setTab] = React.useState<Tab>('users');
-  const tab = systemAdmin ? selectedTab : 'bots';
+  const isDeptAdmin = React.useMemo(
+    () =>
+      Boolean(
+        principal &&
+          departments.some(
+            (d) =>
+              d.status === 'active' &&
+              (d.can_manage ||
+                d.owner_principal_id === principal.id ||
+                d.members.some(
+                  (m) => m.principal_id === principal.id && m.role === 'admin',
+                )),
+          ),
+      ),
+    [departments, principal],
+  );
+  const [selectedTab, setTab] = React.useState<Tab>(() => (systemAdmin ? 'users' : 'departments'));
+  const tab: Tab = systemAdmin
+    ? selectedTab
+    : isDeptAdmin
+      ? selectedTab === 'ops' || selectedTab === 'bots' || selectedTab === 'departments'
+        ? selectedTab
+        : 'departments'
+      : 'bots';
   const [showImport, setShowImport] = React.useState(false);
   const [botQuery, setBotQuery] = React.useState('');
   const [profileEditor, setProfileEditor] = React.useState<ProfileEditor | null>(null);
@@ -93,17 +121,43 @@ export const AdminConsolePanel: React.FC = () => {
   const [newUser, setNewUser] = React.useState(EMPTY_NEW_USER);
   const [showNewUser, setShowNewUser] = React.useState(false);
   const [groupPick, setGroupPick] = React.useState<Record<string, string>>({});
+  const [newDeptName, setNewDeptName] = React.useState('');
+  const [newDeptOwnerId, setNewDeptOwnerId] = React.useState('');
+  const [deptLeaderPick, setDeptLeaderPick] = React.useState<Record<string, string>>({});
+  const [deptMemberPick, setDeptMemberPick] = React.useState<Record<string, string>>({});
+  const [deptBotPick, setDeptBotPick] = React.useState<Record<string, string>>({});
+  const [deptJobCode, setDeptJobCode] = React.useState<Record<string, string>>({});
 
   const load = React.useCallback(async () => {
-    if (!systemAdmin) return;
     try {
-      const next = await runtime.mainRpc.getAdminSystemOverview();
-      setOverview(next);
+      const [sysNext, deptsNext] = await Promise.all([
+        systemAdmin ? runtime.mainRpc.getAdminSystemOverview?.() : Promise.resolve(null),
+        runtime.mainRpc.listDepartments?.(),
+      ]);
+      if (sysNext) setOverview(sysNext);
+      const nextDepts = deptsNext ?? (state.departments ?? []);
+      setDepartments(nextDepts);
+      const deptAdmin = Boolean(
+        principal &&
+          nextDepts.some(
+            (d) =>
+              d.status === 'active' &&
+              (d.can_manage ||
+                d.owner_principal_id === principal.id ||
+                d.members.some(
+                  (m) => m.principal_id === principal.id && m.role === 'admin',
+                )),
+          ),
+      );
+      if (systemAdmin || deptAdmin) {
+        const opsNext = await runtime.mainRpc.getAdminOpsOverview?.().catch(() => null);
+        if (opsNext) setOpsOverview(opsNext);
+      }
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
-  }, [runtime, systemAdmin]);
+  }, [principal, runtime, state.departments, systemAdmin]);
 
   React.useEffect(() => {
     void load();
@@ -302,6 +356,115 @@ export const AdminConsolePanel: React.FC = () => {
     }
   };
 
+  const teamBotsList = React.useMemo(
+    () =>
+      overview?.virtual_employees ??
+      state.agents.filter((agent) => agent.kind === 'team_bot'),
+    [overview?.virtual_employees, state.agents],
+  );
+
+  const createDepartment = async () => {
+    const name = newDeptName.trim();
+    const ownerId = newDeptOwnerId || principal?.id || '';
+    if (!name || !ownerId || saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await runtime.mainRpc.createDepartment?.({ name, owner_principal_id: ownerId });
+      setNewDeptName('');
+      await load();
+      await runtime.refreshDepartments?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const activateDepartment = async (dept: DepartmentView) => {
+    if (saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await runtime.mainRpc.patchDepartment?.({
+        departmentId: dept.id,
+        status: 'active',
+        expected_revision: dept.revision,
+      });
+      await load();
+      await runtime.refreshDepartments?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const rotateDepartmentLeader = async (dept: DepartmentView) => {
+    const leaderId = deptLeaderPick[dept.id];
+    if (!leaderId || saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await runtime.mainRpc.setDepartmentLeader?.({
+        departmentId: dept.id,
+        agent_id: leaderId,
+        reason: 'admin_console_rotate',
+        expected_revision: dept.revision,
+      });
+      await load();
+      await runtime.refreshAuthAndCatalog();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const addDepartmentMember = async (dept: DepartmentView) => {
+    const memberId = deptMemberPick[dept.id];
+    if (!memberId || saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await runtime.mainRpc.putDepartmentMember?.({
+        departmentId: dept.id,
+        principalId: memberId,
+        role: 'member',
+        active: true,
+        expected_revision: dept.revision,
+      });
+      setDeptMemberPick((prev) => ({ ...prev, [dept.id]: '' }));
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const bindDepartmentBot = async (dept: DepartmentView) => {
+    const botId = deptBotPick[dept.id];
+    if (!botId || saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await runtime.mainRpc.bindDepartmentBot?.({
+        departmentId: dept.id,
+        agentId: botId,
+        job_code: deptJobCode[dept.id]?.trim() || 'general',
+        expected_revision: dept.revision,
+      });
+      setDeptBotPick((prev) => ({ ...prev, [dept.id]: '' }));
+      setDeptJobCode((prev) => ({ ...prev, [dept.id]: '' }));
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const normalizedQuery = query.trim().toLowerCase();
   const users = (overview?.users ?? []).filter((u) => {
     if (roleFilter !== 'all' && u.principal.system_role !== roleFilter) return false;
@@ -358,16 +521,26 @@ export const AdminConsolePanel: React.FC = () => {
         </div>
       )}
 
-      {systemAdmin && (
+      {(systemAdmin || isDeptAdmin) && (
         <SegmentedControl<Tab>
           ariaLabel={t('adminConsole.adminTitle')}
           value={tab}
           onChange={setTab}
-          options={[
-            { value: 'users', label: t('adminConsole.adminUsers') },
-            { value: 'bots', label: t('adminConsole.adminBots') },
-            { value: 'groups', label: t('adminConsole.adminGroups') },
-          ]}
+          options={
+            systemAdmin
+              ? [
+                  { value: 'users', label: t('adminConsole.adminUsers') },
+                  { value: 'bots', label: t('adminConsole.adminBots') },
+                  { value: 'groups', label: t('adminConsole.adminGroups') },
+                  { value: 'departments', label: t('adminConsole.adminDepartments') },
+                  { value: 'ops', label: t('adminConsole.adminOps') },
+                ]
+              : [
+                  { value: 'departments', label: t('adminConsole.adminDepartments') },
+                  { value: 'ops', label: t('adminConsole.adminOps') },
+                  { value: 'bots', label: t('adminConsole.adminBots') },
+                ]
+          }
         />
       )}
 
@@ -797,6 +970,286 @@ export const AdminConsolePanel: React.FC = () => {
               </div>
             </div>
           ))}
+        </div>
+      )}
+
+      {tab === 'departments' && (
+        <div className="sand-admin-list" data-testid="admin-departments-list">
+          {systemAdmin && (
+            <form
+              className="sand-admin-new-user"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void createDepartment();
+              }}
+            >
+              <div className="sand-row-2">
+                <CardField label={t('adminConsole.deptCreateTitle')}>
+                  <input
+                    data-testid="admin-dept-name-input"
+                    placeholder={t('adminConsole.deptNamePlaceholder')}
+                    value={newDeptName}
+                    onChange={(e) => setNewDeptName(e.target.value)}
+                  />
+                </CardField>
+                <CardField label={t('adminConsole.deptOwnerLabel')}>
+                  <select
+                    data-testid="admin-dept-owner-select"
+                    value={newDeptOwnerId || principal?.id || ''}
+                    onChange={(e) => setNewDeptOwnerId(e.target.value)}
+                    aria-label={t('adminConsole.deptOwnerLabel')}
+                  >
+                    {(overview?.users.map((u) => u.principal) ?? state.principals).map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.display_name} ({p.employee_id || p.id})
+                      </option>
+                    ))}
+                  </select>
+                </CardField>
+              </div>
+              <div className="sand-admin-create-action">
+                <button
+                  type="submit"
+                  className="sand-btn"
+                  data-variant="primary"
+                  data-testid="admin-create-dept-btn"
+                  disabled={saving || !newDeptName.trim()}
+                >
+                  {t('adminConsole.deptCreateBtn')}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {departments.map((dept) => {
+            const statusLabel =
+              dept.status === 'active'
+                ? t('adminConsole.deptStatusActive')
+                : dept.status === 'disabled'
+                  ? t('adminConsole.deptStatusDisabled')
+                  : t('adminConsole.deptStatusDraft');
+            const leaderBot = teamBotsList.find((b) => b.id === dept.leader_agent_id);
+            const deptUsers = overview?.users.map((u) => u.principal) ?? state.principals;
+            return (
+              <div className="sand-admin-card" key={dept.id} data-testid={`dept-card-${dept.id}`}>
+                <div className="sand-admin-card__head">
+                  <div>
+                    <strong>{dept.name}</strong>
+                    <span>
+                      {statusLabel} · {t('adminConsole.deptRevision', { rev: String(dept.revision) })} ·{' '}
+                      {t('adminConsole.adminOwner')}:{' '}
+                      {principalsById.get(dept.owner_principal_id)?.display_name ??
+                        dept.owner_principal_id}
+                    </span>
+                    <small>
+                      {t('adminConsole.deptLeaderLabel')}:{' '}
+                      {leaderBot ? `${leaderBot.name} (@${leaderBot.handle})` : dept.leader_agent_id || '—'} ·{' '}
+                      {t('adminConsole.adminMembers', { count: dept.members.length })}
+                    </small>
+                  </div>
+                </div>
+
+                <div className="sand-admin-badges">
+                  <span>{statusLabel}</span>
+                  {dept.bots.map((binding) => {
+                    const boundBot = teamBotsList.find((b) => b.id === binding.agent_id);
+                    return (
+                      <span key={binding.agent_id}>
+                        {boundBot?.name ?? binding.agent_id}
+                        {binding.job_code ? ` (${binding.job_code})` : ''}
+                        {binding.is_leader || binding.agent_id === dept.leader_agent_id
+                          ? ` · ${t('adminConsole.leaderBadge')}`
+                          : ''}
+                      </span>
+                    );
+                  })}
+                </div>
+
+                <div className="sand-admin-card__actions">
+                  {dept.status === 'draft' && (
+                    <button
+                      type="button"
+                      className="sand-btn"
+                      data-size="sm"
+                      data-variant="primary"
+                      data-testid={`dept-activate-${dept.id}`}
+                      disabled={saving || !dept.leader_agent_id}
+                      onClick={() => void activateDepartment(dept)}
+                    >
+                      {t('adminConsole.deptActivateBtn')}
+                    </button>
+                  )}
+
+                  <select
+                    value={deptLeaderPick[dept.id] ?? ''}
+                    onChange={(e) =>
+                      setDeptLeaderPick((prev) => ({ ...prev, [dept.id]: e.target.value }))
+                    }
+                    aria-label={t('adminConsole.deptLeaderLabel')}
+                  >
+                    <option value="">{t('adminConsole.deptLeaderLabel')}</option>
+                    {teamBotsList.map((bot) => (
+                      <option key={bot.id} value={bot.id}>
+                        {bot.name} (@{bot.handle})
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="sand-btn"
+                    data-size="sm"
+                    data-testid={`dept-set-leader-${dept.id}`}
+                    disabled={saving || !deptLeaderPick[dept.id]}
+                    onClick={() => void rotateDepartmentLeader(dept)}
+                  >
+                    {t('adminConsole.deptRotateLeaderBtn')}
+                  </button>
+
+                  <select
+                    value={deptBotPick[dept.id] ?? ''}
+                    onChange={(e) =>
+                      setDeptBotPick((prev) => ({ ...prev, [dept.id]: e.target.value }))
+                    }
+                    aria-label={t('adminConsole.deptBindBotBtn')}
+                  >
+                    <option value="">{t('adminConsole.adminBots')}</option>
+                    {teamBotsList.map((bot) => (
+                      <option key={bot.id} value={bot.id}>
+                        {bot.name} (@{bot.handle})
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    placeholder={t('adminConsole.deptJobCodePlaceholder')}
+                    value={deptJobCode[dept.id] ?? ''}
+                    onChange={(e) =>
+                      setDeptJobCode((prev) => ({ ...prev, [dept.id]: e.target.value }))
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="sand-btn"
+                    data-size="sm"
+                    data-testid={`dept-bind-bot-${dept.id}`}
+                    disabled={saving || !deptBotPick[dept.id]}
+                    onClick={() => void bindDepartmentBot(dept)}
+                  >
+                    {t('adminConsole.deptBindBotBtn')}
+                  </button>
+
+                  <select
+                    value={deptMemberPick[dept.id] ?? ''}
+                    onChange={(e) =>
+                      setDeptMemberPick((prev) => ({ ...prev, [dept.id]: e.target.value }))
+                    }
+                    aria-label={t('adminConsole.adminSelectUser')}
+                  >
+                    <option value="">{t('adminConsole.adminSelectUser')}</option>
+                    {deptUsers
+                      .filter((p) => !dept.members.some((m) => m.principal_id === p.id))
+                      .map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.display_name} ({p.employee_id || p.id})
+                        </option>
+                      ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="sand-btn"
+                    data-size="sm"
+                    data-testid={`dept-add-member-${dept.id}`}
+                    disabled={saving || !deptMemberPick[dept.id]}
+                    onClick={() => void addDepartmentMember(dept)}
+                  >
+                    {t('adminConsole.adminAddMember')}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+          {departments.length === 0 && (
+            <div className="sand-admin-empty">{t('adminConsole.adminNoResults')}</div>
+          )}
+        </div>
+      )}
+
+      {tab === 'ops' && (
+        <div className="sand-admin-list" data-testid="admin-ops-panel">
+          {!opsOverview ? (
+            <div className="sand-admin-empty">{t('adminConsole.adminNoResults')}</div>
+          ) : (
+            <>
+              <div className="sand-admin-stats">
+                <div className="sand-admin-stat" data-testid="ops-pool-card">
+                  <strong>{opsOverview.inference_pool.running}</strong>
+                  <span>{t('adminConsole.opsPoolLoad')}</span>
+                  <small>
+                    {t('adminConsole.opsRunningPending', {
+                      running: String(opsOverview.inference_pool.running),
+                      pending: String(opsOverview.inference_pool.pending),
+                      maxInFlight: String(opsOverview.inference_pool.max_in_flight),
+                      maxPending: String(opsOverview.inference_pool.max_pending),
+                    })}
+                  </small>
+                </div>
+                <div className="sand-admin-stat" data-testid="ops-queue-card">
+                  <strong>
+                    {opsOverview.queue_summary.queued_runs +
+                      opsOverview.queue_summary.waiting_approval_runs +
+                      opsOverview.queue_summary.waiting_child_runs}
+                  </strong>
+                  <span>{t('adminConsole.opsQueueSummary')}</span>
+                  <small>
+                    {t('adminConsole.opsQueueStats', {
+                      queued: String(opsOverview.queue_summary.queued_runs),
+                      waitingApproval: String(opsOverview.queue_summary.waiting_approval_runs),
+                      waitingChild: String(opsOverview.queue_summary.waiting_child_runs),
+                      failures: String(opsOverview.queue_summary.recent_failures_24h),
+                    })}
+                  </small>
+                </div>
+                <div className="sand-admin-stat" data-testid="ops-storage-card">
+                  <strong>{opsOverview.storage.backup_status}</strong>
+                  <span>{t('adminConsole.adminOps')}</span>
+                  <small>
+                    {t('adminConsole.opsStorageStatus', {
+                      bytes: String(opsOverview.storage.db_bytes),
+                      status: opsOverview.storage.backup_status,
+                    })}
+                  </small>
+                </div>
+              </div>
+
+              {opsOverview.departments.map((deptStat) => (
+                <div
+                  className="sand-admin-card"
+                  key={deptStat.department_id}
+                  data-testid={`ops-dept-${deptStat.department_id}`}
+                >
+                  <div className="sand-admin-card__head">
+                    <div>
+                      <strong>{deptStat.department_name}</strong>
+                      <span>
+                        {t('adminConsole.opsSuccessRate', {
+                          rate: String(deptStat.success_rate_pct),
+                          completed: String(deptStat.completed_runs),
+                          total: String(deptStat.total_runs),
+                        })}
+                      </span>
+                      <small>
+                        {t('adminConsole.opsQueueStats', {
+                          queued: String(opsOverview.queue_summary.queued_runs),
+                          waitingApproval: String(opsOverview.queue_summary.waiting_approval_runs),
+                          waitingChild: String(deptStat.active_runs),
+                          failures: String(deptStat.failed_runs),
+                        })}
+                      </small>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </>
+          )}
         </div>
       )}
 

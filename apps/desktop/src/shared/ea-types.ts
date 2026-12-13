@@ -226,6 +226,124 @@ export interface AdminSystemStats {
   total_personal_bots: number;
 }
 
+export interface DepartmentMembership {
+  principal_id: string;
+  role: 'admin' | 'member';
+  status: 'active' | 'inactive';
+  is_primary: boolean;
+}
+
+export interface DepartmentBotView {
+  agent_id: string;
+  job_code: string;
+  status: 'active' | 'retiring' | 'archived';
+  is_leader: boolean;
+}
+
+export interface DepartmentView {
+  id: string;
+  name: string;
+  owner_principal_id: string;
+  leader_agent_id?: string | null;
+  status: 'draft' | 'active' | 'disabled';
+  revision: number;
+  can_manage: boolean;
+  members: DepartmentMembership[];
+  bots: DepartmentBotView[];
+}
+
+export interface ProactiveMessageItemRecord {
+  item_key: string;
+  project_id: string;
+  run_id?: string | null;
+  step_key?: string | null;
+  expected_revision: number;
+  recipient_id: string;
+  state: string;
+}
+
+export interface ProactiveMessageMeta {
+  message_id: string;
+  run_id?: string | null;
+  step_key?: string | null;
+  reply_required: boolean;
+  action_kind: string;
+  department_id?: string | null;
+  speaker_agent_id?: string | null;
+  origin_agent_id?: string | null;
+  expires_at_ms?: number | null;
+  item_keys?: string[];
+}
+
+export interface ProactiveMessageRecord {
+  message_id: string;
+  event_key: string;
+  run_id?: string | null;
+  step_key?: string | null;
+  department_id?: string | null;
+  origin_agent_id?: string | null;
+  speaker_agent_id: string;
+  recipient_id: string;
+  target_session_id?: string | null;
+  expected_revision: number;
+  action_kind: string;
+  reply_required: boolean;
+  title: string;
+  body: string;
+  delivery_state: string;
+  reply_state: string;
+  expires_at_ms?: number | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+  items: ProactiveMessageItemRecord[];
+}
+
+export interface ProactiveResponseResult {
+  status: string;
+  message_id: string;
+  executed: boolean;
+  reason?: string;
+  routed_leader_agent_id?: string;
+  historical_speaker_agent_id?: string;
+}
+
+export interface AdminOpsDepartmentStat {
+  department_id: string;
+  department_name: string;
+  status: string;
+  total_runs: number;
+  completed_runs: number;
+  failed_runs: number;
+  active_runs: number;
+  success_rate_pct: number;
+}
+
+export interface AdminOpsOverview {
+  generated_at_ms: number;
+  inference_pool: {
+    running: number;
+    pending: number;
+    max_in_flight: number;
+    max_pending: number;
+    background_wait_ms: number;
+  };
+  queue_summary: {
+    queued_runs: number;
+    running_runs: number;
+    waiting_approval_runs: number;
+    waiting_child_runs: number;
+    max_queue_age_ms: number;
+    pending_approvals: number;
+    recent_failures_24h: number;
+  };
+  departments: AdminOpsDepartmentStat[];
+  storage: {
+    db_bytes: number;
+    latest_backup_at_ms?: number | null;
+    backup_status: string;
+  };
+}
+
 export interface AdminSystemOverview {
   users: AdminUserSummary[];
   virtual_employees: AgentProfile[];
@@ -673,6 +791,7 @@ export type Op =
       display_text?: string | null;
       initiator?: string | null;
       delivery_mode?: DeliveryMode | null;
+      in_reply_to_message_id?: string | null;
     }
   | { type: 'steer'; message: string; attachments?: AttachmentRef[] }
   | {
@@ -719,6 +838,7 @@ export type EventMsg =
       display_text?: string | null;
       initiator?: string | null;
       duplicate_task?: TeamBotDuplicateTask | null;
+      proactive_meta?: ProactiveMessageMeta | null;
     }
   | {
       type: 'turn_queued';
@@ -1051,6 +1171,8 @@ export interface NotificationRecord {
   target_session_id?: string | null;
   report_session_id?: string | null;
   routine_id?: string | null;
+  proactive_message_id?: string | null;
+  run_id?: string | null;
   read_at_ms?: number | null;
   created_at_ms: number;
 }
@@ -1156,6 +1278,11 @@ export interface SkillRecord {
   scope: string;
   path: string;
   instructions: string;
+  version?: string | null;
+  content_digest?: string | null;
+  allowed_job_codes?: string[];
+  required_tools?: string[];
+  revoked?: boolean;
 }
 
 export interface SkillDocument {

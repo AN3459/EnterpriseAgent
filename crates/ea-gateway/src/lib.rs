@@ -20,7 +20,8 @@ pub mod routes_ext;
 pub mod session_search;
 pub mod connector_routes;
 mod memory_routes;
-mod notifications;
+pub mod notifications;
+pub mod proactive;
 mod notification_routes;
 pub use memory_routes::{MAX_MEMORY_IMPORT_UTF16_UNITS, resolve_memory_import_target};
 mod soul;
@@ -123,6 +124,7 @@ pub struct GatewayState {
     pub dream_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     pub self_weak: std::sync::Weak<GatewayState>,
     pub notifications: Arc<notifications::NotificationStore>,
+    pub proactive: Arc<proactive::ProactiveDeliveryService>,
     pub user_push_tx: tokio::sync::broadcast::Sender<(String, UserPushEvent)>,
 }
 
@@ -211,6 +213,7 @@ impl GatewayState {
         departments.apply_personal_policy(&config.enterprise)?;
         let reviews = Arc::new(ea_extensions::TeamReviewStore::open(&db_path)?);
         let notifications = Arc::new(notifications::NotificationStore::open(&db_path)?);
+        let proactive = Arc::new(proactive::ProactiveDeliveryService::open(&db_path)?);
         let channels = Arc::new(channels::ChannelStore::open(&db_path)?);
         let tasks = Arc::new(tasks::AgentTaskStore::open(&db_path)?);
         let workflows = Arc::new(workflow_host::WorkflowStore::open(&db_path)?);
@@ -237,6 +240,7 @@ impl GatewayState {
             scheduler,
             reviews,
             notifications,
+            proactive: proactive.clone(),
             user_push_tx: tokio::sync::broadcast::channel(512).0,
             channels,
             tasks,
@@ -262,6 +266,7 @@ impl GatewayState {
             group_batches: DashMap::new(),
             self_weak: weak.clone(),
         });
+        state.proactive.attach(Arc::downgrade(&state));
         for agent in state.departments.pending()?{
             department_routes::finish_retirement(&state,&agent)?;
         }
@@ -1002,6 +1007,47 @@ impl GatewayState {
             return Err("DeliverProactiveMessage is internal-only".to_string());
         }
 
+        if let Op::UserTurn {
+            ref prompt,
+            ref client_turn_id,
+            in_reply_to_message_id: Some(ref pmsg_id),
+            ..
+        } = sub.op
+        {
+            if is_group
+                || !(meta.caller_id.as_deref() == Some(caller.id.as_str())
+                    || (meta.agent_id.is_none() && meta.caller_id.is_none()))
+            {
+                return Err("proactive reply requires matching private recipient session".into());
+            }
+            let req = proactive::ProactiveResponseRequest {
+                response_key: client_turn_id.clone(),
+                action: Some("reply".to_string()),
+                reply_text: prompt.clone(),
+                expected_revision: None,
+                selected_item_keys: Vec::new(),
+                item_actions: Vec::new(),
+                session_id: Some(meta.session_id.clone()),
+            };
+            let outcome = self
+                .proactive
+                .handle_response_sync(pmsg_id, caller_id, req)
+                .map_err(|(_, msg)| msg)?;
+            let status = outcome["status"].as_str().unwrap_or("handled");
+            if status != "handled" {
+                let note = outcome["reason"]
+                    .as_str()
+                    .unwrap_or(status);
+                let _ = handle.deliver_proactive_assistant_message(
+                    "Proactive Action Status",
+                    &format!("[{status}] {note}"),
+                    None,
+                    None,
+                );
+            }
+            return Ok(());
+        }
+
         // Zero-trust client author: every human turn or side question is stamped from the authenticated token.
         match &mut sub.op {
             Op::UserTurn { author, initiator, .. } => {
@@ -1532,6 +1578,7 @@ impl RoutineExecutor for GatewayState {
                     display_text: None,
                     initiator: Some("routine".into()),
                     delivery_mode: None,
+                    in_reply_to_message_id: None,
                 },
             };
 
@@ -1832,6 +1879,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .merge(department_routes::routes())
         .merge(dispatch::routes())
         .merge(workflow_host::routes())
+        .merge(proactive::routes())
         .merge(artifacts::routes())
         .merge(project_workspace::routes())
         .merge(knowledge::routes())
@@ -2087,6 +2135,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/api/agents/{id}/dream", post(memory_routes::dream))
         .route("/api/admin/users/bulk-import", post(admin_routes::bulk_import_users))
         .route("/api/admin/overview", get(admin_routes::get_admin_overview))
+        .route("/api/admin/ops/overview", get(admin_routes::get_admin_ops_overview))
         .route(
             "/api/admin/users/{id}/role",
             axum::routing::patch(admin_routes::patch_user_role),
@@ -2710,6 +2759,7 @@ mod tests {
                 display_text: None,
                 initiator: None,
                 delivery_mode: None,
+                in_reply_to_message_id: None,
             },
         };
         socket
@@ -3140,6 +3190,7 @@ mod tests {
                         display_text: None,
                         initiator: None,
                         delivery_mode: None,
+                        in_reply_to_message_id: None,
                     },
                 })
                 .unwrap()
@@ -3240,6 +3291,7 @@ mod tests {
                         display_text: None,
                         initiator: None,
                         delivery_mode: None,
+                        in_reply_to_message_id: None,
                     },
                 })
                 .unwrap()
@@ -3409,6 +3461,7 @@ mod tests {
                         display_text: None,
                         initiator: None,
                         delivery_mode: None,
+                        in_reply_to_message_id: None,
                     },
                 })
                 .unwrap()
@@ -3526,6 +3579,7 @@ mod tests {
                         display_text: None,
                         initiator: None,
                         delivery_mode: None,
+                        in_reply_to_message_id: None,
                     },
                 })
                 .unwrap()
@@ -3789,6 +3843,7 @@ mod tests {
                         display_text: None,
                         initiator: None,
                         delivery_mode: None,
+                        in_reply_to_message_id: None,
                     },
                 })
                 .unwrap()
@@ -3844,6 +3899,7 @@ mod tests {
                         display_text: None,
                         initiator: None,
                         delivery_mode: None,
+                        in_reply_to_message_id: None,
                     },
                 })
                 .unwrap()
@@ -3886,6 +3942,7 @@ mod tests {
                         display_text: None,
                         initiator: None,
                         delivery_mode: None,
+                        in_reply_to_message_id: None,
                     },
                 })
                 .unwrap()
@@ -4374,6 +4431,7 @@ mod tests {
                         display_text: None,
                         initiator: None,
                         delivery_mode: None,
+                        in_reply_to_message_id: None,
                     },
                 })
                 .unwrap()
@@ -4475,6 +4533,7 @@ mod tests {
                         display_text: None,
                         initiator: None,
                         delivery_mode: None,
+                        in_reply_to_message_id: None,
                     },
                 })
                 .unwrap()
@@ -4823,6 +4882,7 @@ mod tests {
                     display_text: None,
                     initiator: None,
                     delivery_mode: None,
+                    in_reply_to_message_id: None,
                 },
             })
             .unwrap();
@@ -4882,6 +4942,7 @@ mod tests {
                         display_text: None,
                         initiator: None,
                         delivery_mode: None,
+                        in_reply_to_message_id: None,
                     },
                 })
                 .unwrap()
@@ -5030,6 +5091,7 @@ mod tests {
                         display_text: None,
                         initiator: None,
                         delivery_mode: None,
+                        in_reply_to_message_id: None,
                     },
                 })
                 .unwrap()
@@ -5058,6 +5120,7 @@ mod tests {
                         display_text: None,
                         initiator: None,
                         delivery_mode: None,
+                        in_reply_to_message_id: None,
                     },
                 })
                 .unwrap()
@@ -5336,6 +5399,7 @@ mod tests {
                         display_text: None,
                         initiator: None,
                         delivery_mode: None,
+                        in_reply_to_message_id: None,
                     },
                 })
                 .unwrap()
@@ -5380,6 +5444,7 @@ mod tests {
                         display_text: None,
                         initiator: None,
                         delivery_mode: None,
+                        in_reply_to_message_id: None,
                     },
                 })
                 .unwrap()

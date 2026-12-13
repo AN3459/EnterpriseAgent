@@ -459,6 +459,9 @@ pub enum Op {
         /// Busy-state delivery routing hint (`auto` | `btw` | `steer` | `queue` | `interrupt_and_send`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivery_mode: Option<DeliveryMode>,
+        /// Optional proactive message ID when replying to / resuming a Leader proactive message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        in_reply_to_message_id: Option<String>,
     },
     Steer {
         message: String,
@@ -492,7 +495,31 @@ pub enum Op {
         speaker: Option<MessageAuthor>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         report_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proactive_meta: Option<ProactiveMessageMeta>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProactiveMessageMeta {
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_key: Option<String>,
+    #[serde(default)]
+    pub reply_required: bool,
+    pub action_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub department_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub item_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -612,6 +639,8 @@ pub enum EventMsg {
         initiator: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duplicate_task: Option<TeamBotDuplicateTask>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proactive_meta: Option<ProactiveMessageMeta>,
     },
     TurnQueued {
         queue_id: String,
@@ -1792,6 +1821,10 @@ pub struct NotificationRecord {
     pub report_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routine_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proactive_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_at_ms: Option<i64>,
     pub created_at_ms: i64,

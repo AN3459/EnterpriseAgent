@@ -58,6 +58,13 @@ export function formatLocalizedNotification(
 ): { title: string; body: string } {
   const { kind, title, body } = notification;
 
+  if (kind === 'proactive_action_required') {
+    return {
+      title: title || t('notifications.proactiveActionTitle'),
+      body,
+    };
+  }
+
   if (kind === 'team_bot_task_status') {
     const titleKey = title === 'completed'
       ? 'teamBotQueue.watchedCompleted'

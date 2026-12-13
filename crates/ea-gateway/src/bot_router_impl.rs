@@ -527,6 +527,7 @@ impl BotRouter for GatewayBotRouter {
                 display_text: None,
                 initiator: Some("bot_delegation".into()),
                 delivery_mode: None,
+                in_reply_to_message_id: None,
             },
         }, None,None,binding.as_ref())) {
             self.deliveries.remove(&delivery_id);
@@ -734,6 +735,7 @@ impl BotRouter for GatewayBotRouter {
                             display_text: None,
                             initiator: Some("bot_callback".to_string()),
                             delivery_mode: None,
+                            in_reply_to_message_id: None,
                         },
                     };
                     let meta = sender_h.meta.lock().clone();

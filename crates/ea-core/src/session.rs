@@ -499,6 +499,23 @@ impl SessionHandle {
         speaker: Option<MessageAuthor>,
         report_session_id: Option<String>,
     ) -> anyhow::Result<()> {
+        self.deliver_proactive_assistant_message_with_meta(
+            title,
+            markdown_body,
+            speaker,
+            report_session_id,
+            None,
+        )
+    }
+
+    pub fn deliver_proactive_assistant_message_with_meta(
+        &self,
+        title: &str,
+        markdown_body: &str,
+        speaker: Option<MessageAuthor>,
+        report_session_id: Option<String>,
+        proactive_meta: Option<ea_protocol::ProactiveMessageMeta>,
+    ) -> anyhow::Result<()> {
         let session_id = self.meta.lock().session_id.clone();
         self.sq_tx
             .send(SessionCommand::Submit(Submission {
@@ -509,6 +526,7 @@ impl SessionHandle {
                     markdown_body: markdown_body.to_string(),
                     speaker,
                     report_session_id,
+                    proactive_meta,
                 },
             }, None, ea_llm::Run::new(ea_llm::Purpose::Background)))
             .map_err(|e| anyhow::anyhow!("session actor stopped: {e}"))
@@ -556,6 +574,7 @@ impl SessionHandle {
             display_text,
             initiator: Some("team_bot_duplicate".into()),
             duplicate_task: Some(duplicate_task),
+            proactive_meta: None,
         }, Some(turn_id.clone()));
         (self.emit_scoped)(EventMsg::TextDelta { delta: reply, speaker: speaker.clone() }, Some(turn_id.clone()));
         (self.emit_scoped)(EventMsg::TurnCompleted {
@@ -1125,6 +1144,7 @@ async fn run_session_actor(
                 markdown_body,
                 speaker,
                 report_session_id: _,
+                proactive_meta,
             } => {
                 let turn_id = format!("turn_{}", &Uuid::new_v4().to_string()[..8]);
                 let (mode, speaker) = {
@@ -1143,6 +1163,7 @@ async fn run_session_actor(
                     display_text: Some(format!("Scheduled update: {title}")),
                     initiator: Some("proactive_routine".to_string()),
                     duplicate_task: None,
+                    proactive_meta,
                 });
                 (emit)(EventMsg::TextDelta {
                     delta: markdown_body.clone(),
@@ -1172,6 +1193,7 @@ async fn run_session_actor(
                 display_text,
                 initiator,
                 delivery_mode: _,
+                in_reply_to_message_id: _,
             } => {
                 let turn_id = format!("turn_{}", &Uuid::new_v4().to_string()[..8]);
                 turn_number = turn_number.saturating_add(1);
@@ -1268,6 +1290,7 @@ async fn run_session_actor(
                     display_text,
                     initiator: initiator.clone(),
                     duplicate_task: None,
+                    proactive_meta: None,
                 });
 
                 let llm_user_content = format_user_turn_with_attachments(&prompt, &attachments);

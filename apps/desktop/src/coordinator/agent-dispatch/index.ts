@@ -154,6 +154,9 @@ export function createCoordinatorHandlers(deps: {
             ? { reply_to_seq: args.replyToSeq }
             : {}),
           ...(deliveryMode ? { delivery_mode: deliveryMode } : {}),
+          ...(typeof args.inReplyToMessageId === 'string' && args.inReplyToMessageId.length > 0
+            ? { in_reply_to_message_id: args.inReplyToMessageId }
+            : {}),
         },
       };
       if (!ws.sendSubmission(sessionId, submission)) {

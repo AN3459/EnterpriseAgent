@@ -68,6 +68,31 @@ export const SidebarPane: React.FC = () => {
   const currentPrincipal = state.authSession?.principal ?? null;
   const isSysAdmin = canConfigureSystem(currentPrincipal);
   const isBotAdminOrAbove = canCreateTeamBot(currentPrincipal);
+  const leaderAgentIds = useMemo(() => {
+    const ids = new Set<string>();
+    const primaryLeader = state.authSession?.server?.primary_leader_agent_id;
+    if (primaryLeader) ids.add(primaryLeader);
+    for (const dept of state.departments ?? []) {
+      if (dept.leader_agent_id) ids.add(dept.leader_agent_id);
+    }
+    return ids;
+  }, [state.authSession?.server?.primary_leader_agent_id, state.departments]);
+  const isDeptAdmin = useMemo(
+    () =>
+      Boolean(
+        currentPrincipal &&
+          (state.departments ?? []).some(
+            (d) =>
+              d.status === 'active' &&
+              (d.can_manage ||
+                d.owner_principal_id === currentPrincipal.id ||
+                d.members.some(
+                  (m) => m.principal_id === currentPrincipal.id && m.role === 'admin',
+                )),
+          ),
+      ),
+    [currentPrincipal, state.departments],
+  );
 
   const boro = resolvePrimaryBoroAgent(state.agents);
   const activeAgent = state.agents.find((a) => a.id === state.selectedAgentId) ?? boro;
@@ -221,7 +246,7 @@ export const SidebarPane: React.FC = () => {
         </div>
 
         <div className="sand-sidebar-footer">
-          {isSysAdmin && (
+          {(isSysAdmin || isDeptAdmin) && (
             <span data-testid="open-admin-console-btn">
               <IconButton
                 icon="shield"
@@ -456,6 +481,11 @@ export const SidebarPane: React.FC = () => {
                     <div className="sand-agent-item__body">
                       <div className="sand-agent-item__title">
                         <span className="sand-agent-item__name">{bot.name}</span>
+                        {leaderAgentIds.has(bot.id) && (
+                          <span className="sand-lead-pill" data-testid={`leader-badge-${bot.id}`}>
+                            {t('adminConsole.leaderBadge')}
+                          </span>
+                        )}
                         {info.time && <span className="sand-agent-item__time">{info.time}</span>}
                       </div>
                       <div className="sand-agent-item__preview-row">

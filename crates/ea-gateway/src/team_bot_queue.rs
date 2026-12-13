@@ -541,7 +541,7 @@ impl TeamBotWorkCoordinator {
                     prompt:message.clone(), attachments:attachments.clone(),
                     author:Some(ea_protocol::MessageAuthor::from_principal(caller)),
                     mentioned_agent_ids:Vec::new(),reply_to_seq:None,display_text:None,
-                    client_turn_id:Some(sub.id.clone()),initiator:None,delivery_mode:Some(DeliveryMode::Steer),
+                    client_turn_id:Some(sub.id.clone()),initiator:None,delivery_mode:Some(DeliveryMode::Steer),in_reply_to_message_id:None,
                 };
             } else if let Op::UserTurn{client_turn_id,..}=&mut input.op
                 && client_turn_id.as_deref().is_none_or(|k|k.trim().is_empty()){
@@ -1078,6 +1078,7 @@ impl TeamBotWorkCoordinator {
                                         display_text: None,
                                         initiator: None,
                                         delivery_mode: Some(DeliveryMode::Queue),
+                                        in_reply_to_message_id: None,
                                     },
                                 },
                                 workspace: payload.workspace,

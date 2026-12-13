@@ -342,6 +342,7 @@ pub async fn import_memory(
             display_text: Some(visible_rich_text),
             initiator: Some("memory_import".to_string()),
             delivery_mode: None,
+            in_reply_to_message_id: None,
         },
     };
     state

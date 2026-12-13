@@ -454,3 +454,131 @@ mod tests {
         assert!(true);
     }
 }
+
+pub async fn get_admin_ops_overview(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let visible_depts = state
+        .departments
+        .list(&caller, None)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let managed_depts: Vec<_> = visible_depts
+        .into_iter()
+        .filter(|d| caller.system_role.can_configure_system() || d.can_manage)
+        .collect();
+    if !caller.system_role.can_configure_system() && managed_depts.is_empty() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Administrator or department manager privileges required".to_string(),
+        ));
+    }
+
+    let pool = state.inference_scheduler.snapshot();
+    let cfg = state.config.read().clone();
+    let now = now_ms();
+    let conn = rusqlite::Connection::open(state.data_dir.join("enterprise_agent.db"))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let count_state = |st: &str| -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM task_runs WHERE state=?1", [st], |r| r.get(0))
+            .unwrap_or(0)
+    };
+    let max_queue_age_ms: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(?1 - created_at_ms), 0) FROM task_runs WHERE state IN ('accepted','queued')",
+            [now],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let pending_approvals: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM approval_requests WHERE status='pending'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let recent_failures: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM task_runs WHERE state IN ('failed','needs_review','budget_exceeded') AND updated_at_ms >= ?1",
+            [now - 24 * 3600 * 1000],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let mut dept_stats = Vec::new();
+    for dept in &managed_depts {
+        let (total, completed, failed, active): (i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN state='completed' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN state IN ('failed','needs_review','budget_exceeded') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN state IN ('accepted','queued','running','waiting_approval','waiting_child','verifying') THEN 1 ELSE 0 END), 0)
+                 FROM task_runs WHERE department_id=?1",
+                [&dept.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap_or((0, 0, 0, 0));
+        let settled = completed + failed;
+        let success_rate_pct = if settled > 0 {
+            ((completed as f64 / settled as f64) * 1000.0).round() / 10.0
+        } else {
+            100.0
+        };
+        dept_stats.push(serde_json::json!({
+            "department_id": dept.id,
+            "department_name": dept.name,
+            "status": dept.status,
+            "total_runs": total,
+            "completed_runs": completed,
+            "failed_runs": failed,
+            "active_runs": active,
+            "success_rate_pct": success_rate_pct,
+        }));
+    }
+
+    let db_bytes = std::fs::metadata(state.data_dir.join("enterprise_agent.db"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let backups_dir = state.data_dir.join("backups");
+    let latest_backup_at_ms = std::fs::read_dir(&backups_dir)
+        .ok()
+        .and_then(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter_map(|e| e.metadata().ok().and_then(|m| m.modified().ok()))
+                .max()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+        });
+
+    Ok(Json(serde_json::json!({
+        "generated_at_ms": now,
+        "inference_pool": {
+            "running": pool.running,
+            "pending": pool.pending,
+            "max_in_flight": cfg.inference.max_in_flight,
+            "max_pending": cfg.inference.max_pending,
+            "background_wait_ms": pool.background_wait.map(|d| d.as_millis() as u64).unwrap_or(0),
+        },
+        "queue_summary": {
+            "queued_runs": count_state("queued"),
+            "running_runs": count_state("running"),
+            "waiting_approval_runs": count_state("waiting_approval"),
+            "waiting_child_runs": count_state("waiting_child"),
+            "max_queue_age_ms": max_queue_age_ms.max(0),
+            "pending_approvals": pending_approvals,
+            "recent_failures_24h": recent_failures,
+        },
+        "departments": dept_stats,
+        "storage": {
+            "db_bytes": db_bytes,
+            "latest_backup_at_ms": latest_backup_at_ms,
+            "backup_status": if latest_backup_at_ms.is_some() { "present" } else { "none" },
+        }
+    })))
+}

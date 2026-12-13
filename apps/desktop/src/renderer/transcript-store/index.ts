@@ -11,6 +11,7 @@ import type {
   Event,
   GroupMemberActivity,
   MessageAuthor,
+  ProactiveMessageMeta,
   RepoPeerActivityState,
   TeamBotDuplicateTask,
   TurnUsage,
@@ -95,6 +96,7 @@ export type TranscriptItem =
       kind: 'proactive';
       title: string;
       reportSessionId?: string;
+      proactiveMeta?: ProactiveMessageMeta;
       timestampMs?: number;
     }
   | {
@@ -316,12 +318,13 @@ export function reduceSessionEvent(
         ...(!msg.duplicate_task && { turnActive: true, activeTurnId: msg.turn_id }),
         items: [
           ...prev.items,
-          ...(msg.initiator === 'proactive_routine'
+          ...(msg.initiator === 'proactive_routine' || msg.proactive_meta
             ? [
                 {
                   id: `p-${ev.seq}-${msg.turn_id}`,
                   kind: 'proactive' as const,
                   title: (msg.display_text ?? '').replace(/^Scheduled update:\s*/, ''),
+                  ...(msg.proactive_meta ? { proactiveMeta: msg.proactive_meta } : {}),
                   timestampMs: ev.timestamp_ms,
                 },
               ]
