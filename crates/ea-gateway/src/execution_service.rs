@@ -16,6 +16,7 @@ pub fn routes() -> Router<Arc<GatewayState>> {
         .route("/api/sessions/{id}/runs", get(session_runs))
         .route("/api/runs/{id}", get(status))
         .route("/api/runs/{id}/steps", get(steps))
+        .route("/api/runs/{id}/approvals", get(approvals))
         .route("/api/runs/{id}/cancel", post(cancel))
         .route("/api/runs/{id}/resume", post(resume))
 }
@@ -34,6 +35,35 @@ fn authorized(s: &GatewayState, h: &HeaderMap, id: &str) -> Result<(String, Stri
         return Err(StatusCode::NOT_FOUND);
     }
     Ok((agent, queue))
+}
+
+async fn approvals(
+    State(s): State<Arc<GatewayState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<Value>>, StatusCode> {
+    authorized(&s, &h, &id)?;
+    let sid: String = s
+        .executions
+        .db
+        .lock()
+        .query_row("SELECT session_id FROM task_runs WHERE run_id=?", [&id], |r| r.get(0))
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let meta = s
+        .session_store
+        .get(&sid)
+        .ok()
+        .flatten()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let agent = meta
+        .agent_id
+        .as_deref()
+        .and_then(|aid| s.agent_store.get(aid).ok().flatten())
+        .ok_or(StatusCode::NOT_FOUND)?;
+    s.executions
+        .list_approvals(&id, &agent, &meta)
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 async fn status(
     State(s): State<Arc<GatewayState>>,

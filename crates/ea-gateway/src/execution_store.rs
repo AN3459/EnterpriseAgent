@@ -32,6 +32,14 @@ impl ExecutionStore {
         db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("execution.sql"))?;
+        for stmt in [
+            "ALTER TABLE approval_requests ADD COLUMN category TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE approval_requests ADD COLUMN action_summary TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE approval_requests ADD COLUMN baseline_digest TEXT",
+            "ALTER TABLE approval_requests ADD COLUMN reconstructible_json TEXT",
+        ] {
+            let _ = tx.execute(stmt, []);
+        }
         // Only never-started inputs are safe to replay. An interrupted write or a
         // lost approval channel needs reconciliation before any further execution.
         tx.execute("UPDATE task_runs SET state='needs_review', revision=revision+1, updated_at_ms=? WHERE state IN ('accepted','running','waiting_approval','verifying') OR (state='queued' AND deadline<=?)",params![now_ms(),now_ms()])?;
@@ -56,7 +64,27 @@ impl ExecutionStore {
  (state IN ('accepted','queued','running','waiting_approval','needs_review') OR EXISTS(SELECT 1 FROM delivery_outbox o WHERE o.run_id=r.run_id AND o.state='pending')))",[id],|r|r.get(0)).unwrap_or(true)
     }
     pub fn lookup(&self, sid: &str, actor: &str, key: &str) -> Option<String> {
-        self.db.lock().query_row("SELECT run_id FROM task_runs WHERE session_id=? AND requester_id=? AND source='human' AND request_key=?",params![sid,actor,key],|r|r.get(0)).ok()
+        self.lookup_by_source(sid, actor, "human", key)
+    }
+    pub fn lookup_by_source(&self, sid: &str, actor: &str, source: &str, key: &str) -> Option<String> {
+        self.db.lock().query_row(
+            "SELECT run_id FROM task_runs WHERE session_id=? AND requester_id=? AND source=? AND request_key=?",
+            params![sid, actor, source, key],
+            |r| r.get(0),
+        ).ok()
+    }
+    pub fn run_state_by_id(&self, run_id: &str) -> Option<String> {
+        self.db
+            .lock()
+            .query_row("SELECT state FROM task_runs WHERE run_id=?", [run_id], |r| r.get(0))
+            .ok()
+    }
+    pub(crate) fn lane_id_for(meta: &SessionMeta) -> String {
+        if meta.department_id.is_some() && meta.mode == ea_protocol::AgentMode::Plan {
+            format!("{}:ro:{}", meta.agent_id.as_deref().unwrap_or(""), meta.session_id)
+        } else {
+            meta.agent_id.clone().unwrap_or_default()
+        }
     }
     pub fn duplicate_input(
         &self,
@@ -116,7 +144,7 @@ impl ExecutionStore {
  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![id,run.context.root_run_id.to_string(),meta.task_id,meta.session_id,caller,meta.agent_id,meta.department_id,meta.project_id,source,key,digest,serde_json::to_string(sub)?,if parent.is_some() {"accepted"} else {"queued"},now+3600000,now,now])?;
         tx.execute(
             "INSERT INTO queue_entries(queue_id,run_id,lane_id) VALUES(?,?,?)",
-            params![queue, id, meta.agent_id],
+            params![queue, id, Self::lane_id_for(meta)],
         )?;
         if let Some(link) = delegation {
             link.bind(&tx, &id, &self.owner)?;
@@ -201,6 +229,9 @@ impl ExecutionStore {
         epoch: i64,
         end: &ea_protocol::TurnEndStatus,
         run: &ea_llm::Run,
+        cwd: &std::path::Path,
+        artifact_version: Option<String>,
+        audience_scope: Option<String>,
     ) {
         use ea_protocol::TurnEndStatus;
         if self.expire(queue, epoch).unwrap_or(true) {
@@ -209,27 +240,54 @@ impl ExecutionStore {
         use ea_protocol::{RunFailure, RunState};
         let mut evidence = run.evidence();
         let (status, reason) = match end {
-            TurnEndStatus::Interrupted => (RunState::Interrupted, RunFailure::Interrupted),
+            TurnEndStatus::Interrupted => (RunState::Interrupted, Some(RunFailure::Interrupted)),
             TurnEndStatus::Failed { error } if error.starts_with("budget_exceeded:") => {
-                (RunState::BudgetExceeded, RunFailure::BudgetExceeded)
+                (RunState::BudgetExceeded, Some(RunFailure::BudgetExceeded))
             }
-            TurnEndStatus::Failed { .. } => (RunState::Failed, RunFailure::TurnFailed),
+            TurnEndStatus::Failed { .. } => (RunState::Failed, Some(RunFailure::TurnFailed)),
             TurnEndStatus::Completed => {
                 evidence.turn_finished = true;
-                let reason = if evidence.tools.iter().any(|t| t.reported_error) {
-                    RunFailure::ToolError
+                if evidence.truncated {
+                    evidence.verified = false;
+                    (RunState::NeedsReview, Some(RunFailure::OutputTruncated))
+                } else if evidence.tools.iter().any(|t| t.reported_error) {
+                    evidence.verified = false;
+                    (RunState::NeedsReview, Some(RunFailure::ToolError))
                 } else {
-                    RunFailure::MissingVerification
-                };
-                (RunState::NeedsReview, reason)
+                    let report = crate::run_verifiers::evaluate_run_verification(
+                        &evidence,
+                        cwd,
+                        artifact_version,
+                        audience_scope,
+                    );
+                    let verified_ok = report
+                        .as_ref()
+                        .is_some_and(|r| r.passed && r.independent_evidence);
+                    evidence.verification = report;
+                    if verified_ok {
+                        evidence.verified = true;
+                        (RunState::Completed, None)
+                    } else {
+                        evidence.verified = false;
+                        (RunState::NeedsReview, Some(RunFailure::MissingVerification))
+                    }
+                }
             }
         };
-        evidence.failure = Some(reason);
+        evidence.failure = reason;
         let evidence = json!(evidence);
-        let status = json!(status);
-        let state = status.as_str().expect("run states serialize as strings");
-        if !self.transition(queue, epoch, "running", state, Some(evidence.clone())) {
-            self.transition(queue, epoch, "waiting_approval", state, Some(evidence));
+        if status == RunState::Completed {
+            let entered_verifying = self.transition(queue, epoch, "running", "verifying", None)
+                || self.transition(queue, epoch, "waiting_approval", "verifying", None);
+            if entered_verifying {
+                self.transition(queue, epoch, "verifying", "completed", Some(evidence));
+            }
+        } else {
+            let status_json = json!(status);
+            let state = status_json.as_str().expect("run states serialize as strings");
+            if !self.transition(queue, epoch, "running", state, Some(evidence.clone())) {
+                self.transition(queue, epoch, "waiting_approval", state, Some(evidence));
+            }
         }
         self.settled.notify_waiters();
     }

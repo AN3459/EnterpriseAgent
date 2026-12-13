@@ -555,7 +555,8 @@ impl TeamBotWorkCoordinator {
             handle.push_interjection(message, attachments);
             return Ok(true);
         }
-        let Some(queue) = self.bots.get(&agent.id).map(|q| q.clone()) else {
+        let lane_key = crate::execution_store::ExecutionStore::lane_id_for(&meta);
+        let Some(queue) = self.bots.get(&lane_key).map(|q| q.clone()) else {
             return Ok(false);
         };
         let steer_id = format!("tbs_{}", Uuid::new_v4().simple());
@@ -725,7 +726,8 @@ impl TeamBotWorkCoordinator {
             submission,
             watchers: HashMap::new(),
         };
-        let queue = self.bots.entry(agent.id.clone()).or_default().clone();
+        let lane_key = crate::execution_store::ExecutionStore::lane_id_for(&meta);
+        let queue = self.bots.entry(lane_key).or_default().clone();
         {
             let mut bot = queue.lock();
             anyhow::ensure!(state.agent_store.get(&agent.id)?.is_some(), "This Team Bot was deleted");
@@ -942,8 +944,36 @@ impl TeamBotWorkCoordinator {
                     }
                 }
             }};
-            if let Some(epoch)=lease {state.executions.finish(&active_queue_id,epoch,&end,&run);}
+            if let Some(epoch) = lease {
+                let meta_snap = handle.meta.lock().clone();
+                let artifact_version: Option<String> = state
+                    .departments
+                    .database()
+                    .query_row(
+                        "SELECT artifact_id || ':v' || version FROM department_artifacts
+                         WHERE session_id=?1 AND revoked=0 AND expires_at_ms>?2
+                         ORDER BY rowid DESC LIMIT 1",
+                        rusqlite::params![meta_snap.session_id, now_ms()],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                let audience_scope = meta_snap
+                    .department_id
+                    .as_ref()
+                    .map(|d| format!("department:{d}"));
+                state.executions.finish(
+                    &active_queue_id,
+                    epoch,
+                    &end,
+                    &run,
+                    &meta_snap.cwd,
+                    artifact_version,
+                    audience_scope,
+                );
+                state.notify_agent_state_changed(&agent.id, &["work", "queue", "tasks", "routines"]);
+            }
             let persisted_status = durable.then(|| state.executions.queue_status(&active_queue_id));
+            let persisted_for_notify = persisted_status.clone();
 
             let (completed, has_next) = {
                 let mut bot = queue.lock();
@@ -1073,7 +1103,7 @@ impl TeamBotWorkCoordinator {
                 (completed, bot.active.is_some())
             };
             if let Some(completed) = completed {
-                Self::notify_watchers(&state, &agent, completed, end);
+                Self::notify_watchers(&state, &agent, completed, end, persisted_for_notify.as_deref());
             }
             // The next submission starts its own driver if this driver emptied the queue.
             if !has_next {
@@ -1099,11 +1129,26 @@ impl TeamBotWorkCoordinator {
         }
     }
 
-    fn notify_watchers(state: &GatewayState, agent: &AgentProfile, task: Task, end: TurnEndStatus) {
-        let (status, priority) = match end {
-            TurnEndStatus::Completed => ("completed", NotificationPriority::Success),
-            TurnEndStatus::Interrupted => ("interrupted", NotificationPriority::Info),
-            TurnEndStatus::Failed { .. } => ("failed", NotificationPriority::Info),
+    fn notify_watchers(
+        state: &GatewayState,
+        agent: &AgentProfile,
+        task: Task,
+        end: TurnEndStatus,
+        persisted_status: Option<&str>,
+    ) {
+        let (status, priority) = if let Some(status) = persisted_status {
+            let priority = if status == "completed" {
+                NotificationPriority::Success
+            } else {
+                NotificationPriority::Warning
+            };
+            (status, priority)
+        } else {
+            match end {
+                TurnEndStatus::Completed => ("completed", NotificationPriority::Success),
+                TurnEndStatus::Interrupted => ("interrupted", NotificationPriority::Info),
+                TurnEndStatus::Failed { .. } => ("failed", NotificationPriority::Info),
+            }
         };
         let Some(current_agent) = state.agent_store.get(&agent.id).ok().flatten() else {
             return;
@@ -1139,29 +1184,54 @@ impl TeamBotWorkCoordinator {
         }
     }
 
-    pub(crate) fn cancel_run(&self,agent:&str,id:&str){
-        let Some(queue)=self.bots.get(agent).map(|q|q.clone()) else{return};
-        let mut bot=queue.lock();
-        if let Some(task)=bot.active.as_ref().filter(|t|t.view.queue_id==id) {
-            task.run.cancellation().cancel();
-            task.handle.shutdown();
-        }
-        bot.incoming.retain(|t|t.view.queue_id!=id);
-        if let Some(index)=bot.queued.iter().position(|t|t.view.queue_id==id)
-            && let Some(task)=bot.queued.remove(index) {
-            task.emit_dequeued("cancelled");
-            bot.emit_waiting_positions(None);
+    pub(crate) fn cancel_run(&self, agent: &str, id: &str) {
+        let ro_prefix = format!("{agent}:ro:");
+        let matching_keys: Vec<String> = self
+            .bots
+            .iter()
+            .filter_map(|entry| {
+                let k = entry.key();
+                (k == agent || k.starts_with(&ro_prefix)).then(|| k.clone())
+            })
+            .collect();
+        for key in matching_keys {
+            let Some(queue) = self.bots.get(&key).map(|q| q.clone()) else {
+                continue;
+            };
+            let mut bot = queue.lock();
+            if let Some(task) = bot.active.as_ref().filter(|t| t.view.queue_id == id) {
+                task.run.cancellation().cancel();
+                task.handle.shutdown();
+            }
+            bot.incoming.retain(|t| t.view.queue_id != id);
+            if let Some(index) = bot.queued.iter().position(|t| t.view.queue_id == id)
+                && let Some(task) = bot.queued.remove(index)
+            {
+                task.emit_dequeued("cancelled");
+                bot.emit_waiting_positions(None);
+            }
         }
     }
 
     pub(crate) fn retire(&self, agent_id: &str) {
-        if let Some((_, queue)) = self.bots.remove(agent_id) {
-            let mut bot = queue.lock();
-            for task in std::mem::take(&mut bot.incoming).into_iter().chain(bot.queued.drain(..)) {
-                task.emit_dequeued("cancelled");
-            }
-            if let Some(active) = bot.active.take() {
-                active.emit_dequeued("cancelled");
+        let ro_prefix = format!("{agent_id}:ro:");
+        let keys: Vec<String> = self
+            .bots
+            .iter()
+            .filter_map(|entry| {
+                let k = entry.key();
+                (k == agent_id || k.starts_with(&ro_prefix)).then(|| k.clone())
+            })
+            .collect();
+        for key in keys {
+            if let Some((_, queue)) = self.bots.remove(&key) {
+                let mut bot = queue.lock();
+                for task in std::mem::take(&mut bot.incoming).into_iter().chain(bot.queued.drain(..)) {
+                    task.emit_dequeued("cancelled");
+                }
+                if let Some(active) = bot.active.take() {
+                    active.emit_dequeued("cancelled");
+                }
             }
         }
     }
@@ -1263,7 +1333,14 @@ impl TeamBotWorkCoordinator {
             state.notify_agent_state_changed(&agent.id, &["work", "queue"]);
             task
         };
-        Self::notify_watchers(state, agent, removed, TurnEndStatus::Interrupted);
+        let durable = removed.durable;
+        Self::notify_watchers(
+            state,
+            agent,
+            removed,
+            TurnEndStatus::Interrupted,
+            durable.then_some("cancelled"),
+        );
         Ok(())
     }
 }

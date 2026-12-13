@@ -9,6 +9,7 @@ mod execution_service;
 mod recovery;
 mod run_approvals;
 mod run_deliveries;
+mod run_verifiers;
 pub mod review_routes;
 pub mod group_routes;
 pub mod channels;
@@ -404,7 +405,7 @@ impl GatewayState {
             anyhow::ensure!(self.departments.active_member(dept, agent_id.as_deref().unwrap_or_default(), actor),
                 "Department membership required");
             anyhow::ensure!(cwd.is_none() && provider_override.is_none() && security_override.is_none()
-                && mode_override.is_none() && use_worktree_override.is_none(),
+                && mode_override.is_none_or(|m| m == AgentMode::Plan) && use_worktree_override.is_none(),
                 "Department session settings are managed by the server");
         }
         anyhow::ensure!(project_id.is_none() || department_id.is_some(),"Department required");
@@ -1345,11 +1346,20 @@ impl RoutineExecutor for GatewayState {
             anyhow::ensure!(self.agent_store.get(id)?.is_some_and(|a|a.kind!=AgentKind::Personal),"personal_routine_disabled");
         }
         let title = format!("Routine Runner · {} ({trigger_source})", routine.name);
+        let is_department_agent = routine
+            .agent_id
+            .as_deref()
+            .and_then(|id| self.departments.department_of(id).ok().flatten())
+            .is_some();
         let meta = self
             .create_session_for_agent_with_prefix(
                 Some(title),
-                Some(routine.cwd.clone()),
-                Some(routine.mode),
+                (!is_department_agent).then(|| routine.cwd.clone()),
+                if is_department_agent {
+                    (routine.mode == AgentMode::Plan).then_some(AgentMode::Plan)
+                } else {
+                    Some(routine.mode)
+                },
                 None,
                 None,
                 routine.agent_id.clone(),
@@ -1361,6 +1371,7 @@ impl RoutineExecutor for GatewayState {
             .await?;
 
         let prompt = prompt_override.unwrap_or_else(|| routine.prompt.clone());
+        let routine_request_key = format!("rtn_{}_{}", routine.id, Uuid::new_v4().simple());
         if let Some(handle) = self.sessions.get(&meta.session_id).map(|h| h.clone()) {
             // Subscribe before submitting so a fast mock/real turn cannot finish before we watch.
             let mut rx = handle.subscribe();
@@ -1373,7 +1384,7 @@ impl RoutineExecutor for GatewayState {
                     mentioned_agent_ids: Vec::new(),
                     reply_to_seq: None,
                     attachments: Vec::new(),
-                    client_turn_id: None,
+                    client_turn_id: Some(routine_request_key.clone()),
                     display_text: None,
                     initiator: Some("routine".into()),
                     delivery_mode: None,
@@ -1381,8 +1392,10 @@ impl RoutineExecutor for GatewayState {
             };
 
             let state = self.self_weak.upgrade().ok_or_else(|| anyhow::anyhow!("Gateway stopped"))?;
+            let mut routine_caller_id = meta.caller_id.clone();
             let coordinated = if let Some(agent) = meta.agent_id.as_deref().and_then(|id| self.agent_store.get(id).ok().flatten()) {
                 let caller = self.agent_store.resolve_principal(meta.caller_id.as_deref().unwrap_or(&agent.owner_id));
+                routine_caller_id = Some(caller.id.clone());
                 self.team_bot_queues.submit(&state, &agent, &handle, &caller, submission, None)?;
                 agent.kind == AgentKind::TeamBot && meta.source_repo_cwd.is_none()
             } else {
@@ -1395,6 +1408,7 @@ impl RoutineExecutor for GatewayState {
             let sid = meta.session_id.clone();
             let state_weak = self.self_weak.clone();
             let routine_clone = routine.clone();
+            let is_department_session = meta.department_id.is_some();
             let explicit_notified = handle.explicit_notified_flag();
             tokio::spawn(async move {
                 let mut assistant_reply = String::new();
@@ -1430,12 +1444,40 @@ impl RoutineExecutor for GatewayState {
                         }
                     }
                 };
-                let status = if coordinated {
+                let mut status = if coordinated {
                     watch.await
                 } else {
                     tokio::time::timeout(std::time::Duration::from_secs(600), watch)
                         .await.unwrap_or_else(|_| "failed: routine turn timed out".to_string())
                 };
+                if is_department_session
+                    && let Some(state) = state_weak.upgrade()
+                    && let Some(caller) = routine_caller_id.as_deref()
+                    && let Some(run_id) = state
+                        .executions
+                        .lookup_by_source(&sid, caller, "routine", &routine_request_key)
+                {
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                    loop {
+                        let notified = state.executions.settled.notified();
+                        if let Some(persisted) = state.executions.run_state_by_id(&run_id)
+                            && !matches!(
+                                persisted.as_str(),
+                                "accepted" | "queued" | "running" | "waiting_approval" | "verifying"
+                            )
+                        {
+                            status = persisted;
+                            break;
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        tokio::select! {
+                            _ = notified => {}
+                            _ = tokio::time::sleep_until(deadline) => break,
+                        }
+                    }
+                }
                 scheduler.update_run_result(&routine_id, Some(&sid), &status);
                 if let Some(state) = state_weak.upgrade() {
                     state.notify_agent_state_changed(
@@ -1556,10 +1598,20 @@ async fn deliver_routine_notification(
         target_sid = Some(meta.session_id);
     }
     let clean_reply = assistant_reply.trim();
-    let body = if clean_reply.is_empty() {
+    let base_body = if clean_reply.is_empty() {
         format!("Routine **{}** finished with status `{}`.", routine.name, status)
     } else {
         clean_reply.chars().take(12_000).collect::<String>()
+    };
+    let body = if status != "completed" && !clean_reply.is_empty() {
+        format!("[{status}] {base_body}")
+    } else {
+        base_body
+    };
+    let priority = if status == "completed" {
+        NotificationPriority::Info
+    } else {
+        NotificationPriority::Warning
     };
     if let Some(target) = target_sid.as_deref()
         && let Some(handle) = state.ensure_session_loaded(target).await
@@ -1591,7 +1643,7 @@ async fn deliver_routine_notification(
         let _ = state.create_user_notification(
             &recipient,
             kind,
-            NotificationPriority::Info,
+            priority,
             &title,
             &body.chars().take(400).collect::<String>(),
             routine.agent_id.as_deref(),

@@ -37,7 +37,11 @@ CREATE TABLE IF NOT EXISTS approval_requests(
  approval_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES task_runs(run_id),
  lease_epoch INTEGER NOT NULL, action_digest TEXT NOT NULL, scope_digest TEXT NOT NULL,
  deadline INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
- approver_id TEXT, consumed_at_ms INTEGER
+ approver_id TEXT, consumed_at_ms INTEGER,
+ category TEXT NOT NULL DEFAULT '',
+ action_summary TEXT NOT NULL DEFAULT '',
+ baseline_digest TEXT,
+ reconstructible_json TEXT
 );
 CREATE INDEX IF NOT EXISTS approvals_by_run ON approval_requests(run_id,status);
 CREATE TRIGGER IF NOT EXISTS stop_pending_approvals AFTER UPDATE OF state ON task_runs

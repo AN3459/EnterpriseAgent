@@ -1552,6 +1552,14 @@ async fn run_session_actor(
                         usage_percentage_truncated_u8(est, provider.context_window);
 
                     let calls = resp.tool_calls.clone();
+                    if capture_evidence
+                        && calls.is_empty()
+                        && provider.max_output_tokens > 0
+                        && u64::from(resp.usage.completion_tokens)
+                            >= u64::from(provider.max_output_tokens)
+                    {
+                        run.mark_truncated();
+                    }
                     history.push(LlmMessage::Assistant {
                         content: resp.content,
                         reasoning_content: resp.reasoning_content,
@@ -1631,6 +1639,12 @@ async fn run_session_actor(
                                 output_digest: blake3::hash(result.output.as_bytes()).to_hex().to_string(),
                                 reported_error: is_err,
                                 modified_files: result.modified_files,
+                                category_hint: classify_tool_evidence(
+                                    &result.call.name,
+                                    &result.call.arguments,
+                                    &result.output,
+                                    is_err,
+                                ),
                             });
                         }
                         event_writer.emit(SessionEvent::ToolCompleted {
@@ -1815,6 +1829,67 @@ async fn run_session_actor(
             | Op::SideQuestion { .. } => {}
         }
     }
+}
+
+/// Classifies a tool execution into an opaque verification tag without retaining paths or raw arguments.
+fn classify_tool_evidence(
+    tool_name: &str,
+    arguments: &str,
+    output: &str,
+    is_err: bool,
+) -> Option<String> {
+    if tool_name == "run_shell" || tool_name.starts_with("pty_exec") {
+        let cmd = serde_json::from_str::<serde_json::Value>(arguments)
+            .ok()
+            .and_then(|v| {
+                v.get("command")
+                    .or_else(|| v.get("cmd"))
+                    .and_then(|c| c.as_str())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| arguments.to_owned());
+        let is_test = ["cargo test", "npm test", "vitest", "pytest", "go test", "jest"]
+            .iter()
+            .any(|token| cmd.contains(token));
+        if is_test {
+            let clean_exit = if let Some(rest) = output.trim_start().strip_prefix("exit_code=") {
+                rest.starts_with('0')
+                    && rest.as_bytes().get(1).is_none_or(|b| !b.is_ascii_digit())
+                    && !output.contains("(TIMED OUT)")
+                    && !output.contains("(CANCELLED)")
+            } else {
+                !output.contains("FAILED")
+            };
+            let passed = !is_err && clean_exit && !output.starts_with("run_shell sandbox failure:");
+            return Some(if passed { "test_pass" } else { "test_fail" }.to_string());
+        }
+        return None;
+    }
+    if tool_name.starts_with("excel_")
+        || tool_name.starts_with("pptx_")
+        || tool_name.starts_with("office_")
+        || tool_name == "render_mermaid"
+    {
+        if is_err {
+            return None;
+        }
+        let is_verify = tool_name == "render_mermaid"
+            || tool_name.contains("read")
+            || tool_name.contains("inspect")
+            || tool_name.contains("verify")
+            || tool_name.contains("render")
+            || tool_name.contains("preview");
+        return Some(if is_verify {
+            "office_verify"
+        } else {
+            "office_write"
+        }
+        .to_string());
+    }
+    if (tool_name.contains("create_pr") || tool_name.contains("create_pull_request")) && !is_err {
+        return Some("pr_created".to_string());
+    }
+    None
 }
 
 fn sync_history_state(

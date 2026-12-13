@@ -17,7 +17,7 @@ struct Probe(PathBuf);
 impl LlmClient for Probe {
     async fn complete_streaming(
         &self,
-        _: &ProviderConfig,
+        provider: &ProviderConfig,
         messages: &[LlmMessage],
         _: &[ea_llm::ToolDefinition],
         tx: mpsc::UnboundedSender<StreamChunk>,
@@ -34,18 +34,94 @@ impl LlmClient for Probe {
                 }
             })
             .unwrap();
+        let tools_since_user = messages
+            .iter()
+            .rev()
+            .take_while(|m| !matches!(m, LlmMessage::User { .. }))
+            .filter(|m| matches!(m, LlmMessage::Tool { .. }))
+            .count();
         if prompt.starts_with("exhaust quota") {
             return Err(LlmError::Budget("generation"));
         }
         if prompt.starts_with("bad response") {
             return Err(LlmError::Protocol("missing budget field".into()));
         }
+        let has_line = |needle: &str| prompt.lines().any(|line| line.trim() == needle);
+        if has_line("truncated output") {
+            let _ = tx.send(StreamChunk::Text("cut off".into()));
+            return Ok(LlmResponse {
+                content: "cut off".into(),
+                tool_calls: vec![],
+                reasoning_content: None,
+                usage: LlmUsage {
+                    prompt_tokens: 10,
+                    completion_tokens: u64::from(provider.max_output_tokens.max(1)),
+                    cached_tokens: 0,
+                },
+            });
+        }
+        if has_line("eng verify pass") {
+            if tools_since_user == 0 {
+                return Ok(LlmResponse {
+                    content: String::new(),
+                    tool_calls: vec![ea_llm::ToolCallSpec {
+                        id: "eng_patch".into(),
+                        name: "apply_patch".into(),
+                        arguments: json!({"patch":"*** Begin Patch\n*** Add File: eng.txt\n+ok\n*** End Patch"}).to_string(),
+                    }],
+                    reasoning_content: None,
+                    usage: LlmUsage::default(),
+                });
+            }
+            if tools_since_user == 1 {
+                return Ok(LlmResponse {
+                    content: String::new(),
+                    tool_calls: vec![ea_llm::ToolCallSpec {
+                        id: "eng_test".into(),
+                        name: "run_shell".into(),
+                        arguments: json!({"command": "echo ok # cargo test"}).to_string(),
+                    }],
+                    reasoning_content: None,
+                    usage: LlmUsage::default(),
+                });
+            }
+            let _ = tx.send(StreamChunk::Text("verified".into()));
+            return Ok(LlmResponse {
+                content: "verified".into(),
+                tool_calls: vec![],
+                reasoning_content: None,
+                usage: LlmUsage::default(),
+            });
+        }
+        if has_line("office write only") {
+            if tools_since_user == 0 {
+                return Ok(LlmResponse {
+                    content: String::new(),
+                    tool_calls: vec![ea_llm::ToolCallSpec {
+                        id: "office_compose".into(),
+                        name: "office_edit".into(),
+                        arguments: json!({
+                            "operation": "ppt_compose_from_template",
+                            "template_id": "corporate_cobalt",
+                            "output_path": "brief.pptx",
+                            "slides": [{"layout": "cover", "title": "Quarterly briefing"}]
+                        })
+                        .to_string(),
+                    }],
+                    reasoning_content: None,
+                    usage: LlmUsage::default(),
+                });
+            }
+            let _ = tx.send(StreamChunk::Text("office done".into()));
+            return Ok(LlmResponse {
+                content: "office done".into(),
+                tool_calls: vec![],
+                reasoning_content: None,
+                usage: LlmUsage::default(),
+            });
+        }
         if prompt.contains("patch once")
-            && !messages
-                .iter()
-                .rev()
-                .take_while(|m| !matches!(m, LlmMessage::User { .. }))
-                .any(|m| matches!(m, LlmMessage::Tool { .. }))
+            && tools_since_user == 0
         {
             return Ok(LlmResponse{content:String::new(),tool_calls:vec![ea_llm::ToolCallSpec{
                 id:"patch".into(),name:"apply_patch".into(),arguments:json!({"patch":"*** Begin Patch\n*** Add File: proof.txt\n+once\n*** End Patch"}).to_string()
@@ -158,9 +234,10 @@ async fn submit(
  })).send().await.unwrap()
 }
 async fn wait_state(client: &Client, base: &str, run: &str, expected: &str) -> Value {
-    tokio::time::timeout(Duration::from_secs(6), async {
+    let mut last: Option<Value> = None;
+    let res = tokio::time::timeout(Duration::from_secs(6), async {
         loop {
-            let res: Value = client
+            let val: Value = client
                 .get(format!("{base}/runs/{run}"))
                 .send()
                 .await
@@ -170,14 +247,18 @@ async fn wait_state(client: &Client, base: &str, run: &str, expected: &str) -> V
                 .json()
                 .await
                 .unwrap();
-            if res["state"] == expected {
-                return res;
+            if val["state"] == expected {
+                return val;
             }
+            last = Some(val);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .unwrap()
+    .await;
+    match res {
+        Ok(val) => val,
+        Err(_) => panic!("wait_state timed out waiting for `{expected}` on `{run}`; last={last:?}"),
+    }
 }
 #[tokio::test]
 async fn crash_during_running_and_queued_turns() {
@@ -1278,4 +1359,352 @@ async fn callbacks_require_a_live_delivery_and_parent() {
             .unwrap();
         assert_eq!(count, if mode == "normal" { 1 } else { 0 });
     }
+}
+
+#[tokio::test]
+async fn reconstructible_approval_metadata_and_baseline_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("strict"), "drift").unwrap();
+    let (base, alice, _) = start(dir.path(), true).await;
+    let session: SessionMeta = alice
+        .post(format!("{base}/agents/agt_team_sec_fixer/sessions"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = &session.session_id;
+    let run = submit(&alice, &base, sid, "patch-drift", "patch once")
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_state(&alice, &base, &run, "waiting_approval").await;
+
+    let approvals_text = alice
+        .get(format!("{base}/runs/{run}/approvals"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!approvals_text.contains("proof.txt"));
+    let approvals: Vec<Value> = serde_json::from_str(&approvals_text).unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0]["status"], "pending");
+    assert_eq!(approvals[0]["reconstructible"], true);
+    assert_eq!(approvals[0]["baseline_changed"], false);
+    assert!(!approvals[0]["baseline_digest"].as_str().unwrap().is_empty());
+    let approval_id = approvals[0]["approval_id"].as_str().unwrap().to_owned();
+
+    std::fs::write(session.cwd.join("external_drift.txt"), "mutated baseline").unwrap();
+    let drifted: Vec<Value> = alice
+        .get(format!("{base}/runs/{run}/approvals"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(drifted[0]["baseline_changed"], true);
+
+    assert_eq!(decision(&alice, &base, sid, &approval_id).await, 403);
+    let db = rusqlite::Connection::open(dir.path().join("enterprise_agent.db")).unwrap();
+    let status: String = db
+        .query_row(
+            "SELECT status FROM approval_requests WHERE approval_id=?",
+            [&approval_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "invalidated");
+}
+
+#[tokio::test]
+async fn engineering_and_office_verifiers_and_truncation_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, alice, _) = start(dir.path(), true).await;
+    let session: SessionMeta = alice
+        .post(format!("{base}/agents/agt_team_sec_fixer/sessions"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = &session.session_id;
+
+    let eng = submit(&alice, &base, sid, "eng-pass", "eng verify pass")
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let eng_state = wait_state(&alice, &base, &eng, "completed").await;
+    assert_eq!(eng_state["result"]["verified"], true);
+    assert_eq!(eng_state["result"]["verification"]["kind"], "engineering");
+    assert_eq!(eng_state["result"]["verification"]["passed"], true);
+    let eng_steps: Vec<Value> = alice
+        .get(format!("{base}/runs/{eng}/steps"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let states: Vec<&str> = eng_steps
+        .iter()
+        .map(|s| s["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, vec!["queued", "running", "verifying", "completed"]);
+
+    let office = submit(&alice, &base, sid, "office-only", "office write only")
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let office_state = wait_state(&alice, &base, &office, "needs_review").await;
+    assert_eq!(office_state["result"]["verified"], false);
+    assert_eq!(office_state["result"]["verification"]["kind"], "office");
+    assert_eq!(office_state["result"]["verification"]["passed"], false);
+    let checks: Vec<&str> = office_state["result"]["verification"]["unexecuted_checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(checks.contains(&"reconciliation_check"));
+    assert!(checks.contains(&"artifact_version"));
+
+    let trunc = submit(&alice, &base, sid, "trunc", "truncated output")
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let trunc_state = wait_state(&alice, &base, &trunc, "needs_review").await;
+    assert_eq!(trunc_state["result"]["verified"], false);
+    assert_eq!(trunc_state["result"]["truncated"], true);
+    assert_eq!(trunc_state["result"]["failure"], "output_truncated");
+}
+
+#[tokio::test]
+async fn readonly_plan_work_progresses_during_shared_write_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("strict"), "plan-ro").unwrap();
+    let (base, alice, _) = start(dir.path(), true).await;
+    let write_sess: SessionMeta = alice
+        .post(format!("{base}/agents/agt_team_sec_fixer/sessions"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let write_run = submit(&alice, &base, &write_sess.session_id, "write-paused", "patch once")
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_state(&alice, &base, &write_run, "waiting_approval").await;
+
+    let plan_sess: SessionMeta = alice
+        .post(format!("{base}/agents/agt_team_sec_fixer/sessions"))
+        .json(&json!({"mode": "plan"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let plan_run = submit(
+        &alice,
+        &base,
+        &plan_sess.session_id,
+        "ro-query",
+        "ordinary queued",
+    )
+    .await
+    .error_for_status()
+    .unwrap()
+    .json::<Value>()
+    .await
+    .unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let plan_done = wait_state(&alice, &base, &plan_run, "needs_review").await;
+    assert_eq!(plan_done["result"]["turn_finished"], true);
+    let write_still_paused = wait_state(&alice, &base, &write_run, "waiting_approval").await;
+    assert_eq!(write_still_paused["state"], "waiting_approval");
+}
+
+#[tokio::test]
+async fn channel_idempotency_and_routine_status_sync() {
+    use ea_protocol::{AgentMode, RoutineTrigger};
+    use ea_scheduler::RoutineExecutor;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = setup(dir.path(), true);
+    state
+        .channels
+        .connect(
+            "agt_team_sec_fixer",
+            "slack",
+            "T_ENG",
+            "Engineering",
+            "connected",
+            None,
+            None,
+            "usr_alice",
+        )
+        .unwrap();
+    state
+        .channels
+        .upsert_identity("slack", "U_ALICE", "usr_alice")
+        .unwrap();
+    let (base, alice, _) = serve(state.clone()).await;
+
+    let first = alice
+        .post(format!("{base}/channels/slack/agt_team_sec_fixer/events"))
+        .json(&json!({
+            "event_id": "evt_1001",
+            "workspace_id": "T_ENG",
+            "external_user_id": "U_ALICE",
+            "channel_type": "dm",
+            "text": "ordinary queued"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let retry = alice
+        .post(format!("{base}/channels/slack/agt_team_sec_fixer/events"))
+        .json(&json!({
+            "event_id": "evt_1001",
+            "workspace_id": "T_ENG",
+            "external_user_id": "U_ALICE",
+            "channel_type": "dm",
+            "text": "ordinary queued"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(first["run_id"], retry["run_id"]);
+    assert!(!first["run_id"].as_str().unwrap().is_empty());
+
+    let conflict = alice
+        .post(format!("{base}/channels/slack/agt_team_sec_fixer/events"))
+        .json(&json!({
+            "event_id": "evt_1001",
+            "workspace_id": "T_ENG",
+            "external_user_id": "U_ALICE",
+            "channel_type": "dm",
+            "text": "mutated text"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), 409);
+
+    let routine = state
+        .scheduler
+        .create_full(
+            "Nightly Check".into(),
+            dir.path().to_path_buf(),
+            "ordinary queued".into(),
+            AgentMode::Execute,
+            RoutineTrigger::Interval { seconds: 3600 },
+            true,
+            Some("agt_team_sec_fixer".into()),
+            Some("usr_alice".into()),
+            None,
+            true,
+        )
+        .unwrap();
+    state
+        .execute_routine(routine.clone(), None, "manual")
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let current = state.scheduler.get(&routine.id).unwrap().unwrap();
+            if current.last_status.as_deref() == Some("needs_review") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let notifs = alice
+        .get(format!("{base}/notifications"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let routine_notif = notifs["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["routine_id"].as_str() == Some(routine.id.as_str()))
+        .expect("routine notification");
+    assert_eq!(routine_notif["priority"], "warning");
 }

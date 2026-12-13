@@ -4,7 +4,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 mod run;
-pub use run::{RunEvidence, RunFailure, RunState, ToolEvidence};
+pub use run::{
+    DeliveryKind, EngineeringVerification, OfficeVerification, RunEvidence, RunFailure, RunState,
+    ToolEvidence, VerificationReport,
+};
 
 pub use xai_grok_workspace_types as workspace_wire;
 pub use xai_prompt_queue as prompt_queue_wire;
@@ -1873,6 +1876,8 @@ pub struct ChannelIdentityLink {
 /// Normalized inbound Slack/Teams event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelInboundEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
     pub workspace_id: String,
     pub external_user_id: String,
     /// `dm` | `channel`

@@ -239,6 +239,10 @@ impl Run {
         self.local.lock().unwrap().evidence.tools.push(evidence);
     }
 
+    pub fn mark_truncated(&self) {
+        self.local.lock().unwrap().evidence.truncated = true;
+    }
+
     pub fn record_checkpoint(&self, id: &str) {
         self.local.lock().unwrap().evidence.result_checkpoint = Some(id.to_owned());
     }

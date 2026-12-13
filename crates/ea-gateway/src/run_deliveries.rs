@@ -100,7 +100,7 @@ pub(crate) fn bind_callback(tx: &Transaction<'_>, id: &str, key: &str) -> anyhow
             AND p.requester_id=c.requester_id AND p.department_id=c.department_id
             AND p.project_id IS c.project_id AND p.agent_id=c.agent_id AND p.root_run_id=c.root_run_id
             AND (p.state IN ('running','waiting_approval','waiting_child')
-              OR (p.state='needs_review' AND json_extract(p.result_json,'$.turn_finished')=1)))",
+              OR (p.state IN ('needs_review','completed') AND json_extract(p.result_json,'$.turn_finished')=1)))",
         params![id,delivery,now_ms()])?;
     anyhow::ensure!(count == 1, "Delivery expired or invalidated");
     Ok(())
@@ -120,7 +120,7 @@ pub(crate) fn claim_callback(tx: &Transaction<'_>, queue: &str) -> rusqlite::Res
         "UPDATE run_deliveries SET status='consumed' WHERE callback_run_id=(
         SELECT run_id FROM queue_entries WHERE queue_id=?1) AND status='queued' AND deadline>?2
         AND EXISTS(SELECT 1 FROM task_runs r WHERE r.run_id=run_deliveries.child_run_id
-          AND r.state='needs_review' AND json_extract(r.result_json,'$.turn_finished')=1)",
+          AND r.state IN ('needs_review','completed') AND json_extract(r.result_json,'$.turn_finished')=1)",
         params![queue, now_ms()],
     )
     .map(|n| n == 1)
@@ -141,8 +141,8 @@ impl crate::execution_store::ExecutionStore {
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
                 );
                 match state {
-                    Ok((s, true)) if s == "needs_review" => return true,
-                    Ok((s, _)) if matches!(s.as_str(), "running" | "waiting_approval") => {
+                    Ok((s, true)) if matches!(s.as_str(), "needs_review" | "completed") => return true,
+                    Ok((s, _)) if matches!(s.as_str(), "running" | "waiting_approval" | "verifying") => {
                         committed.await
                     }
                     _ => return false,

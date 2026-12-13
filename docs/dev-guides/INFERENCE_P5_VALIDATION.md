@@ -69,3 +69,18 @@
 部门私聊委派在准备目标会话前检查一次，子执行入库事务内再检查一次。拒绝同一根任务下尚未结束的同向重复委派，检查活跃岗位间的循环，沿用最大深度 4 和 max_subagents_per_task 配置。总量统计基于已持久化的委派，模型调用仍由推理调度器独立计量。
 
 durable_run_recovery（9）及 multimodal_vision_e2e（3）共 12 项通过。新增断言验证 A 到 B 重复请求和 B 到 A 反向请求被拒绝，执行与投递记录数量不变。另用临时 SQLite 数据核对了重复关系、间接循环及深度 4 和 5 的查询结果。尚未做并发压力测试。
+
+## P5 收尾（可重建审批、领域验收器、只读并行与例程同步）
+
+2026-12-13 在仓库根目录使用锁定依赖完成 P5 收尾改造与回归验证：
+
+- **可重建审批与工作区基线校验**：`approval_requests` 新增 `category`、`action_summary`、`baseline_digest`、`reconstructible_json` 并提供兼容升级迁移；`register_approval` 计算工作区快照基线摘要；`consume_approval` 在消费 `ApproveOnce` 时重检工作区基线变化，发现漂移后将审批置为 `invalidated` 并拒绝执行；新增 `GET /api/runs/{id}/approvals` 返回不含原始路径与参数的脱敏摘要。
+- **研发/办公交付验收器与截断保护**：`ea-protocol` 与 `ea-core` 增加输出截断标记（`OutputTruncated`）与不暴露原路径/命令参数的 `ToolEvidence.category_hint` 分类；新增 `crates/ea-gateway/src/run_verifiers.rs` 对研发交付与办公交付执行独立证据判定，满足独立测试与检查点/提交条件后经 `verifying -> completed` 收敛并生成结构化 `VerificationReport`，缺少独立证据、存在工具错误或输出截断时均保持 `verified=false` 并转入 `needs_review`。
+- **共享写审批期间推进独立只读工作**：`ExecutionStore::lane_id_for` 为部门 `AgentMode::Plan` 只读会话分配独立 `:ro:<session_id>` 通道，`create_session_for_agent_with_prefix` 仅允许向只读 `Plan` 模式降级而不放开其他服务端受管配置，`TeamBotWorkCoordinator` 在共享写通道等待审批时允许同岗位只读查询并发执行完成。
+- **其他入口幂等与例程/通知终态一致**：`ChannelInboundEvent` 支持可选 `event_id` 派生稳定请求键，内容冲突返回 `409 Conflict`；修复部门 Bot 渠道 DM 与例程创建会话时未遵循服务端工作区托管策略导致的 400 错误；`execute_routine` 与 `deliver_routine_notification`、`notify_watchers` 统一等待并对齐持久 `task_runs` 终态，未通过独立验收或失败时发出 `Warning` 提醒而不报 `Success`。
+- **已知边界**：跨项目与群内转委派交接、基于 `delivery_outbox` 的逐收件人主动推送与回复续办、以及生产/双机压测分别留待 P6、P7、P8 完成。
+
+验证命令与实测结果（全部 0 失败、0 编译警告）：
+
+- `cargo test --workspace --locked --test durable_run_recovery --test multimodal_vision_e2e --test team_bot_busy_delivery_e2e --test team_bot_shared_workspace_and_queue --test routine_main_chat_and_os_notification --test notifications --test team_bot_completion --test workspace_visibility_matrix --jobs 4`：8 组 41 项全通过（其中 `durable_run_recovery` 13 项，覆盖新增的基线漂移失效、研发/办公验收器与截断保护、共享写审批期只读 `Plan` 并行、Slack `event_id` 幂等与冲突及部门例程终态同步；其余 7 组共 28 项全部通过）。
+- `cargo test -p ea-protocol -p ea-llm -p ea-core --lib --locked --jobs 4`：`ea_core` 24 项、`ea_llm` 12 项、`ea_protocol` 0 项，全部通过。

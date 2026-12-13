@@ -30,6 +30,62 @@ pub enum RunFailure {
     TurnFailed,
     MissingVerification,
     ToolError,
+    OutputTruncated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryKind {
+    Engineering,
+    Office,
+    General,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineeringVerification {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_summary_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+    #[serde(default)]
+    pub tests_executed: Vec<String>,
+    pub tests_passed: bool,
+    #[serde(default)]
+    pub skipped_checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_ref: Option<String>,
+    #[serde(default)]
+    pub pending_items: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfficeVerification {
+    #[serde(default)]
+    pub data_source_digests: Vec<String>,
+    pub reconciliation_checked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciliation_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience_scope: Option<String>,
+    #[serde(default)]
+    pub skipped_checks: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationReport {
+    pub kind: DeliveryKind,
+    pub passed: bool,
+    pub independent_evidence: bool,
+    #[serde(default)]
+    pub unexecuted_checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engineering: Option<EngineeringVerification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub office: Option<OfficeVerification>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +95,8 @@ pub struct ToolEvidence {
     pub output_digest: String,
     pub reported_error: bool,
     pub modified_files: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_hint: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,10 +104,13 @@ pub struct ToolEvidence {
 pub struct RunEvidence {
     pub turn_finished: bool,
     pub verified: bool,
+    pub truncated: bool,
     pub usage: TurnUsage,
     pub turn_id: Option<String>,
     pub baseline_checkpoint: Option<String>,
     pub result_checkpoint: Option<String>,
     pub tools: Vec<ToolEvidence>,
     pub failure: Option<RunFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationReport>,
 }

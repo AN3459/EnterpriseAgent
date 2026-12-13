@@ -320,6 +320,12 @@ pub async fn inbound_channel_event(
         session_id = Some(existing.session_id);
     }
     if session_id.is_none() {
+        let is_department_bot = state
+            .departments
+            .department_of(&agent_id)
+            .ok()
+            .flatten()
+            .is_some();
         let meta = state
             .create_session_for_agent(
                 Some(format!("{} · {}", agent.name, principal.display_name)),
@@ -329,7 +335,7 @@ pub async fn inbound_channel_event(
                 None,
                 Some(agent_id.clone()),
                 Some(principal.id.clone()),
-                Some(false),
+                (!is_department_bot).then_some(false),
             )
             .await
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -343,6 +349,20 @@ pub async fn inbound_channel_event(
     let Some(handle) = state.ensure_session_loaded(&sid).await else {
         return Err((StatusCode::NOT_FOUND, "session not found".to_string()));
     };
+    let client_turn_id = event
+        .event_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("chan_{provider}_{id}"))
+        .unwrap_or_else(|| {
+            format!(
+                "chan_{provider}_{}_{}",
+                event.external_user_id,
+                uuid::Uuid::new_v4()
+            )
+        });
+    let session_meta = handle.meta.lock().clone();
     let submission = Submission {
         id: format!("chan_sub_{}", uuid::Uuid::new_v4()),
         session_id: sid.clone(),
@@ -352,11 +372,7 @@ pub async fn inbound_channel_event(
             mentioned_agent_ids: Vec::new(),
             reply_to_seq: None,
             attachments: Vec::new(),
-            client_turn_id: Some(format!(
-                "chan_{provider}_{}_{}",
-                event.external_user_id,
-                uuid::Uuid::new_v4()
-            )),
+            client_turn_id: Some(client_turn_id.clone()),
             display_text: None,
             initiator: Some("channel_message".to_string()),
             delivery_mode: None,
@@ -364,12 +380,27 @@ pub async fn inbound_channel_event(
     };
     state
         .submit_with_rbac(&handle, &principal.id, submission)
-        .map_err(|e| (StatusCode::FORBIDDEN, e))?;
+        .map_err(|e| {
+            let code = if e == "request_key_conflict" {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            (code, e)
+        })?;
+    let run_id = if session_meta.department_id.is_some() {
+        state
+            .executions
+            .lookup(&sid, &principal.id, &client_turn_id)
+    } else {
+        None
+    };
     Ok(Json(json!({
         "accepted": true,
         "session_id": sid,
         "principal_id": principal.id,
         "agent_id": agent_id,
         "provider": provider,
+        "run_id": run_id,
     })))
 }
