@@ -1473,6 +1473,9 @@ async fn cleanup_ephemeral_routine_session(state: &Arc<GatewayState>, sid: &str)
         return;
     }
     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    if state.executions.retain_session(sid) {
+        return;
+    }
     state.sessions.remove(sid);
     let _ = state.session_store.delete(sid);
     let _ = std::fs::remove_dir_all(state.data_dir.join("sessions").join(sid));

@@ -34,6 +34,12 @@ impl LlmClient for Probe {
                 }
             })
             .unwrap();
+        if prompt.starts_with("exhaust quota") {
+            return Err(LlmError::Budget("generation"));
+        }
+        if prompt.starts_with("bad response") {
+            return Err(LlmError::Protocol("missing budget field".into()));
+        }
         if prompt.contains("patch once")
             && !messages
                 .iter()
@@ -94,7 +100,7 @@ impl LlmClient for Probe {
         })
     }
 }
-async fn start(dir: &Path, seed: bool) -> (String, Client, Client) {
+fn setup(dir: &Path, seed: bool) -> Arc<GatewayState> {
     let state =
         GatewayState::initialize_with_llm(dir.into(), None, Arc::new(Probe(dir.into()))).unwrap();
     state.config.write().provider = ProviderConfig::mock_default();
@@ -116,6 +122,10 @@ async fn start(dir: &Path, seed: bool) -> (String, Client, Client) {
  INSERT INTO department_bots(agent_id,department_id,job_code) VALUES('agt_team_sec_fixer','eng','dev');
  UPDATE departments SET leader_agent_id='agt_team_sec_fixer',status='active' WHERE id='eng';").unwrap();
     }
+    state
+}
+async fn start(dir: &Path, seed: bool) -> (String, Client, Client) {
+    let state = setup(dir, seed);
     let client = |who: &str| {
         let token = state
             .agent_store
@@ -955,4 +965,137 @@ async fn task_thread_projects_durable_work_and_private_history() {
         read(format!("{base}/runs/{id}")).await.unwrap().status(),
         404
     );
+}
+
+// A single-thread runtime cannot schedule the admission driver between the
+// synchronous submission and process exit. No test-only production hooks.
+#[tokio::test(flavor = "current_thread")]
+async fn exit_after_admission_before_first_dispatch() {
+    if let Some(dir) = std::env::var_os(ENV) {
+        let dir = PathBuf::from(dir);
+        let state = setup(&dir, true);
+        let meta = state
+            .create_session_for_agent(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("agt_team_sec_fixer".into()),
+                Some("usr_alice".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        let sid = &meta.session_id;
+        let handle = state.sessions.get(sid).unwrap().clone();
+        state.submit_with_rbac(&handle,"usr_alice",serde_json::from_value(json!({
+            "session_id":sid,"id":"receipt","op":{"type":"user_turn","client_turn_id":"receipt","prompt":"resume once"}
+        })).unwrap()).unwrap();
+        let db = rusqlite::Connection::open(dir.join("enterprise_agent.db")).unwrap();
+        let id:String=db.query_row("SELECT run_id FROM task_runs JOIN queue_entries USING(run_id) WHERE state='queued' AND lease_epoch=0",[],|r|r.get(0)).unwrap();
+        std::fs::write(
+            dir.join("ids"),
+            serde_json::to_vec(&json!([sid, id])).unwrap(),
+        )
+        .unwrap();
+        std::process::exit(73)
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "exit_after_admission_before_first_dispatch",
+            "--nocapture",
+        ])
+        .env(ENV, dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        result.status.code(),
+        Some(73),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!dir.path().join("dispatches").exists());
+    let ids: Vec<String> =
+        serde_json::from_slice(&std::fs::read(dir.path().join("ids")).unwrap()).unwrap();
+    let (base, alice, _) = start(dir.path(), false).await;
+    wait_state(&alice, &base, &ids[1], "needs_review").await;
+    let duplicate = submit(&alice, &base, &ids[0], "receipt", "resume once")
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(duplicate["run_id"], ids[1]);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("dispatches")).unwrap(),
+        "second\n"
+    );
+}
+
+#[tokio::test]
+async fn terminal_race_and_budget_errors_have_one_delivery_each() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, alice, _) = start(dir.path(), true).await;
+    let session: SessionMeta = alice
+        .post(format!("{base}/agents/agt_team_sec_fixer/sessions"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = &session.session_id;
+    let first = submit(&alice, &base, sid, "hold", "hold until released")
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    let id = first["run_id"].as_str().unwrap();
+    wait_state(&alice, &base, id, "running").await;
+    let cancel = || {
+        alice
+            .post(format!("{base}/runs/{id}/cancel"))
+            .json(&json!({"request_key":"cancel-one","expected_revision":2}))
+            .send()
+    };
+    let (response, release) =
+        tokio::join!(cancel(), tokio::fs::write(dir.path().join("release"), ""));
+    release.unwrap();
+    let status = response.unwrap().status().as_u16();
+    assert!(matches!(status, 204 | 409));
+    assert_eq!(cancel().await.unwrap().status(), status);
+    let expected = if status == 204 {
+        "cancelled"
+    } else {
+        "needs_review"
+    };
+    assert_eq!(wait_state(&alice, &base, id, expected).await["revision"], 3);
+    for (prompt, state, failure) in [
+        ("exhaust quota", "budget_exceeded", "budget_exceeded"),
+        ("bad response", "failed", "turn_failed"),
+    ] {
+        let res = submit(&alice, &base, sid, state, prompt)
+            .await
+            .json::<Value>()
+            .await
+            .unwrap();
+        let run = wait_state(&alice, &base, res["run_id"].as_str().unwrap(), state).await;
+        assert_eq!(run["result"]["verified"], false);
+        assert_eq!(run["result"]["failure"], failure);
+    }
+    assert_eq!(wait_state(&alice, &base, id, expected).await["revision"], 3);
+    let db = rusqlite::Connection::open(dir.path().join("enterprise_agent.db")).unwrap();
+    let counts: (i64, i64) = db
+        .query_row(
+            "SELECT count(*),count(DISTINCT run_id) FROM delivery_outbox",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (3, 3));
 }

@@ -199,7 +199,7 @@ impl ExecutionStore {
         let mut evidence = run.evidence();
         let (status, reason) = match end {
             TurnEndStatus::Interrupted => (RunState::Interrupted, RunFailure::Interrupted),
-            TurnEndStatus::Failed { error } if error.contains("budget") => {
+            TurnEndStatus::Failed { error } if error.starts_with("budget_exceeded:") => {
                 (RunState::BudgetExceeded, RunFailure::BudgetExceeded)
             }
             TurnEndStatus::Failed { .. } => (RunState::Failed, RunFailure::TurnFailed),
