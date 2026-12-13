@@ -338,3 +338,252 @@ async fn private_directory_queue_and_rollout_are_scoped_before_delivery() {
         );
     }
 }
+
+#[tokio::test]
+async fn two_jobs_conflict_then_publish_a_reviewed_merge_and_revoke() {
+    let data = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let repo = dunce::canonicalize(root.path()).unwrap();
+    std::fs::write(repo.join("report.txt"), "base").unwrap();
+    std::fs::write(repo.join(".env"), "excluded").unwrap();
+    let state = GatewayState::initialize(data.path().into(), None).unwrap();
+    state.config.write().workspace_roots = vec![repo.clone()];
+    state.config.write().provider = ProviderConfig::mock_default();
+    let db = rusqlite::Connection::open(data.path().join("enterprise_agent.db")).unwrap();
+    db.execute_batch("INSERT INTO departments(id,name,owner_principal_id,created_at_ms,updated_at_ms)
+ VALUES('eng','Engineering','usr_alice',1,1),('ops','Operations','usr_carol',1,1);
+ INSERT INTO department_members(department_id,principal_id,role) VALUES('eng','usr_alice','admin'),('eng','usr_bob','member'),('ops','usr_carol','admin');
+ INSERT INTO department_bots(agent_id,department_id,job_code) VALUES('agt_team_sec_fixer','eng','dev'),('agt_team_release_steward','eng','qa');
+ UPDATE departments SET leader_agent_id='agt_team_sec_fixer',status='active' WHERE id='eng';").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api", listener.local_addr().unwrap());
+    let app = build_router(state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = |id: &str| {
+        let token = state
+            .agent_store
+            .create_auth_session(id, false, "test")
+            .unwrap()
+            .session_token;
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert("x-ea-session-token", token.parse().unwrap());
+        reqwest::Client::builder()
+            .default_headers(h)
+            .build()
+            .unwrap()
+    };
+    let alice = client("usr_alice");
+    let bob = client("usr_bob");
+    let carol = client("usr_carol");
+    let roots: Value = alice
+        .get(format!("{base}/project-roots"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project: Value = alice
+        .post(format!("{base}/departments/eng/projects"))
+        .json(&json!({
+ "resource_id":roots[0]["resource_id"],"agents":["agt_team_sec_fixer","agt_team_release_steward"],
+ "members":[{"principal_id":"usr_alice","role":"owner"}]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project = project["project_id"].as_str().unwrap();
+    let start = |http: &reqwest::Client, agent: &str| {
+        http.post(format!("{base}/agents/{agent}/sessions"))
+            .json(&json!({"project_id":project}))
+    };
+    for denied in [&bob, &carol] {
+        assert!(
+            start(denied, "agt_team_sec_fixer")
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_client_error()
+        );
+    }
+    let a: SessionMeta = start(&alice, "agt_team_sec_fixer")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let b: SessionMeta = start(&alice, "agt_team_release_steward")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        bob.post(format!("{base}/sessions"))
+            .json(&json!({"cwd":repo}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_client_error()
+    );
+    let attachment: Value = alice
+        .post(format!("{base}/sessions/{}/attachments", a.session_id))
+        .json(&json!({"filename":"draft.txt","data_base64":"ZHJhZnQ="}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let share = || {
+        alice.post(format!("{base}/sessions/{}/artifacts",a.session_id))
+        .json(&json!({"attachment_id":attachment["attachment_id"],"recipient_id":"usr_bob","expires_at_ms":ea_protocol::now_ms()+120000}))
+    };
+    assert_eq!(share().send().await.unwrap().status(), 404);
+    db.execute(
+        "INSERT INTO project_members VALUES(?,'usr_bob','viewer')",
+        [project],
+    )
+    .unwrap();
+    let artifact: Value = share()
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let download = format!(
+        "{base}/artifacts/{}/versions/1",
+        artifact["artifact_id"].as_str().unwrap()
+    );
+    assert_eq!(bob.get(&download).send().await.unwrap().status(), 200);
+    let read_only: SessionMeta = start(&bob, "agt_team_sec_fixer")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        bob.put(format!(
+            "{base}/sessions/{}/project-file",
+            read_only.session_id
+        ))
+        .json(&json!({"path":"report.txt","expected_source":"","expected_copy":""}))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        403
+    );
+    alice
+        .delete(format!("{base}/projects/{project}/members/usr_bob"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(bob.get(&download).send().await.unwrap().status(), 404);
+    for (m, text) in [(&a, "one"), (&b, "two")] {
+        assert_eq!(
+            std::fs::read_to_string(m.cwd.join("report.txt")).unwrap(),
+            "base"
+        );
+        assert!(!m.cwd.join(".env").exists());
+        std::fs::write(m.cwd.join("report.txt"), text).unwrap();
+    }
+    let url = |m: &SessionMeta| format!("{base}/sessions/{}/project-file", m.session_id);
+    let preview = |m: &SessionMeta| alice.get(url(m)).query(&[("path", "report.txt")]);
+    let prepare = |m: &SessionMeta, v: &Value, merge: bool| {
+        alice.put(url(m)).json(&json!({"path":"report.txt","expected_source":v["source"],"expected_copy":v["copy"],"confirm_merge":merge}))
+    };
+    let va: Value = preview(&a)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let vb: Value = preview(&b)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (one, two) = tokio::join!(
+        prepare(&a, &va, false).send(),
+        prepare(&b, &vb, false).send()
+    );
+    let codes = (
+        one.unwrap().status().as_u16(),
+        two.unwrap().status().as_u16(),
+    );
+    assert!(matches!(codes, (200, 409) | (409, 200)), "{codes:?}");
+    let loser = if codes.0 == 409 { &a } else { &b };
+    let conflict: Value = preview(loser)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(conflict["conflict"], true);
+    assert_eq!(
+        prepare(loser, &conflict, false)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_ne!(
+        std::fs::read(loser.cwd.join("report.txt")).unwrap(),
+        std::fs::read(repo.join("report.txt")).unwrap()
+    );
+    std::fs::write(loser.cwd.join("report.txt"), "one + two").unwrap();
+    let merged: Value = preview(loser).send().await.unwrap().json().await.unwrap();
+    prepare(loser, &merged, true)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(repo.join("report.txt")).unwrap(),
+        "one + two"
+    );
+    alice
+        .delete(format!("{base}/projects/{project}/members/usr_alice"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(preview(&a).send().await.unwrap().status(), 403);
+    assert!(!state.sessions.contains_key(&b.session_id));
+}

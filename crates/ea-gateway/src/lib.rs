@@ -23,6 +23,7 @@ pub mod admin_routes;
 mod department_routes;
 mod departments;
 mod workspace_resolver;
+mod project_workspace;
 mod artifacts;
 use workspace_resolver::WorkspaceResolver;
 mod authz;
@@ -357,6 +358,7 @@ impl GatewayState {
             caller_id,
             use_worktree_override,
             None,
+            None,
         )
         .await
     }
@@ -373,6 +375,7 @@ impl GatewayState {
         caller_id: Option<String>,
         use_worktree_override: Option<bool>,
         session_id_prefix: Option<&str>,
+        project_id: Option<String>,
     ) -> anyhow::Result<SessionMeta> {
         let agent_profile: Option<AgentProfile> = match &agent_id {
             Some(aid) => Some(
@@ -392,6 +395,7 @@ impl GatewayState {
                 && mode_override.is_none() && use_worktree_override.is_none(),
                 "Department session settings are managed by the server");
         }
+        anyhow::ensure!(project_id.is_none() || department_id.is_some(),"Department required");
         let caller_str = caller_id.unwrap_or_else(|| "usr_alice".to_string());
         let caller = self.agent_store.resolve_principal(&caller_str);
         let viewer_role = agent_profile
@@ -472,6 +476,7 @@ impl GatewayState {
 
         // Legacy worktree settings do not split a managed workspace. An explicit request can
         // still opt in once the Team Bot's managed directory actually contains a Git checkout.
+        anyhow::ensure!(!self.overlaps_project(&base_cwd),"Project copy required");
         let isolate_wt = if department_id.is_some() { false } else if managed_sandbox {
             team_bot.is_some() && use_worktree_override == Some(true) && base_cwd.join(".git").exists()
         } else {
@@ -488,6 +493,12 @@ impl GatewayState {
             (base_cwd.clone(), None)
         };
 
+        if let Some(project) = &project_id {
+            let dept = department_id.as_deref().ok_or_else(|| anyhow::anyhow!("Department required"))?;
+            let agent = agent_id.as_deref().ok_or_else(|| anyhow::anyhow!("Team Bot required"))?;
+            self.prepare_project(project,dept,agent,&caller.id,&session_id,&effective_cwd)
+                .map_err(|_|anyhow::anyhow!("Project unavailable"))?;
+        }
         let effective_mode = if viewer_role == Some(ea_protocol::BotAccessRole::Viewer) {
             AgentMode::Plan
         } else {
@@ -539,10 +550,11 @@ impl GatewayState {
             parent_session_id: None,
             task_id: None,
             department_id,
-            project_id: None,
+            project_id,
             thread_purpose: None,
         };
 
+        anyhow::ensure!(self.project_access(&meta,&caller.id,false),"Project access denied");
         self.session_store.upsert(&meta)?;
 
         let store_ref = self.session_store.clone();
@@ -613,6 +625,8 @@ impl GatewayState {
     // Recheck the stored scope against current placement. An old transcript
     // does not follow a job into a new department.
     fn department_access(&self, meta: &SessionMeta, principal: &str) -> bool {
+        if !self.project_access(meta,principal,false) {return false;}
+        if meta.department_id.is_none() && self.overlaps_project(meta.source_repo_cwd.as_deref().unwrap_or(&meta.cwd)) {return false;}
         let Some(agent) = meta.agent_id.as_deref() else { return meta.department_id.is_none() };
         if meta.agent_kind != Some(AgentKind::TeamBot) { return meta.department_id.is_none(); }
         match (&meta.department_id, self.departments.department_of(agent)) {
@@ -1325,6 +1339,7 @@ impl RoutineExecutor for GatewayState {
                 routine.created_by.clone(),
                 None,
                 Some("rtw_"),
+                None,
             )
             .await?;
 
@@ -1600,6 +1615,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
     Router::new()
         .merge(department_routes::routes())
         .merge(artifacts::routes())
+        .merge(project_workspace::routes())
         .merge(identities::routes())
         .route("/api/capabilities", get(capabilities_handler))
         .route("/api/health", get(health_handler))
@@ -2061,6 +2077,7 @@ async fn put_config_handler(
 
 #[derive(Deserialize)]
 struct CreateSessionRequest {
+    project_id: Option<String>,
     title: Option<String>,
     #[serde(default)]
     cwd: Option<PathBuf>,
@@ -2114,7 +2131,7 @@ async fn create_session_handler(
     }
     let caller = routes_ext::resolve_caller_principal(&state, &headers)?;
     let meta = state
-        .create_session_for_agent(
+        .create_session_for_agent_with_prefix(
             req.title,
             req.cwd,
             req.mode,
@@ -2123,6 +2140,8 @@ async fn create_session_handler(
             req.agent_id,
             Some(caller.id),
             req.use_worktree,
+            None,
+            req.project_id,
         )
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;

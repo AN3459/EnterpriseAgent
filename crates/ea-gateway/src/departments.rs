@@ -38,10 +38,11 @@ impl Departments {
             tx.execute("INSERT INTO org_schema VALUES(1,?)", [now_ms()])?;
         }
         tx.execute_batch(include_str!("department_artifacts.sql"))?;
+        tx.execute_batch(include_str!("project_workspace.sql"))?;
         tx.commit()?;
         Ok(Self(Mutex::new(conn)))
     }
-    pub(super) fn artifacts(&self) -> parking_lot::MutexGuard<'_, Connection> {
+    pub(super) fn database(&self) -> parking_lot::MutexGuard<'_, Connection> {
         self.0.lock()
     }
     pub fn workspace_policy(&self, department: &str, agent: &str) -> Result<String> {

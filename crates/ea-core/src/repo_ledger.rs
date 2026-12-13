@@ -490,3 +490,27 @@ mod tests {
         assert_eq!(remaining[0].status, "completed_unmerged");
     }
 }
+
+/// OS-backed lease for a short local publication. The kernel releases the
+/// lock on process exit. No lock is held while awaiting model or human input.
+pub struct PublicationLease(std::fs::File);
+
+impl RepoTaskLedger {
+    pub fn publication_lease(&self, data: &Path, root: &Path) -> std::io::Result<PublicationLease> {
+        let root = dunce::canonicalize(root)?;
+        let dir = dunce::canonicalize(data)?.join("publication_leases");
+        std::fs::create_dir_all(&dir)?;
+        if dunce::canonicalize(&dir)? != dir {
+            return Err(std::io::Error::other("Invalid lease directory"));
+        }
+        let key = blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex();
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true)
+            .write(true).open(dir.join(key.as_str()))?;
+        file.try_lock().map_err(std::io::Error::from)?;
+        Ok(PublicationLease(file))
+    }
+}
+
+impl Drop for PublicationLease {
+    fn drop(&mut self) { let _ = self.0.unlock(); }
+}

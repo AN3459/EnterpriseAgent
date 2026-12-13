@@ -63,6 +63,12 @@ fn runtime_state(state: &GatewayState, rec: &crate::tasks::AgentTaskRecord) -> (
     ("idle".to_string(), unread)
 }
 
+fn visible_task(state: &GatewayState, caller: &ea_protocol::PrincipalRecord, task: &crate::tasks::AgentTaskRecord) -> bool {
+    if !state.departments.has_jobs() { return true; }
+    state.session_store.get(&task.thread_session_id).ok().flatten()
+        .is_some_and(|meta| state.can_read_session(caller,&meta))
+}
+
 fn task_view(state: &GatewayState, rec: &crate::tasks::AgentTaskRecord) -> AgentTaskView {
     let (runtime, unread) = runtime_state(state, rec);
     rec.to_view(&runtime, unread)
@@ -236,7 +242,7 @@ pub async fn create_task_thread(
             && agent.isolate_worktree,
     );
     let meta = state
-        .create_session_for_agent(
+        .create_session_for_agent_with_prefix(
             Some(format!("Task · {title}")),
             if dept.is_some() { None } else { cwd },
             None,
@@ -245,6 +251,8 @@ pub async fn create_task_thread(
             Some(agent_id.clone()),
             Some(caller.id.clone()),
             if dept.is_some() { None } else { use_worktree },
+            None,
+            parent_meta.as_ref().and_then(|p|p.project_id.clone()),
         )
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -320,7 +328,7 @@ pub async fn list_task_threads(
         .list_for_owner(&agent_id, &caller.id, q.include_recently_done)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(
-        rows.iter().map(|r| task_view(&state, r)).collect(),
+        rows.iter().filter(|r| visible_task(&state,&caller,r)).map(|r| task_view(&state, r)).collect(),
     ))
 }
 
@@ -343,7 +351,7 @@ pub async fn patch_task_thread(
     if existing.agent_id != agent_id {
         return Err((StatusCode::NOT_FOUND, "task not found".to_string()));
     }
-    if existing.owner_principal_id != caller.id {
+    if existing.owner_principal_id != caller.id || !visible_task(&state,&caller,&existing) {
         return Err((StatusCode::FORBIDDEN, "task belongs to another member".to_string()));
     }
     let updated = state
@@ -383,6 +391,7 @@ pub async fn get_agent_work(
         .list_for_owner(&agent_id, &caller.id, true)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .iter()
+        .filter(|r| visible_task(&state,&caller,r))
         .map(|r| task_view(&state, r))
         .collect();
 

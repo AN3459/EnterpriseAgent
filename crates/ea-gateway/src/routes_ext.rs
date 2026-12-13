@@ -3096,6 +3096,7 @@ pub async fn search_workspace_files_handler(
 
 #[derive(Deserialize)]
 pub struct CreateAgentSessionRequest {
+    pub project_id: Option<String>,
     pub title: Option<String>,
     #[serde(default)]
     pub cwd: Option<PathBuf>,
@@ -3116,7 +3117,7 @@ pub async fn create_agent_session(
     }
     let caller = resolve_caller_principal(&state, &headers)?;
     let meta = state
-        .create_session_for_agent(
+        .create_session_for_agent_with_prefix(
             req.title,
             req.cwd,
             req.mode,
@@ -3125,6 +3126,8 @@ pub async fn create_agent_session(
             Some(agent_id),
             Some(caller.id),
             req.use_worktree,
+            None,
+            req.project_id,
         )
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;

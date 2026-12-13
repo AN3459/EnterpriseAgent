@@ -99,13 +99,15 @@ async fn publish(
         .unwrap_or_else(|| format!("artifact_{}", uuid::Uuid::new_v4().simple()));
     let previous = req.expected_version.unwrap_or(0);
     let version = previous.checked_add(1).ok_or_else(hidden)?;
-    let count=s.departments.artifacts().execute("INSERT INTO department_artifacts
+    let count=s.departments.database().execute("INSERT INTO department_artifacts
         (artifact_id,version,department_id,agent_id,owner_id,recipient_id,session_id,attachment_id,digest,expires_at_ms)
         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10
         FROM department_bots b JOIN departments d ON b.department_id=d.id
         JOIN department_members m ON m.department_id=d.id AND m.principal_id=?5 AND m.status='active'
         JOIN department_members r ON r.department_id=d.id AND r.principal_id=?6 AND r.status='active'
         WHERE d.id=?3 AND b.agent_id=?4 AND b.status='active' AND d.status='active'
+        AND (NOT EXISTS(SELECT 1 FROM project_copies WHERE session_id=?7)
+            OR EXISTS(SELECT 1 FROM authorized_project_handoffs WHERE session_id=?7 AND recipient_id=?6))
         AND ?11=coalesce((SELECT max(version) FROM department_artifacts WHERE artifact_id=?1),0)
         AND (?11=0 OR EXISTS(SELECT 1 FROM department_artifacts WHERE artifact_id=?1 AND version=?11
             AND owner_id=?5 AND recipient_id=?6 AND session_id=?7 AND revoked=0))",
@@ -124,13 +126,15 @@ fn resolve(
     id: &str,
     version: i64,
 ) -> Result<(String, String, String), Failure> {
-    s.departments.artifacts().query_row("SELECT a.session_id,a.attachment_id,a.digest FROM department_artifacts a
+    s.departments.database().query_row("SELECT a.session_id,a.attachment_id,a.digest FROM department_artifacts a
         JOIN sessions source ON source.session_id=a.session_id
         JOIN department_bots b ON b.department_id=a.department_id AND b.agent_id=a.agent_id AND b.status='active'
         JOIN departments d ON d.id=b.department_id AND d.status='active'
         JOIN department_members m ON m.department_id=d.id AND m.principal_id=a.owner_id AND m.status='active'
         JOIN department_members r ON r.department_id=d.id AND r.principal_id=a.recipient_id AND r.status='active'
-        WHERE a.artifact_id=? AND a.version=? AND a.recipient_id=? AND a.expires_at_ms>? AND a.revoked=0",
+        WHERE a.artifact_id=? AND a.version=? AND a.recipient_id=? AND a.expires_at_ms>? AND a.revoked=0
+        AND (NOT EXISTS(SELECT 1 FROM project_copies WHERE session_id=a.session_id)
+            OR EXISTS(SELECT 1 FROM authorized_project_handoffs WHERE session_id=a.session_id AND recipient_id=a.recipient_id))",
         params![id,version,actor,now_ms()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|_|hidden())
 }
 
@@ -164,6 +168,6 @@ async fn revoke(
     h: HeaderMap,
 ) -> Result<StatusCode, Failure> {
     let actor = signed(&s, &h)?;
-    if s.departments.artifacts().execute("UPDATE department_artifacts SET revoked=1 WHERE artifact_id=? AND version=? AND owner_id=? AND revoked=0",params![id,v,actor.id]).map_err(|_|hidden())?!=1 {return Err(hidden())}
+    if s.departments.database().execute("UPDATE department_artifacts SET revoked=1 WHERE artifact_id=? AND version=? AND owner_id=? AND revoked=0",params![id,v,actor.id]).map_err(|_|hidden())?!=1 {return Err(hidden())}
     Ok(StatusCode::NO_CONTENT)
 }
