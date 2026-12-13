@@ -593,7 +593,7 @@ impl TeamBotWorkCoordinator {
         let mut run = if purpose==ea_llm::Purpose::Delegation {
             ea_llm::Run::current().expect("delegation scope")
         } else {ea_llm::Run::child(purpose)};
-        run.context.department_id=Some(caller.department.clone());
+        run.context.department_id=state.departments.department_of(&agent.id)?.or_else(|| Some(caller.department.clone()));
         run.context.principal_id=Some(caller.id.clone());
         if agent.kind != AgentKind::TeamBot || meta.source_repo_cwd.is_some() {
             return run.enter(|| handle.submit(submission));

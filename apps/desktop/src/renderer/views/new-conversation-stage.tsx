@@ -425,7 +425,9 @@ export const NewConversationStage: React.FC = () => {
                 type="text"
                 className="sand-new-chat-to-input"
                 placeholder={
-                  selectedBots.length === 0 ? t('newChat.searchEmpty') : t('newChat.searchMore')
+                  selectedBots.length > 0 ? t('newChat.searchMore')
+                    : state.authSession?.server?.features.personal_agent_enabled === false
+                      ? t('newChat.searchTeam') : t('newChat.searchEmpty')
                 }
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}

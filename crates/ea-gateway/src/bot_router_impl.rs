@@ -150,7 +150,7 @@ impl GatewayBotRouter {
             {
                 let mut members = Vec::new();
                 for mid in &group_profile.member_agent_ids {
-                    if let Ok(Some(m)) = state.agent_store.get(mid) {
+                    if let Some(m) = group_room::member_for_room(state,&group_profile,mid) {
                         members.push(m);
                     }
                 }

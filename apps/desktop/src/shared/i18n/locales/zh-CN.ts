@@ -242,6 +242,7 @@ export const zhCN = {
     createGroup: '直接创建群聊',
     cancel: '取消新建对话',
     sendTo: '发送给:',
+    searchTeam: '搜索数字员工或同事…',
     searchEmpty: '搜索 Boro、数字员工或同事…',
     searchMore: '继续添加成员组成群聊…',
     groupNamePlaceholder: '默认：{name}',

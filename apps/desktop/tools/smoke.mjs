@@ -15,7 +15,7 @@ const require = createRequire(import.meta.url);
 const electronBin = require('electron');
 const desktopRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-async function main() {
+async function runProfile(personalOff) {
   // Some CI shells export ELECTRON_RUN_AS_NODE=1; the smoke runner must still launch a real
   // Electron main process so BrowserWindow/Tray/Notification are available.
   const electronEnv = { ...process.env };
@@ -26,6 +26,10 @@ async function main() {
   await fs.mkdir(userDataDir, { recursive: true });
   await fs.mkdir(dataDir, { recursive: true });
 
+  if (personalOff) {
+    const example = await fs.readFile(path.resolve(desktopRoot, '../../deploy/enterprise.example.toml'), 'utf8');
+    await fs.writeFile(path.join(dataDir, 'config.toml'), example.replace('mode = "enterprise"', 'mode = "legacy"'));
+  }
   const child = spawn(
     electronBin,
     [desktopRoot, '--smoke-test', `--user-data-dir=${userDataDir}`],
@@ -34,7 +38,7 @@ async function main() {
       env: {
         ...electronEnv,
         EA_DATA_DIR: dataDir,
-        EA_SMOKE_PORT: '19800',
+        EA_SMOKE_PORT: personalOff ? '19801' : '19800',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     },
@@ -72,7 +76,7 @@ async function main() {
   }
 }
 
-main().catch((error) => {
+runProfile(false).then(() => runProfile(true)).catch((error) => {
   console.error('[smoke] Error:', error);
   process.exit(1);
 });

@@ -304,11 +304,15 @@ pub(crate) enum ChangePasswordError {
 }
 
 pub struct AgentStore {
+    allow_personal:bool,
     conn: Mutex<Connection>,
 }
 
 impl AgentStore {
     pub fn open(db_path: &Path) -> anyhow::Result<Self> {
+        Self::open_with_policy(db_path,true)
+    }
+    pub(crate) fn open_with_policy(db_path:&Path,allow_personal:bool)->anyhow::Result<Self>{
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -336,6 +340,9 @@ impl AgentStore {
                  source TEXT NOT NULL DEFAULT 'session_token'
              );
              CREATE INDEX IF NOT EXISTS idx_auth_sessions_principal ON auth_sessions(principal_id);
+             CREATE TABLE IF NOT EXISTS org_retirements(
+                 agent_id TEXT PRIMARY KEY,stage TEXT NOT NULL,actor TEXT NOT NULL,updated_at_ms INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS agents (
                  id TEXT PRIMARY KEY,
                  kind TEXT NOT NULL,
@@ -367,6 +374,7 @@ impl AgentStore {
             conn.execute("ALTER TABLE auth_sessions ADD COLUMN source TEXT NOT NULL DEFAULT 'session_token'", [])?;
         }
         let store = Self {
+            allow_personal,
             conn: Mutex::new(conn),
         };
         store.seed_or_upgrade_default_principals()?;
@@ -890,12 +898,14 @@ impl AgentStore {
 
     pub fn list_all(&self) -> anyhow::Result<Vec<AgentProfile>> {
         let conn = self.conn.lock();
-        Self::list_all_on(&conn)
+        let mut rows=Self::list_all_on(&conn)?;
+        if !self.allow_personal{rows.retain(|p|p.kind!=AgentKind::Personal);}
+        Ok(rows)
     }
 
     fn list_all_on(conn: &rusqlite::Connection) -> anyhow::Result<Vec<AgentProfile>> {
         let mut stmt = conn.prepare(
-            "SELECT profile_json FROM agents ORDER BY CASE WHEN kind = 'personal' THEN 0 WHEN kind = 'group' THEN 1 ELSE 2 END, updated_at_ms DESC",
+            "SELECT profile_json FROM agents WHERE id NOT IN (SELECT agent_id FROM org_retirements) ORDER BY CASE WHEN kind = 'personal' THEN 0 WHEN kind = 'group' THEN 1 ELSE 2 END, updated_at_ms DESC",
         )?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -929,13 +939,14 @@ impl AgentStore {
     pub fn get(&self, id: &str) -> anyhow::Result<Option<AgentProfile>> {
         let conn = self.conn.lock();
         let res = conn.query_row(
-            "SELECT profile_json FROM agents WHERE id = ?1",
+            "SELECT profile_json FROM agents WHERE id = ?1 AND NOT EXISTS(SELECT 1 FROM org_retirements WHERE agent_id=?1)",
             params![id],
             |row| row.get::<_, String>(0),
         );
         match res {
             Ok(json_str) => Ok(serde_json::from_str::<AgentProfile>(&json_str)
                 .ok()
+                .filter(|p|self.allow_personal||p.kind!=AgentKind::Personal)
                 .map(Self::normalize_profile)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.into()),
@@ -943,6 +954,7 @@ impl AgentStore {
     }
 
     pub fn upsert(&self, profile: &AgentProfile) -> anyhow::Result<()> {
+        anyhow::ensure!(self.allow_personal||profile.kind!=AgentKind::Personal,"personal_agent_disabled");
         Self::upsert_on(&self.conn.lock(), profile)
     }
 
@@ -1383,6 +1395,7 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
     ];
 
     for mut p in presets {
+        if !store.allow_personal && p.kind==AgentKind::Personal{continue}
         p.normalize_visibility();
         p.owner_department = store.resolve_principal(&p.owner_id).department;
         store.upsert(&p)?;

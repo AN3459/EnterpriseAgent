@@ -116,6 +116,7 @@ pub fn builtin_templates() -> Vec<BotTemplateRecipe> {
 
 #[derive(Deserialize)]
 pub struct CreateFromTemplateRequest {
+    pub(crate) placement:Option<crate::department_routes::Placement>,
     pub template_id: String,
     #[serde(default)]
     pub target_kind: Option<AgentKind>,
@@ -180,11 +181,14 @@ pub async fn create_from_template(
     }
     let caller = resolve_caller_principal(&state, &headers)?;
     let kind = req.target_kind.unwrap_or(AgentKind::Personal);
+    if kind==AgentKind::Personal && !state.config.read().enterprise.personal_agent_enabled{return Err((StatusCode::FORBIDDEN,"personal_agent_disabled".into()))}
     let team = kind == AgentKind::TeamBot;
     if kind == AgentKind::Group {
         return Err((StatusCode::BAD_REQUEST, "Templates create personal assistants or Team Bots".into()));
     }
-    if team && !caller.system_role.can_manage_team_bots() {
+    if let Some(placement)=&req.placement{
+        placement.check(&state,&headers,kind)?;
+    }else if team && !caller.system_role.can_manage_team_bots() {
         return Err((StatusCode::FORBIDDEN, "Team Bot Admin or System Admin privileges required to create a Team Bot".into()));
     }
     let mut recipe = req
@@ -201,6 +205,7 @@ pub async fn create_from_template(
         && let Ok(existing) = state.agent_store.list_all()
         && let Some(found) = existing.into_iter().find(|agent| {
             agent.kind == kind && agent.owner_id == caller.id
+                && state.departments.department_of(&agent.id).is_ok_and(|dept|dept.as_deref()==req.placement.as_ref().map(|p|p.department_id.as_str()))
                 && agent.template_id.as_deref() == Some(recipe.id.as_str())
                 && req
                     .name
@@ -239,7 +244,7 @@ pub async fn create_from_template(
         .clone()
         .unwrap_or_else(|| build_creator_context(role.as_deref().unwrap_or(""), &req.tools));
     let now = now_ms();
-    let profile = AgentProfile {
+    let mut profile = AgentProfile {
         id: format!("agt_{}_{}", if team { "team" } else { "personal" }, &uuid::Uuid::new_v4().to_string()[..8]),
         kind,
         name,
@@ -290,8 +295,12 @@ pub async fn create_from_template(
         created_at_ms: now,
         updated_at_ms: now,
     };
+    if let Some(placement)=&req.placement{
+        placement.restrict(&mut profile);
+        recipe.routines.clear();
+    }
     let workspace = if team {
-        provision_team_bot(&state, &profile, &caller, recipe.memories.iter().map(|memory| memory.content.clone()))?
+        provision_team_bot(&state, &profile, &caller, recipe.memories.iter().map(|memory| memory.content.clone()),req.placement.as_ref())?
     } else {
         state
             .agent_store

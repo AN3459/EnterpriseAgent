@@ -250,6 +250,7 @@ export const enUS = {
     createGroup: 'Create group',
     cancel: 'Cancel new chat',
     sendTo: 'Send to:',
+    searchTeam: 'Search digital employees or colleagues…',
     searchEmpty: 'Search Boro, digital employees, or colleagues…',
     searchMore: 'Add more members to form a group…',
     groupNamePlaceholder: 'Default: {name}',

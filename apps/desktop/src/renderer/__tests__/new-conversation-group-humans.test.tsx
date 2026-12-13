@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { AgentProfile, AuthSessionInfo, PrincipalRecord } from '../../shared/ea-types.js';
 import { translate } from '../../shared/i18n/index.js';
-import { AppRuntime, AppRuntimeProvider } from '../app-runtime/index.js';
+import { AppRuntime, AppRuntimeProvider, resolveTeamEntry, resolvePrimaryBoroAgent } from '../app-runtime/index.js';
 import { t } from '../i18n/index.js';
 import { NewConversationStage } from '../views/new-conversation-stage.js';
 
@@ -279,4 +279,18 @@ it('localizes the creation fields and interpolates the suggested group name', ()
     expect(translate(locale, 'newChat.noMatchingBots')).not.toBe('newChat.noMatchingBots');
     expect(translate(locale, 'workspace.customPath')).not.toBe('workspace.customPath');
   }
+});
+
+it('only selects an accessible recent employee chat or the visible primary Leader', () => {
+  const agents: AgentProfile[] = ['qa', 'lead'].map((id) => ({ ...boro, id, handle: id, kind: 'team_bot' }));
+  const rows = [
+    { session_id: 'other', agent_id: 'lead', caller_id: 'bob', updated_at_ms: 10, title: 'Other' },
+    { session_id: 'old', agent_id: 'lead', caller_id: 'alice', updated_at_ms: 1, title: 'Old' },
+    { session_id: 'new', agent_id: 'qa', caller_id: 'alice', updated_at_ms: 2, title: 'Recent' },
+  ];
+  expect(resolvePrimaryBoroAgent(agents)).toBeNull();
+  expect(resolveTeamEntry(agents, rows, 'alice', 'lead')).toBe('qa');
+  expect(resolveTeamEntry(agents, [], 'alice', 'lead')).toBe('lead');
+  expect(resolveTeamEntry(agents, [], 'alice', 'removed')).toBeNull();
+  expect(resolveTeamEntry([], rows, 'alice', 'lead')).toBeNull();
 });

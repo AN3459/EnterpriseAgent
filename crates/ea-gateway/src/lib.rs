@@ -20,6 +20,8 @@ pub use memory_routes::{MAX_MEMORY_IMPORT_UTF16_UNITS, resolve_memory_import_tar
 mod soul;
 mod soul_memory_docs;
 pub mod admin_routes;
+mod department_routes;
+mod departments;
 pub mod templates;
 pub mod store;
 
@@ -67,6 +69,7 @@ pub struct GatewayState {
     pub sessions: DashMap<String, SessionHandle>,
     pub session_store: Arc<SessionStore>,
     pub session_search: Arc<session_search::GatewaySessionSearch>,
+    departments: departments::Departments,
     pub agent_store: Arc<AgentStore>,
     pub audit_store: Arc<AuditStore>,
     pub mcp_hub: Arc<McpHub>,
@@ -174,7 +177,8 @@ impl GatewayState {
         let db_path = data_dir.join("enterprise_agent.db");
         let session_store = Arc::new(SessionStore::open(&db_path)?);
         let session_search = Arc::new(session_search::GatewaySessionSearch::open(&data_dir)?);
-        let agent_store = Arc::new(AgentStore::open(&db_path)?);
+        let agent_store = Arc::new(AgentStore::open_with_policy(&db_path,config.enterprise.personal_agent_enabled)?);
+        let departments = departments::Departments::open(&db_path)?;
         seed_default_agents_and_skills(&agent_store, &data_dir)?;
         ea_core::office::templates::seed(&data_dir)?;
         backfill_legacy_session_owners(&session_store, &agent_store);
@@ -184,6 +188,7 @@ impl GatewayState {
         let memory_store = Arc::new(MemoryStore::open(&db_path)?);
         let hooks = Arc::new(HookManager::open(&db_path)?);
         let scheduler = Arc::new(RoutineScheduler::open(&db_path)?);
+        departments.apply_personal_policy(&config.enterprise)?;
         let reviews = Arc::new(ea_extensions::TeamReviewStore::open(&db_path)?);
         let notifications = Arc::new(notifications::NotificationStore::open(&db_path)?);
         let channels = Arc::new(channels::ChannelStore::open(&db_path)?);
@@ -200,6 +205,7 @@ impl GatewayState {
             session_store,
             session_search,
             agent_store,
+            departments,
             audit_store,
             mcp_hub,
             connector_requests: Default::default(),
@@ -231,6 +237,9 @@ impl GatewayState {
             group_batches: DashMap::new(),
             self_weak: weak.clone(),
         });
+        for agent in state.departments.pending()?{
+            department_routes::finish_retirement(&state,&agent)?;
+        }
         Ok(state)
     }
 
@@ -508,6 +517,9 @@ impl GatewayState {
             source_repo_cwd,
             parent_session_id: None,
             task_id: None,
+            department_id: agent_profile.as_ref().map(|a| self.departments.department_of(&a.id)).transpose()?.flatten(),
+            project_id: None,
+            thread_purpose: None,
         };
 
         self.session_store.upsert(&meta)?;
@@ -680,6 +692,7 @@ impl GatewayState {
             .agent_id
             .as_deref()
             .and_then(|aid| self.agent_store.get(aid).ok().flatten());
+        if meta.agent_kind == Some(AgentKind::Personal) && !cfg.enterprise.personal_agent_enabled {return None}
         if meta.agent_kind == Some(AgentKind::TeamBot) && agent_profile.is_none() {
             return None;
         }
@@ -1234,6 +1247,9 @@ impl RoutineExecutor for GatewayState {
         prompt_override: Option<String>,
         trigger_source: &str,
     ) -> anyhow::Result<String> {
+        if !self.config.read().enterprise.personal_routines_enabled && let Some(id)=&routine.agent_id {
+            anyhow::ensure!(self.agent_store.get(id)?.is_some_and(|a|a.kind!=AgentKind::Personal),"personal_routine_disabled");
+        }
         let title = format!("Routine Runner · {} ({trigger_source})", routine.name);
         let meta = self
             .create_session_for_agent_with_prefix(
@@ -1519,6 +1535,7 @@ fn backfill_legacy_session_owners(session_store: &SessionStore, agent_store: &Ag
 
 pub fn build_router(state: Arc<GatewayState>) -> Router {
     Router::new()
+        .merge(department_routes::routes())
         .route("/api/capabilities", get(capabilities_handler))
         .route("/api/health", get(health_handler))
         .route("/ws/user", get(notification_routes::user_ws_handler))
@@ -1843,7 +1860,9 @@ fn validate_policy(cfg: &DaemonConfig) -> anyhow::Result<()> {
         && limits.interactive_context_tokens>limits.interactive_output_tokens && limits.interactive_output_tokens>0,
         "Invalid inference pool or token limits");
     // No production issuer, department authorization or approval isolation until P2/P3.
-    anyhow::ensure!(cfg.enterprise == ea_protocol::EnterpriseConfig::default(),
+    let e=&cfg.enterprise;
+    anyhow::ensure!(e.mode==ea_protocol::DeploymentMode::Legacy && !e.cloud_fallback_enabled && e.team_bot_enabled && e.group_chat_enabled && e.group_boro_enabled
+        && (e.personal_agent_enabled || (!e.personal_routines_enabled && !e.personal_connectors_enabled)),
         "Enterprise policies require department isolation and production authorization. Upgrade daemon before enabling.");
     if let Some(preset) = &cfg.inference.mac_studio_preset {
         anyhow::ensure!(preset.kind == ea_protocol::ProviderKind::OpenAiCompat
@@ -1878,6 +1897,11 @@ async fn capabilities_handler(
     }
     let caller = routes_ext::resolve_caller_principal(&state, &headers)?;
     let cfg = state.config.read();
+    let departments=state.departments.list(&caller,None).map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?;
+    let primary_leader=departments.iter().find(|d|d.status=="active" && d.members.iter().any(|m|
+        m.principal_id==caller.id && m.status=="active" && m.is_primary))
+        .and_then(|d|d.leader_agent_id.as_deref())
+        .filter(|id|state.agent_store.get(id).ok().flatten().is_some_and(|a|a.is_visible_to_principal(&caller)));
     let minimum = match cfg.enterprise.mode {
         ea_protocol::DeploymentMode::Legacy => 1,
         ea_protocol::DeploymentMode::Enterprise => 2,
@@ -1892,6 +1916,7 @@ async fn capabilities_handler(
         "negotiated_version": version.min(2),
         "capabilities": state.agent_store.compute_capabilities(&caller),
         "features": cfg.enterprise,
+        "primary_leader_agent_id":primary_leader,
         "visible_departments": (!caller.department.is_empty()).then_some(&caller.department).into_iter().collect::<Vec<_>>(),
         "default_entry": if cfg.enterprise.personal_agent_enabled { "personal" } else { "team" }
     })))
@@ -1951,6 +1976,9 @@ async fn put_config_handler(
     let mut incoming: DaemonConfig = serde_json::from_value(body)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid daemon config: {e}")))?;
     validate_policy(&incoming).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if incoming.enterprise!=current.enterprise{
+        return Err((StatusCode::CONFLICT,"enterprise_policy_requires_restart".into()))
+    }
     inherit_endpoint_key(&mut incoming.provider, &current.provider);
 
     save_config(&state.data_dir, &incoming)

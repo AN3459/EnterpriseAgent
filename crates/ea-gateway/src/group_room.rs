@@ -339,10 +339,24 @@ pub fn group_boro_scope_id(group_id: &str) -> String {
     format!("{GROUP_BORO_PREFIX}{group_id}")
 }
 
+pub(crate) fn member_for_room(state:&GatewayState,group:&AgentProfile,id:&str)->Option<AgentProfile>{
+    if state.departments.boro_seat(&group.id,id).ok()?{
+        let mut seat=group.clone();
+        seat.kind=AgentKind::Personal;
+        seat.id=id.to_owned();
+        seat.handle="boro".to_string();
+        seat.name="Boro".to_string();
+        seat.mcp_server_ids.clear();
+        seat.mcp_inheritance=ea_protocol::McpInheritance::None;
+        seat.skill_names.clear();
+        seat.service_account_label=None;
+        seat.is_group=false;
+        return Some(seat)
+    }
+    state.agent_store.get(id).ok().flatten().filter(|m|m.kind==AgentKind::TeamBot)
+}
 pub fn is_group_boro_member(agent: &AgentProfile) -> bool {
-    agent.kind == AgentKind::Personal
-        || agent.handle.eq_ignore_ascii_case("boro")
-        || agent.avatar_shape.eq_ignore_ascii_case("boro")
+    agent.kind == AgentKind::Personal && agent.handle.eq_ignore_ascii_case("boro")
 }
 
 pub fn group_member_speaker(agent: &AgentProfile) -> MessageAuthor {
@@ -678,7 +692,7 @@ pub async fn ensure_group_worker_session(
     worker_meta.last_seq = 0;
 
     let cfg = state.config.read().clone();
-    let extra_egress_headers = state.agent_store.build_egress_header_map(&member.id);
+    let extra_egress_headers = if is_group_boro {Default::default()}else{state.agent_store.build_egress_header_map(&member.id)};
     let worker_handle = SessionHandle::spawn(
         worker_meta,
         SessionRuntimeConfig {
@@ -693,7 +707,7 @@ pub async fn ensure_group_worker_session(
             allowed_egress_hosts: cfg.allowed_egress_hosts,
             allow_private_egress_ips: cfg.allow_private_egress_ips,
             audit_store: Some(state.audit_store.clone()),
-            mcp_hub: Some(state.mcp_hub.clone()),
+            mcp_hub: (!is_group_boro).then(||state.mcp_hub.clone()),
             memory_store: Some(state.memory_store.clone()),
             review_store: Some(state.reviews.clone()),
             // Group workers are reused across human speakers; never bake one caller's manager
@@ -860,7 +874,7 @@ pub fn spawn_group_user_turn(
 
         let mut members = Vec::new();
         for mid in &group_profile.member_agent_ids {
-            if let Ok(Some(m)) = state.agent_store.get(mid) {
+            if let Some(m) = member_for_room(&state,&group_profile,mid) {
                 members.push(m);
             }
         }

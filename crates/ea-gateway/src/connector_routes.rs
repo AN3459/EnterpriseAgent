@@ -70,6 +70,7 @@ fn get_agent(
         .get(id)
         .map_err(internal)?
         .ok_or(StatusCode::NOT_FOUND)?;
+    if agent.kind==AgentKind::Personal && !state.config.read().enterprise.personal_connectors_enabled{return Err(StatusCode::FORBIDDEN)}
     let configure = can_configure_agent_connectors(&agent, &caller);
     if !configure && (write || !agent.is_visible_to_principal(&caller)) {
         return Err(StatusCode::FORBIDDEN);

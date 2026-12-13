@@ -268,9 +268,42 @@ pub struct SessionMeta {
     /// Parent conversation session for task-thread child sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub department_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_purpose: Option<String>,
     /// Owning task-thread id when this session was spawned by a Task Thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DepartmentView {
+    pub id: String,
+    pub name: String,
+    pub owner_principal_id: String,
+    pub leader_agent_id: Option<String>,
+    pub status: String,
+    pub revision: i64,
+    pub can_manage: bool,
+    pub members: Vec<DepartmentMembership>,
+    pub bots: Vec<DepartmentBotView>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DepartmentMembership {
+    pub principal_id: String,
+    pub role: String,
+    pub status: String,
+    pub is_primary: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DepartmentBotView {
+    pub agent_id: String,
+    pub job_code: String,
+    pub status: String,
+    pub is_leader: bool,
 }
 
 /// Checkpoints produced by the Shadow Git engine.

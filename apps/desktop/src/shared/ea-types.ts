@@ -146,6 +146,7 @@ export interface ServerCapabilities {
   capabilities: AuthCapabilities;
   visible_departments: string[];
   default_entry: 'personal' | 'team';
+  primary_leader_agent_id?: string | null;
 }
 
 export interface AuthSessionInfo {
@@ -326,6 +327,9 @@ export interface SessionMeta {
   caller_id?: string | null;
   caller_display_name?: string | null;
   source_repo_cwd?: string | null;
+  department_id?: string | null;
+  project_id?: string | null;
+  thread_purpose?: string | null;
   parent_session_id?: string | null;
   task_id?: string | null;
 }

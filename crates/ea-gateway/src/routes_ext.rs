@@ -195,6 +195,7 @@ pub(crate) fn ensure_personal_assistant_for_principal(
     state: &GatewayState,
     principal: &PrincipalRecord,
 ) -> anyhow::Result<()> {
+    if !state.config.read().enterprise.personal_agent_enabled{return Ok(())}
     let existing = state.agent_store.list_visible_for(&principal.id)?;
     if existing.iter().any(|a| a.kind == AgentKind::Personal) {
         return Ok(());
@@ -1614,6 +1615,7 @@ pub async fn list_agents(
 
 #[derive(Deserialize)]
 pub struct CreateAgentRequest {
+    pub(crate) placement: Option<crate::department_routes::Placement>,
     #[serde(default)]
     pub initial_directives: Vec<String>,
     #[serde(default)]
@@ -1684,6 +1686,7 @@ pub(crate) fn provision_team_bot(
     profile: &AgentProfile,
     caller: &PrincipalRecord,
     directives: impl IntoIterator<Item = String>,
+    placement:Option<&crate::department_routes::Placement>,
 ) -> Result<PathBuf, (StatusCode, String)> {
     let _guard = state.team_bot_profile_write.lock();
     validate_team_bot_handle(state, profile)?;
@@ -1705,7 +1708,11 @@ pub(crate) fn provision_team_bot(
     let model = if directives.is_empty() { state.config.read().provider.model.clone() }
         else { "deterministic-v1".into() };
     state.memory_store.reset_team_context_summary(&profile.id, &summary, &model).map_err(internal)?;
-    state.agent_store.upsert(profile).map_err(internal)?;
+    if let Some(placement)=placement{
+        placement.provision(state,caller,profile)?;
+    }else{
+        state.agent_store.upsert(profile).map_err(internal)?;
+    }
     state.notify_agent_state_changed(&profile.id, &["agentCatalog", "soulProfile", "soulDoc", "memoryDoc"]);
     Ok(workspace)
 }
@@ -1719,7 +1726,11 @@ pub async fn create_agent(
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
     let caller = resolve_caller_principal(&state, &headers)?;
-    if req.kind == AgentKind::TeamBot && !caller.system_role.can_manage_team_bots() {
+    if req.kind==AgentKind::Personal && !state.config.read().enterprise.personal_agent_enabled{return Err((StatusCode::FORBIDDEN,"personal_agent_disabled".into()))}
+    if let Some(placement)=&req.placement{
+        placement.check(&state,&headers,req.kind)?;
+        if req.default_workspace_cwd.is_some(){return Err((StatusCode::BAD_REQUEST,"Department workspaces are managed".into()))}
+    }else if req.kind == AgentKind::TeamBot && !caller.system_role.can_manage_team_bots() {
         return Err((
             StatusCode::FORBIDDEN,
             "Team Bot Admin or System Admin privileges required to create a Team Bot".to_string(),
@@ -1830,8 +1841,10 @@ pub async fn create_agent(
         created_at_ms: now,
         updated_at_ms: now,
     };
+    let mut profile=profile;
+    if let Some(placement)=&req.placement{placement.restrict(&mut profile);}
     if profile.kind == AgentKind::TeamBot {
-        provision_team_bot(&state, &profile, &caller, req.initial_directives)?;
+        provision_team_bot(&state, &profile, &caller, req.initial_directives,req.placement.as_ref())?;
     } else {
         state.agent_store.upsert(&profile)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -2139,10 +2152,7 @@ pub async fn update_group_members(
     for raw in req.member_agent_ids {
         let mid = raw.trim().to_string();
         if !mid.is_empty() && !member_ids.contains(&mid) {
-            let member = state
-                .agent_store
-                .get(&mid)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            let member = crate::group_room::member_for_room(&state,&group,&mid)
                 .ok_or_else(|| (StatusCode::BAD_REQUEST, format!("member `{mid}` not found")))?;
             if member.kind == AgentKind::Group {
                 return Err((StatusCode::BAD_REQUEST, "cannot add group as member".to_string()));
@@ -2485,6 +2495,7 @@ pub async fn update_agent(
 
 #[derive(Deserialize)]
 pub struct CloneAgentRequest {
+    pub(crate) placement:Option<crate::department_routes::Placement>,
     pub name: Option<String>,
     pub handle: Option<String>,
     pub as_personal: Option<bool>,
@@ -2526,6 +2537,7 @@ pub async fn clone_agent(
     } else {
         AgentKind::TeamBot
     };
+    if as_personal && !state.config.read().enterprise.personal_agent_enabled{return Err((StatusCode::FORBIDDEN,"personal_agent_disabled".into()))}
     let base_name = req
         .name
         .filter(|n| !n.trim().is_empty())
@@ -2591,10 +2603,14 @@ pub async fn clone_agent(
         updated_at_ms: now,
     };
     clone.normalize_visibility();
-    state
-        .agent_store
-        .upsert(&clone)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Some(placement)=&req.placement{
+        placement.check(&state,&headers,clone.kind)?;
+        placement.restrict(&mut clone);
+        provision_team_bot(&state,&clone,&caller,Vec::new(),Some(placement))?;
+    }else{
+        state.agent_store.upsert(&clone)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
     let projected = project_agent_for_viewer(&state, &caller, &clone).unwrap_or(clone);
     Ok(Json(CloneAgentResponse {
         agent: projected,
@@ -2764,6 +2780,9 @@ pub async fn delete_agent(
         }
     } else if !agent.can_manage_by(&caller) {
         return Err((StatusCode::FORBIDDEN, "Only owner/managers may delete this agent".into()));
+    }
+    if state.departments.department_of(&id).map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?.is_some(){
+        return Err((StatusCode::CONFLICT,"Retire department bots through the department lifecycle".into()));
     }
     let deleted = state.agent_store.delete(&agent).map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     if deleted && agent.kind == AgentKind::TeamBot {

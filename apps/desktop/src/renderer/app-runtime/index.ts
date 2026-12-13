@@ -96,12 +96,21 @@ export type ActiveModalState =
  * Picks Boro (`kind === 'personal'` / `@boro`) as the logged-in employee's primary personal companion.
  */
 export function resolvePrimaryBoroAgent(agents: readonly AgentProfile[]): AgentProfile | null {
-  return (
-    agents.find((a) => a.kind === 'personal') ??
-    agents.find((a) => a.handle === 'boro' || a.id === 'agt_personal_muse') ??
-    agents[0] ??
-    null
-  );
+  return agents.find((a) => a.kind === 'personal') ?? null;
+}
+
+export function resolveTeamEntry(
+  agents: readonly AgentProfile[],
+  sessions: readonly Pick<SessionMeta, 'agent_id' | 'caller_id' | 'title' | 'session_id' | 'parent_session_id' | 'updated_at_ms'>[],
+  principalId: string | undefined,
+  leaderId?: string | null,
+): string | null {
+  const visible = new Set(agents.filter((a) => a.kind !== 'personal').map((a) => a.id));
+  const recent = sessions
+    .filter((s) => s.agent_id && visible.has(s.agent_id) && principalId && s.caller_id === principalId
+      && !s.title.startsWith('[Routine]') && !s.parent_session_id && !s.session_id.startsWith('gw_'))
+    .sort((a, b) => b.updated_at_ms - a.updated_at_ms)[0];
+  return recent?.agent_id ?? (leaderId && visible.has(leaderId) ? leaderId : null);
 }
 
 export interface StateRevisions {
@@ -592,6 +601,12 @@ export class AppRuntime {
       throw new Error('Coordinator roster missing agents array');
     }
     const boro = roster.agents.find((agent) => agent.kind === 'personal');
+    const cfg = await this.mainRpc.getDaemonConfig();
+    if (cfg.enterprise?.personal_agent_enabled === false) {
+      if (boro || !roster.agents.some((a) => a.kind === 'team_bot')) {
+        throw new Error('Personal-off roster check failed');
+      }
+    } else {
     if (!boro) throw new Error('Connector smoke test requires a personal Boro');
     const connectors = await this.mainRpc.listAgentConnectors({ agentId: boro.id });
     if ('error' in connectors || !connectors.can_configure || !Array.isArray(connectors.connectors)) {
@@ -601,7 +616,9 @@ export class AppRuntime {
     if (!presets.some((preset) => preset.id === 'outlook')) {
       throw new Error('Connector smoke test could not load the Outlook preset');
     }
-    const targetAgent = roster.agents[0];
+    }
+    const targetAgent = boro ?? roster.agents.find((a) => a.kind === 'team_bot');
+    if (!targetAgent) throw new Error('Smoke requires an accessible agent');
     const created = await coord.createAgentSession({
       agentId: targetAgent?.id ?? null,
       cwd: defaultWorkspace,
@@ -651,7 +668,6 @@ export class AppRuntime {
     await coord.deleteSession(attSess.session_id);
 
     // Verify 3-tier RBAC across Member (E1003), TeamBotAdmin (E1002), and SystemAdmin (E1001)
-    const cfg = await this.mainRpc.getDaemonConfig();
     if (cfg.enterprise?.mode !== 'legacy' || !cfg.inference) {
       throw new Error('Smoke daemon did not expose the current legacy configuration');
     }
@@ -871,14 +887,20 @@ export class AppRuntime {
     const coord = this.requireCoordinator();
     const { agents, sessions } = await coord.getServerAgentRoster();
     const prev = this.appStore.get();
-    const primaryBoro = resolvePrimaryBoroAgent(agents);
+    const server = prev.authSession?.server;
+    const teamOnly = server?.features.personal_agent_enabled === false;
+    const primaryBoro = teamOnly ? null : resolvePrimaryBoroAgent(agents);
+    const entry = teamOnly ? resolveTeamEntry(agents, sessions, prev.authSession?.principal.id,
+      server.primary_leader_agent_id) : primaryBoro?.id;
     const nextAgentId =
       prev.selectedAgentId && agents.some((a) => a.id === prev.selectedAgentId)
         ? prev.selectedAgentId
-        : (primaryBoro?.id ?? null);
+        : (entry ?? null);
 
     const nonRoutineSessions = sessions.filter(
-      (s) => s.agent_id === nextAgentId && !s.title.startsWith('[Routine]'),
+      (s) => s.agent_id === nextAgentId && !s.title.startsWith('[Routine]')
+        && (!teamOnly || (s.caller_id === prev.authSession?.principal.id && !s.parent_session_id)),
+
     );
     let nextSessionId = prev.selectedSessionId;
     if (
@@ -890,7 +912,7 @@ export class AppRuntime {
     if (!nextSessionId && nextAgentId) {
       nextSessionId =
         nonRoutineSessions[0]?.session_id ??
-        sessions.find((s) => s.agent_id === nextAgentId)?.session_id ??
+        (teamOnly ? null : sessions.find((s) => s.agent_id === nextAgentId)?.session_id) ??
         null;
     }
 
@@ -899,6 +921,7 @@ export class AppRuntime {
       agents,
       sessions,
       selectedAgentId: nextAgentId,
+      composingNewChat: teamOnly && !nextAgentId ? true : s.composingNewChat,
       selectedSessionId: nextSessionId,
     }));
 

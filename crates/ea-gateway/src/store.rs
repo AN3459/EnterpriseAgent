@@ -21,6 +21,12 @@ struct SessionMetaExtra {
     parent_session_id: Option<String>,
     #[serde(default)]
     task_id: Option<String>,
+    #[serde(default)]
+    department_id: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    thread_purpose: Option<String>,
 }
 
 pub struct SessionStore {
@@ -68,6 +74,9 @@ impl SessionStore {
             source_repo_cwd: meta.source_repo_cwd.clone(),
             parent_session_id: meta.parent_session_id.clone(),
             task_id: meta.task_id.clone(),
+            department_id: meta.department_id.clone(),
+            project_id: meta.project_id.clone(),
+            thread_purpose: meta.thread_purpose.clone(),
         })?;
         let conn = self.conn.lock();
         conn.execute(
@@ -143,6 +152,9 @@ impl SessionStore {
                 source_repo_cwd: ext.source_repo_cwd,
                 parent_session_id: ext.parent_session_id,
                 task_id: ext.task_id,
+                department_id: ext.department_id,
+                project_id: ext.project_id,
+                thread_purpose: ext.thread_purpose,
             })
         })?;
         let mut out = Vec::new();

@@ -248,6 +248,7 @@ export const jaJP = {
     createGroup: 'グループを作成',
     cancel: '新しい会話をキャンセル',
     sendTo: '送信先:',
+    searchTeam: 'デジタル従業員や同僚を検索…',
     searchEmpty: 'Boro、デジタル従業員、同僚を検索…',
     searchMore: 'メンバーを追加してグループを作成…',
     groupNamePlaceholder: '既定：{name}',
