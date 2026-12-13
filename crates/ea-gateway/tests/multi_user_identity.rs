@@ -452,3 +452,24 @@ async fn legacy_agent_sessions_without_owner_are_backfilled_on_initialize() {
         .unwrap();
     assert_eq!(repaired.caller_id.as_deref(), Some("usr_alice"));
 }
+
+#[tokio::test]
+async fn socket_authentication_precedes_session_lookup_and_rejects_conflicts() {
+    use tokio_tungstenite::{connect_async, tungstenite::{Error, client::IntoClientRequest}};
+    let data = tempfile::tempdir().unwrap();
+    let state = GatewayState::initialize(data.path().into(), None).unwrap();
+    assert!(state.agent_store.create_auth_session("missing", false, "test").is_err());
+    let (client, base) = start_server(state.clone()).await;
+    let alice = login(&client, &base, "E1001").await;
+    let bob = login(&client, &base, "E1003").await;
+    let ws = base.replacen("http://", "ws://", 1);
+    for path in ["/ws?session_id=missing&", "/ws/user?"] {
+        let mut request = format!("{ws}{path}session_token={}", alice.session_token)
+            .into_client_request().unwrap();
+        request.headers_mut().insert("x-ea-session-token", bob.session_token.parse().unwrap());
+        assert!(matches!(connect_async(request).await, Err(Error::Http(r)) if r.status()==401));
+    }
+    state.agent_store.revoke_auth_session(&alice.session_token).unwrap();
+    let url = format!("{ws}/ws?session_id=missing&session_token={}", alice.session_token);
+    assert!(matches!(connect_async(url).await, Err(Error::Http(r)) if r.status()==401));
+}

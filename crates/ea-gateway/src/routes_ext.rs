@@ -62,7 +62,7 @@ pub fn resolve_caller_principal(
             .map(|s| s.principal)
             .ok_or_else(|| (StatusCode::UNAUTHORIZED, "Invalid or expired session token".to_string()));
     }
-    if state.mcp_hub.has_private_history() {
+    if headers.contains_key("x-ea-session-token") || state.mcp_hub.has_private_history() {
         return Err((StatusCode::UNAUTHORIZED, "Employee sign-in is required".into()));
     }
     Ok(state.agent_store.resolve_principal(&extract_caller_id(headers)))
@@ -159,9 +159,11 @@ pub async fn login_handler(
             manager_name: ext.manager_name.unwrap_or_default(),
             system_role: ext.system_role.unwrap_or(SystemRole::Member),
         };
+        // Never turn a directory password into a reusable local credential.
+        let local_secret = uuid::Uuid::new_v4().to_string();
         state
             .agent_store
-            .upsert_principal_with_password(&profile, Some(&req.password))
+            .upsert_principal_with_password(&profile, Some(&local_secret))
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         (profile, "external_directory")
     } else {

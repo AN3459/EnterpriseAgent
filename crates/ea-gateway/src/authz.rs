@@ -78,3 +78,34 @@ pub(crate) fn binding(
         |r|Ok(Binding{identity:r.get(0)?,server:r.get(1)?,approver:r.get(2)?,approval_required:r.get(3)?,
             transport_digest:blake3::hash(r.get::<_,String>(10)?.as_bytes()).to_hex().to_string(),versions:[r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?]}))
 }
+
+/// Resolve both WS entry points before loading a session. Reject ambiguous
+/// credentials, even if one token would be valid by itself.
+pub(crate) fn socket_identity(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    legacy_id: Option<String>,
+) -> Option<(PrincipalRecord, Option<String>)> {
+    let header = crate::routes_ext::signed_in_token(headers);
+    let query = query.map(str::trim);
+    if (headers.contains_key("x-ea-session-token") && header.is_none())
+        || query == Some("")
+        || matches!((query, header), (Some(a), Some(b)) if a != b)
+    {
+        return None;
+    }
+    if let Some(token) = header.or(query) {
+        let session = state.agent_store.resolve_auth_session(token).ok()??;
+        return Some((session.principal, Some(token.into())));
+    }
+    if state.mcp_hub.has_private_history()
+        || state.config.read().enterprise.mode != ea_protocol::DeploymentMode::Legacy
+    {
+        return None;
+    }
+    let id = legacy_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| crate::routes_ext::extract_caller_id(headers));
+    Some((state.agent_store.resolve_principal(&id), None))
+}

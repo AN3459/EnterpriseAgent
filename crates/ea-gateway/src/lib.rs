@@ -2129,36 +2129,16 @@ async fn ws_handler(
     if !state.is_authorized(&headers, q.token.as_deref()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let has_explicit_query_identity = q.session_token.is_some() || q.principal_id.is_some();
+    let Some((principal, session_token)) = crate::authz::socket_identity(
+        &state, &headers, q.session_token.as_deref(), q.principal_id,
+    ) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let caller_id = principal.id.clone();
     let Some(handle) = state.ensure_session_loaded(&q.session_id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let session_token = q.session_token.as_deref().map(str::trim).filter(|token| !token.is_empty())
-        .or_else(|| routes_ext::signed_in_token(&headers)).map(str::to_string);
-    let has_login = session_token.is_some();
-    if !has_login && state.mcp_hub.has_private_history() {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let has_explicit_query_identity = q.session_token.is_some() || q.principal_id.is_some();
-    let caller_id = if let Some(st) = q
-        .session_token
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        let Some(info) = state.agent_store.resolve_auth_session(st).ok().flatten() else {
-            return StatusCode::UNAUTHORIZED.into_response();
-        };
-        info.principal.id
-    } else if headers.contains_key("x-ea-session-token") {
-        let Ok(principal) = routes_ext::resolve_caller_principal(&state, &headers) else {
-            return StatusCode::UNAUTHORIZED.into_response();
-        };
-        principal.id
-    } else {
-        q.principal_id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| routes_ext::extract_caller_id(&headers))
-    };
-    let principal = state.agent_store.resolve_principal(&caller_id);
     let legacy_open =
         state.is_open_legacy_request(&headers) && !has_explicit_query_identity;
     if !legacy_open && !state.can_read_session(&principal, &handle.meta.lock().clone()) {
@@ -2189,7 +2169,9 @@ async fn handle_ws_connection(
 
     let mut last_sent_seq = after_seq;
     for ev in replay {
-        if !has_login && state.mcp_hub.has_private_history() { return; }
+        if (!has_login && state.mcp_hub.has_private_history())
+            || session_token.as_deref().is_some_and(|token| !state.agent_store.is_auth_session_active(token, &caller_id))
+        { return; }
         if ev.seq > last_sent_seq {
             last_sent_seq = ev.seq;
             if let Ok(txt) = serde_json::to_string(&ev)
@@ -2221,16 +2203,27 @@ async fn handle_ws_connection(
     let event_state = state.clone();
     let event_caller = caller_id.clone();
     let event_token = session_token.clone();
+    let event_handle = handle.clone();
     let mut send_task = tokio::spawn(async move {
+        let allowed = || event_token.as_deref().is_none_or(|token| {
+            event_state.agent_store.is_auth_session_active(token, &event_caller)
+                && event_state.can_read_session(
+                    &event_state.agent_store.resolve_principal(&event_caller),
+                    &event_handle.meta.lock().clone(),
+                )
+        });
+        let mut refresh = tokio::time::interval(std::time::Duration::from_secs(15));
         loop {
             tokio::select! {
+                _ = refresh.tick(), if has_login => {
+                    if !allowed() { break; }
+                }
                 auth = auth_rx.recv(), if has_login => {
                     let check = matches!(&auth,
-                        Ok((target, UserPushEvent::PermissionsUpdated { reason, .. }))
-                            if target == &event_caller && reason == "password_changed");
+                        Ok((target, UserPushEvent::PermissionsUpdated { .. }))
+                            if target == &event_caller || target == "*");
                     if (check || matches!(auth, Err(tokio::sync::broadcast::error::RecvError::Lagged(_))))
-                        && event_token.as_deref().is_some_and(|token|
-                            !event_state.agent_store.is_auth_session_active(token, &event_caller))
+                        && !allowed()
                     {
                         let _ = ws_tx.send(Message::Close(None)).await;
                         break;
@@ -2239,7 +2232,7 @@ async fn handle_ws_connection(
                 live = live_rx.recv() => {
                     match live {
                         Ok(ev) => {
-                            if !has_login && hub.has_private_history() { break; }
+                            if (!has_login && hub.has_private_history()) || !allowed() { break; }
                             if ev.seq <= last_sent_seq {
                                 continue;
                             }
@@ -2255,7 +2248,7 @@ async fn handle_ws_connection(
                     }
                 }
                 global = global_rx.recv() => {
-                    if !has_login && hub.has_private_history() { break; }
+                    if (!has_login && hub.has_private_history()) || !allowed() { break; }
                     match global {
                         Ok(ev) => {
                             if let EventMsg::AgentStateChanged { agent_id, families, .. } = &ev.msg

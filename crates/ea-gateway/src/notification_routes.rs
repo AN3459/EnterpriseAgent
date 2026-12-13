@@ -166,31 +166,12 @@ pub async fn user_ws_handler(
     if !state.is_authorized(&headers, q.token.as_deref()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let session_token = q.session_token.as_deref().map(str::trim).filter(|token| !token.is_empty())
-        .or_else(|| crate::routes_ext::signed_in_token(&headers)).map(str::to_string);
-    let has_login = session_token.is_some();
-    if !has_login && state.mcp_hub.has_private_history() {
+    let Some((principal, session_token)) = crate::authz::socket_identity(
+        &state, &headers, q.session_token.as_deref(), q.principal_id,
+    ) else {
         return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let caller_id = if let Some(st) = q
-        .session_token
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        let Some(info) = state.agent_store.resolve_auth_session(st).ok().flatten() else {
-            return StatusCode::UNAUTHORIZED.into_response();
-        };
-        info.principal.id
-    } else if headers.contains_key("x-ea-session-token") {
-        let Ok(principal) = resolve_caller_principal(&state, &headers) else {
-            return StatusCode::UNAUTHORIZED.into_response();
-        };
-        principal.id
-    } else {
-        q.principal_id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| crate::routes_ext::extract_caller_id(&headers))
     };
+    let caller_id = principal.id.clone();
     ws.on_upgrade(move |socket| user_ws_connection(socket, state, caller_id, session_token))
 }
 
@@ -208,8 +189,16 @@ async fn user_ws_connection(socket: WebSocket, state: Arc<GatewayState>, caller_
     }) {
         let _ = tx.send(Message::Text(text.into())).await;
     }
+    let mut refresh = tokio::time::interval(std::time::Duration::from_secs(15));
+    refresh.tick().await;
     loop {
         tokio::select! {
+            _ = refresh.tick(), if has_login => {
+                if session_token.as_deref().is_some_and(|token| !state.agent_store.is_auth_session_active(token, &caller_id)) {
+                    let _ = tx.send(Message::Close(None)).await;
+                    break;
+                }
+            }
             push = push_rx.recv() => {
                 if !has_login && state.mcp_hub.has_private_history() { break; }
                 match push {

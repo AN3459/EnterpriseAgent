@@ -691,7 +691,7 @@ impl AgentStore {
             "SELECT password_hash FROM principals WHERE id = ?1", [principal_id], |row| row.get(0),
         ).optional()?.ok_or(ChangePasswordError::NotFound)?;
         let signed_in: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM auth_sessions WHERE token = ?1 AND principal_id = ?2 AND expires_at_ms >= ?3)",
+            "SELECT EXISTS(SELECT 1 FROM auth_sessions a JOIN principals p ON p.id=a.principal_id WHERE a.token=?1 AND p.id=?2 AND a.expires_at_ms>?3)",
             params![session_token, principal_id, now_ms()], |row| row.get(0),
         )?;
         if !signed_in { return Err(ChangePasswordError::InvalidSession); }
@@ -769,7 +769,10 @@ impl AgentStore {
         source: &str,
         local_password: Option<&str>,
     ) -> anyhow::Result<Option<AuthSessionInfo>> {
-        let principal = self.resolve_principal(principal_id);
+        let Some(principal) = self.conn.lock().query_row(
+            "SELECT id, employee_id, display_name, email, role_title, department, location, manager_name, system_role
+             FROM principals WHERE id = ?1", [principal_id], Self::row_to_principal,
+        ).optional()? else { return Ok(None) };
         let capabilities = self.compute_capabilities(&principal);
         let token = format!("eas_{}", Uuid::new_v4().simple());
         let issued_at_ms = now_ms();
@@ -818,24 +821,20 @@ impl AgentStore {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let row_opt: Option<(String, i64, i64, i64, String)> = {
-            let conn = self.conn.lock();
-            conn.query_row(
-                "SELECT principal_id, remember_me, issued_at_ms, expires_at_ms, source
-                 FROM auth_sessions WHERE token = ?1",
-                params![trimmed],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-            )
-            .ok()
-        };
-        let Some((principal_id, remember_flag, issued_at_ms, expires_at_ms, source)) = row_opt else {
+        let row = self.conn.lock().query_row(
+            "SELECT p.id, p.employee_id, p.display_name, p.email, p.role_title, p.department,
+                    p.location, p.manager_name, p.system_role, a.remember_me, a.issued_at_ms,
+                    a.expires_at_ms, a.source
+             FROM auth_sessions a JOIN principals p ON p.id=a.principal_id WHERE a.token=?1",
+            [trimmed], |r| Ok((Self::row_to_principal(r)?, r.get::<_, i64>(9)?, r.get(10)?, r.get(11)?, r.get(12)?)),
+        ).optional()?;
+        let Some((principal, remember_flag, issued_at_ms, expires_at_ms, source)) = row else {
             return Ok(None);
         };
-        if now_ms() > expires_at_ms {
+        if now_ms() >= expires_at_ms {
             let _ = self.revoke_auth_session(trimmed);
             return Ok(None);
         }
-        let principal = self.resolve_principal(&principal_id);
         let capabilities = self.compute_capabilities(&principal);
         Ok(Some(AuthSessionInfo {
             session_token: trimmed.to_string(),
@@ -850,7 +849,7 @@ impl AgentStore {
 
     pub(crate) fn is_auth_session_active(&self, token: &str, principal_id: &str) -> bool {
         self.conn.lock().query_row(
-            "SELECT EXISTS(SELECT 1 FROM auth_sessions WHERE token = ?1 AND principal_id = ?2 AND expires_at_ms >= ?3)",
+            "SELECT EXISTS(SELECT 1 FROM auth_sessions a JOIN principals p ON p.id=a.principal_id WHERE a.token=?1 AND p.id=?2 AND a.expires_at_ms>?3)",
             params![token, principal_id, now_ms()], |row| row.get(0),
         ).unwrap_or(false)
     }
