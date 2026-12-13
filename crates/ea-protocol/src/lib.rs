@@ -855,6 +855,8 @@ pub struct McpServerRecord {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub owner_department_id:Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1031,7 +1033,23 @@ fn visit_url_query(value: &mut String, visit: &mut impl FnMut(&str, &mut String)
     }
 }
 
+#[derive(Clone,Debug,PartialEq,Eq,Hash,Serialize,Deserialize)]
+#[serde(tag="kind",content="id",rename_all="snake_case")]
+pub enum ConnectorOwner{
+    Global,
+    Agent(String),
+    Department(String),
+}
 impl McpServerRecord {
+    pub fn owner(&self)->Option<ConnectorOwner>{
+        match (&self.owner_agent_id,&self.owner_department_id){
+            (None,None)=>Some(ConnectorOwner::Global),
+            (Some(id),None) if !id.trim().is_empty()=>Some(ConnectorOwner::Agent(id.clone())),
+            (None,Some(id)) if !id.trim().is_empty()=>Some(ConnectorOwner::Department(id.clone())),
+            _=>None,
+        }
+    }
+
     pub fn redacted(&self) -> Self {
         Self { spec: self.spec.redact_secrets(), ..self.clone() }
     }

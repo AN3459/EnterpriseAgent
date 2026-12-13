@@ -1,11 +1,11 @@
 use std::path::Path;
 
-use ea_protocol::{McpServerRecord, McpTransportSpec};
+use ea_protocol::{ConnectorOwner, McpServerRecord, McpTransportSpec};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
-const SELECT: &str = "SELECT id, owner_agent_id, name, preset_id, account_identity,
-    enabled, spec_json, created_at_ms FROM mcp_servers";
+const SELECT: &str = "SELECT id, owner_id, name, preset_id, account_identity,
+    enabled, spec_json, created_at_ms,owner_kind FROM mcp_servers";
 
 pub struct McpStore {
     conn: Mutex<Connection>,
@@ -18,38 +18,40 @@ impl McpStore {
         }
         let mut conn = xai_sqlite_journal::JournalMode::for_db_path(db_path).open(db_path)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let old_schema = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='mcp_servers')
-                    AND NOT EXISTS(SELECT 1 FROM pragma_table_info('mcp_servers') WHERE name='owner_agent_id')",
+        let exists = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='mcp_servers')",
             [],
-            |row| row.get::<_, bool>(0),
+            |r| r.get::<_, bool>(0),
         )?;
-        if old_schema {
+        let column = |name: &str| {
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('mcp_servers') WHERE name=?)",
+                [name],
+                |r| r.get::<_, bool>(0),
+            )
+        };
+        let migrate = exists && !column("owner_kind")?;
+        let scoped = column("owner_agent_id")?;
+        if migrate {
             tx.execute_batch("ALTER TABLE mcp_servers RENAME TO mcp_servers_legacy;")?;
         }
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS mcp_servers (
-                 id TEXT PRIMARY KEY,
-                 owner_agent_id TEXT NOT NULL DEFAULT '',
-                 name TEXT NOT NULL,
-                 preset_id TEXT NOT NULL DEFAULT '',
-                 account_identity TEXT NOT NULL DEFAULT '',
-                 enabled INTEGER NOT NULL,
-                 spec_json TEXT NOT NULL,
-                 created_at_ms INTEGER NOT NULL,
-                 UNIQUE(owner_agent_id, name)
-             );
-             CREATE TABLE IF NOT EXISTS mcp_private_history (marker INTEGER PRIMARY KEY CHECK(marker = 1));
-             INSERT OR IGNORE INTO mcp_private_history
-                 SELECT 1 FROM mcp_servers WHERE owner_agent_id != '' LIMIT 1;",
-        )?;
-        if old_schema {
-            tx.execute_batch(
-                "INSERT INTO mcp_servers (id, name, enabled, spec_json, created_at_ms)
-                 SELECT id, name, enabled, spec_json, created_at_ms FROM mcp_servers_legacy;
-                 DROP TABLE mcp_servers_legacy;",
-            )?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS mcp_servers(
+            id TEXT PRIMARY KEY,owner_kind TEXT NOT NULL CHECK(owner_kind IN ('global','agent','department')),
+            owner_id TEXT NOT NULL, name TEXT NOT NULL, preset_id TEXT NOT NULL DEFAULT '',
+            account_identity TEXT NOT NULL DEFAULT '',enabled INTEGER NOT NULL,spec_json TEXT NOT NULL,created_at_ms INTEGER NOT NULL,
+            CHECK((owner_kind='global')=(owner_id='')),UNIQUE(owner_kind,owner_id,name));
+            CREATE TABLE IF NOT EXISTS mcp_private_history(marker INTEGER PRIMARY KEY CHECK(marker=1));")?;
+        if migrate {
+            if scoped {
+                tx.execute_batch("INSERT INTO mcp_servers SELECT id,CASE WHEN owner_agent_id='' THEN 'global' ELSE 'agent' END,
+                    owner_agent_id,name,preset_id,account_identity,enabled,spec_json,created_at_ms FROM mcp_servers_legacy;")?;
+            } else {
+                tx.execute_batch("INSERT INTO mcp_servers(id,owner_kind,owner_id,name,enabled,spec_json,created_at_ms)
+                    SELECT id,'global','',name,enabled,spec_json,created_at_ms FROM mcp_servers_legacy;")?;
+            }
+            tx.execute_batch("DROP TABLE mcp_servers_legacy;")?;
         }
+        tx.execute_batch("INSERT OR IGNORE INTO mcp_private_history SELECT 1 FROM mcp_servers WHERE owner_kind!='global' LIMIT 1;")?;
         tx.commit()?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -59,27 +61,35 @@ impl McpStore {
     pub fn save(&self, record: &McpServerRecord) -> anyhow::Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        let (kind, owner) = match record
+            .owner()
+            .ok_or_else(|| anyhow::anyhow!("invalid connector owner"))?
+        {
+            ConnectorOwner::Global => ("global", String::new()),
+            ConnectorOwner::Agent(id) => ("agent", id),
+            ConnectorOwner::Department(id) => ("department", id),
+        };
         let changed = tx.execute(
-            "INSERT INTO mcp_servers (id, owner_agent_id, name, preset_id, account_identity,
-                 enabled, spec_json, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO mcp_servers (id, owner_id, name, preset_id, account_identity,
+                 enabled, spec_json, created_at_ms,owner_kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,?9)
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, enabled = excluded.enabled,
                  spec_json = excluded.spec_json, preset_id = excluded.preset_id,
                  account_identity = excluded.account_identity
-             WHERE mcp_servers.owner_agent_id = excluded.owner_agent_id",
+             WHERE mcp_servers.owner_kind=excluded.owner_kind AND mcp_servers.owner_id=excluded.owner_id",
             params![
                 record.id,
-                record.owner_agent_id.as_deref().unwrap_or_default(),
+                owner,
                 record.name,
                 record.preset_id.as_deref().unwrap_or_default(),
                 record.account_identity.as_deref().unwrap_or_default(),
                 record.enabled,
                 serde_json::to_string(&record.spec)?,
-                record.created_at_ms
+                record.created_at_ms,kind
             ],
         )?;
         anyhow::ensure!(changed > 0, "MCP server belongs to another scope");
-        if record.owner_agent_id.is_some() {
+        if kind != "global" {
             tx.execute("INSERT OR IGNORE INTO mcp_private_history VALUES (1)", [])?;
         }
         tx.commit()?;
@@ -101,7 +111,7 @@ impl McpStore {
         replacement: &McpTransportSpec,
     ) -> anyhow::Result<bool> {
         let changed = self.conn.lock().execute(
-            "UPDATE mcp_servers SET spec_json = ?1 WHERE id = ?2 AND spec_json = ?3",
+            "UPDATE mcp_servers SET spec_json = ?1 WHERE id = ?2 AND spec_json = ?3 AND owner_kind!='department'",
             params![
                 serde_json::to_string(replacement)?,
                 id,
@@ -113,7 +123,9 @@ impl McpStore {
 
     pub fn list(&self) -> anyhow::Result<Vec<McpServerRecord>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(&format!("{SELECT} ORDER BY owner_agent_id, name"))?;
+        let mut stmt = conn.prepare(&format!(
+            "{SELECT} WHERE owner_kind!='department' ORDER BY owner_id, name"
+        ))?;
         Ok(stmt.query_map([], read_record)?.collect::<Result<_, _>>()?)
     }
 
@@ -121,14 +133,38 @@ impl McpStore {
         Ok(self
             .conn
             .lock()
-            .query_row(&format!("{SELECT} WHERE id = ?1"), [id], read_record)
+            .query_row(
+                &format!("{SELECT} WHERE id = ?1 AND owner_kind!='department'"),
+                [id],
+                read_record,
+            )
+            .optional()?)
+    }
+
+    pub fn department_record(
+        &self,
+        department: &str,
+        id: &str,
+    ) -> anyhow::Result<Option<McpServerRecord>> {
+        Ok(self
+            .conn
+            .lock()
+            .query_row(
+                &format!("{SELECT} WHERE id=? AND owner_kind='department' AND owner_id=?"),
+                params![id, department],
+                read_record,
+            )
             .optional()?)
     }
 
     pub fn delete(&self, id: &str, owner: Option<&str>) -> anyhow::Result<bool> {
         Ok(self.conn.lock().execute(
-            "DELETE FROM mcp_servers WHERE id = ?1 AND owner_agent_id = ?2",
-            params![id, owner.unwrap_or_default()],
+            "DELETE FROM mcp_servers WHERE id = ?1 AND owner_id=?2 AND owner_kind=?3",
+            params![
+                id,
+                owner.unwrap_or_default(),
+                if owner.is_some() { "agent" } else { "global" }
+            ],
         )? > 0)
     }
 }
@@ -144,7 +180,16 @@ fn read_record(row: &Row<'_>) -> rusqlite::Result<McpServerRecord> {
     })?;
     Ok(McpServerRecord {
         id: row.get(0)?,
-        owner_agent_id: optional(1)?,
+        owner_agent_id: if row.get::<_, String>(8)? == "agent" {
+            optional(1)?
+        } else {
+            None
+        },
+        owner_department_id: if row.get::<_, String>(8)? == "department" {
+            optional(1)?
+        } else {
+            None
+        },
         name: row.get(2)?,
         preset_id: optional(3)?,
         account_identity: optional(4)?,
@@ -193,6 +238,7 @@ mod tests {
                 .save(&McpServerRecord {
                     id: scope.into(),
                     owner_agent_id: Some(scope.into()),
+                    owner_department_id: None,
                     ..global.clone()
                 })
                 .unwrap();

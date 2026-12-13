@@ -300,7 +300,7 @@ impl Departments {
         let mut c = self.0.lock();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "UPDATE mcp_servers SET enabled=0 WHERE owner_agent_id=?",
+            "UPDATE mcp_servers SET enabled=0 WHERE owner_kind='agent' AND owner_id=?",
             [agent],
         )?;
         tx.execute(
@@ -332,8 +332,8 @@ impl Departments {
         }
         if !policy.personal_connectors_enabled {
             tx.execute("INSERT OR IGNORE INTO org_paused_resources SELECT 'connector',id,enabled,'personal_connectors_disabled',?
-                FROM mcp_servers WHERE owner_agent_id IN (SELECT id FROM agents WHERE kind='personal')",[now_ms()])?;
-            tx.execute("UPDATE mcp_servers SET enabled=0 WHERE owner_agent_id IN (SELECT id FROM agents WHERE kind='personal')",[])?;
+                FROM mcp_servers WHERE owner_kind='agent' AND owner_id IN (SELECT id FROM agents WHERE kind='personal')",[now_ms()])?;
+            tx.execute("UPDATE mcp_servers SET enabled=0 WHERE owner_kind='agent' AND owner_id IN (SELECT id FROM agents WHERE kind='personal')",[])?;
         }
         tx.commit()?;
         Ok(())

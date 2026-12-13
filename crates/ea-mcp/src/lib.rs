@@ -287,6 +287,7 @@ impl McpHub {
                 (String::new(), d.name.clone()),
                 ServerRuntimeMeta {
                     record: McpServerRecord {
+                    owner_department_id:None,
                         owner_agent_id: None,
                         preset_id: None,
                         account_identity: None,
@@ -537,6 +538,7 @@ impl McpHub {
         }
         validate_spec(&spec)?;
         let record = McpServerRecord {
+                    owner_department_id:None,
             id,
             name,
             preset_id,
@@ -1400,6 +1402,7 @@ mod tests {
             }),
         ] {
             store.save(&McpServerRecord {
+                    owner_department_id:None,
                 id: id.into(), name: name.into(), owner_agent_id: owner.map(str::to_owned),
                 preset_id: preset.map(str::to_owned), account_identity: None, enabled: true,
                 spec, created_at_ms: 0,

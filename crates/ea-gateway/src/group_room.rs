@@ -707,7 +707,7 @@ pub async fn ensure_group_worker_session(
             allowed_egress_hosts: cfg.allowed_egress_hosts,
             allow_private_egress_ips: cfg.allow_private_egress_ips,
             audit_store: Some(state.audit_store.clone()),
-            mcp_hub: (!is_group_boro).then(||state.mcp_hub.clone()),
+            mcp_hub: Some(state.mcp_hub.clone()),
             memory_store: Some(state.memory_store.clone()),
             review_store: Some(state.reviews.clone()),
             // Group workers are reused across human speakers; never bake one caller's manager
