@@ -28,6 +28,8 @@ mod soul_memory_docs;
 pub mod admin_routes;
 mod department_routes;
 mod departments;
+mod dispatch;
+pub mod workflow_host;
 mod workspace_resolver;
 mod project_workspace;
 mod knowledge;
@@ -94,6 +96,7 @@ pub struct GatewayState {
     pub reviews: Arc<ea_extensions::TeamReviewStore>,
     pub channels: Arc<channels::ChannelStore>,
     pub tasks: Arc<tasks::AgentTaskStore>,
+    pub workflows: Arc<workflow_host::WorkflowStore>,
     executions: execution_store::ExecutionStore,
     pub team_bot_queues: Arc<team_bot_queue::TeamBotWorkCoordinator>,
     pub llm: Arc<dyn LlmClient>,
@@ -210,6 +213,7 @@ impl GatewayState {
         let notifications = Arc::new(notifications::NotificationStore::open(&db_path)?);
         let channels = Arc::new(channels::ChannelStore::open(&db_path)?);
         let tasks = Arc::new(tasks::AgentTaskStore::open(&db_path)?);
+        let workflows = Arc::new(workflow_host::WorkflowStore::open(&db_path)?);
 
         let executions=execution_store::ExecutionStore::open(&db_path)?;
         Self::purge_legacy_routine_sessions(&session_store, &data_dir,&executions);
@@ -236,6 +240,7 @@ impl GatewayState {
             user_push_tx: tokio::sync::broadcast::channel(512).0,
             channels,
             tasks,
+            workflows,
             executions,
             team_bot_queues: Arc::default(),
             llm: inference_scheduler.clone(),
@@ -562,13 +567,20 @@ impl GatewayState {
             source_repo_cwd,
             parent_session_id: None,
             task_id: None,
-            department_id,
+            department_id: department_id.clone(),
             project_id,
             thread_purpose: None,
         };
 
         anyhow::ensure!(self.project_access(&meta,&caller.id,false),"Project access denied");
         self.session_store.upsert(&meta)?;
+
+        let skill_job_code = department_id
+            .as_ref()
+            .and_then(|_| agent_profile.as_ref().and_then(|a| self.departments.job_code_of(&a.id).ok().flatten()));
+        let skill_allowlist = department_id
+            .as_ref()
+            .and_then(|_| agent_profile.as_ref().map(|a| a.skill_names.clone()));
 
         let store_ref = self.session_store.clone();
         let handle = SessionHandle::spawn(
@@ -612,6 +624,8 @@ impl GatewayState {
                 default_speaker: None,
                 group_roster_block: None,
                 caller_profile: Some(caller),
+                skill_job_code,
+                skill_allowlist,
             },
             self.llm.clone(),
             Arc::new(move |updated| {
@@ -797,6 +811,14 @@ impl GatewayState {
             ),
             _ => false,
         };
+        let skill_job_code = meta
+            .department_id
+            .as_ref()
+            .and_then(|_| agent_profile.as_ref().and_then(|a| self.departments.job_code_of(&a.id).ok().flatten()));
+        let skill_allowlist = meta
+            .department_id
+            .as_ref()
+            .and_then(|_| agent_profile.as_ref().map(|a| a.skill_names.clone()));
         let store_ref = self.session_store.clone();
         let handle = SessionHandle::spawn(
             meta,
@@ -839,6 +861,8 @@ impl GatewayState {
                 default_speaker: None,
                 group_roster_block: None,
                 caller_profile,
+                skill_job_code,
+                skill_allowlist,
             },
             self.llm.clone(),
             Arc::new(move |updated| {
@@ -1345,6 +1369,126 @@ impl RoutineExecutor for GatewayState {
         if !self.config.read().enterprise.personal_routines_enabled && let Some(id)=&routine.agent_id {
             anyhow::ensure!(self.agent_store.get(id)?.is_some_and(|a|a.kind!=AgentKind::Personal),"personal_routine_disabled");
         }
+        let schedule_key = trigger_source
+            .split_once(':')
+            .map(|_| trigger_source.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref key) = schedule_key
+            && !self.workflows.claim_routine_trigger(&routine.id, key)?
+        {
+            return Ok(format!("deduped:{}:{key}", routine.id));
+        }
+
+        if let Some(binding) = self.workflows.get_routine_binding(&routine.id)? {
+            let state = self
+                .self_weak
+                .upgrade()
+                .ok_or_else(|| anyhow::anyhow!("Gateway stopped"))?;
+            let args: serde_json::Value = prompt_override
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                .unwrap_or_else(|| serde_json::json!({}));
+            let requester_id = routine
+                .created_by
+                .clone()
+                .unwrap_or_else(|| "usr_alice".to_string());
+
+            let source_unavailable = args
+                .get("source_unavailable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let empty_work = args
+                .get("advisories")
+                .or_else(|| args.get("pending_items"))
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.is_empty());
+
+            if source_unavailable || empty_work {
+                let def = self.workflows.get_published_definition(
+                    &binding.department_id,
+                    &binding.definition_id,
+                    Some(binding.definition_version),
+                )?;
+                let wf_run_id = format!("wfr_{}", Uuid::new_v4().simple());
+                let (wf_state, result_payload) = if source_unavailable {
+                    (
+                        "needs_review",
+                        serde_json::json!({
+                            "incomplete_check": true,
+                            "reason": "advisory_source_unavailable",
+                            "llm_calls": 0
+                        }),
+                    )
+                } else {
+                    (
+                        "completed",
+                        serde_json::json!({
+                            "no_pending_work": true,
+                            "llm_calls": 0
+                        }),
+                    )
+                };
+                self.workflows.record_noop_workflow_run(
+                    &wf_run_id,
+                    &def,
+                    &requester_id,
+                    &args,
+                    wf_state,
+                    &result_payload,
+                )?;
+                if let Some(ref key) = schedule_key {
+                    self.workflows.update_routine_trigger(
+                        &routine.id,
+                        key,
+                        Some(&wf_run_id),
+                        None,
+                        wf_state,
+                    );
+                }
+                self.scheduler.update_run_result(&routine.id, None, wf_state);
+                self.notify_agent_state_changed(
+                    routine.agent_id.as_deref().unwrap_or("*"),
+                    &["routines", "workflows"],
+                );
+                return Ok(wf_run_id);
+            }
+
+            let run_obj = crate::workflow_host::execute_published_workflow(
+                &state,
+                &binding.department_id,
+                &binding.definition_id,
+                Some(binding.definition_version),
+                &requester_id,
+                args,
+                None,
+            )
+            .await?;
+            let wf_run_id = run_obj["workflow_run_id"]
+                .as_str()
+                .unwrap_or("wfr_unknown")
+                .to_string();
+            let wf_state = run_obj["state"].as_str().unwrap_or("failed").to_string();
+            if let Some(ref key) = schedule_key {
+                self.workflows.update_routine_trigger(
+                    &routine.id,
+                    key,
+                    Some(&wf_run_id),
+                    None,
+                    &wf_state,
+                );
+            }
+            self.scheduler.update_run_result(&routine.id, None, &wf_state);
+            self.notify_agent_state_changed(
+                routine.agent_id.as_deref().unwrap_or("*"),
+                &["routines", "workflows"],
+            );
+            return Ok(wf_run_id);
+        }
+
+        let prompt_preview = prompt_override.as_deref().unwrap_or(&routine.prompt);
+        if ea_scheduler::is_rhai_workflow_prompt(prompt_preview) {
+            anyhow::bail!("unapproved_rhai_script: bind routine to a published workflow definition");
+        }
         let title = format!("Routine Runner · {} ({trigger_source})", routine.name);
         let is_department_agent = routine
             .agent_id
@@ -1686,6 +1830,8 @@ fn backfill_legacy_session_owners(session_store: &SessionStore, agent_store: &Ag
 pub fn build_router(state: Arc<GatewayState>) -> Router {
     Router::new()
         .merge(department_routes::routes())
+        .merge(dispatch::routes())
+        .merge(workflow_host::routes())
         .merge(artifacts::routes())
         .merge(project_workspace::routes())
         .merge(knowledge::routes())
@@ -3492,6 +3638,10 @@ mod tests {
                 paths: too_many,
                 timeout_secs: 15,
                 room_session_id: None,
+                root_run_id: None,
+                parent_step_key: None,
+                audience_scope: None,
+                expected_job_code: None,
             })
             .await;
         assert!(matches!(err_res, Err(BotRouterError::AttachmentError(_))));
@@ -3511,6 +3661,10 @@ mod tests {
                 paths: vec!["note.txt".to_string()],
                 timeout_secs: 15,
                 room_session_id: None,
+                root_run_id: None,
+                parent_step_key: None,
+                audience_scope: None,
+                expected_job_code: None,
             })
             .await
             .unwrap();

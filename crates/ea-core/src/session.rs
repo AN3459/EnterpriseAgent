@@ -100,6 +100,10 @@ pub struct SessionRuntimeConfig {
     pub memory_change_notifier: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     /// Generic state invalidation callback for routines, skills and other families.
     pub state_change_notifier: Option<crate::tools::StateChangeNotifierFn>,
+    /// Optional department job code (`dev`, `qa`, `leader`, etc.) enforced during skill activation.
+    pub skill_job_code: Option<String>,
+    /// Optional enterprise allowlist governing visible and activatable skills.
+    pub skill_allowlist: Option<Vec<String>>,
 }
 
 enum SessionCommand {
@@ -461,6 +465,8 @@ impl SessionHandle {
             runtime_cfg.state_change_notifier,
             runtime_cfg.hooks,
             runtime_cfg.scheduler,
+            runtime_cfg.skill_job_code,
+            runtime_cfg.skill_allowlist,
             runtime_cfg.notification_webhook_url,
             runtime_cfg.agent_profile,
             live_agent_profile,
@@ -897,6 +903,8 @@ async fn run_session_actor(
     state_change_notifier: Option<crate::tools::StateChangeNotifierFn>,
     hooks: Option<Arc<HookManager>>,
     scheduler: Option<Arc<RoutineScheduler>>,
+    skill_job_code: Option<String>,
+    skill_allowlist: Option<Vec<String>>,
     notification_webhook_url: Option<String>,
     agent_profile: Option<AgentProfile>,
     live_agent_profile: Arc<RwLock<Option<AgentProfile>>>,
@@ -949,8 +957,13 @@ async fn run_session_actor(
         caller_profile.as_ref().map(|p| p.id.as_str()),
     );
     let initial_memory_hash = stable_text_hash(&initial_memory_block);
-    let initial_skills_block =
-        ea_extensions::SkillRegistry::format_catalog_block(&data_dir, &cwd).unwrap_or_default();
+    let initial_skills_block = ea_extensions::SkillRegistry::format_catalog_block_scoped(
+        &data_dir,
+        &cwd,
+        skill_allowlist.as_deref(),
+        skill_job_code.as_deref(),
+    )
+    .unwrap_or_default();
     let initial_skills_hash = stable_text_hash(&initial_skills_block);
     let mut history: Vec<LlmMessage> = live_history.read().clone();
     let mut turn_number: u64 = 0;
@@ -1463,8 +1476,13 @@ async fn run_session_actor(
                         ));
                     }
                     let current_skills_block =
-                        ea_extensions::SkillRegistry::format_catalog_block(&data_dir, &cwd)
-                            .unwrap_or_default();
+                        ea_extensions::SkillRegistry::format_catalog_block_scoped(
+                            &data_dir,
+                            &cwd,
+                            skill_allowlist.as_deref(),
+                            skill_job_code.as_deref(),
+                        )
+                        .unwrap_or_default();
                     if stable_text_hash(&current_skills_block) != initial_skills_hash {
                         live_parts.push(format!(
                             "<live_skills_updated>\nThe skill catalog changed during this session. Prefer the latest available skills below:\n{}\n</live_skills_updated>",
@@ -1612,6 +1630,8 @@ async fn run_session_actor(
                         state_change_notifier: state_change_notifier.clone(),
                         hooks: hooks.clone(),
                         scheduler: scheduler.clone(),
+                        skill_job_code: skill_job_code.clone(),
+                        skill_allowlist: skill_allowlist.clone(),
                         llm: llm.clone(),
                         provider: provider.clone(),
                         emit: emit.clone(),

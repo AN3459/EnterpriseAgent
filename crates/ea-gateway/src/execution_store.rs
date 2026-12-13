@@ -31,6 +31,7 @@ impl ExecutionStore {
         let mut db = xai_sqlite_journal::JournalMode::for_db_path(path).open(path)?;
         db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let _ = tx.execute("DROP TRIGGER IF EXISTS record_run_transition", []);
         tx.execute_batch(include_str!("execution.sql"))?;
         for stmt in [
             "ALTER TABLE approval_requests ADD COLUMN category TEXT NOT NULL DEFAULT ''",
@@ -42,7 +43,7 @@ impl ExecutionStore {
         }
         // Only never-started inputs are safe to replay. An interrupted write or a
         // lost approval channel needs reconciliation before any further execution.
-        tx.execute("UPDATE task_runs SET state='needs_review', revision=revision+1, updated_at_ms=? WHERE state IN ('accepted','running','waiting_approval','verifying') OR (state='queued' AND deadline<=?)",params![now_ms(),now_ms()])?;
+        tx.execute("UPDATE task_runs SET state='needs_review', revision=revision+1, updated_at_ms=? WHERE state IN ('accepted','running','waiting_approval','waiting_child','verifying') OR (state='queued' AND deadline<=?)",params![now_ms(),now_ms()])?;
         tx.execute(
             "UPDATE run_links SET kind='uncertain' WHERE kind='steer'",
             [],
@@ -205,11 +206,30 @@ impl ExecutionStore {
     // from the broadcast stream. No retry of an already-started action.
     pub fn expire(&self, queue: &str, epoch: i64) -> rusqlite::Result<bool> {
         self.db.lock().execute("UPDATE task_runs SET state='needs_review',revision=revision+1,updated_at_ms=?1
-          WHERE state IN ('running','waiting_approval') AND run_id IN (
+          WHERE state IN ('running','waiting_approval','waiting_child') AND run_id IN (
             SELECT q.run_id FROM queue_entries q WHERE q.queue_id=?2 AND q.lease_epoch=?3
             AND (q.lease_until<=?1 OR task_runs.deadline<=?1 OR EXISTS (
               SELECT 1 FROM approval_requests a WHERE a.run_id=q.run_id AND a.status='pending' AND a.deadline<=?1)))",
             params![now_ms(),queue,epoch]).map(|n|n==1)
+    }
+
+    pub fn set_waiting_child(&self, run_id: &str, waiting: bool) -> bool {
+        let (from, to) = if waiting {
+            ("running", "waiting_child")
+        } else {
+            ("waiting_child", "running")
+        };
+        let now = now_ms();
+        self.db
+            .lock()
+            .execute(
+                "UPDATE task_runs SET state=?1,revision=revision+1,updated_at_ms=?2
+                 WHERE run_id=?3 AND state=?4 AND deadline>?2
+                   AND EXISTS(SELECT 1 FROM queue_entries q WHERE q.run_id=task_runs.run_id
+                              AND q.lease_owner=?5 AND q.lease_until>?2)",
+                params![to, now, run_id, from, self.owner],
+            )
+            .is_ok_and(|n| n == 1)
     }
 
     pub fn queue_status(&self, queue: &str) -> String {

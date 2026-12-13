@@ -28,7 +28,7 @@ CREATE TRIGGER IF NOT EXISTS record_run_transition AFTER UPDATE OF state ON task
 BEGIN
  INSERT INTO run_steps VALUES(NEW.run_id,NEW.revision,NEW.state,NEW.updated_at_ms);
  UPDATE queue_entries SET lease_owner=NULL,lease_until=NULL WHERE run_id=NEW.run_id
-   AND NEW.state NOT IN ('running','waiting_approval','verifying');
+   AND NEW.state NOT IN ('running','waiting_approval','waiting_child','verifying');
  INSERT INTO delivery_outbox(event_key,run_id,recipient_id,next_attempt_ms)
    SELECT NEW.run_id||':'||NEW.revision,NEW.run_id,NEW.requester_id,NEW.updated_at_ms
    WHERE NEW.state IN ('needs_review','completed','failed','cancelled','interrupted','budget_exceeded');

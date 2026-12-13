@@ -9,6 +9,7 @@ use serde::Deserialize;
 pub const MAX_SKILL_DOCUMENT_BYTES: usize = 256 * 1024;
 const SKILL_FILE: &str = "SKILL.md";
 const DELETED_MARKER: &str = ".deleted-skill";
+const REVOKED_MARKER: &str = ".revoked-skill";
 
 pub const ENTERPRISE_EXCEL_SKILL: &str = "enterprise-excel-analyst";
 pub const ENTERPRISE_PPT_SKILL: &str = "enterprise-ppt-architect";
@@ -116,13 +117,20 @@ impl SkillRegistry {
             file.persist(&skill_file).map_err(|err| err.error)?;
         }
 
+        let body = instructions.trim().to_string();
+        let digest = blake3::hash(body.as_bytes()).to_hex().to_string();
         Ok(SkillRecord {
             name: slug,
             title: title.map(str::to_owned),
             description: clean_desc,
             scope: "global".to_string(),
             path: skill_file.to_string_lossy().to_string(),
-            instructions: instructions.trim().to_string(),
+            instructions: body,
+            version: Some("1.0.0".to_string()),
+            content_digest: Some(digest),
+            allowed_job_codes: Vec::new(),
+            required_tools: Vec::new(),
+            revoked: false,
         })
     }
 
@@ -206,14 +214,156 @@ impl SkillRegistry {
         !dir.join(SKILL_FILE).exists() && !dir.join(DELETED_MARKER).exists()
     }
 
+    pub fn revoke_skill(data_dir: &Path, name: &str) -> anyhow::Result<()> {
+        let slug = sanitize_skill_slug(name);
+        let dir = managed_skill_dir(data_dir, Path::new(&slug), true)?;
+        let marker = dir.join(REVOKED_MARKER);
+        if !marker.exists() {
+            fs::write(&marker, b"revoked\n")?;
+        }
+        Ok(())
+    }
+
+    pub fn is_revoked(data_dir: &Path, name: &str) -> bool {
+        let slug = sanitize_skill_slug(name);
+        data_dir.join("skills").join(slug).join(REVOKED_MARKER).exists()
+    }
+
+    /// Resolves a skill for active execution under enterprise governance boundaries.
+    /// Global enterprise skills take precedence over workspace copies; revoked skills and
+    /// unauthorized skill names or job roles are rejected synchronously.
+    pub fn resolve_for_execution(
+        data_dir: &Path,
+        workspace_cwd: Option<&Path>,
+        name: &str,
+        allowed_skill_names: Option<&[String]>,
+        job_code: Option<&str>,
+        pinned_version: Option<&str>,
+    ) -> Result<SkillRecord, String> {
+        let requested = name.trim();
+        if requested.is_empty() {
+            return Err("skill_not_found: empty skill name".to_string());
+        }
+        if Self::is_revoked(data_dir, requested) {
+            return Err(format!("skill_revoked: `{requested}` has been revoked"));
+        }
+
+        // Enterprise precedence: global `<data_dir>/skills` cannot be shadowed by workspace overrides.
+        let mut by_name: BTreeMap<String, SkillRecord> = BTreeMap::new();
+        if let Some(ws) = workspace_cwd {
+            scan_dir(
+                &ws.join(".claude").join("skills"),
+                "workspace",
+                &mut by_name,
+            );
+            scan_dir(
+                &ws.join(".agents").join("skills"),
+                "workspace",
+                &mut by_name,
+            );
+        }
+        scan_dir(&data_dir.join("skills"), "global", &mut by_name);
+
+        let skill = by_name
+            .into_values()
+            .find(|s| s.name.eq_ignore_ascii_case(requested))
+            .ok_or_else(|| format!("skill_not_found: `{requested}`"))?;
+
+        if skill.revoked || Self::is_revoked(data_dir, &skill.name) {
+            return Err(format!("skill_revoked: `{}` has been revoked", skill.name));
+        }
+
+        if let Some(allowlist) = allowed_skill_names
+            && !allowlist
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(&skill.name))
+        {
+            return Err(format!(
+                "skill_unauthorized: `{}` is not approved for this bot",
+                skill.name
+            ));
+        }
+
+        if !skill.allowed_job_codes.is_empty() {
+            let permitted = job_code.is_some_and(|code| {
+                skill
+                    .allowed_job_codes
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(code))
+            });
+            if !permitted {
+                return Err(format!(
+                    "skill_unauthorized: job role cannot activate `{}`",
+                    skill.name
+                ));
+            }
+        }
+
+        if let Some(expected_ver) = pinned_version
+            && skill.version.as_deref() != Some(expected_ver)
+        {
+            return Err(format!(
+                "skill_version_mismatch: expected `{expected_ver}` for `{}`",
+                skill.name
+            ));
+        }
+
+        Ok(skill)
+    }
+
     pub fn format_catalog_block(data_dir: &Path, workspace_cwd: &Path) -> Option<String> {
-        let skills = Self::list_skills(data_dir, Some(workspace_cwd));
+        Self::format_catalog_block_scoped(data_dir, workspace_cwd, None, None)
+    }
+
+    pub fn format_catalog_block_scoped(
+        data_dir: &Path,
+        workspace_cwd: &Path,
+        allowed_skill_names: Option<&[String]>,
+        job_code: Option<&str>,
+    ) -> Option<String> {
+        let mut by_name: BTreeMap<String, SkillRecord> = BTreeMap::new();
+        scan_dir(
+            &workspace_cwd.join(".claude").join("skills"),
+            "workspace",
+            &mut by_name,
+        );
+        scan_dir(
+            &workspace_cwd.join(".agents").join("skills"),
+            "workspace",
+            &mut by_name,
+        );
+        scan_dir(&data_dir.join("skills"), "global", &mut by_name);
+
+        let skills: Vec<SkillRecord> = by_name
+            .into_values()
+            .filter(|s| {
+                !s.revoked
+                    && !Self::is_revoked(data_dir, &s.name)
+                    && allowed_skill_names.is_none_or(|list| {
+                        list.iter().any(|a| a.eq_ignore_ascii_case(&s.name))
+                    })
+                    && (s.allowed_job_codes.is_empty()
+                        || job_code.is_some_and(|code| {
+                            s.allowed_job_codes
+                                .iter()
+                                .any(|allowed| allowed.eq_ignore_ascii_case(code))
+                        }))
+            })
+            .collect();
         if skills.is_empty() {
             return None;
         }
         let lines: Vec<String> = skills
             .into_iter()
-            .map(|s| format!("- `{}` ({}): {}", s.name, s.scope, s.description))
+            .map(|s| {
+                format!(
+                    "- `{}` ({}@{}): {}",
+                    s.name,
+                    s.scope,
+                    s.version.as_deref().unwrap_or("1.0.0"),
+                    s.description
+                )
+            })
             .collect();
         Some(format!(
             "<available_skills>\nUse `activate_skill` to load full instructions for any matching skill:\n{}\n</available_skills>",
@@ -244,6 +394,8 @@ fn scan_dir(root: &Path, scope: &str, out: &mut BTreeMap<String, SkillRecord>) {
             .unwrap_or_else(|| "skill".to_string());
         let (metadata, instructions) = split_skill_md(&raw);
         let name = nonempty(metadata.name).unwrap_or(fallback_name);
+        let revoked = metadata.revoked.unwrap_or(false) || p.join(REVOKED_MARKER).exists();
+        let digest = blake3::hash(instructions.as_bytes()).to_hex().to_string();
         out.insert(
             name.clone(),
             SkillRecord {
@@ -255,6 +407,11 @@ fn scan_dir(root: &Path, scope: &str, out: &mut BTreeMap<String, SkillRecord>) {
                 scope: scope.to_string(),
                 path: skill_md.to_string_lossy().to_string(),
                 instructions: instructions.to_owned(),
+                version: nonempty(metadata.version).or_else(|| Some("1.0.0".to_string())),
+                content_digest: Some(digest),
+                allowed_job_codes: metadata.allowed_job_codes,
+                required_tools: metadata.required_tools,
+                revoked,
             },
         );
     }
@@ -265,6 +422,12 @@ struct SkillMetadata {
     name: Option<String>,
     title: Option<String>,
     description: Option<String>,
+    version: Option<String>,
+    #[serde(default)]
+    allowed_job_codes: Vec<String>,
+    #[serde(default)]
+    required_tools: Vec<String>,
+    revoked: Option<bool>,
 }
 
 fn split_skill_md(raw: &str) -> (SkillMetadata, &str) {

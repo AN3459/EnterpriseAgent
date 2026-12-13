@@ -1236,6 +1236,10 @@ async fn callbacks_require_a_live_delivery_and_parent() {
             paths: vec![],
             timeout_secs: 60,
             room_session_id: None,
+            root_run_id: None,
+            parent_step_key: None,
+            audience_scope: None,
+            expected_job_code: None,
         };
         let delivery = scope
             .scope(state.bot_router.send_prompt(request.clone()))

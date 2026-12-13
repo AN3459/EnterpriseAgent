@@ -2,13 +2,29 @@
 //! Provides deterministic, budgeted multi-step automation with explicit scratch storage and JSONL journals.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use xai_workflow::{
-    BudgetState, HostError, Journal, WorkflowHostRequest, WorkflowOutcome, WorkflowRunParams,
-    run_workflow, validate_script,
+use xai_workflow::{Journal, WorkflowHostRequest, WorkflowRunParams, run_workflow};
+pub use xai_workflow::{
+    AgentOpts, AgentResult, BudgetState, HostError, ValidationReport, WorkflowOutcome,
+    validate_script,
 };
+
+/// Asynchronous gateway host bridge injected into `run_enterprise_workflow_with_host`.
+#[async_trait::async_trait]
+pub trait WorkflowHost: Send + Sync {
+    async fn spawn_agent(&self, opts: AgentOpts) -> Result<AgentResult, HostError>;
+    async fn render_template(&self, name: &str, _vars: serde_json::Value) -> Result<String, HostError> {
+        Err(HostError::Unsupported(format!("template `{name}` not registered")))
+    }
+    async fn git_diff_since(&self, commit: &str) -> Result<String, HostError> {
+        Err(HostError::Unsupported(format!("git_diff_since `{commit}` unsupported on this host")))
+    }
+    async fn on_phase(&self, _title: &str, _replayed: bool) {}
+    async fn on_log(&self, _message: &str, _replayed: bool) {}
+}
 
 /// Result of running a Rhai workflow script in EnterpriseAgent.
 #[derive(Debug)]
@@ -27,6 +43,28 @@ pub async fn run_enterprise_workflow(
     journal_path: Option<PathBuf>,
     max_agent_calls: u64,
     cancel: CancellationToken,
+) -> anyhow::Result<EnterpriseWorkflowExecution> {
+    run_enterprise_workflow_with_host(
+        script,
+        args,
+        scratch_dir,
+        journal_path,
+        max_agent_calls,
+        cancel,
+        None,
+    )
+    .await
+}
+
+/// Executes a Rhai workflow script with an optional Gateway-supplied `WorkflowHost`.
+pub async fn run_enterprise_workflow_with_host(
+    script: &str,
+    args: serde_json::Value,
+    scratch_dir: PathBuf,
+    journal_path: Option<PathBuf>,
+    max_agent_calls: u64,
+    cancel: CancellationToken,
+    host: Option<Arc<dyn WorkflowHost>>,
 ) -> anyhow::Result<EnterpriseWorkflowExecution> {
     let script_owned = script.to_string();
     let args_for_validate = args.clone();
@@ -81,10 +119,16 @@ pub async fn run_enterprise_workflow(
                         remaining,
                     }));
                 }
-                WorkflowHostRequest::Phase { title, .. } => {
+                WorkflowHostRequest::Phase { title, replayed } => {
+                    if let Some(h) = &host {
+                        h.on_phase(&title, replayed).await;
+                    }
                     phases.push(title);
                 }
-                WorkflowHostRequest::Log { message, .. } => {
+                WorkflowHostRequest::Log { message, replayed } => {
+                    if let Some(h) = &host {
+                        h.on_log(&message, replayed).await;
+                    }
                     logs.push(message);
                 }
                 WorkflowHostRequest::Telemetry { .. } => {}
@@ -117,20 +161,42 @@ pub async fn run_enterprise_workflow(
                     }
                 }
                 WorkflowHostRequest::SpawnAgent { opts, reply } => {
+                    if spent >= max_agent_calls {
+                        reserved = reserved.saturating_sub(1);
+                        let _ = reply.send(Err(HostError::BudgetExceeded));
+                        continue;
+                    }
                     spent = spent.saturating_add(1);
                     reserved = reserved.saturating_sub(1);
-                    let _ = reply.send(Err(HostError::Unsupported(format!(
-                        "inline subagent spawn `{}` requires gateway session host",
-                        opts.label.unwrap_or_else(|| "unnamed".to_string())
-                    ))));
+                    if let Some(h) = &host {
+                        let res = h.spawn_agent(opts).await;
+                        let _ = reply.send(res);
+                    } else {
+                        let _ = reply.send(Err(HostError::Unsupported(format!(
+                            "inline subagent spawn `{}` requires gateway session host",
+                            opts.label.unwrap_or_else(|| "unnamed".to_string())
+                        ))));
+                    }
                 }
-                WorkflowHostRequest::RenderTemplate { name, reply, .. } => {
-                    let _ = reply.send(Err(HostError::Unsupported(format!(
-                        "template `{name}` not registered"
-                    ))));
+                WorkflowHostRequest::RenderTemplate { name, vars, reply } => {
+                    if let Some(h) = &host {
+                        let res = h.render_template(&name, vars).await;
+                        let _ = reply.send(res);
+                    } else {
+                        let _ = reply.send(Err(HostError::Unsupported(format!(
+                            "template `{name}` not registered"
+                        ))));
+                    }
                 }
-                WorkflowHostRequest::GitDiffSince { reply, .. } => {
-                    let _ = reply.send(Ok(String::new()));
+                WorkflowHostRequest::GitDiffSince { commit, reply } => {
+                    if let Some(h) = &host {
+                        let res = h.git_diff_since(&commit).await;
+                        let _ = reply.send(res);
+                    } else {
+                        let _ = reply.send(Err(HostError::Unsupported(format!(
+                            "git_diff_since `{commit}` requires gateway host"
+                        ))));
+                    }
                 }
             }
         }

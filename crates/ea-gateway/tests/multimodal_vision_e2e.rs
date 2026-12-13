@@ -384,6 +384,10 @@ async fn svg_is_passed_as_text_and_delegate_receives_copied_raster() {
             paths: vec!["delegated.png".to_string()],
             timeout_secs: 15,
             room_session_id: None,
+            root_run_id: None,
+            parent_step_key: None,
+            audience_scope: None,
+            expected_job_code: None,
         })
         .await
         .unwrap();

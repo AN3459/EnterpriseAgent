@@ -863,6 +863,11 @@ impl TeamBotWorkCoordinator {
             let mut events = handle.subscribe();
             let end = if durable && lease.is_none(){
                 state.executions.reject_queued(&active_queue_id,"needs_review");
+                handle.emit_event_msg(EventMsg::TurnDequeued {
+                    queue_id: active_queue_id.clone(),
+                    reason: "cancelled".into(),
+                    client_turn_id: client_turn_id.clone(),
+                });
                 TurnEndStatus::Interrupted
             } else {match run.enter(|| handle.submit_tracked_turn(submission)) {
                 Ok(mut completion) => {

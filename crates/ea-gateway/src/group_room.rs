@@ -172,7 +172,8 @@ fn find_message_by_event_or_seq(
         .and_then(|rows| {
             rows.iter()
                 .rev()
-                .find(|m| m.event_seq == seq || m.seq == seq)
+                .find(|m| m.event_seq == seq)
+                .or_else(|| rows.iter().rev().find(|m| m.seq == seq))
                 .cloned()
         })
 }
@@ -738,6 +739,12 @@ pub async fn ensure_group_worker_session(
             default_speaker: Some(group_member_speaker(member)),
             group_roster_block: Some(roster_block),
             caller_profile: None,
+            skill_job_code: department
+                .as_ref()
+                .and_then(|_| state.departments.job_code_of(&member.id).ok().flatten()),
+            skill_allowlist: department
+                .as_ref()
+                .and_then(|_| (!is_group_boro).then(|| member.skill_names.clone())),
         },
         state.llm.clone(),
         Arc::new(|_| {}),
@@ -953,19 +960,20 @@ pub fn spawn_group_user_turn(
             &prompt,
         );
 
-        let targets: Vec<AgentProfile> = if has_explicit {
-            explicit_targets
-        } else if let Some(target) = reply_target.clone() {
-            vec![target]
-        } else {
-            let primary_id = group_profile
-                .primary_agent_id
-                .as_deref()
-                .or_else(|| members.first().map(|m| m.id.as_str()))
-                .unwrap_or("");
-            match members.iter().find(|m| m.id == primary_id) {
-                Some(p) => vec![p.clone()],
-                None => vec![members[0].clone()],
+        let targets: Vec<AgentProfile> = match crate::dispatch::resolve_group_dispatch(
+            &prompt,
+            &mentioned_agent_ids,
+            reply_target.clone(),
+            group_profile.primary_agent_id.as_deref(),
+            &members,
+            crate::dispatch::MAX_EXPLICIT_GROUP_TARGETS,
+        ) {
+            Ok(crate::dispatch::GroupDispatchPlan::DirectMentions { targets }) => targets,
+            Ok(crate::dispatch::GroupDispatchPlan::ReplyTarget { target })
+            | Ok(crate::dispatch::GroupDispatchPlan::PrimaryLead { target }) => vec![target],
+            Err(reason) => {
+                room_handle.emit_error(reason);
+                return;
             }
         };
 

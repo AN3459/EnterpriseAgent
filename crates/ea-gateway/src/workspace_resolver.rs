@@ -83,6 +83,18 @@ impl WorkspaceResolver<'_> {
         let Some(dept) = meta.department_id.as_deref() else {
             return true;
         };
+        if meta.session_id.starts_with("gw_") && meta.caller_id.is_none() {
+            if meta.source_repo_cwd.is_some() {
+                return false;
+            }
+            let Ok(rooms_root) = dunce::canonicalize(self.0.data_dir.join("workspaces").join("rooms")) else {
+                return false;
+            };
+            let Ok(cwd_canon) = dunce::canonicalize(&meta.cwd) else {
+                return false;
+            };
+            return cwd_canon.starts_with(&rooms_root) && cwd_canon != rooms_root;
+        }
         let (Some(agent), Some(principal)) = (meta.agent_id.as_deref(), meta.caller_id.as_deref())
         else {
             return false;

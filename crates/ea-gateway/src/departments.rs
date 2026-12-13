@@ -86,6 +86,84 @@ impl Departments {
             )
             .optional()?)
     }
+
+    pub fn job_code_of(&self, agent: &str) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .lock()
+            .query_row(
+                "SELECT job_code FROM department_bots WHERE agent_id=? AND status='active'",
+                [agent],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn leader_of(&self, department: &str) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .lock()
+            .query_row(
+                "SELECT leader_agent_id FROM departments WHERE id=? AND status='active'",
+                [department],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn active_bot_by_job(
+        &self,
+        department: &str,
+        job_code: &str,
+        exclude_agent_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        let needle = job_code.trim().to_ascii_lowercase();
+        let conn = self.0.lock();
+        let mut stmt = conn.prepare(
+            "SELECT b.agent_id, lower(b.job_code)
+             FROM department_bots b
+             JOIN departments d ON d.id=b.department_id
+             WHERE d.id=?1 AND d.status='active' AND b.status='active'
+               AND (?2 IS NULL OR b.agent_id != ?2)
+             ORDER BY b.agent_id",
+        )?;
+        let rows = stmt
+            .query_map(params![department, exclude_agent_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if let Some((exact, _)) = rows.iter().find(|(_, code)| code == &needle) {
+            return Ok(Some(exact.clone()));
+        }
+        if needle == "qa" {
+            return Ok(rows
+                .into_iter()
+                .find(|(_, code)| code.starts_with("qa"))
+                .map(|(id, _)| id));
+        }
+        Ok(None)
+    }
+
+    pub fn is_department_admin(&self, department: &str, actor: &PrincipalRecord) -> bool {
+        if actor.system_role == SystemRole::SystemAdmin {
+            return true;
+        }
+        self.0
+            .lock()
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM departments d
+                    LEFT JOIN department_members m
+                      ON m.department_id=d.id AND m.principal_id=?2 AND m.status='active'
+                    WHERE d.id=?1 AND d.status!='disabled'
+                      AND (d.owner_principal_id=?2 OR m.role='admin')
+                )",
+                params![department, actor.id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
+    }
     pub fn create(&self, actor: &PrincipalRecord, name: &str, owner: &str) -> Result<String> {
         if actor.system_role != SystemRole::SystemAdmin {
             return Err(Error::Denied);

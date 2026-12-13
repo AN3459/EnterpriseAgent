@@ -435,15 +435,32 @@ pub(crate) async fn execute_scan_oss_vulnerabilities(
 
 pub(crate) fn execute_activate_skill(env: &ToolExecEnv, args: &Value) -> (String, bool) {
     let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
-    match SkillRegistry::get_skill(&env.data_dir, Some(&env.workspace_cwd), name) {
-        Some(skill) => (
+    let pinned_version = args
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    match SkillRegistry::resolve_for_execution(
+        &env.data_dir,
+        Some(&env.workspace_cwd),
+        name,
+        env.skill_allowlist.as_deref(),
+        env.skill_job_code.as_deref(),
+        pinned_version,
+    ) {
+        Ok(skill) => (
             format!(
-                "# Skill: {} ({})\n{}\n\n{}",
-                skill.name, skill.path, skill.description, skill.instructions
+                "# Skill: {} ({}@{} · digest={})\n{}\n\n{}",
+                skill.name,
+                skill.path,
+                skill.version.as_deref().unwrap_or("1.0.0"),
+                skill.content_digest.as_deref().unwrap_or("none"),
+                skill.description,
+                skill.instructions
             ),
             false,
         ),
-        None => (format!("Skill not found: {name}"), false),
+        Err(reason) => (format!("Error: {reason}"), false),
     }
 }
 

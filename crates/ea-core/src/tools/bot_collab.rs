@@ -108,6 +108,16 @@ pub(crate) async fn execute_bot_tool(
                 paths,
                 timeout_secs,
                 room_session_id,
+                root_run_id: ea_llm::Run::current().map(|r| r.context.root_run_id.to_string()),
+                parent_step_key: args
+                    .get("step_key")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned),
+                audience_scope: None,
+                expected_job_code: args
+                    .get("expected_job_code")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned),
             };
             match router.send_prompt(req).await {
                 Ok(res) => (

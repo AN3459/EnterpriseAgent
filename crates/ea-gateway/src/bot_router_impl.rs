@@ -227,6 +227,8 @@ impl GatewayBotRouter {
                     default_speaker: Some(group_room::agent_to_speaker(target)),
                     group_roster_block: None,
                     caller_profile: None,
+                    skill_job_code: None,
+                    skill_allowlist: None,
                 },
                 state.llm.clone(),
                 Arc::new(|_| {}),
@@ -351,12 +353,37 @@ impl BotRouter for GatewayBotRouter {
             .as_deref()
             .unwrap_or(&req.sender_session_id);
 
+        if scoped && sender_key == target.id {
+            return Err(BotRouterError::TargetBusy(
+                "Same job must continue in its own thread instead of delegating to itself".into(),
+            ));
+        }
+
         if target.kind == AgentKind::TeamBot
             && sender_key == target.id
             && req.mode == BotPromptMode::Blocking
             && state.team_bot_queues.active_in_session(&target.id, &req.sender_session_id)
         {
             return Err(BotRouterError::TargetBusy("A Team Bot cannot wait on its own queue".into()));
+        }
+
+        if scoped
+            && (req.expected_job_code.as_deref().is_some_and(|j| j.eq_ignore_ascii_case("qa"))
+                || req.parent_step_key.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("qa_review")))
+        {
+            let target_job = state
+                .departments
+                .job_code_of(&target.id)
+                .map_err(|e| BotRouterError::Internal(e.to_string()))?;
+            let is_independent_qa = target.id != sender_key
+                && target_job
+                    .as_deref()
+                    .is_some_and(|code| code.to_ascii_lowercase().starts_with("qa"));
+            if !is_independent_qa {
+                return Err(BotRouterError::Unauthorized(
+                    "Independent QA job required; escalate to human review".into(),
+                ));
+            }
         }
 
         let limit = state.config.read().inference.max_subagents_per_task;
@@ -483,7 +510,7 @@ impl BotRouter for GatewayBotRouter {
 
         let caller = state.agent_store.resolve_principal(&req.caller_principal_id);
         let delegation=ea_llm::Run::child(ea_llm::Purpose::Delegation);
-        let binding=parent.map(|parent|crate::run_deliveries::Delegation{
+        let binding=parent.clone().map(|parent|crate::run_deliveries::Delegation{
             sender:sender_key,target:&target.id,limit,
             parent,session:&req.sender_session_id,delivery:&delivery_id,mode:mode_label,timeout_secs:req.timeout_secs,
         });
@@ -726,8 +753,16 @@ impl BotRouter for GatewayBotRouter {
             }
         }));
 
+        let waiting_parent = parent.clone();
         if req.mode == BotPromptMode::Blocking {
-            let outcome = self.await_turn(sender_key, &delivery_id, req.timeout_secs).await?;
+            if let Some(ref pid) = waiting_parent {
+                state.executions.set_waiting_child(pid, true);
+            }
+            let outcome_res = self.await_turn(sender_key, &delivery_id, req.timeout_secs).await;
+            if let Some(ref pid) = waiting_parent {
+                state.executions.set_waiting_child(pid, false);
+            }
+            let outcome = outcome_res?;
             return Ok(BotSendPromptResult {
                 accepted: true,
                 finished: outcome.finished,
