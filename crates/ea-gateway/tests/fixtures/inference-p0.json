@@ -1,0 +1,17 @@
+{
+  "model": "scripted-sse-v1",
+  "quantization": null,
+  "engine": "axum-loopback",
+  "concurrency": 1,
+  "samples": 20,
+  "context_window": 32768,
+  "max_output_tokens": 1024,
+  "cache": "scripted hits, no real KV cache",
+  "prompt": "Read status.txt and report the release state.",
+  "file": "release ready",
+  "answer": "Release ready.",
+  "steps": [
+    {"prompt_tokens":100,"completion_tokens":20,"prompt_cache_hit_tokens":30},
+    {"prompt_tokens":240,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":80}}
+  ]
+}

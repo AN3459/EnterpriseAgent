@@ -49,7 +49,7 @@ use ea_protocol::{
 use ea_scheduler::{RoutineExecutor, RoutineScheduler};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
@@ -167,6 +167,7 @@ impl GatewayState {
             .and_then(|duration| i64::try_from(duration.as_millis()).ok());
         std::fs::create_dir_all(&data_dir)?;
         let config = load_or_init_config(&data_dir)?;
+        validate_policy(&config)?;
         let db_path = data_dir.join("enterprise_agent.db");
         let session_store = Arc::new(SessionStore::open(&db_path)?);
         let session_search = Arc::new(session_search::GatewaySessionSearch::open(&data_dir)?);
@@ -485,7 +486,13 @@ impl GatewayState {
             cwd: effective_cwd,
             mode: effective_mode,
             security: effective_security,
-            provider: provider_override.unwrap_or(cfg.provider),
+            provider: match provider_override {
+                Some(mut provider) => {
+                    inherit_endpoint_key(&mut provider, &cfg.provider);
+                    provider
+                }
+                None => cfg.provider,
+            },
             created_at_ms: now,
             updated_at_ms: now,
             last_seq: 0,
@@ -561,7 +568,7 @@ impl GatewayState {
     pub fn is_open_legacy_request(&self, headers: &HeaderMap) -> bool {
         self.auth_token.is_none()
             && !headers.contains_key("x-ea-principal")
-            && !headers.contains_key("x-ea-session-token")
+            && headers.get("x-ea-session-token").and_then(|v| v.to_str().ok()).is_none_or(|s| s.trim().is_empty())
     }
 
     /// Returns whether `caller` may read/subscribe to a session transcript.
@@ -663,9 +670,7 @@ impl GatewayState {
         let list = self.session_store.list().ok()?;
         let mut meta = list.into_iter().find(|s| s.session_id == session_id)?;
         let cfg = self.config.read().clone();
-        if meta.provider.kind == cfg.provider.kind && cfg.provider.api_key.is_some() {
-            meta.provider.api_key = cfg.provider.api_key.clone();
-        }
+        inherit_endpoint_key(&mut meta.provider, &cfg.provider);
         let agent_profile = meta
             .agent_id
             .as_deref()
@@ -857,6 +862,10 @@ impl GatewayState {
         let is_group = meta.agent_kind == Some(AgentKind::Group) || handle.is_group_session();
         let caller = self.agent_store.resolve_principal(caller_id);
         let authoritative_author = MessageAuthor::from_principal(&caller);
+        if let Op::ConfigureSession { provider: Some(provider), .. } = &mut sub.op {
+            let cfg = self.config.read();
+            inherit_endpoint_key(provider, &cfg.provider);
+        }
         if matches!(sub.op, Op::DeliverProactiveMessage { .. }) {
             return Err("DeliverProactiveMessage is internal-only".to_string());
         }
@@ -1250,7 +1259,7 @@ impl RoutineExecutor for GatewayState {
                     attachments: Vec::new(),
                     client_turn_id: None,
                     display_text: None,
-                    initiator: None,
+                    initiator: Some("routine".into()),
                     delivery_mode: None,
                 },
             };
@@ -1505,6 +1514,7 @@ fn backfill_legacy_session_owners(session_store: &SessionStore, agent_store: &Ag
 
 pub fn build_router(state: Arc<GatewayState>) -> Router {
     Router::new()
+        .route("/api/capabilities", get(capabilities_handler))
         .route("/api/health", get(health_handler))
         .route("/ws/user", get(notification_routes::user_ws_handler))
         .route(
@@ -1804,43 +1814,98 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .with_state(state)
 }
 
-#[derive(Serialize)]
-struct HealthResponse {
-    status: &'static str,
-    version: &'static str,
-    active_sessions: usize,
-    default_provider: ProviderConfig,
-    auth_required: bool,
-    pid: u32,
-    shell_sandbox: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    binary_mtime_ms: Option<i64>,
+fn same_endpoint(a: &ProviderConfig, b: &ProviderConfig) -> bool {
+    a.kind == b.kind && a.base_url.trim_end_matches('/') == b.base_url.trim_end_matches('/')
 }
 
-async fn health_handler(State(state): State<Arc<GatewayState>>) -> Json<HealthResponse> {
-    let cfg = state.config.read().clone();
-    Json(HealthResponse {
-        status: "ok",
-        version: env!("CARGO_PKG_VERSION"),
-        active_sessions: state.sessions.len(),
-        default_provider: cfg.provider.redacted(),
-        auth_required: state.auth_token.is_some(),
-        pid: std::process::id(),
-        shell_sandbox: state.shell_sandbox,
-        binary_mtime_ms: state.binary_mtime_ms,
-    })
+fn inherit_endpoint_key(provider: &mut ProviderConfig, previous: &ProviderConfig) {
+    if provider.api_key.as_deref().is_none_or(|key| {
+        key.trim().is_empty() || key.contains("...") || key == "***"
+            || Some(key) == previous.api_key.as_deref()
+    }) {
+        provider.api_key = if same_endpoint(provider, previous) {
+            previous.api_key.clone()
+        } else {
+            None
+        };
+    }
+}
+
+fn validate_policy(cfg: &DaemonConfig) -> anyhow::Result<()> {
+    // No production issuer, department authorization or approval isolation until P2/P3.
+    anyhow::ensure!(cfg.enterprise == ea_protocol::EnterpriseConfig::default(),
+        "Enterprise policies require department isolation and production authorization. Upgrade daemon before enabling.");
+    if let Some(preset) = &cfg.inference.mac_studio_preset {
+        anyhow::ensure!(preset.kind == ea_protocol::ProviderKind::OpenAiCompat
+            && preset.api_key.is_none() && !preset.base_url.contains('@')
+            && !preset.base_url.contains('?') && !preset.model.trim().is_empty()
+            && preset.context_window >= 4096 && preset.max_output_tokens >= 256
+            && u64::from(preset.max_output_tokens) <= preset.context_window,
+            "Invalid Mac Studio preset. Use a credential-free compatible endpoint and explicit model limits.");
+    }
+    Ok(())
+}
+
+async fn health_handler(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Json<serde_json::Value> {
+    let mut health = serde_json::json!({
+        "status": "ok", "version": env!("CARGO_PKG_VERSION"), "auth_required": state.auth_token.is_some()
+    });
+    if state.auth_token.is_some() && state.is_authorized(&headers, None) {
+        health["active_sessions"] = state.sessions.len().into();
+        health["pid"] = std::process::id().into();
+        health["binary_mtime_ms"] = state.binary_mtime_ms.into();
+        health["shell_sandbox"] = state.shell_sandbox.into();
+    }
+    Json(health)
+}
+
+async fn capabilities_handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) || headers.get("x-ea-session-token").and_then(|v| v.to_str().ok()).is_none_or(|s| s.trim().is_empty()) {
+        return Err((StatusCode::UNAUTHORIZED, "Employee sign-in is required".into()));
+    }
+    let caller = routes_ext::resolve_caller_principal(&state, &headers)?;
+    let cfg = state.config.read();
+    let minimum = match cfg.enterprise.mode {
+        ea_protocol::DeploymentMode::Legacy => 1,
+        ea_protocol::DeploymentMode::Enterprise => 2,
+    };
+    let version = headers.get("x-ea-protocol-version")
+        .map(|v| v.to_str().ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0)).unwrap_or(1);
+    if version < minimum {
+        return Err((StatusCode::UPGRADE_REQUIRED, "client_upgrade_required".into()));
+    }
+    Ok(Json(serde_json::json!({
+        "protocol_version": 2, "minimum_client_version": minimum,
+        "negotiated_version": version.min(2),
+        "capabilities": state.agent_store.compute_capabilities(&caller),
+        "features": cfg.enterprise,
+        "visible_departments": (!caller.department.is_empty()).then_some(&caller.department).into_iter().collect::<Vec<_>>(),
+        "default_entry": if cfg.enterprise.personal_agent_enabled { "personal" } else { "team" }
+    })))
 }
 
 async fn get_config_handler(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
-) -> Result<Json<DaemonConfig>, StatusCode> {
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     if !state.is_authorized(&headers, None) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".into()));
     }
+    let caller = routes_ext::resolve_caller_principal(&state, &headers)?;
     let mut cfg = state.config.read().clone();
+    if !caller.system_role.can_configure_system() {
+        return Ok(Json(serde_json::json!({
+            "provider": { "kind": cfg.provider.kind, "model": cfg.provider.model,
+                "base_url": "", "context_window": cfg.provider.context_window,
+                "max_output_tokens": cfg.provider.max_output_tokens },
+            "security": cfg.security, "allowed_egress_hosts": [], "allow_private_egress_ips": false
+        })));
+    }
     cfg.provider = cfg.provider.redacted();
-    Ok(Json(cfg))
+    Ok(Json(serde_json::json!(cfg)))
 }
 
 async fn put_config_handler(
@@ -1851,9 +1916,6 @@ async fn put_config_handler(
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
-    let workspace_roots_supplied = body.get("workspace_roots").is_some();
-    let mut incoming: DaemonConfig = serde_json::from_value(body)
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid daemon config: {e}")))?;
     let caller = routes_ext::resolve_caller_principal(&state, &headers)?;
     if !caller.system_role.can_configure_system() {
         return Err((
@@ -1862,26 +1924,28 @@ async fn put_config_handler(
         ));
     }
 
-    let existing_key = state.config.read().provider.api_key.clone();
-    let existing_workspace_roots = state.config.read().workspace_roots.clone();
-    // Older desktop clients do not send `workspace_roots`; preserve admin-managed scan roots
-    // instead of silently wiping them with serde's empty default.
-    if !workspace_roots_supplied {
-        incoming.workspace_roots = existing_workspace_roots;
-    }
-    // Preserve existing secret if UI sends back redacted `sk-1...abcd` or empty placeholder.
-    if let Some(k) = &incoming.provider.api_key {
-        let trimmed = k.trim();
-        if trimmed.is_empty() || trimmed.contains("...") || trimmed == "***" {
-            incoming.provider.api_key = existing_key;
+    let mut current = state.config.write();
+    let mut body = body;
+    let old = serde_json::json!(&*current);
+    for field in ["workspace_roots", "enterprise", "inference"] {
+        if let Some(update) = body.get_mut(field) {
+            if let (Some(dst), Some(src)) = (update.as_object_mut(), old[field].as_object()) {
+                for (key, value) in src {
+                    dst.entry(key).or_insert_with(|| value.clone());
+                }
+            }
+        } else if let Some(obj) = body.as_object_mut() {
+            obj.insert(field.to_owned(), old[field].clone());
         }
-    } else if incoming.provider.kind == state.config.read().provider.kind {
-        incoming.provider.api_key = existing_key;
     }
+    let mut incoming: DaemonConfig = serde_json::from_value(body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid daemon config: {e}")))?;
+    validate_policy(&incoming).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    inherit_endpoint_key(&mut incoming.provider, &current.provider);
 
     save_config(&state.data_dir, &incoming)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    *state.config.write() = incoming.clone();
+    *current = incoming.clone();
 
     // Propagate updated default provider/security to live sessions if desired?
     // Sessions retain their own provider unless configured via Op::ConfigureSession.
@@ -2182,22 +2246,7 @@ async fn handle_ws_connection(
         }
         match msg {
             Message::Text(text) => {
-                if let Ok(mut sub) = serde_json::from_str::<Submission>(&text) {
-                    // Hydrate redacted API key when client updates only non-key provider fields.
-                    if let Op::ConfigureSession {
-                        provider: Some(ref mut prov),
-                        ..
-                    } = sub.op
-                    {
-                        let cfg_key = state.config.read().provider.api_key.clone();
-                        if prov
-                            .api_key
-                            .as_deref()
-                            .is_some_and(|k| k.trim().is_empty() || k.contains("...") || k == "***")
-                        {
-                            prov.api_key = cfg_key;
-                        }
-                    }
+                if let Ok(sub) = serde_json::from_str::<Submission>(&text) {
                     let _ = state.submit_with_rbac(&handle, &caller_id, sub);
                 }
             }
@@ -2233,7 +2282,11 @@ fn load_or_init_config(data_dir: &Path) -> anyhow::Result<DaemonConfig> {
     if cfg_path.is_file() {
         let raw = std::fs::read_to_string(&cfg_path)?;
         let mut parsed: DaemonConfig = toml::from_str(&raw)?;
+        if !raw.parse::<toml::Table>()?.contains_key("enterprise") {
+            tracing::warn!("Legacy configuration detected. Review enterprise policies before migration.");
+        }
         if parsed.provider.api_key.is_none()
+            && parsed.provider.base_url.trim_end_matches('/') == "https://api.deepseek.com/v1"
             && parsed.provider.kind == ea_protocol::ProviderKind::DeepSeek
         {
             parsed.provider.api_key = std::env::var("DEEPSEEK_API_KEY")

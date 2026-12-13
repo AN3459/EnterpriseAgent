@@ -622,15 +622,18 @@ pub async fn dream(
             LlmMessage::user(format!("Approved memory entries:\n{input}")),
         ];
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        match state
+        let mut run = ea_llm::Run::new(ea_llm::Purpose::Dream);
+        run.context.principal_id = Some(caller.id.clone());
+        run.context.agent_id = Some(agent.id.clone());
+        match run.scope(state
             .llm
-            .complete_streaming(
+            .metered(ea_llm::Purpose::Dream,
                 &provider,
                 &prompt,
                 &[],
                 tx,
                 tokio_util::sync::CancellationToken::new(),
-            )
+            ))
             .await
         {
             Ok(response) if !response.content.trim().is_empty() => response.content.trim().to_string(),

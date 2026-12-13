@@ -450,6 +450,7 @@ impl LlmClient for OpenAiCompatClient {
                 build_payload(config, messages, tools, true, include_vision);
             let req = auth.apply(self.client.post(&endpoint).json(&payload), &config.base_url);
             drop(payload);
+            crate::accounting::sent();
             let send_res = tokio::select! {
                 _ = cancel.cancelled() => return Err(LlmError::Cancelled),
                 resp = req.send() => resp,
@@ -582,6 +583,7 @@ impl LlmClient for OpenAiCompatClient {
                 .map_err(|e| LlmError::Protocol(format!("invalid SSE JSON chunk: {e}")))?;
 
             if let Some(u) = val.get("usage").filter(|u| u.is_object()) {
+                crate::accounting::reported(u);
                 usage.prompt_tokens = u
                     .get("prompt_tokens")
                     .and_then(|v| v.as_u64())
@@ -614,6 +616,7 @@ impl LlmClient for OpenAiCompatClient {
                 .find(|value| !value.is_empty())
             {
                 full_reasoning.push_str(rc);
+                crate::accounting::fragment(crate::accounting::Fragment::Reasoning);
                 let _ = chunk_tx.send(StreamChunk::Reasoning(rc.to_string()));
             }
 
@@ -623,10 +626,12 @@ impl LlmClient for OpenAiCompatClient {
                 let (r_parts, t_parts) = think_splitter.push(txt);
                 for r in r_parts {
                     full_reasoning.push_str(&r);
+                    crate::accounting::fragment(crate::accounting::Fragment::Reasoning);
                     let _ = chunk_tx.send(StreamChunk::Reasoning(r));
                 }
                 for t in t_parts {
                     full_content.push_str(&t);
+                    crate::accounting::fragment(crate::accounting::Fragment::Text);
                     let _ = chunk_tx.send(StreamChunk::Text(t.clone()));
                     if doom_loop.push_delta(&t) {
                         let note = "\n\n[Generation stopped: repetitive output loop detected.]";
@@ -642,6 +647,7 @@ impl LlmClient for OpenAiCompatClient {
 
             if let Some(tc_arr) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                 for tc in tc_arr {
+                    crate::accounting::fragment(crate::accounting::Fragment::Tool);
                     let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                     let entry = tool_calls.entry(idx).or_default();
                     if let Some(id) = tc.get("id").and_then(|v| v.as_str())
@@ -664,10 +670,12 @@ impl LlmClient for OpenAiCompatClient {
         let (r_tail, t_tail) = think_splitter.finish();
         for r in r_tail {
             full_reasoning.push_str(&r);
+            crate::accounting::fragment(crate::accounting::Fragment::Reasoning);
             let _ = chunk_tx.send(StreamChunk::Reasoning(r));
         }
         for t in t_tail {
             full_content.push_str(&t);
+            crate::accounting::fragment(crate::accounting::Fragment::Text);
             let _ = chunk_tx.send(StreamChunk::Text(t));
         }
 
@@ -995,7 +1003,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retries_transient_503_and_429_and_trips_circuit_breaker() {
+    async fn inference_accounting_image_missing_usage_retries_transient_503_and_429_and_trips_circuit_breaker() {
         use axum::{
             Router,
             http::{HeaderMap, StatusCode},
@@ -1055,16 +1063,17 @@ mod tests {
         cfg.kind = ProviderKind::OpenAiCompat;
         cfg.base_url = format!("http://{addr}/v1");
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let resp = client
-            .complete_streaming(
-                &cfg,
-                &[LlmMessage::user("hello")],
-                &[],
-                tx,
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let messages = [LlmMessage::user_with_images(
+            "hello", vec![png_attachment(&files.path().join("sample.png"))],
+        )];
+        let run = crate::Run::new(crate::Purpose::Main);
+        let resp = run.scope(client.metered(
+            crate::Purpose::Main, &cfg, &messages, &[], tx, CancellationToken::new(),
+        )).await.unwrap();
+        assert_eq!(run.total().calls, 1);
+        assert_eq!(run.total().missing_usage_calls, 1);
+        assert_eq!(run.total().last_step, None);
         assert_eq!(hits.load(Ordering::SeqCst), 3);
         assert_eq!(resp.content, "Recovered ok");
         assert_eq!(resp.reasoning_content.as_deref(), Some("plan"));

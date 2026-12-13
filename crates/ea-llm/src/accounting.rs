@@ -1,0 +1,330 @@
+//! Only leaf calls enter the ledger. A task can outlive its initial turn (Bot callbacks).
+use crate::{LlmError, LlmMessage, LlmResponse};
+use ea_protocol::{StepUsage, TurnUsage, now_ms};
+use std::{
+    collections::HashSet,
+    future::Future,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+use tracing::Instrument;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Main,
+    SideQuestion,
+    Compression,
+    Subagent,
+    DuplicateCheck,
+    GroupSummary,
+    Dream,
+    Routine,
+    Callback,
+    Delegation,
+    Group,
+    Background,
+}
+
+#[derive(Debug, Clone)]
+pub struct InferenceContext {
+    pub root_run_id: Uuid,
+    pub run_id: Uuid,
+    pub session_id: Option<String>,
+    pub turn_id: Option<String>,
+    pub call_id: Uuid,
+    pub purpose: Purpose,
+    pub principal_id: Option<String>,
+    pub department_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub pool_id: &'static str,
+    pub deadline: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Ledger {
+    seen: HashSet<Uuid>,
+    usage: TurnUsage,
+}
+
+impl Ledger {
+    fn record(&mut self, id: Uuid, step: Option<StepUsage>, cached: bool, primary: bool) {
+        if !self.seen.insert(id) {
+            return;
+        }
+        let u = &mut self.usage;
+        u.calls += 1;
+        if let Some(s) = &step {
+            u.prompt_tokens = u.prompt_tokens.saturating_add(s.prompt_tokens);
+            u.cached_tokens = u.cached_tokens.saturating_add(s.cached_tokens);
+            u.completion_tokens = u.completion_tokens.saturating_add(s.completion_tokens);
+        } else {
+            u.missing_usage_calls += 1;
+        }
+        if !cached {
+            u.missing_cache_calls += 1;
+        }
+        if primary {
+            u.last_step = step;
+        }
+    }
+}
+
+struct Root {
+    id: Uuid,
+    start: Instant,
+    ledger: Mutex<Ledger>,
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _span = tracing::info_span!("inference.task", root_run_id=%self.id).entered();
+        let u = &self.ledger.lock().unwrap().usage;
+        tracing::info!(root_run_id=%self.id, elapsed_ms=self.start.elapsed().as_millis() as u64,
+            usage=?u, "inference task settled");
+    }
+}
+
+#[derive(Clone)]
+pub struct Run {
+    root: Arc<Root>,
+    local: Arc<Mutex<Ledger>>,
+    pub context: InferenceContext,
+}
+
+tokio::task_local! {
+    static RUN: Run;
+    static CALL: Arc<Mutex<Observation>>;
+}
+
+impl Run {
+    pub fn new(purpose: Purpose) -> Self {
+        let id = Uuid::new_v4();
+        Self {
+            root: Arc::new(Root {
+                id,
+                start: Instant::now(),
+                ledger: Mutex::default(),
+            }),
+            local: Arc::default(),
+            context: InferenceContext {
+                root_run_id: id,
+                run_id: id,
+                session_id: None,
+                turn_id: None,
+                call_id: Uuid::nil(),
+                purpose,
+                principal_id: None,
+                department_id: None,
+                agent_id: None,
+                pool_id: "default",
+                deadline: None,
+            },
+        }
+    }
+
+    pub fn current() -> Option<Self> {
+        RUN.try_with(Clone::clone).ok()
+    }
+
+    pub fn child(purpose: Purpose) -> Self {
+        let Some(mut run) = Self::current() else {
+            return Self::new(purpose);
+        };
+        run.local = Arc::default();
+        run.context.run_id = Uuid::new_v4();
+        run.context.purpose = purpose;
+        run
+    }
+
+    pub fn enter<T>(&self, f: impl FnOnce() -> T) -> T {
+        RUN.sync_scope(self.clone(), f)
+    }
+
+    pub fn scope<F: Future>(&self, future: F) -> impl Future<Output = F::Output> + use<F> {
+        RUN.scope(self.clone(), future)
+    }
+
+    pub fn usage(&self) -> TurnUsage {
+        self.local.lock().unwrap().usage.clone()
+    }
+    pub fn total(&self) -> TurnUsage {
+        self.root.ledger.lock().unwrap().usage.clone()
+    }
+
+    pub fn stage(&self, stage: &'static str, elapsed_ms: u64, status: &'static str) {
+        let _span = tracing::info_span!("inference.stage", stage, status).entered();
+        tracing::info!(root_run_id=%self.root.id, run_id=%self.context.run_id,
+            stage, elapsed_ms, status, end_ms=now_ms(), "inference stage");
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Observation {
+    attempts: u32,
+    sent: Option<i64>,
+    reasoning: Option<i64>,
+    text: Option<i64>,
+    tool: Option<i64>,
+    reported: bool,
+    cached: bool,
+}
+
+pub(crate) fn sent() {
+    let _ = CALL.try_with(|cell| {
+        let mut obs = cell.lock().unwrap();
+        obs.attempts += 1;
+        let at = now_ms();
+        obs.sent.get_or_insert(at);
+        RUN.with(|run| tracing::info!(call_id=%run.context.call_id, attempt=obs.attempts, sent_ms=at, "inference HTTP send"));
+    });
+}
+
+pub(crate) fn reported(usage: &serde_json::Value) {
+    let _ = CALL.try_with(|cell| {
+        let mut obs = cell.lock().unwrap();
+        obs.reported |= usage["prompt_tokens"].is_u64() && usage["completion_tokens"].is_u64();
+        obs.cached |= usage["prompt_cache_hit_tokens"].is_u64()
+            || usage["prompt_tokens_details"]["cached_tokens"].is_u64();
+    });
+}
+
+pub(crate) enum Fragment {
+    Reasoning,
+    Text,
+    Tool,
+}
+pub(crate) fn fragment(kind: Fragment) {
+    let _ = CALL.try_with(|cell| {
+        let mut obs = cell.lock().unwrap();
+        match kind {
+            Fragment::Reasoning => &mut obs.reasoning,
+            Fragment::Text => &mut obs.text,
+            Fragment::Tool => &mut obs.tool,
+        }
+        .get_or_insert_with(now_ms);
+    });
+}
+
+struct Guard {
+    run: Run,
+    start: Instant,
+    images: usize,
+    primary: bool,
+    observation: Arc<Mutex<Observation>>,
+    finished: bool,
+}
+
+impl Guard {
+    fn finish(&mut self, obs: &Observation, status: &'static str, response: Option<&LlmResponse>) {
+        self.finished = true;
+        let c = &self.run.context;
+        let known = obs.attempts == 0 || obs.reported;
+        let step = response.filter(|_| known).map(|r| StepUsage {
+            prompt_tokens: r.usage.prompt_tokens,
+            completion_tokens: r.usage.completion_tokens,
+            cached_tokens: r.usage.cached_tokens.min(r.usage.prompt_tokens),
+        });
+        let cached = step.is_some() && (obs.attempts == 0 || obs.cached);
+        for ledger in [&self.run.root.ledger, self.run.local.as_ref()] {
+            ledger
+                .lock()
+                .unwrap()
+                .record(c.call_id, step.clone(), cached, self.primary);
+        }
+        let source = if step.is_none() {
+            "missing"
+        } else if obs.attempts == 0 {
+            "simulated"
+        } else {
+            "reported"
+        };
+        tracing::info!(context=?c, status, source, cached, usage=?step, images=self.images,
+            model_queue_ms=0, attempts=obs.attempts, retries=obs.attempts.saturating_sub(1),
+            sent_ms=?obs.sent, first_reasoning_ms=?obs.reasoning, first_text_ms=?obs.text,
+            first_tool_ms=?obs.tool, end_ms=now_ms(), elapsed_ms=self.start.elapsed().as_millis() as u64,
+            "inference call");
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let obs = self.observation.clone();
+            self.finish(&obs.lock().unwrap(), "dropped", None);
+        }
+    }
+}
+
+pub async fn measure(
+    purpose: Purpose,
+    messages: &[LlmMessage],
+    future: impl Future<Output = Result<LlmResponse, LlmError>>,
+) -> Result<LlmResponse, LlmError> {
+    let mut run = Run::current().unwrap_or_else(|| Run::new(Purpose::Background));
+    let primary = purpose == Purpose::Main;
+    if !primary {
+        run.context.purpose = purpose;
+    }
+    run.context.call_id = Uuid::new_v4();
+    let images = messages
+        .iter()
+        .map(|m| match m {
+            LlmMessage::User { images, .. } => images.len(),
+            _ => 0,
+        })
+        .sum();
+    let observation = Arc::new(Mutex::new(Observation::default()));
+    let mut guard = Guard {
+        run: run.clone(),
+        start: Instant::now(),
+        images,
+        primary,
+        finished: false,
+        observation: observation.clone(),
+    };
+    let span = tracing::info_span!("inference.call", purpose=?run.context.purpose,
+        root_run_id=%run.context.root_run_id, run_id=%run.context.run_id, call_id=%run.context.call_id);
+    let result = run
+        .scope(CALL.scope(observation.clone(), future))
+        .instrument(span.clone())
+        .await;
+    let _entered = span.enter();
+    let status = match &result {
+        Ok(_) => "completed",
+        Err(LlmError::Cancelled) => "cancelled",
+        Err(_) => "failed",
+    };
+    guard.finish(&observation.lock().unwrap(), status, result.as_ref().ok());
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn inference_accounting_dropped_future_and_callback() {
+        let root = Run::new(Purpose::Main);
+        let callback = root.enter(|| Run::child(Purpose::Callback));
+        let dropped = callback.scope(measure(Purpose::Main, &[], std::future::pending()));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(5), dropped)
+                .await
+                .is_err()
+        );
+        assert_eq!(root.total().calls, 1);
+        assert_eq!(root.total().missing_usage_calls, 1);
+        assert_eq!(root.usage().calls, 0);
+    }
+
+    #[test]
+    fn inference_accounting_deduplicates_leaf_ids() {
+        let mut ledger = Ledger::default();
+        let id = Uuid::new_v4();
+        for _ in 0..2 {
+            ledger.record(id, None, false, true);
+        }
+        assert_eq!(ledger.usage.calls, 1);
+        assert_eq!(ledger.usage.missing_usage_calls, 1);
+    }
+}

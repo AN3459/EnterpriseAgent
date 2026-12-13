@@ -837,7 +837,7 @@ async fn run_subagent(
         let (tx, _rx) = mpsc::unbounded_channel();
         let Ok(resp) = env
             .llm
-            .complete_streaming(&env.provider, &msgs, &tools, tx, env.cancel.clone())
+            .metered(ea_llm::Purpose::Subagent, &env.provider, &msgs, &tools, tx, env.cancel.clone())
             .await
         else {
             break;

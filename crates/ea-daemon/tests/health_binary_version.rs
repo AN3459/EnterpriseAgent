@@ -32,7 +32,7 @@ async fn health_keeps_the_running_binary_version_after_a_rebuild() {
             .arg(address.port().to_string())
             .arg("--data-dir")
             .arg(workspace.path().join("data"))
-            .env_remove("EA_AUTH_TOKEN")
+            .env("EA_AUTH_TOKEN", "health-test")
             .spawn()
             .unwrap(),
     );
@@ -44,7 +44,7 @@ async fn health_keeps_the_running_binary_version_after_a_rebuild() {
                 daemon.0.try_wait().unwrap().is_none(),
                 "Daemon exited early"
             );
-            if let Ok(response) = client.get(&health_url).send().await {
+            if let Ok(response) = client.get(&health_url).bearer_auth("health-test").send().await {
                 break response.error_for_status().unwrap().json().await.unwrap();
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -66,6 +66,7 @@ async fn health_keeps_the_running_binary_version_after_a_rebuild() {
 
     let after: Value = client
         .get(health_url)
+        .bearer_auth("health-test")
         .send()
         .await
         .unwrap()

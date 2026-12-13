@@ -390,15 +390,17 @@ fn spawn_group_llm_consolidation(
             "你是群聊 Boro 的记忆整理器。请根据本轮最新群聊内容，增量更新该群的长期记忆：合并重复项；若群内推翻或修改了先前的方案/时间/负责人，请用最新结论替换旧结论；剔除寒暄噪音。\n已有记忆：\n{existing}\n\n本轮群聊：\n{human_prompt}\n{replies}\n\n只输出 JSON，结构为 {{\"summary\":\"...\",\"upserts\":[{{\"key\":\"...\",\"tier\":\"profile|log\",\"content\":\"...\"}}],\"obsolete_keys\":[]}}"
         );
         let (chunk_tx, _chunk_rx) = mpsc::unbounded_channel();
-        let response = state
+        let mut run = ea_llm::Run::new(ea_llm::Purpose::GroupSummary);
+        run.context.agent_id = Some(group_id.clone());
+        let response = run.scope(state
             .llm
-            .complete_streaming(
+            .metered(ea_llm::Purpose::GroupSummary,
                 &cfg,
                 &[LlmMessage::user(prompt)],
                 &[],
                 chunk_tx,
                 tokio_util::sync::CancellationToken::new(),
-            )
+            ))
             .await;
         let Ok(response) = response else {
             return;
@@ -867,6 +869,8 @@ pub fn spawn_group_user_turn(
             mention_ids.push(target.id.clone());
         }
         let group_turn_id = format!("gturn_{}", &Uuid::new_v4().to_string()[..8]);
+        let mut run = ea_llm::Run::new(ea_llm::Purpose::Group);
+        run.context.turn_id = Some(group_turn_id.clone());
         let room_mode = room_handle.meta.lock().mode;
 
         room_handle.emit_event_msg(EventMsg::TurnStarted {
@@ -1021,7 +1025,7 @@ pub fn spawn_group_user_turn(
             let summary_prompt = prompt.clone();
             futs.push((
                 target.id.clone(),
-                tokio::spawn(async move {
+                tokio::spawn(run.scope(async move {
                     run_single_group_member_turn(
                         st,
                         rh,
@@ -1035,16 +1039,11 @@ pub fn spawn_group_user_turn(
                         context_cursor,
                     )
                     .await
-                }),
+                })),
             ));
         }
 
-        let mut combined_usage = TurnUsage {
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            cached_tokens: 0,
-            estimated_context_pct: 0,
-        };
+        let mut combined_usage = TurnUsage::default();
         let mut final_end = TurnEndStatus::Completed;
         let mut bot_replies: Vec<(String, String)> = Vec::new();
         for (target_id, f) in futs {
@@ -1059,9 +1058,6 @@ pub fn spawn_group_user_turn(
                         reply,
                     ));
                 }
-                combined_usage.prompt_tokens += u.prompt_tokens;
-                combined_usage.completion_tokens += u.completion_tokens;
-                combined_usage.cached_tokens += u.cached_tokens;
                 combined_usage.estimated_context_pct = combined_usage
                     .estimated_context_pct
                     .max(u.estimated_context_pct);
@@ -1102,7 +1098,7 @@ pub fn spawn_group_user_turn(
         });
         room_handle.emit_event_msg(EventMsg::TurnCompleted {
             turn_id: group_turn_id,
-            usage: combined_usage,
+            usage: TurnUsage { estimated_context_pct: combined_usage.estimated_context_pct, ..run.total() },
             end: final_end,
             speaker: targets.first().map(group_member_speaker),
         });
@@ -1178,12 +1174,7 @@ async fn run_single_group_member_turn(
         let my_client_turn_id = my_client_turn_id.clone();
         async move {
             let mut active_turn_id: Option<String> = None;
-            let mut final_usage = TurnUsage {
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                estimated_context_pct: 0,
-                cached_tokens: 0,
-            };
+            let mut final_usage = TurnUsage::default();
             let mut text_acc = String::new();
             loop {
                 match rx.recv().await {
@@ -1293,12 +1284,7 @@ async fn run_single_group_member_turn(
                 .insert((room_sid, member_bg.id.clone()), context_cursor);
         });
         return Ok((
-            TurnUsage {
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                estimated_context_pct: 0,
-                cached_tokens: 0,
-            },
+            TurnUsage::default(),
             String::new(),
         ));
     }

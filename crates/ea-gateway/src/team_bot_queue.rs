@@ -54,6 +54,7 @@ struct BotQueue {
 }
 
 struct Task {
+    run: ea_llm::Run,
     view: TeamBotQueueItemView,
     handle: SessionHandle,
     submission: Submission,
@@ -274,7 +275,7 @@ async fn detect_duplicate_task(
         Duration::from_secs(4),
         state
             .llm
-            .complete_streaming(&provider, &messages, &[], tx, cancel.clone()),
+            .metered(ea_llm::Purpose::DuplicateCheck, &provider, &messages, &[], tx, cancel.clone()),
     )
     .await;
     cancel.cancel();
@@ -602,8 +603,10 @@ impl TeamBotWorkCoordinator {
         summary_prompt: Option<&str>,
     ) -> anyhow::Result<()> {
         let meta = handle.meta.lock().clone();
+        let purpose = ea_llm::Run::current().map_or(ea_llm::Purpose::Main, |r| r.context.purpose);
+        let mut run = ea_llm::Run::child(purpose);
         if agent.kind != AgentKind::TeamBot || meta.source_repo_cwd.is_some() {
-            return handle.submit(submission);
+            return run.enter(|| handle.submit(submission));
         }
         let Op::UserTurn {
             prompt,
@@ -624,7 +627,11 @@ impl TeamBotWorkCoordinator {
             prompt
         });
         let is_bot_callback = initiator.as_deref() == Some("bot_callback");
+        run.context.session_id = Some(meta.session_id.clone());
+        run.context.principal_id = Some(caller.id.clone());
+        run.context.agent_id = Some(agent.id.clone());
         let task = Task {
+            run,
             view: TeamBotQueueItemView {
                 queue_id: format!("tbq_{}", Uuid::new_v4().simple()),
                 agent_id: agent.id.clone(),
@@ -685,7 +692,7 @@ impl TeamBotWorkCoordinator {
             };
             let provider = task.handle.meta.lock().provider.clone();
             let duplicate =
-                detect_duplicate_task(&state, provider, &task.candidate(), candidates).await;
+                task.run.scope(detect_duplicate_task(&state, provider, &task.candidate(), candidates)).await;
 
             let mut bot = queue.lock();
             if !state.sessions.contains_key(&task.view.session_id) {
@@ -757,10 +764,12 @@ impl TeamBotWorkCoordinator {
 
     async fn run(state: Arc<GatewayState>, agent: AgentProfile, queue: Arc<Mutex<BotQueue>>) {
         loop {
-            let (handle, submission, client_turn_id, active_queue_id, active_epoch) = {
+            let (run, handle, submission, client_turn_id, active_queue_id, active_epoch) = {
                 let bot = queue.lock();
                 let Some(active) = &bot.active else { return };
+                active.run.stage("bot_queue", (now_ms() - active.view.enqueued_at_ms).max(0) as u64, "admitted");
                 (
+                    active.run.clone(),
                     active.handle.clone(),
                     active.submission.clone(),
                     active.client_turn_id(),
@@ -769,7 +778,7 @@ impl TeamBotWorkCoordinator {
                 )
             };
             let mut events = handle.subscribe();
-            let end = match handle.submit_tracked_turn(submission) {
+            let end = match run.enter(|| handle.submit_tracked_turn(submission)) {
                 Ok(mut completion) => {
                     let deadline = tokio::time::sleep(Duration::from_secs(600));
                     tokio::pin!(deadline);
@@ -876,6 +885,7 @@ impl TeamBotWorkCoordinator {
                             *c -= 1;
                             let client_turn_id = format!("tbct_{}", Uuid::new_v4());
                             fallback_tasks.push(Task {
+                                run: ea_llm::Run::new(ea_llm::Purpose::Main),
                                 view: TeamBotQueueItemView {
                                     queue_id: format!("tbq_{}", Uuid::new_v4().simple()),
                                     agent_id: agent.id.clone(),

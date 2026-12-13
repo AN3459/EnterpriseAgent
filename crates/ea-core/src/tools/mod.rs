@@ -214,8 +214,13 @@ pub async fn execute_tool_batch(
                 _read_guard = gate.read().await;
             }
             let mut images = Vec::new();
+            let started = std::time::Instant::now();
             let (output, modified_files) =
                 execute_single_tool_with_images(&env, &call, &mut images).await;
+            if let Some(run) = ea_llm::Run::current() {
+                run.stage("tool", started.elapsed().as_millis() as u64,
+                    if env.cancel.is_cancelled() { "cancelled" } else { "returned" });
+            }
             ToolExecOutcome {
                 call,
                 output,

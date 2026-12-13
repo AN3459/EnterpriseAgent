@@ -1,0 +1,30 @@
+# Staging only. P0 refuses enterprise startup until isolation and authorization are available.
+security = "strict_ask"
+
+[provider]
+kind = "mock"
+base_url = "mock://local"
+model = "ea-mock-coder"
+context_window = 128000
+max_output_tokens = 4096
+
+[enterprise]
+mode = "enterprise"
+personal_agent_enabled = false
+personal_routines_enabled = false
+personal_connectors_enabled = false
+team_bot_enabled = true
+group_chat_enabled = true
+group_boro_enabled = true
+cloud_fallback_enabled = false
+
+[inference]
+max_in_flight = 1
+max_heavy_tasks_per_user = 1
+max_subagents_per_task = 1
+interactive_context_tokens = 16384
+task_context_tokens = 32768
+interactive_output_tokens = 1024
+task_output_tokens = 4096
+max_pending = 64
+background_idle_only = true

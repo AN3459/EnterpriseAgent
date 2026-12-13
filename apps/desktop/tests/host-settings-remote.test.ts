@@ -151,3 +151,35 @@ test('remote supervision does not try to launch an available binary', async () =
   assert.equal(status.managedByApp, false);
   assert.deepEqual(supervisor.getLogs(), []);
 });
+
+test('login negotiates with the new employee token and only falls back on a legacy 404', async () => {
+  let saved = '';
+  let response = 426;
+  const account = createAccountHandlers({
+    settings: { get: () => ({ locale: 'en-US' }) },
+    coordinator: {
+      http: {
+        post: async () => ({ session_token: 'new-token', principal: { id: 'employee' } }),
+        request: async (url: string, init: { headers: Record<string, string> }) => {
+          assert.equal(url, '/api/capabilities');
+          assert.equal(init.headers['X-EA-Session-Token'], 'new-token');
+          assert.equal(init.headers['X-EA-Protocol-Version'], '2');
+          throw Object.assign(new Error('negotiation failed'), { httpStatus: response });
+        },
+      },
+      resetSessionStreams() {},
+      notifyEndpointChanged() {},
+    },
+    setSessionToken: async (token: string) => { saved = token; },
+    setCachedRole() {},
+    emitMainEvent() {},
+  } as unknown as MainHandlerHost);
+  const login = () => account.loginWithEmployeeId({ employee_id: 'employee', password: 'test' });
+  await assert.rejects(login(), /Update the desktop app/);
+  response = 403;
+  await assert.rejects(login(), /negotiation failed/);
+  assert.equal(saved, '');
+  response = 404;
+  assert.equal((await login()).server, undefined);
+  assert.equal(saved, 'new-token');
+});

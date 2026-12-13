@@ -124,9 +124,83 @@ impl ProviderConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeploymentMode {
+    #[default]
+    Legacy,
+    Enterprise,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EnterpriseConfig {
+    pub mode: DeploymentMode,
+    pub personal_agent_enabled: bool,
+    pub personal_routines_enabled: bool,
+    pub personal_connectors_enabled: bool,
+    pub team_bot_enabled: bool,
+    pub group_chat_enabled: bool,
+    pub group_boro_enabled: bool,
+    pub cloud_fallback_enabled: bool,
+}
+
+impl Default for EnterpriseConfig {
+    fn default() -> Self {
+        Self {
+            mode: DeploymentMode::Legacy,
+            personal_agent_enabled: true,
+            personal_routines_enabled: true,
+            personal_connectors_enabled: true,
+            team_bot_enabled: true,
+            group_chat_enabled: true,
+            group_boro_enabled: true,
+            cloud_fallback_enabled: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InferenceConfig {
+    pub max_in_flight: u32,
+    pub max_heavy_tasks_per_user: u32,
+    pub max_subagents_per_task: u32,
+    pub interactive_context_tokens: u32,
+    pub task_context_tokens: u32,
+    pub interactive_output_tokens: u32,
+    pub task_output_tokens: u32,
+    pub max_pending: u32,
+    pub background_idle_only: bool,
+    /// Explicit operator confirmation. Never copy credentials into a template.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mac_studio_preset: Option<ProviderConfig>,
+}
+
+impl Default for InferenceConfig {
+    fn default() -> Self {
+        Self {
+            max_in_flight: 1,
+            max_heavy_tasks_per_user: 1,
+            max_subagents_per_task: 1,
+            interactive_context_tokens: 16384,
+            task_context_tokens: 32768,
+            interactive_output_tokens: 1024,
+            task_output_tokens: 4096,
+            max_pending: 64,
+            background_idle_only: true,
+            mac_studio_preset: None,
+        }
+    }
+}
+
 /// Global daemon configuration persisted to `<data_dir>/config.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonConfig {
+    #[serde(default)]
+    pub enterprise: EnterpriseConfig,
+    #[serde(default)]
+    pub inference: InferenceConfig,
     pub provider: ProviderConfig,
     pub security: SecurityPreset,
     #[serde(default)]
@@ -143,6 +217,8 @@ pub struct DaemonConfig {
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
+            enterprise: EnterpriseConfig::default(),
+            inference: InferenceConfig::default(),
             provider: ProviderConfig::deepseek_default(),
             security: SecurityPreset::AutoSafe,
             allowed_egress_hosts: vec![
@@ -423,7 +499,22 @@ pub struct PeerTaskSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_step: Option<StepUsage>,
+    #[serde(default)]
+    pub calls: u64,
+    #[serde(default)]
+    pub missing_usage_calls: u64,
+    #[serde(default)]
+    pub missing_cache_calls: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub cached_tokens: u64,

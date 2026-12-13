@@ -6,6 +6,7 @@ import type {
   BulkImportUsersResult,
   DaemonConfig,
   PrincipalRecord,
+  ServerCapabilities,
 } from '../../shared/ea-types.js';
 import { translate } from '../../shared/i18n/index.js';
 import { probeDaemonEndpoint } from '../settings/daemon-probe.js';
@@ -13,6 +14,24 @@ import type { MainHandlerHost } from './types.js';
 
 export function createAccountHandlers(host: MainHandlerHost) {
   const { http } = host.coordinator;
+
+  const negotiate = async (session: AuthSessionInfo) => {
+    try {
+      const server = await http.request<ServerCapabilities>('/api/capabilities', {
+        headers: { 'X-EA-Session-Token': session.session_token, 'X-EA-Protocol-Version': '2' },
+      });
+      if (server.minimum_client_version > 2 || server.negotiated_version !== 2) {
+        throw new Error(translate(host.settings.get().locale, 'dialogs.upgradeClient'));
+      }
+      session.server = server;
+      session.capabilities = server.capabilities;
+    } catch (error) {
+      const status = (error as { httpStatus?: number }).httpStatus;
+      if (status === 404) return; // Legacy daemon.
+      if (status === 426) throw new Error(translate(host.settings.get().locale, 'dialogs.upgradeClient'));
+      throw error;
+    }
+  };
 
   const requireSystemAdmin = () => {
     const role = host.getCachedRole();
@@ -49,6 +68,7 @@ export function createAccountHandlers(host: MainHandlerHost) {
         password,
         remember_me: remember,
       });
+      await negotiate(session);
       // Never leave old employee WebSocket subscriptions connected under the new token.
       host.coordinator.resetSessionStreams();
       await host.setSessionToken(session.session_token, remember, session.principal.id);
@@ -62,17 +82,19 @@ export function createAccountHandlers(host: MainHandlerHost) {
       if (!host.getSessionToken()) {
         return null;
       }
+      let info: AuthSessionInfo;
       try {
-        const info = await http.get<AuthSessionInfo>('/api/auth/me');
-        host.setCachedRole(info.principal.system_role ?? 'member');
-        await host.settings.update({ activePrincipalId: info.principal.id });
-        return info;
+        info = await http.get<AuthSessionInfo>('/api/auth/me');
       } catch {
         host.coordinator.resetSessionStreams();
         await host.setSessionToken('', true);
         host.setCachedRole(null);
         return null;
       }
+      await negotiate(info);
+      host.setCachedRole(info.principal.system_role ?? 'member');
+      await host.settings.update({ activePrincipalId: info.principal.id });
+      return info;
     },
 
     updateMyProfile: async (body: MainArguments<'updateMyProfile'>) =>

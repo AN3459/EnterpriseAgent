@@ -652,6 +652,9 @@ export class AppRuntime {
 
     // Verify 3-tier RBAC across Member (E1003), TeamBotAdmin (E1002), and SystemAdmin (E1001)
     const cfg = await this.mainRpc.getDaemonConfig();
+    if (cfg.enterprise?.mode !== 'legacy' || !cfg.inference) {
+      throw new Error('Smoke daemon did not expose the current legacy configuration');
+    }
     const bobSession = await this.mainRpc.loginWithEmployeeId({
       employee_id: 'E1003',
       password: '123456',
@@ -662,6 +665,11 @@ export class AppRuntime {
       bobSession.capabilities.can_manage_team_bots
     ) {
       throw new Error('Smoke RBAC check failed: E1003 Member must not hold admin capabilities');
+    }
+    const projection = await this.mainRpc.getDaemonConfig();
+    if (bobSession.server?.negotiated_version !== 2 || projection.provider.base_url ||
+        projection.inference || projection.provider.api_key || projection.notification_webhook_url) {
+      throw new Error('Smoke capability negotiation or member projection failed');
     }
     let bobConfigDenied = false;
     try {

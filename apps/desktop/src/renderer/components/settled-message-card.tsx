@@ -109,8 +109,12 @@ export const SettledMessageCard: React.FC<{
         {toolCount > 0 ? ` · ${t('usage.tools', { count: toolCount })}` : ''}
         {diffCount > 0 ? ` · ${t('usage.diffs', { count: diffCount })}` : ''}
       </span>
-      <span style={{ color: 'var(--sand-text-quaternary)' }}>
-        {t('usage.tokens', {
+      <span style={{ color: usage.missing_usage_calls ? 'var(--sand-text-secondary)' : 'var(--sand-text-quaternary)' }}>
+        {usage.missing_usage_calls ? t('usage.incomplete', {
+          count: usage.missing_usage_calls,
+          input: formatNumber(usage.prompt_tokens),
+          output: formatNumber(usage.completion_tokens),
+        }) : t('usage.tokens', {
           input: formatNumber(usage.prompt_tokens),
           output: formatNumber(usage.completion_tokens),
         })}

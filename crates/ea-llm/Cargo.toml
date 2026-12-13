@@ -20,6 +20,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+uuid = { workspace = true }
 xai-circuit-breaker = { workspace = true }
 xai-grok-auth = { workspace = true }
 xai-grok-extra-ca = { workspace = true }

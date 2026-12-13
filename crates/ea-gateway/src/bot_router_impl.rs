@@ -459,7 +459,7 @@ impl BotRouter for GatewayBotRouter {
                 attachments,
                 client_turn_id: Some(my_client_turn_id.clone()),
                 display_text: None,
-                initiator: None,
+                initiator: Some("bot_delegation".into()),
                 delivery_mode: None,
             },
         }, None).map_err(|error| BotRouterError::Internal(error.to_string()))?;
@@ -478,7 +478,8 @@ impl BotRouter for GatewayBotRouter {
         let async_tasks_c = self.async_tasks.clone();
         let requested_by_c = req.caller_principal_id.clone();
 
-        tokio::spawn(async move {
+        let callback = ea_llm::Run::child(ea_llm::Purpose::Callback);
+        tokio::spawn(callback.scope(async move {
             let _lease_guard = lease;
             let room_handle_opt = match (&room_session_id_c, state_weak.upgrade()) {
                 (Some(rsid), Some(st)) => st.ensure_session_loaded(rsid).await,
@@ -666,7 +667,7 @@ impl BotRouter for GatewayBotRouter {
                     }
                 }
             }
-        });
+        }));
 
         if req.mode == BotPromptMode::Blocking {
             let outcome = self.await_turn(sender_key, &delivery_id, req.timeout_secs).await?;

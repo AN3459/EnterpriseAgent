@@ -83,6 +83,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
 
   // Custom Model & Provider state
   const cfg = state.daemonConfig;
+  const studio = cfg?.inference?.mac_studio_preset;
   const [providerKind, setProviderKind] = useState<ProviderKind>(cfg?.provider.kind ?? 'deep_seek');
   const [baseUrl, setBaseUrl] = useState(cfg?.provider.base_url ?? 'https://api.deepseek.com/v1');
   const [model, setModel] = useState(cfg?.provider.model ?? 'deepseek-chat');
@@ -121,6 +122,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
   }, [section, runtime, state.selectedSessionId]);
 
   const applyPreset = (preset: 'deepseek' | 'macstudio' | 'openai' | 'mock') => {
+    setApiKey('');
     if (preset === 'deepseek') {
       setProviderKind('deep_seek');
       setBaseUrl('https://api.deepseek.com/v1');
@@ -128,12 +130,13 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
       setContextWindow('128000');
       setMaxTokens('8192');
     } else if (preset === 'macstudio') {
-      setProviderKind('open_ai_compat');
-      setBaseUrl('http://192.168.1.50:8000/v1');
-      setModel('qwen3.8-next');
-      setContextWindow('131072');
-      setMaxTokens('8192');
-      setAllowPrivateIps(true);
+      if (!studio) return;
+      setProviderKind(studio.kind);
+      setBaseUrl(studio.base_url);
+      setModel(studio.model);
+      setContextWindow(String(studio.context_window));
+      setMaxTokens(String(studio.max_output_tokens));
+      setTemperature(String(studio.temperature ?? 0.2));
     } else if (preset === 'openai') {
       setProviderKind('open_ai_compat');
       setBaseUrl('https://api.openai.com/v1');
@@ -344,6 +347,8 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                     type="button"
                     className="sand-btn"
                     data-size="sm"
+                    disabled={!studio}
+                    title={!studio ? t('settings.models.studioUnavailable') : studio.model}
                     onClick={() => applyPreset('macstudio')}
                   >
                     {t('settings.models.presetMacStudio')}
@@ -370,7 +375,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                   <CardField label={t('settings.models.providerProtocol')}>
                     <select
                       value={providerKind}
-                      onChange={(e) => setProviderKind(e.target.value as ProviderKind)}
+                      onChange={(e) => { setApiKey(''); setProviderKind(e.target.value as ProviderKind); }}
                     >
                       <option value="deep_seek">{t('settings.models.providerDeepSeek')}</option>
                       <option value="open_ai_compat">
@@ -395,7 +400,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                   <input
                     value={baseUrl}
                     placeholder="https://api.deepseek.com/v1"
-                    onChange={(e) => setBaseUrl(e.target.value)}
+                    onChange={(e) => { setApiKey(''); setBaseUrl(e.target.value); }}
                   />
                 </CardField>
 

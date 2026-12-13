@@ -198,6 +198,7 @@ async fn deployment_cli_resets_password_and_applies_runtime_options() -> anyhow:
     .await?;
     let health: serde_json::Value = client
         .get(format!("{base}/api/health"))
+        .bearer_auth(gateway_token)
         .send()
         .await?
         .error_for_status()?

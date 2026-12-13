@@ -61,6 +61,11 @@ export class LocalDaemonSupervisor {
   findBinary(): string | null {
     // Cargo emits `ea-daemon.exe` on Windows; keep the platform-neutral name for Unix hosts.
     const binaryName = process.platform === 'win32' ? 'ea-daemon.exe' : 'ea-daemon';
+    // Validate the just-built workspace daemon even when a previous release is installed.
+    if (process.argv.includes('--smoke-test')) {
+      const debug = path.join(this.#repoRoot, 'target', 'debug', binaryName);
+      if (fs.existsSync(debug)) return debug;
+    }
     const candidates = [
       ...(process.resourcesPath ? [path.join(process.resourcesPath, 'bin', binaryName)] : []),
       path.join(this.#repoRoot, 'target', 'release', binaryName),

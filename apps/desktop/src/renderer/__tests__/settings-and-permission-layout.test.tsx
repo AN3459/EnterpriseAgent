@@ -630,3 +630,53 @@ it('lets a member replace a demo email and explains a conflicting address', asyn
   expect(email.value).toBe('bob.wu@company.com');
   expect(container.querySelector('.sand-profile-hint')).toBeNull();
 });
+
+it('requires a server preset, uses its model limits and clears keys across endpoints', async () => {
+  await render(<SettingsModal />);
+  const button = () => Array.from(container.querySelectorAll('button')).find(
+    (b) => b.textContent === 'Mac Studio',
+  )!;
+  expect(button().disabled).toBe(true);
+  const preset = {
+    kind: 'open_ai_compat' as const, base_url: 'http://studio.test/v1',
+    model: 'approved-model', context_window: 49152, max_output_tokens: 3072,
+  };
+  await act(async () => runtime.appStore.update((state) => ({
+    ...state,
+    daemonConfig: {
+      provider: preset, security: 'auto_safe', allowed_egress_hosts: [],
+      allow_private_egress_ips: false,
+      inference: {
+        mac_studio_preset: preset, max_in_flight: 1, max_heavy_tasks_per_user: 1,
+        max_subagents_per_task: 1, interactive_context_tokens: 8192, task_context_tokens: 16384,
+        interactive_output_tokens: 512, task_output_tokens: 1024, max_pending: 64,
+        background_idle_only: true,
+      },
+    },
+  })));
+  const key = get<HTMLInputElement>('input[type="password"]');
+  await type(key, 'test-key');
+  await act(async () => button().click());
+  expect(key.value).toBe('');
+  expect(Array.from(container.querySelectorAll('input'), (el) => el.value)).toEqual(
+    expect.arrayContaining(['approved-model', '49152', '3072', preset.base_url]),
+  );
+});
+
+it('renders missing usage separately from known tokens in each locale', async () => {
+  const { SettledMessageCard } = await import('../components/settled-message-card.js');
+  for (const locale of SUPPORTED_LOCALES) {
+    setActiveLocale(locale);
+    await render(<SettledMessageCard status="completed" toolCount={1} diffCount={0}
+      usage={{ prompt_tokens: 340, cached_tokens: 110, completion_tokens: 60,
+        estimated_context_pct: 2, missing_usage_calls: 3 }} />);
+    const text = translate(locale, 'usage.incomplete', { input: '340', output: '60', count: 3 });
+    expect(text).toContain('340');
+    expect(text).toContain('60');
+    expect(text).toContain('3');
+    expect(container.textContent).toContain(text);
+    for (const key of ['settings.models.studioUnavailable', 'settings.models.apiKeyHint', 'dialogs.upgradeClient'] as const) {
+      expect(translate(locale, key)).not.toBe(key);
+    }
+  }
+});

@@ -103,7 +103,7 @@ pub struct SessionRuntimeConfig {
 }
 
 enum SessionCommand {
-    Submit(Submission, Option<oneshot::Sender<TurnEndStatus>>),
+    Submit(Submission, Option<oneshot::Sender<TurnEndStatus>>, ea_llm::Run),
     RecordDuplicateReply {
         prompt: String,
         attachments: Vec<ea_protocol::AttachmentRef>,
@@ -503,7 +503,7 @@ impl SessionHandle {
                     speaker,
                     report_session_id,
                 },
-            }, None))
+            }, None, ea_llm::Run::new(ea_llm::Purpose::Background)))
             .map_err(|e| anyhow::anyhow!("session actor stopped: {e}"))
     }
 
@@ -511,7 +511,7 @@ impl SessionHandle {
     pub fn submit_tracked_turn(&self, sub: Submission) -> anyhow::Result<oneshot::Receiver<TurnEndStatus>> {
         anyhow::ensure!(matches!(sub.op, Op::UserTurn { .. }), "Expected a user turn");
         let (tx, rx) = oneshot::channel();
-        self.sq_tx.send(SessionCommand::Submit(sub, Some(tx)))
+        self.sq_tx.send(SessionCommand::Submit(sub, Some(tx), ea_llm::Run::current().unwrap_or_else(|| ea_llm::Run::new(ea_llm::Purpose::Main))))
             .map_err(|_| anyhow::anyhow!("session actor stopped"))?;
         Ok(rx)
     }
@@ -553,12 +553,7 @@ impl SessionHandle {
         (self.emit_scoped)(EventMsg::TextDelta { delta: reply, speaker: speaker.clone() }, Some(turn_id.clone()));
         (self.emit_scoped)(EventMsg::TurnCompleted {
             turn_id: turn_id.clone(),
-            usage: TurnUsage {
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                cached_tokens: 0,
-                estimated_context_pct: 0,
-            },
+            usage: TurnUsage::default(),
             end: TurnEndStatus::Completed,
             speaker,
         }, Some(turn_id));
@@ -659,6 +654,10 @@ impl SessionHandle {
         author: Option<MessageAuthor>,
         live_status_context: Option<String>,
     ) -> anyhow::Result<String> {
+        let principal = match &author {
+            Some(MessageAuthor::Human { principal_id, .. }) => Some(principal_id.clone()),
+            _ => None,
+        };
         let question_id = format!("btw_{}", &Uuid::new_v4().to_string()[..8]);
         (self.emit)(EventMsg::SideQuestionStarted {
             question_id: question_id.clone(),
@@ -691,9 +690,13 @@ impl SessionHandle {
         let (tx, mut rx) = mpsc::unbounded_channel();
         tokio::spawn(async move { while rx.recv().await.is_some() {} });
         let cancel = self.lifetime.child_token();
-        let resp = self
-            .llm
-            .complete_streaming(&provider, &assembled, &[], tx, cancel)
+        let mut run = ea_llm::Run::new(ea_llm::Purpose::SideQuestion);
+        let snapshot = self.meta.lock().clone();
+        run.context.session_id = Some(snapshot.session_id);
+        run.context.turn_id = Some(question_id.clone());
+        run.context.principal_id = principal.or(snapshot.caller_id);
+        run.context.agent_id = snapshot.agent_id;
+        let resp = run.scope(self.llm.metered(ea_llm::Purpose::SideQuestion, &provider, &assembled, &[], tx, cancel))
             .await
             .map_err(|e| anyhow::anyhow!("side-call failed: {e}"))?;
 
@@ -761,7 +764,7 @@ impl SessionHandle {
             }
             _ => {
                 self.sq_tx
-                    .send(SessionCommand::Submit(sub, None))
+                    .send(SessionCommand::Submit(sub, None, ea_llm::Run::current().unwrap_or_else(|| ea_llm::Run::new(ea_llm::Purpose::Main))))
                     .map_err(|e| anyhow::anyhow!("session actor stopped: {e}"))?;
                 Ok(())
             }
@@ -964,8 +967,8 @@ async fn run_session_actor(
         _ = lifetime.cancelled() => None,
         command = sq_rx.recv() => command,
     } {
-        let (sub, completion) = match command {
-            SessionCommand::Submit(sub, completion) => (sub, completion),
+        let (sub, completion, mut run) = match command {
+            SessionCommand::Submit(sub, completion, run) => (sub, completion, run),
             SessionCommand::RecordDuplicateReply { prompt, attachments, reply } => {
                 history.push(LlmMessage::user_with_images(
                     format_user_turn_with_attachments(&prompt, &attachments),
@@ -1040,7 +1043,11 @@ async fn run_session_actor(
                 }
             }
             Op::CompactNow => {
-                let prov = meta.lock().provider.clone();
+                let snapshot = meta.lock().clone();
+                run.context.session_id = Some(snapshot.session_id);
+                run.context.principal_id = snapshot.caller_id;
+                run.context.agent_id = snapshot.agent_id;
+                let prov = snapshot.provider;
                 let cancel = lifetime.child_token();
                 if let Some(memory) = &memory_store {
                     let snapshot = meta.lock().clone();
@@ -1060,14 +1067,14 @@ async fn run_session_actor(
                     }
                 }
                 if let Some((before, after, summary, compacted)) =
-                    maybe_compact_history_with_archive(
+                    run.scope(maybe_compact_history_with_archive(
                         true,
                         &bootstrap,
                         &mut history,
                         &prov,
                         llm.as_ref(),
                         cancel,
-                    )
+                    ))
                     .await
                 {
                     if let Err(err) = archive_compacted_segment(&session_dir, &compacted, &summary) {
@@ -1119,12 +1126,7 @@ async fn run_session_actor(
                 save_session_history(&history_path, &history);
                 (emit)(EventMsg::TurnCompleted {
                     turn_id,
-                    usage: TurnUsage {
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        cached_tokens: 0,
-                        estimated_context_pct: 0,
-                    },
+                    usage: TurnUsage::default(),
                     end: TurnEndStatus::Completed,
                     speaker,
                 });
@@ -1222,7 +1224,7 @@ async fn run_session_actor(
                     attachments: attachments.clone(),
                     client_turn_id,
                     display_text,
-                    initiator,
+                    initiator: initiator.clone(),
                     duplicate_task: None,
                 });
 
@@ -1231,12 +1233,18 @@ async fn run_session_actor(
                 history.push(LlmMessage::user_with_images(llm_user_content, images));
                 sync_history_state(&history, &live_history, &chat_state);
 
-                let mut total_usage = TurnUsage {
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    cached_tokens: 0,
-                    estimated_context_pct: 0,
+                run.context.session_id = Some(session_id.clone());
+                run.context.turn_id = Some(turn_id.clone());
+                run.context.agent_id = agent_id_snap.clone();
+                run.context.principal_id = turn_caller_id.clone();
+                run.context.purpose = match initiator.as_deref() {
+                    Some("routine") => ea_llm::Purpose::Routine,
+                    Some("bot_delegation") => ea_llm::Purpose::Delegation,
+                    Some("bot_callback") => ea_llm::Purpose::Callback,
+                    Some("user") | None => run.context.purpose,
+                    _ => ea_llm::Purpose::Background,
                 };
+                let mut context_pct = 0;
                 let mut workspace_touched = false;
                 let mut end_status = TurnEndStatus::Completed;
                 let allowed_mcp = agent_profile
@@ -1266,12 +1274,22 @@ async fn run_session_actor(
                         let ledger_done = ledger_apr.clone();
                         let repo_done = repo_apr.clone();
                         let sid_done = sid_apr.clone();
+                        let approval_run = ea_llm::Run::current();
+                        let start = std::time::Instant::now();
                         tokio::spawn(async move {
-                            let res = inner_rx.await;
+                            let mut outer_tx = outer_tx;
+                            let res = tokio::select! {
+                                res = inner_rx => res.ok(),
+                                _ = outer_tx.closed() => None,
+                            };
+                            if let Some(run) = approval_run {
+                                run.stage("approval", start.elapsed().as_millis() as u64,
+                                    if res.is_some() { "resolved" } else { "cancelled" });
+                            }
                             if let Some(ledger) = &ledger_done {
                                 ledger.set_approval_waiting(&repo_done, &sid_done, false);
                             }
-                            if let Ok(dec) = res {
+                            if let Some(dec) = res {
                                 let _ = outer_tx.send(dec);
                             }
                         });
@@ -1341,14 +1359,14 @@ async fn run_session_actor(
                             &memory_write_policy,
                         );
                     }
-                    if let Some((before, after, summary, compacted)) = maybe_compact_history_with_archive(
+                    if let Some((before, after, summary, compacted)) = run.scope(maybe_compact_history_with_archive(
                         false,
                         &bootstrap,
                         &mut history,
                         &provider,
                         llm.as_ref(),
                         cancel.clone(),
-                    )
+                    ))
                     .await
                     {
                         if let Err(err) = archive_compacted_segment(&session_dir, &compacted, &summary) {
@@ -1459,15 +1477,14 @@ async fn run_session_actor(
                         }
                     });
 
-                    let llm_res = llm
-                        .complete_streaming(
+                    let llm_res = run.scope(llm.metered(
+                            ea_llm::Purpose::Main,
                             &provider,
                             &assembled,
                             &tools_schema,
                             chunk_tx,
                             cancel.clone(),
-                        )
-                        .await;
+                        )).await;
                     let _ = stream_pump.await;
 
                     let resp = match llm_res {
@@ -1487,11 +1504,8 @@ async fn run_session_actor(
                         }
                     };
 
-                    total_usage.prompt_tokens = resp.usage.prompt_tokens;
-                    total_usage.completion_tokens += resp.usage.completion_tokens;
-                    total_usage.cached_tokens = resp.usage.cached_tokens;
                     let est = estimate_history_tokens(&bootstrap, &history);
-                    total_usage.estimated_context_pct =
+                    context_pct =
                         usage_percentage_truncated_u8(est, provider.context_window);
 
                     let calls = resp.tool_calls.clone();
@@ -1560,7 +1574,7 @@ async fn run_session_actor(
                             tool_name: call.name.clone(),
                         });
                     }
-                    let results = execute_tool_batch(exec_env, calls).await;
+                    let results = run.scope(execute_tool_batch(exec_env, calls)).await;
                     let tool_elapsed_ms = tool_start.elapsed().as_millis() as u64;
                     let mut frames = Vec::new();
                     for result in results {
@@ -1715,9 +1729,14 @@ async fn run_session_actor(
                 }
                 (emit)(EventMsg::TurnCompleted {
                     turn_id,
-                    usage: total_usage,
+                    usage: TurnUsage { estimated_context_pct: context_pct, ..run.usage() },
                     end: end_status.clone(),
                     speaker: default_speaker.clone(),
+                });
+                run.stage("turn", turn_started_at.elapsed().as_millis() as u64, match end_status {
+                    TurnEndStatus::Completed => "completed",
+                    TurnEndStatus::Interrupted => "cancelled",
+                    TurnEndStatus::Failed { .. } => "failed",
                 });
                 if let Some(completion) = completion {
                     let _ = completion.send(end_status);

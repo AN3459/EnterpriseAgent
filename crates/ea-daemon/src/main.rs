@@ -365,7 +365,7 @@ fn main() -> anyhow::Result<()> {
 struct DaemonHealth {
     status: String,
     version: String,
-    active_sessions: usize,
+    active_sessions: Option<usize>,
     shell_sandbox: Option<String>,
 }
 
@@ -390,7 +390,7 @@ async fn print_status(port: u16, auth_token: Option<String>) -> anyhow::Result<(
     anyhow::ensure!(health.status == "ok", "daemon reported an unhealthy status");
     println!(
         "Daemon is running at {address} (version {}, active sessions: {})",
-        health.version, health.active_sessions
+        health.version, health.active_sessions.map_or_else(|| "unavailable".to_owned(), |n| n.to_string())
     );
     println!(
         "Shell sandbox: {}",

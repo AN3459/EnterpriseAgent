@@ -1119,7 +1119,7 @@ pub async fn maybe_compact_history_with_archive(
 
     let (tx, _rx) = mpsc::unbounded_channel();
     let resp = llm
-        .complete_streaming(provider, &summary_prompt, &[], tx, cancel)
+        .metered(ea_llm::Purpose::Compression, provider, &summary_prompt, &[], tx, cancel)
         .await
         .ok()?;
     let summary_text = resp.content.trim().to_string();

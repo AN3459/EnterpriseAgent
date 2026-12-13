@@ -1,3 +1,5 @@
+pub mod accounting;
+pub use accounting::{InferenceContext, Purpose, Run};
 pub mod mock;
 pub mod openai_compat;
 pub mod think_split;
@@ -18,6 +20,18 @@ pub use types::{
 /// Provider-agnostic streaming completion interface.
 #[async_trait]
 pub trait LlmClient: Send + Sync {
+    async fn metered(
+        &self,
+        purpose: Purpose,
+        config: &ProviderConfig,
+        messages: &[LlmMessage],
+        tools: &[ToolDefinition],
+        chunk_tx: mpsc::UnboundedSender<StreamChunk>,
+        cancel: CancellationToken,
+    ) -> Result<LlmResponse, LlmError> {
+        accounting::measure(purpose, messages, self.complete_streaming(config, messages, tools, chunk_tx, cancel)).await
+    }
+
     async fn complete_streaming(
         &self,
         config: &ProviderConfig,

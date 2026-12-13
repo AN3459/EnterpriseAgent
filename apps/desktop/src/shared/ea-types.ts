@@ -16,7 +16,33 @@ export interface ProviderConfig {
   temperature?: number | null;
 }
 
+export interface EnterpriseConfig {
+  mode: 'legacy' | 'enterprise';
+  personal_agent_enabled: boolean;
+  personal_routines_enabled: boolean;
+  personal_connectors_enabled: boolean;
+  team_bot_enabled: boolean;
+  group_chat_enabled: boolean;
+  group_boro_enabled: boolean;
+  cloud_fallback_enabled: boolean;
+}
+
+export interface InferenceConfig {
+  max_in_flight: number;
+  max_heavy_tasks_per_user: number;
+  max_subagents_per_task: number;
+  interactive_context_tokens: number;
+  task_context_tokens: number;
+  interactive_output_tokens: number;
+  task_output_tokens: number;
+  max_pending: number;
+  background_idle_only: boolean;
+  mac_studio_preset?: ProviderConfig;
+}
+
 export interface DaemonConfig {
+  enterprise?: EnterpriseConfig;
+  inference?: InferenceConfig;
   provider: ProviderConfig;
   security: SecurityPreset;
   allowed_egress_hosts: string[];
@@ -112,7 +138,18 @@ export interface AuthCapabilities {
   managed_team_bot_ids: string[];
 }
 
+export interface ServerCapabilities {
+  protocol_version: number;
+  minimum_client_version: number;
+  negotiated_version: number;
+  features: EnterpriseConfig;
+  capabilities: AuthCapabilities;
+  visible_departments: string[];
+  default_entry: 'personal' | 'team';
+}
+
 export interface AuthSessionInfo {
+  server?: ServerCapabilities;
   session_token: string;
   principal: PrincipalRecord;
   capabilities: AuthCapabilities;
@@ -653,6 +690,10 @@ export interface Submission {
 }
 
 export interface TurnUsage {
+  calls?: number;
+  missing_usage_calls?: number;
+  missing_cache_calls?: number;
+  last_step?: Pick<TurnUsage, 'prompt_tokens' | 'completion_tokens' | 'cached_tokens'>;
   prompt_tokens: number;
   completion_tokens: number;
   cached_tokens: number;
@@ -1134,8 +1175,8 @@ export interface HookRuleRecord {
 export interface HealthStatus {
   status: string;
   version: string;
-  active_sessions: number;
-  default_provider: ProviderConfig;
+  active_sessions?: number;
+  default_provider?: ProviderConfig;
   auth_required: boolean;
   pid?: number;
   binary_mtime_ms?: number | null;

@@ -1493,6 +1493,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
  "xai-circuit-breaker",
  "xai-grok-auth",
  "xai-grok-extra-ca",
