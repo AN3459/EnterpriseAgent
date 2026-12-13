@@ -22,6 +22,8 @@ mod soul_memory_docs;
 pub mod admin_routes;
 mod department_routes;
 mod departments;
+mod authz;
+mod identities;
 pub mod templates;
 pub mod store;
 
@@ -70,6 +72,7 @@ pub struct GatewayState {
     pub session_store: Arc<SessionStore>,
     pub session_search: Arc<session_search::GatewaySessionSearch>,
     departments: departments::Departments,
+    identities: identities::Identities,
     pub agent_store: Arc<AgentStore>,
     pub audit_store: Arc<AuditStore>,
     pub mcp_hub: Arc<McpHub>,
@@ -184,6 +187,7 @@ impl GatewayState {
         backfill_legacy_session_owners(&session_store, &agent_store);
         let audit_store = Arc::new(AuditStore::open(&db_path)?);
         let mcp_hub = Arc::new(McpHub::open(&db_path)?);
+        let identities = identities::Identities::open(&db_path)?;
         let _ = mcp_hub.load_discovered_configs(None);
         let memory_store = Arc::new(MemoryStore::open(&db_path)?);
         let hooks = Arc::new(HookManager::open(&db_path)?);
@@ -206,6 +210,7 @@ impl GatewayState {
             session_search,
             agent_store,
             departments,
+            identities,
             audit_store,
             mcp_hub,
             connector_requests: Default::default(),
@@ -1536,6 +1541,7 @@ fn backfill_legacy_session_owners(session_store: &SessionStore, agent_store: &Ag
 pub fn build_router(state: Arc<GatewayState>) -> Router {
     Router::new()
         .merge(department_routes::routes())
+        .merge(identities::routes())
         .route("/api/capabilities", get(capabilities_handler))
         .route("/api/health", get(health_handler))
         .route("/ws/user", get(notification_routes::user_ws_handler))

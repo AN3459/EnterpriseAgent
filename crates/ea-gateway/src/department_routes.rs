@@ -1,7 +1,7 @@
 use crate::{
     GatewayState,
+    authz::signed,
     departments::{Change, Error},
-    routes_ext::resolve_caller_principal,
 };
 use axum::{
     Json, Router,
@@ -27,22 +27,6 @@ fn fail(e: Error) -> Failure {
         }
     };
     (status, e.to_string())
-}
-pub(crate) fn signed(
-    state: &GatewayState,
-    h: &HeaderMap,
-) -> std::result::Result<PrincipalRecord, Failure> {
-    if !state.is_authorized(h, None)
-        || h.get("x-ea-session-token")
-            .and_then(|s| s.to_str().ok())
-            .is_none_or(|s| s.trim().is_empty())
-    {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            "Employee sign-in is required".into(),
-        ));
-    }
-    resolve_caller_principal(state, h)
 }
 pub fn routes() -> Router<Arc<GatewayState>> {
     Router::new()

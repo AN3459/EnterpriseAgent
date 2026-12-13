@@ -2180,3 +2180,19 @@ pub struct BotSecretView {
     pub redacted_preview: String,
     pub updated_at_ms: i64,
 }
+
+/// Constructed by trusted server code from a task, never deserialized from model input.
+#[derive(Clone,Debug,Serialize)]
+pub struct ExecutionContext {
+    pub request_id:String,
+    pub department_id:String,
+    pub agent_id:String,
+    pub task_id:String,
+    pub project_id:String,
+    pub source:String,
+    pub delegation_id:Option<String>,
+    pub connector_id:String,
+    pub grant_id:String,
+    pub action:String,
+    pub resource:String,
+}
