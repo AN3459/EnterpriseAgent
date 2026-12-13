@@ -473,3 +473,45 @@ async fn socket_authentication_precedes_session_lookup_and_rejects_conflicts() {
     let url = format!("{ws}/ws?session_id=missing&session_token={}", alice.session_token);
     assert!(matches!(connect_async(url).await, Err(Error::Http(r)) if r.status()==401));
 }
+
+#[tokio::test]
+async fn department_sessions_require_live_membership_and_server_settings() {
+    use tokio_tungstenite::{connect_async, tungstenite::{Error, client::IntoClientRequest}};
+    let data = tempfile::tempdir().unwrap();
+    let state = GatewayState::initialize(data.path().into(), None).unwrap();
+    state.config.write().provider = ProviderConfig::mock_default();
+    let db = rusqlite::Connection::open(data.path().join("enterprise_agent.db")).unwrap();
+    db.execute_batch("INSERT INTO departments(id,name,owner_principal_id,created_at_ms,updated_at_ms)
+        VALUES('eng','Engineering','usr_alice',1,1);
+        INSERT INTO department_members(department_id,principal_id,role) VALUES('eng','usr_alice','admin'),('eng','usr_bob','member');
+        INSERT INTO department_bots(agent_id,department_id,job_code) VALUES('agt_team_sec_fixer','eng','dev');
+        UPDATE departments SET leader_agent_id='agt_team_sec_fixer',status='active' WHERE id='eng';").unwrap();
+    let (client, base) = start_server(state.clone()).await;
+    let bob = login(&client, &base, "E1003").await;
+    let alice = login(&client, &base, "E1001").await;
+    let sessions = format!("{base}/api/sessions");
+    assert_eq!(client.get(&sessions).header("x-ea-principal","usr_alice").send().await.unwrap().status(),401);
+    let path = "/api/agents/agt_team_sec_fixer/sessions";
+    for (endpoint, body) in [
+        (path, json!({"cwd":data.path()})),
+        ("/api/sessions",json!({"agent_id":"agt_team_sec_fixer","use_worktree":true})),
+    ] {
+        assert_eq!(client.post(format!("{base}{endpoint}")).header("x-ea-session-token",&bob.session_token)
+            .json(&body).send().await.unwrap().status(),400);
+    }
+    let session: SessionMeta = authed_post(&client,&base,path,&bob.session_token,json!({})).await
+        .error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(session.department_id.as_deref(),Some("eng"));
+    let ws = base.replacen("http://","ws://",1);
+    let pty = format!("{ws}/api/sessions/{}/pty/missing/ws",session.session_id);
+    assert!(matches!(connect_async(&pty).await,Err(Error::Http(r)) if r.status()==401));
+    let mut request = pty.into_client_request().unwrap();
+    request.headers_mut().insert("x-ea-session-token",alice.session_token.parse().unwrap());
+    assert!(matches!(connect_async(request).await,Err(Error::Http(r)) if r.status()==403));
+    db.execute("UPDATE department_members SET status='inactive' WHERE principal_id='usr_bob'",[]).unwrap();
+    let result = client.get(&sessions).header("x-ea-session-token",&bob.session_token)
+        .send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+    assert!(!result.contains(&session.session_id));
+    let url = format!("{ws}/ws?session_id={}&session_token={}", session.session_id,bob.session_token);
+    assert!(matches!(connect_async(url).await,Err(Error::Http(r)) if r.status()==403));
+}

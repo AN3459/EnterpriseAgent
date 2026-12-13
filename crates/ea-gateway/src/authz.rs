@@ -99,7 +99,8 @@ pub(crate) fn socket_identity(
         let session = state.agent_store.resolve_auth_session(token).ok()??;
         return Some((session.principal, Some(token.into())));
     }
-    if state.mcp_hub.has_private_history()
+    if state.departments.has_jobs()
+        || state.mcp_hub.has_private_history()
         || state.config.read().enterprise.mode != ea_protocol::DeploymentMode::Legacy
     {
         return None;
@@ -108,4 +109,21 @@ pub(crate) fn socket_identity(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| crate::routes_ext::extract_caller_id(headers));
     Some((state.agent_store.resolve_principal(&id), None))
+}
+
+// A daemon hosting department jobs cannot use implicit local identities.
+// WS endpoints authenticate during upgrade. PTY requires signed headers itself.
+pub(crate) async fn employee_boundary(
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<GatewayState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, StatusCode> {
+    let path = request.uri().path();
+    if !matches!(path, "/api/health" | "/api/auth/login" | "/ws" | "/ws/user")
+        && (state.config.read().enterprise.mode != ea_protocol::DeploymentMode::Legacy
+            || state.departments.has_jobs())
+    {
+        signed(&state, request.headers()).map_err(|e| e.0)?;
+    }
+    Ok(next.run(request).await)
 }

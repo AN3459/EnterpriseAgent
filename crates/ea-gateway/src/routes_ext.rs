@@ -3386,9 +3386,27 @@ pub async fn pty_ws_handler(
     AxumPath((session_id, pty_id)): AxumPath<(String, String)>,
     Query(q): Query<PtyWsQuery>,
 ) -> Result<axum::response::Response, StatusCode> {
-    if !state.is_authorized(&headers, q.token.as_deref()) {
+    // Terminal input is an execution capability. Transcript access alone
+    // (including group membership and read-only roles) must never grant it.
+    if q.token.is_some() {
         return Err(StatusCode::UNAUTHORIZED);
     }
+    let principal = crate::authz::signed(&state, &headers).map_err(|e| e.0)?;
+    let token = signed_in_token(&headers).ok_or(StatusCode::UNAUTHORIZED)?.to_owned();
+    let meta = state.session_store.get(&session_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?.ok_or(StatusCode::NOT_FOUND)?;
+    let allowed = move |state: &GatewayState, meta: &SessionMeta| {
+        state.agent_store.is_auth_session_active(&token, &principal.id)
+            && meta.caller_id.as_deref() == Some(&principal.id)
+            && meta.agent_kind != Some(AgentKind::Group)
+            && state.can_read_session(&principal, meta)
+            && meta.agent_id.as_ref().is_none_or(|id| {
+                state.agent_store.get(id).ok().flatten()
+                    .and_then(|agent| agent.effective_role_for(&state.agent_store.resolve_principal(&principal.id)))
+                    .is_some_and(|role| matches!(role, ea_protocol::BotAccessRole::Owner | ea_protocol::BotAccessRole::Manager))
+            })
+    };
+    if !allowed(&state, &meta) { return Err(StatusCode::FORBIDDEN); }
     let Some(handle) = state.ensure_session_loaded(&session_id).await else {
         return Err(StatusCode::NOT_FOUND);
     };
@@ -3400,26 +3418,30 @@ pub async fn pty_ws_handler(
         use axum::extract::ws::Message;
         use futures_util::{SinkExt, StreamExt};
         let (mut sender, mut receiver) = socket.split();
-        let send_task = tokio::spawn(async move {
-            while let Ok(bytes) = rx.recv().await {
-                if sender.send(Message::Binary(bytes.into())).await.is_err() {
-                    break;
+        let mut refresh = tokio::time::interval(std::time::Duration::from_secs(15));
+        loop {
+            tokio::select! {
+                _ = refresh.tick() => {
+                    if !allowed(&state, &handle.meta.lock().clone()) { break; }
                 }
-            }
-        });
-        while let Some(Ok(msg)) = receiver.next().await {
-            match msg {
-                Message::Text(txt) => {
-                    let _ = pty_mgr.send_raw_bytes(&pty_id, txt.as_bytes()).await;
+                bytes = rx.recv() => {
+                    let Ok(bytes) = bytes else { break; };
+                    if !allowed(&state, &handle.meta.lock().clone()) { break; }
+                    if sender.send(Message::Binary(bytes.into())).await.is_err() { break; }
                 }
-                Message::Binary(bin) => {
-                    let _ = pty_mgr.send_raw_bytes(&pty_id, &bin).await;
+                incoming = receiver.next() => {
+                    let Some(Ok(msg)) = incoming else { break; };
+                    if !allowed(&state, &handle.meta.lock().clone()) { break; }
+                    let bytes = match &msg {
+                        Message::Text(txt) => txt.as_bytes(),
+                        Message::Binary(bin) => bin.as_ref(),
+                        Message::Close(_) => break,
+                        _ => continue,
+                    };
+                    if pty_mgr.send_raw_bytes(&pty_id, bytes).await.is_err() { break; }
                 }
-                Message::Close(_) => break,
-                _ => {}
             }
         }
-        send_task.abort();
     }))
 }
 

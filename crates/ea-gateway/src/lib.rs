@@ -380,6 +380,15 @@ impl GatewayState {
             None => None,
         };
 
+        let department_id = agent_id.as_deref().map(|id| self.departments.department_of(id)).transpose()?.flatten();
+        if let Some(dept) = &department_id {
+            let actor = caller_id.as_deref().ok_or_else(|| anyhow::anyhow!("Employee required"))?;
+            anyhow::ensure!(self.departments.active_member(dept, agent_id.as_deref().unwrap_or_default(), actor),
+                "Department membership required");
+            anyhow::ensure!(cwd.is_none() && provider_override.is_none() && security_override.is_none()
+                && mode_override.is_none() && use_worktree_override.is_none(),
+                "Department session settings are managed by the server");
+        }
         let caller_str = caller_id.unwrap_or_else(|| "usr_alice".to_string());
         let caller = self.agent_store.resolve_principal(&caller_str);
         let viewer_role = agent_profile
@@ -522,7 +531,7 @@ impl GatewayState {
             source_repo_cwd,
             parent_session_id: None,
             task_id: None,
-            department_id: agent_profile.as_ref().map(|a| self.departments.department_of(&a.id)).transpose()?.flatten(),
+            department_id,
             project_id: None,
             thread_purpose: None,
         };
@@ -589,14 +598,30 @@ impl GatewayState {
     /// legacy desktop builds relied on the implicit local `usr_alice` principal.
     pub fn is_open_legacy_request(&self, headers: &HeaderMap) -> bool {
         self.auth_token.is_none()
+            && !self.departments.has_jobs()
             && !headers.contains_key("x-ea-principal")
             && headers.get("x-ea-session-token").and_then(|v| v.to_str().ok()).is_none_or(|s| s.trim().is_empty())
+    }
+
+    // Recheck the stored scope against current placement. An old transcript
+    // does not follow a job into a new department.
+    fn department_access(&self, meta: &SessionMeta, principal: &str) -> bool {
+        let Some(agent) = meta.agent_id.as_deref() else { return meta.department_id.is_none() };
+        if meta.agent_kind != Some(AgentKind::TeamBot) { return meta.department_id.is_none(); }
+        match (&meta.department_id, self.departments.department_of(agent)) {
+            (None, Ok(None)) => true,
+            (Some(expected), Ok(Some(actual))) if expected == &actual => {
+                self.departments.active_member(expected, agent, principal)
+            }
+            _ => false,
+        }
     }
 
     /// Returns whether `caller` may read/subscribe to a session transcript.
     /// Group rooms are shared, task threads and 1:1 private chats stay caller-scoped, and ephemeral
     /// `gw_*` worker sessions are never exposed through the public API.
     pub fn can_read_session(&self, caller: &ea_protocol::PrincipalRecord, meta: &SessionMeta) -> bool {
+        if !self.department_access(meta, &caller.id) { return false; }
         if meta.session_id.starts_with("gw_") {
             return false;
         }
@@ -692,7 +717,13 @@ impl GatewayState {
         let list = self.session_store.list().ok()?;
         let mut meta = list.into_iter().find(|s| s.session_id == session_id)?;
         let cfg = self.config.read().clone();
-        inherit_endpoint_key(&mut meta.provider, &cfg.provider);
+        if !self.department_access(&meta, meta.caller_id.as_deref().unwrap_or_default()) { return None; }
+        if meta.department_id.is_some() {
+            if !same_endpoint(&meta.provider, &cfg.provider) { return None; }
+            meta.provider = cfg.provider.clone();
+        } else {
+            inherit_endpoint_key(&mut meta.provider, &cfg.provider);
+        }
         let agent_profile = meta
             .agent_id
             .as_deref()
@@ -884,6 +915,11 @@ impl GatewayState {
         let meta = handle.meta.lock().clone();
         let is_group = meta.agent_kind == Some(AgentKind::Group) || handle.is_group_session();
         let caller = self.agent_store.resolve_principal(caller_id);
+        if !self.department_access(&meta, caller_id)
+            || (meta.department_id.is_some() && matches!(sub.op, Op::ConfigureSession { .. }))
+        {
+            return Err("Department session access denied".into());
+        }
         let authoritative_author = MessageAuthor::from_principal(&caller);
         if let Op::ConfigureSession { provider: Some(provider), .. } = &mut sub.op {
             let cfg = self.config.read();
@@ -1837,6 +1873,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         )
         .route("/api/hooks/{id}", delete(routes_ext::delete_hook))
         .route("/ws", get(ws_handler))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), authz::employee_boundary))
         .layer(axum::extract::DefaultBodyLimit::max(72 * 1024 * 1024))
         .layer(CorsLayer::permissive())
         .with_state(state)

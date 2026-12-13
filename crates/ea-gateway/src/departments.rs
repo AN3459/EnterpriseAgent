@@ -40,6 +40,29 @@ impl Departments {
         tx.commit()?;
         Ok(Self(Mutex::new(conn)))
     }
+    pub fn has_jobs(&self) -> bool {
+        self.0
+            .lock()
+            .query_row("SELECT EXISTS(SELECT 1 FROM department_bots)", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(true)
+    }
+
+    pub fn active_member(&self, department: &str, agent: &str, principal: &str) -> bool {
+        self.0
+            .lock()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM departments d
+             JOIN department_members m ON m.department_id=d.id AND m.status='active'
+             JOIN department_bots b ON b.department_id=d.id AND b.status='active'
+             WHERE d.status='active' AND d.id=? AND b.agent_id=? AND m.principal_id=?)",
+                params![department, agent, principal],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
+    }
+
     pub fn department_of(&self, agent: &str) -> Result<Option<String>> {
         Ok(self
             .0
