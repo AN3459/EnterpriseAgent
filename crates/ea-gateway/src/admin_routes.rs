@@ -545,16 +545,7 @@ pub async fn get_admin_ops_overview(
     let db_bytes = std::fs::metadata(state.data_dir.join("enterprise_agent.db"))
         .map(|m| m.len())
         .unwrap_or(0);
-    let backups_dir = state.data_dir.join("backups");
-    let latest_backup_at_ms = std::fs::read_dir(&backups_dir)
-        .ok()
-        .and_then(|rd| {
-            rd.filter_map(|e| e.ok())
-                .filter_map(|e| e.metadata().ok().and_then(|m| m.modified().ok()))
-                .max()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
-        });
+    let latest_backup_at_ms = latest_backup_timestamp(&state.data_dir);
 
     Ok(Json(serde_json::json!({
         "generated_at_ms": now,
@@ -580,5 +571,237 @@ pub async fn get_admin_ops_overview(
             "latest_backup_at_ms": latest_backup_at_ms,
             "backup_status": if latest_backup_at_ms.is_some() { "present" } else { "none" },
         }
+    })))
+}
+
+fn latest_backup_timestamp(data_dir: &std::path::Path) -> Option<i64> {
+    let candidates = [
+        Some(data_dir.join("backups")),
+        data_dir.parent().map(|p| p.join("backups")),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flat_map(|rd| rd.filter_map(|e| e.ok()))
+        .filter_map(|e| e.metadata().ok().and_then(|m| m.modified().ok()))
+        .max()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DaemonPreflightReport {
+    pub data_dir: String,
+    pub config_status: String,
+    pub provider_kind: String,
+    pub model: String,
+    pub sqlite_integrity: String,
+    pub office_python_configured: bool,
+    pub office_python_ready: bool,
+    pub base_url: Option<String>,
+    pub provider_needs_network_probe: bool,
+}
+
+pub fn run_preflight_checks(data_dir: &std::path::Path) -> anyhow::Result<DaemonPreflightReport> {
+    if !data_dir.exists() {
+        std::fs::create_dir_all(data_dir)?;
+    }
+    anyhow::ensure!(
+        data_dir.is_dir(),
+        "data_dir {} is not a directory",
+        data_dir.display()
+    );
+    let probe_path = data_dir.join(".preflight_write_test");
+    std::fs::write(&probe_path, b"ok")?;
+    let _ = std::fs::remove_file(&probe_path);
+
+    let config_path = data_dir.join("config.toml");
+    let (config, config_status) = if config_path.exists() {
+        let raw = std::fs::read_to_string(&config_path)?;
+        let parsed: ea_protocol::DaemonConfig = toml::from_str(&raw)?;
+        (parsed, "loaded".to_string())
+    } else {
+        (ea_protocol::DaemonConfig::default(), "default".to_string())
+    };
+    crate::validate_policy(&config)?;
+
+    let db_path = data_dir.join("enterprise_agent.db");
+    let sqlite_integrity = if db_path.exists() {
+        let conn = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let check: String = conn.query_row("PRAGMA quick_check;", [], |r| r.get(0))?;
+        anyhow::ensure!(
+            check.eq_ignore_ascii_case("ok"),
+            "SQLite integrity check failed: {check}"
+        );
+        check
+    } else {
+        "uninitialized".to_string()
+    };
+
+    let office_python = std::env::var("EA_OFFICE_PYTHON")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let office_python_ready = office_python
+        .as_deref()
+        .is_some_and(|p| std::path::Path::new(p).is_file());
+
+    let provider_kind = format!("{:?}", config.provider.kind);
+    let provider_needs_network_probe = matches!(
+        config.provider.kind,
+        ea_protocol::ProviderKind::DeepSeek | ea_protocol::ProviderKind::OpenAiCompat
+    );
+    let base_url = (!config.provider.base_url.trim().is_empty())
+        .then(|| config.provider.base_url.clone());
+
+    Ok(DaemonPreflightReport {
+        data_dir: data_dir.display().to_string(),
+        config_status,
+        provider_kind,
+        model: config.provider.model,
+        sqlite_integrity,
+        office_python_configured: office_python.is_some(),
+        office_python_ready,
+        base_url,
+        provider_needs_network_probe,
+    })
+}
+
+pub async fn get_readiness(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let draining = state.is_draining();
+    let status = if draining {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+    let signed_ok = crate::authz::signed(&state, &headers).is_ok();
+    let detailed = if state.auth_token.is_some() {
+        state.is_authorized(&headers, None)
+    } else {
+        signed_ok || state.is_open_legacy_request(&headers)
+    };
+    if !detailed {
+        return (
+            status,
+            Json(serde_json::json!({
+                "ready": !draining,
+                "draining": draining,
+            })),
+        );
+    }
+
+    let cfg = state.config.read().clone();
+    let pool = state.inference_scheduler.snapshot();
+    let conn = rusqlite::Connection::open(state.data_dir.join("enterprise_agent.db")).ok();
+    let count_state = |st: &str| -> i64 {
+        conn.as_ref()
+            .and_then(|c| c.query_row("SELECT COUNT(*) FROM task_runs WHERE state=?1", [st], |r| r.get(0)).ok())
+            .unwrap_or(0)
+    };
+    let db_bytes = std::fs::metadata(state.data_dir.join("enterprise_agent.db"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let latest_backup_at_ms = latest_backup_timestamp(&state.data_dir);
+    let office_python_configured = std::env::var("EA_OFFICE_PYTHON")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    (
+        status,
+        Json(serde_json::json!({
+            "ready": !draining,
+            "draining": draining,
+            "business": {
+                "status": if draining { "draining" } else { "ready" },
+                "active_sessions": state.sessions.len(),
+                "queued_runs": count_state("queued"),
+                "running_runs": count_state("running"),
+                "waiting_approval_runs": count_state("waiting_approval"),
+                "waiting_child_runs": count_state("waiting_child"),
+            },
+            "inference": {
+                "provider_kind": cfg.provider.kind,
+                "model": cfg.provider.model,
+                "base_url_configured": !cfg.provider.base_url.trim().is_empty(),
+                "pool_running": pool.running,
+                "pool_pending": pool.pending,
+                "max_in_flight": cfg.inference.max_in_flight,
+                "max_pending": cfg.inference.max_pending,
+                "cloud_fallback_enabled": cfg.enterprise.cloud_fallback_enabled,
+            },
+            "tools": {
+                "shell_sandbox": state.shell_sandbox(),
+                "office_python_configured": office_python_configured,
+                "db_bytes": db_bytes,
+                "backup_status": if latest_backup_at_ms.is_some() { "present" } else { "none" },
+                "latest_backup_at_ms": latest_backup_at_ms,
+            }
+        })),
+    )
+}
+
+#[derive(serde::Deserialize, Default)]
+pub struct DrainRequest {
+    draining: Option<bool>,
+}
+
+pub async fn post_admin_drain(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    body: Option<Json<DrainRequest>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let has_session_token = headers
+        .get("x-ea-session-token")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_session_token {
+        let caller = crate::authz::signed(&state, &headers)?;
+        if !caller.system_role.can_configure_system() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "System Administrator privileges required to control daemon drain mode".to_string(),
+            ));
+        }
+    } else if state.auth_token.is_none() {
+        let caller = resolve_caller_principal(&state, &headers)?;
+        if !caller.system_role.can_configure_system() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "System Administrator privileges required to control daemon drain mode".to_string(),
+            ));
+        }
+    }
+
+    let draining = body.and_then(|b| b.0.draining).unwrap_or(true);
+    state.set_draining(draining);
+
+    let conn = rusqlite::Connection::open(state.data_dir.join("enterprise_agent.db"))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let count_state = |st: &str| -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM task_runs WHERE state=?1", [st], |r| r.get(0))
+            .unwrap_or(0)
+    };
+    let sqlite_integrity: String = conn
+        .query_row("PRAGMA quick_check;", [], |r| r.get(0))
+        .unwrap_or_else(|e| format!("error: {e}"));
+
+    Ok(Json(serde_json::json!({
+        "draining": draining,
+        "active_sessions": state.sessions.len(),
+        "queued_runs": count_state("queued"),
+        "running_runs": count_state("running"),
+        "waiting_approval_runs": count_state("waiting_approval"),
+        "waiting_child_runs": count_state("waiting_child"),
+        "sqlite_integrity": sqlite_integrity,
     })))
 }

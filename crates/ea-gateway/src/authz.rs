@@ -137,8 +137,10 @@ pub(crate) async fn employee_boundary(
     next: axum::middleware::Next,
 ) -> Result<axum::response::Response, StatusCode> {
     let path = request.uri().path();
-    if !matches!(path, "/api/health" | "/api/auth/login" | "/ws" | "/ws/user")
-        && (state.config.read().enterprise.mode != ea_protocol::DeploymentMode::Legacy
+    if !matches!(
+        path,
+        "/api/health" | "/api/readiness" | "/api/admin/drain" | "/api/auth/login" | "/ws" | "/ws/user"
+    ) && (state.config.read().enterprise.mode != ea_protocol::DeploymentMode::Legacy
             || state.departments.has_jobs())
     {
         signed(&state, request.headers()).map_err(|e| e.0)?;

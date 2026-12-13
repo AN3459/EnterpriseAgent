@@ -8,7 +8,7 @@ const desktop = fileURLToPath(new URL('..', import.meta.url));
 const configPath = path.join(desktop, 'build', 'app', 'bundled-server-config.json');
 const builder = path.join(desktop, 'node_modules', 'electron-builder', 'out', 'cli', 'cli.js');
 const help =
-  'Usage: build-client-installer --server URL [--token TOKEN | --token-file FILE] [--server-label LABEL] [--platform mac|win|all]';
+  'Usage: build-client-installer --server URL [--token TOKEN | --token-file FILE] [--server-label LABEL] [--platform mac|win|all] [--probe]';
 const { values } = parseArgs({
   options: {
     server: { type: 'string' },
@@ -16,6 +16,7 @@ const { values } = parseArgs({
     'token-file': { type: 'string' },
     'server-label': { type: 'string' },
     platform: { type: 'string', default: process.platform === 'darwin' ? 'mac' : 'win' },
+    probe: { type: 'boolean', default: false },
     help: { type: 'boolean', short: 'h' },
   },
 });
@@ -55,6 +56,19 @@ if (values['token-file']) {
   token = tokenLine ? tokenLine.slice('EA_AUTH_TOKEN='.length) : file;
 }
 if (/\r|\n/.test(token)) fail('The gateway token must be a single line.');
+
+if (values.probe) {
+  const baseUrl = server.href.replace(/\/+$/, '');
+  const headers = token.trim() ? { Authorization: `Bearer ${token.trim()}` } : {};
+  const healthRes = await fetch(`${baseUrl}/api/health`, { headers, signal: AbortSignal.timeout(4000) });
+  if (!healthRes.ok) {
+    fail(`Server health probe failed at ${baseUrl}/api/health (HTTP ${healthRes.status}).`);
+  }
+  const readyRes = await fetch(`${baseUrl}/api/readiness`, { headers, signal: AbortSignal.timeout(4000) });
+  if (readyRes.status >= 500) {
+    fail(`Server readiness probe reported maintenance/unhealthy at ${baseUrl}/api/readiness (HTTP ${readyRes.status}).`);
+  }
+}
 
 let activeChild;
 let interrupted = false;

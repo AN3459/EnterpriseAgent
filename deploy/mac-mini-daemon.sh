@@ -6,6 +6,8 @@ usage() {
   cat <<'HELP'
 Usage: mac-mini-daemon.sh install [--admin-password PASSWORD] [--workspace-root DIRECTORY ...]
        mac-mini-daemon.sh update [--workspace-root DIRECTORY ...]
+       mac-mini-daemon.sh preflight [--check-model]
+       mac-mini-daemon.sh restore BACKUP_ARCHIVE
        mac-mini-daemon.sh status | logs | backup | restart | stop | uninstall
 
 A fresh installation prompts for the E1001 password when no password is supplied.
@@ -33,7 +35,7 @@ log="$base/logs/daemon.log"
 command="${1:-help}"
 case "$command" in
   help|-h|--help) usage; exit 0 ;;
-  install|update|status|logs|backup|restart|stop|uninstall|run) shift ;;
+  install|update|preflight|restore|status|logs|backup|restart|stop|uninstall|run) shift ;;
   *) usage >&2; exit 2 ;;
 esac
 [[ "$(uname -s)" == Darwin ]] || fail 'This service script requires macOS.'
@@ -47,6 +49,8 @@ workspace_root() {
 
 password=
 roots=()
+check_model=false
+restore_archive=
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --admin-password)
@@ -57,7 +61,15 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 && -d "$2" ]] || fail 'Provide an existing workspace directory.'
       root="$(workspace_root "$2")"
       roots+=("$root"); shift 2 ;;
-    *) fail "Unknown option: $1" ;;
+    --check-model)
+      [[ "$command" == preflight ]] || fail 'Use --check-model with preflight.'
+      check_model=true; shift ;;
+    *)
+      if [[ "$command" == restore && -z "$restore_archive" && "$1" != -* ]]; then
+        restore_archive="$1"; shift
+      else
+        fail "Unknown option: $1"
+      fi ;;
   esac
 done
 
@@ -94,10 +106,12 @@ stop_service() {
 }
 
 wait_ready() {
-  local attempt health
+  local attempt health readiness
   for ((attempt = 0; attempt < 40; attempt++)); do
     health="$(curl -fsS --max-time 1 "http://127.0.0.1:$EA_PORT/api/health" 2>/dev/null || true)"
+    readiness="$(curl -fsS --max-time 1 "http://127.0.0.1:$EA_PORT/api/readiness" 2>/dev/null || true)"
     if [[ "$health" == *'"auth_required":true'* ]] &&
+      [[ "$readiness" != *'"ready":false'* && "$readiness" != *'"draining":true'* ]] &&
       printf 'header = "Authorization: Bearer %s"\n' "$EA_AUTH_TOKEN" |
         curl --config - -fsS --max-time 1 "http://127.0.0.1:$EA_PORT/api/config" >/dev/null 2>&1; then
       return 0
@@ -106,6 +120,17 @@ wait_ready() {
   done
   printf 'Daemon did not become ready. Check %s\n' "$log" >&2
   return 1
+}
+
+drain_before_stop() {
+  local ledger="$base/logs/pre-maintenance-ledger.log"
+  if is_loaded && [[ -x "$bin" ]]; then
+    mkdir -p "$base/logs"
+    {
+      printf '[%s] draining daemon before %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$command"
+      "$bin" drain --port "$EA_PORT" --auth-token "$EA_AUTH_TOKEN" --timeout-secs "${EA_DRAIN_TIMEOUT:-15}" || true
+    } >> "$ledger" 2>&1
+  fi
 }
 
 start_service() {
@@ -185,6 +210,23 @@ case "$command" in
       printf 'LibreOffice Visual Renderer: missing (brew install --cask libreoffice)\n'
     fi
     exec "$bin" status ;;
+  preflight)
+    [[ -x "$bin" ]] || fail 'Run install first (or pass an installed ea-daemon binary).'
+    preflight_args=(--data-dir "$data" --port "$EA_PORT" --auth-token "$EA_AUTH_TOKEN")
+    if "$check_model"; then preflight_args+=(--check-model); fi
+    "$bin" preflight "${preflight_args[@]}"
+    if office_python_ready; then
+      printf 'Office Python Runtime: ready (%s)\n' "$office_venv/bin/python3"
+    else
+      printf 'Office Python Runtime: missing\n'
+    fi
+    if office_renderer_ready; then
+      printf 'LibreOffice Visual Renderer: ready\n'
+    else
+      printf 'LibreOffice Visual Renderer: missing\n'
+    fi
+    printf 'Service user note: user LaunchAgent (%s) is for interactive sessions; production unattended hosts should use a dedicated low-privilege LaunchDaemon.\n' "$service"
+    exit 0 ;;
   logs)
     [[ -f "$log" ]] || fail 'The daemon log does not exist yet.'
     exec tail -n 100 -f "$log" ;;
@@ -222,6 +264,7 @@ case "$command" in
   backup)
     [[ -f "$data/enterprise_agent.db" ]] || fail 'No daemon database to back up.'
     if is_loaded; then
+      drain_before_stop
       resume_service=true
       stop_service
     fi
@@ -231,8 +274,41 @@ case "$command" in
       fail 'Could not create backup.'
     fi
     name="$base/backups/enterprise-agent-$(date -u '+%Y%m%dT%H%M%SZ')-${archive##*.}.tar.gz"
-    mv "$archive" "$name"
-    printf 'Backup saved to %s\n' "$name"
+    mv -f "$archive" "$name"
+    shasum -a 256 "$name" > "$name.sha256"
+    daemon_ver="$("$bin" --version 2>/dev/null | head -n 1 || printf 'unknown')"
+    cat > "$name.manifest.json" <<MANIFEST
+{
+  "created_at_utc": "$(date -u '+%Y-%m-%dT%H:%M:%SZ')",
+  "archive": "${name##*/}",
+  "daemon_version": "$daemon_ver",
+  "workspace_roots": "$EA_WORKSPACE_ROOTS",
+  "note": "Back up external unpushed git repositories and encrypted secret recovery materials separately."
+}
+MANIFEST
+    printf 'Backup saved to %s (checksum: %s.sha256)\n' "$name" "$name"
+    exit ;;
+  restore)
+    [[ -n "$restore_archive" && -f "$restore_archive" ]] || fail 'Provide a valid backup archive path.'
+    ! is_loaded || fail 'Stop the daemon first (mac-mini-daemon.sh stop) before restoring.'
+    if [[ -f "$restore_archive.sha256" ]]; then
+      (cd "$(dirname "$restore_archive")" && shasum -a 256 -c "$(basename "$restore_archive.sha256")") ||
+        fail 'Backup archive SHA-256 verification failed.'
+    fi
+    stage="$(mktemp -d "$base/.restore.XXXXXX")"
+    tar -xzf "$restore_archive" -C "$stage"
+    [[ -f "$stage/data/enterprise_agent.db" ]] || fail 'Backup archive does not contain data/enterprise_agent.db.'
+    if command -v sqlite3 >/dev/null 2>&1; then
+      integrity="$(sqlite3 "$stage/data/enterprise_agent.db" 'PRAGMA quick_check;' || true)"
+      [[ "$integrity" == "ok" ]] || fail "Restored database failed integrity check: $integrity"
+    elif [[ -x "$bin" ]]; then
+      "$bin" preflight --data-dir "$stage/data"
+    fi
+    if [[ -d "$data" ]]; then
+      mv "$data" "$base/data.pre-restore.$(date -u '+%Y%m%dT%H%M%SZ')"
+    fi
+    mv "$stage/data" "$data"
+    printf 'Restored daemon data into %s.\nIsolation reminder: verify egress/connector tokens, disable stale routines, and reconcile worktrees before starting the daemon.\n' "$data"
     exit ;;
 esac
 
@@ -332,7 +408,10 @@ for file in "$bin" "$runner" "$env_file" "$plist"; do
   if [[ -f "$file" ]]; then cp -p "$file" "$stage/old-${file##*/}"; fi
 done
 was_running=false
-if is_loaded; then was_running=true; fi
+if is_loaded; then
+  was_running=true
+  drain_before_stop
+fi
 stop_service
 mv -f "$stage/ea-daemon" "$bin"
 mv -f "$stage/runner" "$runner"

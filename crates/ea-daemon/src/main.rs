@@ -83,6 +83,30 @@ enum Commands {
         #[arg(long, env = "EA_AUTH_TOKEN", hide_env_values = true)]
         auth_token: Option<String>,
     },
+    /// Verify enterprise configuration, storage integrity, tools, and optional model connectivity.
+    Preflight {
+        #[arg(long, env = "EA_DATA_DIR")]
+        data_dir: Option<PathBuf>,
+        /// Probe external OpenAI-compatible or DeepSeek model /models endpoint reachability.
+        #[arg(long)]
+        check_model: bool,
+        #[arg(long, env = "EA_PORT", default_value_t = 9800)]
+        port: u16,
+        #[arg(long, env = "EA_AUTH_TOKEN", hide_env_values = true)]
+        auth_token: Option<String>,
+    },
+    /// Pause new work admission before upgrade/backup and wait for active runs to drain.
+    Drain {
+        #[arg(long, env = "EA_PORT", default_value_t = 9800)]
+        port: u16,
+        #[arg(long, env = "EA_AUTH_TOKEN", hide_env_values = true)]
+        auth_token: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        timeout_secs: u64,
+        /// Resume accepting new work instead of draining.
+        #[arg(long)]
+        resume: bool,
+    },
 }
 
 struct DaemonShutdownHandler {
@@ -356,6 +380,34 @@ fn main() -> anyhow::Result<()> {
                 .build()?;
             rt.block_on(print_status(port, auth_token))?;
         }
+        Commands::Preflight {
+            data_dir,
+            check_model,
+            port,
+            auth_token,
+        } => {
+            let resolved_data = data_dir.unwrap_or_else(default_data_dir);
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(run_preflight_cli(
+                &resolved_data,
+                check_model,
+                port,
+                auth_token,
+            ))?;
+        }
+        Commands::Drain {
+            port,
+            auth_token,
+            timeout_secs,
+            resume,
+        } => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(run_drain_cli(port, auth_token, timeout_secs, resume))?;
+        }
     }
 
     Ok(())
@@ -369,16 +421,71 @@ struct DaemonHealth {
     shell_sandbox: Option<String>,
 }
 
-async fn print_status(port: u16, auth_token: Option<String>) -> anyhow::Result<()> {
-    let client = xai_grok_extra_ca::build_reqwest_client(|b| {
+#[derive(serde::Deserialize)]
+struct ReadinessBusiness {
+    status: String,
+    queued_runs: i64,
+    running_runs: i64,
+    waiting_approval_runs: i64,
+    waiting_child_runs: i64,
+}
+
+#[derive(serde::Deserialize)]
+struct ReadinessInference {
+    model: String,
+    pool_running: usize,
+    pool_pending: usize,
+    max_in_flight: usize,
+    max_pending: usize,
+}
+
+#[derive(serde::Deserialize)]
+struct ReadinessTools {
+    db_bytes: u64,
+    backup_status: String,
+    office_python_configured: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct DaemonReadiness {
+    ready: bool,
+    draining: bool,
+    business: Option<ReadinessBusiness>,
+    inference: Option<ReadinessInference>,
+    tools: Option<ReadinessTools>,
+}
+
+#[derive(serde::Serialize)]
+struct DrainPayload {
+    draining: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct DrainResponse {
+    draining: bool,
+    active_sessions: usize,
+    queued_runs: i64,
+    running_runs: i64,
+    waiting_approval_runs: i64,
+    waiting_child_runs: i64,
+    sqlite_integrity: String,
+}
+
+fn build_local_client(timeout_secs: u64) -> anyhow::Result<reqwest::Client> {
+    Ok(xai_grok_extra_ca::build_reqwest_client(|b| {
         b.no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(3))
-    })?;
+            .timeout(Duration::from_secs(timeout_secs))
+    })?)
+}
+
+async fn print_status(port: u16, auth_token: Option<String>) -> anyhow::Result<()> {
+    let client = build_local_client(3)?;
     let address = format!("http://127.0.0.1:{port}");
+    let token = auth_token.filter(|t| !t.trim().is_empty());
     let mut request = client.get(format!("{address}/api/health"));
-    if let Some(token) = auth_token.filter(|token| !token.trim().is_empty()) {
-        request = request.bearer_auth(token.trim());
+    if let Some(tok) = &token {
+        request = request.bearer_auth(tok.trim());
     }
     let health: DaemonHealth = request
         .send()
@@ -390,7 +497,10 @@ async fn print_status(port: u16, auth_token: Option<String>) -> anyhow::Result<(
     anyhow::ensure!(health.status == "ok", "daemon reported an unhealthy status");
     println!(
         "Daemon is running at {address} (version {}, active sessions: {})",
-        health.version, health.active_sessions.map_or_else(|| "unavailable".to_owned(), |n| n.to_string())
+        health.version,
+        health
+            .active_sessions
+            .map_or_else(|| "unavailable".to_owned(), |n| n.to_string())
     );
     println!(
         "Shell sandbox: {}",
@@ -399,6 +509,153 @@ async fn print_status(port: u16, auth_token: Option<String>) -> anyhow::Result<(
             .as_deref()
             .unwrap_or("not reported by the running daemon")
     );
+
+    let mut ready_req = client.get(format!("{address}/api/readiness"));
+    if let Some(tok) = &token {
+        ready_req = ready_req.bearer_auth(tok.trim());
+    }
+    if let Ok(resp) = ready_req.send().await {
+        if let Ok(r) = resp.json::<DaemonReadiness>().await {
+            println!("Readiness: ready={} draining={}", r.ready, r.draining);
+            if let Some(b) = r.business {
+                println!(
+                    "Queue: status={} queued={} running={} waiting_approval={} waiting_child={}",
+                    b.status, b.queued_runs, b.running_runs, b.waiting_approval_runs, b.waiting_child_runs
+                );
+            }
+            if let Some(i) = r.inference {
+                println!(
+                    "Inference pool: model={} running={}/{} pending={}/{}",
+                    i.model, i.pool_running, i.max_in_flight, i.pool_pending, i.max_pending
+                );
+            }
+            if let Some(t) = r.tools {
+                println!(
+                    "Storage/Tools: db_bytes={} backup={} office_python_configured={}",
+                    t.db_bytes, t.backup_status, t.office_python_configured
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_preflight_cli(
+    data_dir: &std::path::Path,
+    check_model: bool,
+    port: u16,
+    auth_token: Option<String>,
+) -> anyhow::Result<()> {
+    let report = ea_gateway::admin_routes::run_preflight_checks(data_dir)?;
+    println!("Preflight data_dir: {}", report.data_dir);
+    println!(
+        "Preflight config: {} (provider={}, model={})",
+        report.config_status, report.provider_kind, report.model
+    );
+    println!("Preflight sqlite_integrity: {}", report.sqlite_integrity);
+    println!(
+        "Preflight office_python: configured={} ready={}",
+        report.office_python_configured, report.office_python_ready
+    );
+
+    if check_model && report.provider_needs_network_probe {
+        let base_url = report
+            .base_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .context("provider requires base_url for --check-model")?;
+        let probe_url = format!("{}/models", base_url.trim_end_matches('/'));
+        let client = build_local_client(3)?;
+        let resp = client
+            .get(&probe_url)
+            .send()
+            .await
+            .with_context(|| format!("model endpoint probe failed at {probe_url}"))?;
+        anyhow::ensure!(
+            resp.status().is_success() || resp.status() == reqwest::StatusCode::UNAUTHORIZED,
+            "unexpected status {} from model endpoint {probe_url}",
+            resp.status()
+        );
+        println!("Preflight model_probe: reachable ({})", probe_url);
+    }
+
+    // Optional live readiness probe if a daemon is currently running on port.
+    let client = build_local_client(2)?;
+    let mut ready_req = client.get(format!("http://127.0.0.1:{port}/api/readiness"));
+    if let Some(tok) = auth_token.filter(|t| !t.trim().is_empty()) {
+        ready_req = ready_req.bearer_auth(tok.trim());
+    }
+    if let Ok(resp) = ready_req.send().await {
+        println!("Preflight live_readiness_status: {}", resp.status());
+    }
+    println!("Preflight result: ok");
+    Ok(())
+}
+
+async fn run_drain_cli(
+    port: u16,
+    auth_token: Option<String>,
+    timeout_secs: u64,
+    resume: bool,
+) -> anyhow::Result<()> {
+    let client = build_local_client(5)?;
+    let address = format!("http://127.0.0.1:{port}");
+    let token = auth_token.filter(|t| !t.trim().is_empty());
+    let mut req = client
+        .post(format!("{address}/api/admin/drain"))
+        .json(&DrainPayload { draining: !resume });
+    if let Some(tok) = &token {
+        req = req.bearer_auth(tok.trim());
+    }
+    let res: DrainResponse = req
+        .send()
+        .await
+        .with_context(|| format!("failed to contact {address}/api/admin/drain"))?
+        .error_for_status()?
+        .json()
+        .await?;
+    println!(
+        "Drain state: draining={} active_sessions={} queued={} running={} waiting_approval={} waiting_child={} sqlite_integrity={}",
+        res.draining,
+        res.active_sessions,
+        res.queued_runs,
+        res.running_runs,
+        res.waiting_approval_runs,
+        res.waiting_child_runs,
+        res.sqlite_integrity
+    );
+    if resume || res.running_runs == 0 {
+        return Ok(());
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!(
+                "Drain timeout reached after {}s; proceeding with maintenance window",
+                timeout_secs
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut ready_req = client.get(format!("{address}/api/readiness"));
+        if let Some(tok) = &token {
+            ready_req = ready_req.bearer_auth(tok.trim());
+        }
+        if let Ok(resp) = ready_req.send().await {
+            if let Ok(r) = resp.json::<DaemonReadiness>().await {
+                if let Some(b) = r.business {
+                    if b.running_runs == 0 {
+                        println!(
+                            "Drain complete: running=0 queued={} waiting_approval={} waiting_child={}",
+                            b.queued_runs, b.waiting_approval_runs, b.waiting_child_runs
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -486,6 +743,26 @@ mod tests {
             .await
             .expect("pre-stop should trigger daemon shutdown watch")
             .unwrap();
+    }
+
+    #[test]
+    fn preflight_validates_workspace_and_rejects_corrupt_config_or_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = ea_gateway::admin_routes::run_preflight_checks(dir.path()).unwrap();
+        assert_eq!(ok.config_status, "default");
+        assert_eq!(ok.sqlite_integrity, "uninitialized");
+
+        std::fs::write(dir.path().join("config.toml"), "not = [valid toml").unwrap();
+        assert!(ea_gateway::admin_routes::run_preflight_checks(dir.path()).is_err());
+
+        std::fs::remove_file(dir.path().join("config.toml")).unwrap();
+        let state = ea_gateway::GatewayState::initialize(dir.path().to_path_buf(), None).unwrap();
+        drop(state);
+        let initialized = ea_gateway::admin_routes::run_preflight_checks(dir.path()).unwrap();
+        assert_eq!(initialized.sqlite_integrity.to_lowercase(), "ok");
+
+        std::fs::write(dir.path().join("enterprise_agent.db"), b"corrupt-sqlite-header").unwrap();
+        assert!(ea_gateway::admin_routes::run_preflight_checks(dir.path()).is_err());
     }
 }
 

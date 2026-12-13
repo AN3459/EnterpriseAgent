@@ -641,6 +641,19 @@ export class AppRuntime {
       if (boro || !roster.agents.some((a) => a.kind === 'team_bot')) {
         throw new Error('Personal-off roster check failed');
       }
+      const teamBot = roster.agents.find((a) => a.kind === 'team_bot')!;
+      const [depts, proactive, ops, botConnectors] = await Promise.all([
+        this.mainRpc.listDepartments(),
+        this.mainRpc.listProactiveMessages({}),
+        this.mainRpc.getAdminOpsOverview(),
+        this.mainRpc.listAgentConnectors({ agentId: teamBot.id }),
+      ]);
+      if (!Array.isArray(depts) || !Array.isArray(proactive) || !ops.inference_pool || !ops.queue_summary) {
+        throw new Error('Enterprise P7/P8 API smoke check failed');
+      }
+      if ('error' in botConnectors || !Array.isArray(botConnectors.connectors)) {
+        throw new Error('Team Bot connector check failed in personal-off mode');
+      }
     } else {
     if (!boro) throw new Error('Connector smoke test requires a personal Boro');
     const connectors = await this.mainRpc.listAgentConnectors({ agentId: boro.id });

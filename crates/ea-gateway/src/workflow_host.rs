@@ -1159,6 +1159,12 @@ async fn start_workflow_handler(
     Json(req): Json<RunWorkflowRequest>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let caller = signed(&state, &headers)?;
+    if state.is_draining() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Daemon is draining for maintenance".into(),
+        ));
+    }
     let is_member: bool = state
         .departments
         .database()

@@ -126,6 +126,7 @@ pub struct GatewayState {
     pub notifications: Arc<notifications::NotificationStore>,
     pub proactive: Arc<proactive::ProactiveDeliveryService>,
     pub user_push_tx: tokio::sync::broadcast::Sender<(String, UserPushEvent)>,
+    accepting_work: std::sync::atomic::AtomicBool,
 }
 
 impl GatewayState {
@@ -265,6 +266,7 @@ impl GatewayState {
             dream_locks: DashMap::new(),
             group_batches: DashMap::new(),
             self_weak: weak.clone(),
+            accepting_work: std::sync::atomic::AtomicBool::new(true),
         });
         state.proactive.attach(Arc::downgrade(&state));
         for agent in state.departments.pending()?{
@@ -982,6 +984,19 @@ impl GatewayState {
         Some(rec)
     }
 
+    pub fn is_draining(&self) -> bool {
+        !self.accepting_work.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn set_draining(&self, draining: bool) {
+        self.accepting_work
+            .store(!draining, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn shell_sandbox(&self) -> &'static str {
+        self.shell_sandbox
+    }
+
     /// Validates RBAC before delivering a `Submission` to a session, enforces Team Bot escalation
     /// and group-chat `AllowForSession` locks, and coordinates Composite Group Chat routing.
     pub fn submit_with_rbac(
@@ -1005,6 +1020,16 @@ impl GatewayState {
         }
         if matches!(sub.op, Op::DeliverProactiveMessage { .. }) {
             return Err("DeliverProactiveMessage is internal-only".to_string());
+        }
+        if self.is_draining()
+            && matches!(
+                sub.op,
+                Op::UserTurn { .. } | Op::Steer { .. } | Op::SideQuestion { .. }
+            )
+        {
+            return Err(
+                "Daemon is draining for maintenance; new turns are temporarily paused.".to_string(),
+            );
         }
 
         if let Op::UserTurn {
@@ -1887,6 +1912,8 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .merge(identities::routes())
         .route("/api/capabilities", get(capabilities_handler))
         .route("/api/health", get(health_handler))
+        .route("/api/readiness", get(admin_routes::get_readiness))
+        .route("/api/admin/drain", post(admin_routes::post_admin_drain))
         .route("/ws/user", get(notification_routes::user_ws_handler))
         .route(
             "/api/notifications",
@@ -2204,7 +2231,7 @@ fn inherit_endpoint_key(provider: &mut ProviderConfig, previous: &ProviderConfig
     }
 }
 
-fn validate_policy(cfg: &DaemonConfig) -> anyhow::Result<()> {
+pub(crate) fn validate_policy(cfg: &DaemonConfig) -> anyhow::Result<()> {
     let limits=&cfg.inference;
     anyhow::ensure!(limits.max_in_flight>0 && limits.max_pending>0 && limits.max_heavy_tasks_per_user>0
         && limits.task_context_tokens>limits.task_output_tokens && limits.task_output_tokens>0
