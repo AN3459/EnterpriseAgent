@@ -54,6 +54,7 @@ struct BotQueue {
 }
 
 struct Task {
+    durable: bool,
     own_only: bool,
     run: ea_llm::Run,
     view: TeamBotQueueItemView,
@@ -467,7 +468,7 @@ fn combine_queued_front(bot: &mut BotQueue) -> Option<Task> {
         })
         .collect();
 
-    let merge_count = combine_prefix_len(gates, &[]).max(1);
+    let merge_count = if bot.queued.front()?.durable {1} else {combine_prefix_len(gates, &[]).max(1)};
     if merge_count == 1 {
         let mut next = bot.queued.pop_front()?;
         next.activate();
@@ -589,8 +590,22 @@ impl TeamBotWorkCoordinator {
         agent: &AgentProfile,
         handle: &SessionHandle,
         caller: &PrincipalRecord,
+        submission: Submission,
+        summary_prompt: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.submit_inner(state,agent,handle,caller,submission,summary_prompt,None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_inner(
+        &self,
+        state: &Arc<GatewayState>,
+        agent: &AgentProfile,
+        handle: &SessionHandle,
+        caller: &PrincipalRecord,
         mut submission: Submission,
         summary_prompt: Option<&str>,
+        replay: Option<&str>,
     ) -> anyhow::Result<()> {
         let meta = handle.meta.lock().clone();
         let purpose = ea_llm::Run::current().map_or(ea_llm::Purpose::Main, |r| r.context.purpose);
@@ -611,6 +626,12 @@ impl TeamBotWorkCoordinator {
         else {
             return handle.submit(submission);
         };
+        if meta.department_id.is_some() {
+            if client_turn_id.as_deref().is_none_or(|k|k.trim().is_empty()){
+                *client_turn_id=Some(submission.id.clone());
+            }
+            submission.session_id.clone_from(&meta.session_id);
+        }
         client_turn_id.get_or_insert_with(|| format!("tbct_{}", Uuid::new_v4()));
         let task_prompt = summary_prompt.unwrap_or_else(|| {
             if prompt.starts_with("<thread_origin ") {
@@ -625,12 +646,13 @@ impl TeamBotWorkCoordinator {
         run.context.principal_id = Some(caller.id.clone());
         run.context.agent_id = Some(agent.id.clone());
         let task = Task {
+            durable: meta.department_id.is_some(),
             own_only: meta.department_id.is_some(),
             run,
             view: TeamBotQueueItemView {
-                queue_id: format!("tbq_{}", Uuid::new_v4().simple()),
+                queue_id: replay.map(str::to_owned).unwrap_or_else(||format!("tbq_{}", Uuid::new_v4().simple())),
                 agent_id: agent.id.clone(),
-                session_id: meta.session_id,
+                session_id: meta.session_id.clone(),
                 caller_id: caller.id.clone(),
                 caller_display_name: safe_summary(&caller.display_name),
                 caller_employee_id: (!caller.employee_id.is_empty())
@@ -648,7 +670,7 @@ impl TeamBotWorkCoordinator {
                 can_cancel: false,
             },
             handle: handle.clone(),
-            workspace: meta.cwd,
+            workspace: meta.cwd.clone(),
             key: TaskKey::new(task_prompt),
             is_bot_callback,
             submission,
@@ -658,6 +680,13 @@ impl TeamBotWorkCoordinator {
         {
             let mut bot = queue.lock();
             anyhow::ensure!(state.agent_store.get(&agent.id)?.is_some(), "This Team Bot was deleted");
+            if task.durable && replay.is_none() {
+                if !state.executions.accept(&meta,&caller.id,&task.submission,&task.view.queue_id,&task.run)? {
+                    return Ok(());
+                }
+                if matches!(task.submission.op,Op::UserTurn{delivery_mode:Some(DeliveryMode::InterruptAndSend),..})
+                    && bot.active.as_ref().is_some_and(|a|a.view.session_id==meta.session_id) {handle.shutdown();}
+            }
             bot.incoming.push_back(task);
             if bot.admitting {
                 return Ok(());
@@ -691,6 +720,7 @@ impl TeamBotWorkCoordinator {
 
             let mut bot = queue.lock();
             if !state.sessions.contains_key(&task.view.session_id) {
+                if task.durable {state.executions.reject_queued(&task.view.queue_id,"needs_review");}
                 task.emit_dequeued("cancelled");
                 continue;
             }
@@ -759,7 +789,7 @@ impl TeamBotWorkCoordinator {
 
     async fn run(state: Arc<GatewayState>, agent: AgentProfile, queue: Arc<Mutex<BotQueue>>) {
         loop {
-            let (run, handle, submission, client_turn_id, active_queue_id, active_epoch) = {
+            let (run, handle, submission, client_turn_id, active_queue_id, active_epoch, durable, principal) = {
                 let bot = queue.lock();
                 let Some(active) = &bot.active else { return };
                 active.run.stage("bot_queue", (now_ms() - active.view.enqueued_at_ms).max(0) as u64, "admitted");
@@ -769,11 +799,21 @@ impl TeamBotWorkCoordinator {
                     active.submission.clone(),
                     active.client_turn_id(),
                     active.view.queue_id.clone(),
-                    bot.epoch,
+                    bot.epoch, active.durable, active.view.caller_id.clone(),
                 )
             };
+            let lease=if durable {
+                let meta=handle.meta.lock().clone();
+                let authorized=state.sessions.contains_key(&meta.session_id)
+                    && state.department_access(&meta,&principal) && crate::WorkspaceResolver(&state).check(&meta)
+                    && state.agent_store.get(&agent.id).ok().flatten().is_some_and(|a|a.is_visible_to_principal(&state.agent_store.resolve_principal(&principal)));
+                if authorized {state.executions.claim(&active_queue_id).ok().flatten()} else {None}
+            } else {None};
             let mut events = handle.subscribe();
-            let end = match run.enter(|| handle.submit_tracked_turn(submission)) {
+            let end = if durable && lease.is_none(){
+                state.executions.reject_queued(&active_queue_id,"needs_review");
+                TurnEndStatus::Interrupted
+            } else {match run.enter(|| handle.submit_tracked_turn(submission)) {
                 Ok(mut completion) => {
                     let deadline = tokio::time::sleep(Duration::from_secs(600));
                     tokio::pin!(deadline);
@@ -802,12 +842,18 @@ impl TeamBotWorkCoordinator {
                                             format!("tool:{}", safe_summary(&tool_name)));
                                     }
                                     EventMsg::ApprovalRequired { approval_id, .. } if started => {
+                                        if let Some(epoch)=lease {
+                                            state.executions.transition(&active_queue_id,epoch,"running","waiting_approval",None);
+                                        }
                                         pending_approvals.insert(approval_id);
                                         Self::update_step(&state, &agent.id, &queue, TeamBotQueueStatus::WaitingApproval,
                                             "waiting_approval".into());
                                     }
                                     EventMsg::ApprovalResolved { approval_id, .. } if started => {
                                         if pending_approvals.remove(&approval_id) && pending_approvals.is_empty() {
+                                            if let Some(epoch)=lease {
+                                                state.executions.transition(&active_queue_id,epoch,"waiting_approval","running",None);
+                                            }
                                             Self::update_step(&state, &agent.id, &queue, TeamBotQueueStatus::Running,
                                                 "thinking".into());
                                         }
@@ -838,7 +884,8 @@ impl TeamBotWorkCoordinator {
                         error: error.to_string(),
                     }
                 }
-            };
+            }};
+            if let Some(epoch)=lease {state.executions.finish(&active_queue_id,epoch,&end,&run);}
             let unconsumed_interjections = handle.drain_unconsumed_interjections();
             let (completed, has_next) = {
                 let mut bot = queue.lock();
@@ -881,6 +928,7 @@ impl TeamBotWorkCoordinator {
                             let client_turn_id = format!("tbct_{}", Uuid::new_v4());
                             let own_only = payload.handle.meta.lock().department_id.is_some();
                             fallback_tasks.push(Task {
+                                durable:false,
                                 own_only,
                                 run: ea_llm::Run::new(ea_llm::Purpose::Main),
                                 view: TeamBotQueueItemView {
@@ -1001,6 +1049,21 @@ impl TeamBotWorkCoordinator {
         }
     }
 
+    pub(crate) fn cancel_run(&self,agent:&str,id:&str){
+        let Some(queue)=self.bots.get(agent).map(|q|q.clone()) else{return};
+        let mut bot=queue.lock();
+        if let Some(task)=bot.active.as_ref().filter(|t|t.view.queue_id==id) {
+            task.run.cancellation().cancel();
+            task.handle.shutdown();
+        }
+        bot.incoming.retain(|t|t.view.queue_id!=id);
+        if let Some(index)=bot.queued.iter().position(|t|t.view.queue_id==id)
+            && let Some(task)=bot.queued.remove(index) {
+            task.emit_dequeued("cancelled");
+            bot.emit_waiting_positions(None);
+        }
+    }
+
     pub(crate) fn retire(&self, agent_id: &str) {
         if let Some((_, queue)) = self.bots.remove(agent_id) {
             let mut bot = queue.lock();
@@ -1104,6 +1167,7 @@ impl TeamBotWorkCoordinator {
                 return Err(StatusCode::FORBIDDEN);
             }
             let task = bot.queued.remove(index).ok_or(StatusCode::NOT_FOUND)?;
+            if task.durable {state.executions.reject_queued(queue_id,"cancelled");}
             task.emit_dequeued("cancelled");
             bot.emit_waiting_positions(None);
             state.notify_agent_state_changed(&agent.id, &["work", "queue"]);

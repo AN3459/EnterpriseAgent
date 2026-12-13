@@ -1730,7 +1730,8 @@ async fn run_session_actor(
                         changed_at_ms: ea_protocol::now_ms(),
                     });
                 }
-                if turn_started_at.elapsed() >= std::time::Duration::from_secs(15)
+                if matches!(end_status, TurnEndStatus::Completed) && meta.lock().department_id.is_none()
+                    && turn_started_at.elapsed() >= std::time::Duration::from_secs(15)
                     && !title_snap.starts_with("[Routine]")
                     && !explicit_notified.load(std::sync::atomic::Ordering::Relaxed)
                     && let Some(sink) = &notify_sink

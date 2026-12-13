@@ -3302,9 +3302,13 @@ pub async fn submit_session_op(
     if !is_approval && !session_read_allowed(&state, &headers, &caller, &meta) {
         return Err((StatusCode::FORBIDDEN, "access denied to session".to_string()));
     }
-    state
-        .submit_with_rbac(&handle, &caller.id, sub)
-        .map_err(|e| (StatusCode::FORBIDDEN, e))?;
+    let key=crate::execution_store::request_key(&sub);
+    state.submit_with_rbac(&handle, &caller.id, sub)
+        .map_err(|e| (if e=="request_key_conflict" {StatusCode::CONFLICT} else {StatusCode::FORBIDDEN},e))?;
+    if meta.department_id.is_some() && let Some(key)=key
+        && let Some(run)=state.executions.lookup(&id,&caller.id,&key) {
+        return Ok(Json(json!({"accepted":true,"run_id":run})));
+    }
     Ok(Json(json!({ "accepted": true })))
 }
 

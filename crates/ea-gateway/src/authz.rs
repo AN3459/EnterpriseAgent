@@ -143,5 +143,6 @@ pub(crate) async fn employee_boundary(
     {
         signed(&state, request.headers()).map_err(|e| e.0)?;
     }
+    state.recover_runs().await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(next.run(request).await)
 }

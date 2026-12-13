@@ -4,6 +4,9 @@ mod office_routes;
 pub mod tasks;
 pub mod task_routes;
 mod team_bot_queue;
+mod execution_store;
+mod execution_service;
+mod recovery;
 pub mod review_routes;
 pub mod group_routes;
 pub mod channels;
@@ -88,6 +91,7 @@ pub struct GatewayState {
     pub reviews: Arc<ea_extensions::TeamReviewStore>,
     pub channels: Arc<channels::ChannelStore>,
     pub tasks: Arc<tasks::AgentTaskStore>,
+    executions: execution_store::ExecutionStore,
     pub team_bot_queues: Arc<team_bot_queue::TeamBotWorkCoordinator>,
     pub llm: Arc<dyn LlmClient>,
     pub inference_scheduler: Arc<ea_llm::scheduler::ScheduledLlmClient>,
@@ -117,12 +121,13 @@ pub struct GatewayState {
 }
 
 impl GatewayState {
-    fn purge_legacy_routine_sessions(session_store: &SessionStore, data_dir: &Path) {
+    fn purge_legacy_routine_sessions(session_store: &SessionStore, data_dir: &Path, executions:&execution_store::ExecutionStore) {
         let Ok(sessions) = session_store.list() else {
             return;
         };
         for meta in sessions {
             if meta.session_id.starts_with("rtw_") || meta.title.starts_with("[Routine]") {
+                if executions.retain_session(&meta.session_id) {continue;}
                 let _ = session_store.delete(&meta.session_id);
                 let _ = std::fs::remove_dir_all(data_dir.join("sessions").join(&meta.session_id));
             }
@@ -203,7 +208,8 @@ impl GatewayState {
         let channels = Arc::new(channels::ChannelStore::open(&db_path)?);
         let tasks = Arc::new(tasks::AgentTaskStore::open(&db_path)?);
 
-        Self::purge_legacy_routine_sessions(&session_store, &data_dir);
+        let executions=execution_store::ExecutionStore::open(&db_path)?;
+        Self::purge_legacy_routine_sessions(&session_store, &data_dir,&executions);
         let state = Arc::new_cyclic(|weak| Self {
             data_dir,
             binary_mtime_ms,
@@ -227,6 +233,7 @@ impl GatewayState {
             user_push_tx: tokio::sync::broadcast::channel(512).0,
             channels,
             tasks,
+            executions,
             team_bot_queues: Arc::default(),
             llm: inference_scheduler.clone(),
             inference_scheduler,
@@ -256,6 +263,8 @@ impl GatewayState {
     /// Starts the background Cron/Interval routine loop, connects enabled MCP servers,
     /// and watches `data_dir` via `xai-fsnotify` for `SOUL.md` / `MEMORY.md` / `SKILL.md` hot reloads.
     pub fn start_background_services(self: &Arc<Self>) {
+        let recovery=self.clone();
+        tokio::spawn(async move { if recovery.recover_runs().await.is_err() {tracing::error!("Run recovery unavailable");} });
         let exec: Arc<dyn RoutineExecutor> = self.clone();
         self.scheduler.clone().start_loop(exec);
 
@@ -1256,7 +1265,7 @@ impl GatewayState {
                     ..
                 } => match delivery_mode {
                     Some(DeliveryMode::InterruptAndSend) => {
-                        if handle.is_turn_active()
+                        if meta.department_id.is_none() && handle.is_turn_active()
                             && self.team_bot_queues.active_in_session(&agent.id, &meta.session_id)
                         {
                             handle.shutdown();
@@ -1618,6 +1627,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .merge(artifacts::routes())
         .merge(project_workspace::routes())
         .merge(knowledge::routes())
+        .merge(execution_service::routes())
         .merge(identities::routes())
         .route("/api/capabilities", get(capabilities_handler))
         .route("/api/health", get(health_handler))

@@ -1,0 +1,35 @@
+CREATE TABLE IF NOT EXISTS task_runs(
+ run_id TEXT PRIMARY KEY, root_run_id TEXT NOT NULL, task_id TEXT, session_id TEXT NOT NULL,
+ requester_id TEXT NOT NULL, agent_id TEXT NOT NULL, department_id TEXT NOT NULL, project_id TEXT,
+ source TEXT NOT NULL, request_key TEXT NOT NULL, input_digest TEXT NOT NULL, payload_json TEXT NOT NULL,
+ state TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, deadline INTEGER NOT NULL,
+ created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, result_json TEXT,
+ UNIQUE(session_id,requester_id,source,request_key)
+);
+CREATE TABLE IF NOT EXISTS queue_entries(
+ enqueue_seq INTEGER PRIMARY KEY AUTOINCREMENT, queue_id TEXT NOT NULL UNIQUE,
+ run_id TEXT NOT NULL UNIQUE REFERENCES task_runs(run_id), lane_id TEXT NOT NULL,
+ lease_owner TEXT, lease_epoch INTEGER NOT NULL DEFAULT 0, lease_until INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS active_lane ON queue_entries(lane_id) WHERE lease_owner IS NOT NULL;
+CREATE TABLE IF NOT EXISTS run_steps(
+ run_id TEXT NOT NULL REFERENCES task_runs(run_id), revision INTEGER NOT NULL, state TEXT NOT NULL,
+ recorded_at_ms INTEGER NOT NULL, PRIMARY KEY(run_id,revision)
+);
+CREATE TABLE IF NOT EXISTS delivery_outbox(
+ event_key TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES task_runs(run_id), recipient_id TEXT NOT NULL,
+ state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, next_attempt_ms INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS record_run_acceptance AFTER INSERT ON task_runs
+BEGIN
+ INSERT INTO run_steps VALUES(NEW.run_id,NEW.revision,NEW.state,NEW.updated_at_ms);
+END;
+CREATE TRIGGER IF NOT EXISTS record_run_transition AFTER UPDATE OF state ON task_runs WHEN NEW.state!=OLD.state
+BEGIN
+ INSERT INTO run_steps VALUES(NEW.run_id,NEW.revision,NEW.state,NEW.updated_at_ms);
+ UPDATE queue_entries SET lease_owner=NULL,lease_until=NULL WHERE run_id=NEW.run_id
+   AND NEW.state NOT IN ('running','waiting_approval','verifying');
+ INSERT INTO delivery_outbox(event_key,run_id,recipient_id,next_attempt_ms)
+   SELECT NEW.run_id||':'||NEW.revision,NEW.run_id,NEW.requester_id,NEW.updated_at_ms
+   WHERE NEW.state IN ('needs_review','completed','failed','cancelled','interrupted','budget_exceeded');
+END;
