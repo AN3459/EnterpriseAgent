@@ -76,3 +76,4 @@ BEGIN
  WHERE (parent_run_id=NEW.run_id OR child_run_id=NEW.run_id)
  AND status IN ('dispatched','queued');
 END;
+CREATE INDEX IF NOT EXISTS runs_by_root ON task_runs(root_run_id);

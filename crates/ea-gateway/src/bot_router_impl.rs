@@ -359,6 +359,13 @@ impl BotRouter for GatewayBotRouter {
             return Err(BotRouterError::TargetBusy("A Team Bot cannot wait on its own queue".into()));
         }
 
+        let limit = state.config.read().inference.max_subagents_per_task;
+        if let Some(parent) = parent.as_deref() {
+            crate::run_deliveries::check_edge(
+                &state.executions.db.lock(), parent, sender_key, &target.id, limit,
+            ).map_err(|err| BotRouterError::TargetBusy(err.to_string()))?;
+        }
+
         // Enforce 4 per-(sender, target) in-flight & 32 outbound per-attempt circuit-breaker.
         let mut lease = self
             .quota
@@ -477,6 +484,7 @@ impl BotRouter for GatewayBotRouter {
         let caller = state.agent_store.resolve_principal(&req.caller_principal_id);
         let delegation=ea_llm::Run::child(ea_llm::Purpose::Delegation);
         let binding=parent.map(|parent|crate::run_deliveries::Delegation{
+            sender:sender_key,target:&target.id,limit,
             parent,session:&req.sender_session_id,delivery:&delivery_id,mode:mode_label,timeout_secs:req.timeout_secs,
         });
         if let Err(error)=delegation.enter(||state.team_bot_queues.submit_inner(&state, &target, &target_handle, &caller, Submission {

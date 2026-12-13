@@ -1142,21 +1142,22 @@ async fn callbacks_require_a_live_delivery_and_parent() {
         scope.context.root_run_id = scope.context.run_id;
         scope.context.session_id = Some(sid.clone());
         scope.context.principal_id = Some("usr_alice".into());
+        let request = BotSendPromptRequest {
+            sender_session_id: sid.clone(),
+            sender_agent_id: Some(sender.into()),
+            sender_attempt_id: "attempt".into(),
+            caller_principal_id: "usr_alice".into(),
+            sender_workspace_cwd: session.cwd.clone(),
+            target_agent: target.into(),
+            prompt: "hold until released".into(),
+            mode: BotPromptMode::Async,
+            on_busy: BotBusyPolicy::Queue,
+            paths: vec![],
+            timeout_secs: 60,
+            room_session_id: None,
+        };
         let delivery = scope
-            .scope(state.bot_router.send_prompt(BotSendPromptRequest {
-                sender_session_id: sid.clone(),
-                sender_agent_id: Some(sender.into()),
-                sender_attempt_id: "attempt".into(),
-                caller_principal_id: "usr_alice".into(),
-                sender_workspace_cwd: session.cwd.clone(),
-                target_agent: target.into(),
-                prompt: "hold until released".into(),
-                mode: BotPromptMode::Async,
-                on_busy: BotBusyPolicy::Queue,
-                paths: vec![],
-                timeout_secs: 60,
-                room_session_id: None,
-            }))
+            .scope(state.bot_router.send_prompt(request.clone()))
             .await
             .unwrap();
         let child: String = db
@@ -1167,6 +1168,47 @@ async fn callbacks_require_a_live_delivery_and_parent() {
             )
             .unwrap();
         wait_state(&alice, &base, &child, "running").await;
+        if mode == "normal" {
+            let duplicate = scope
+                .scope(state.bot_router.send_prompt(request.clone()))
+                .await
+                .unwrap_err();
+            assert!(
+                duplicate
+                    .to_string()
+                    .contains("Duplicate active delegation"),
+                "{duplicate}"
+            );
+            let mut reverse = request;
+            reverse.sender_agent_id = Some(target.into());
+            reverse.target_agent = sender.into();
+            reverse.sender_session_id = delivery.target_session_id.clone();
+            reverse.sender_workspace_cwd = state
+                .session_store
+                .get(&delivery.target_session_id)
+                .unwrap()
+                .unwrap()
+                .cwd;
+            let mut nested = scope.clone();
+            nested.context.session_id = Some(delivery.target_session_id.clone());
+            nested.context.run_id = child.parse().unwrap();
+            let cycle = nested
+                .scope(state.bot_router.send_prompt(reverse))
+                .await
+                .unwrap_err();
+            assert!(cycle.to_string().contains("Delegation cycle"), "{cycle}");
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM run_deliveries", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM task_runs", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                2
+            );
+        }
         if mode == "cancel" {
             assert_eq!(
                 alice
