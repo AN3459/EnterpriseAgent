@@ -53,6 +53,7 @@ pub(crate) fn binding(
     actor: &PrincipalRecord,
     ctx: &ea_protocol::ExecutionContext,
     now: i64,
+    policy: &ea_policy::SentinelPolicy,
 ) -> rusqlite::Result<Binding> {
     c.query_row("SELECT i.identity_id,s.id,d.owner_principal_id,
         ceiling.may_write OR g.approval_policy='required',d.revision,b.revision,i.revision,k.revision,g.revision,coalesce(x.revision,0),s.spec_json
@@ -75,8 +76,25 @@ pub(crate) fn binding(
         AND (pm.role IN ('owner','editor') OR (pm.role='viewer' AND ceiling.may_write=0))",
         params![actor.id,ctx.agent_id,ctx.grant_id,now,ctx.project_id,ctx.delegation_id,ctx.task_id,ctx.source,
             ctx.department_id,ctx.action,ctx.resource,ctx.connector_id],
-        |r|Ok(Binding{identity:r.get(0)?,server:r.get(1)?,approver:r.get(2)?,approval_required:r.get(3)?,
-            transport_digest:blake3::hash(r.get::<_,String>(10)?.as_bytes()).to_hex().to_string(),versions:[r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?]}))
+        |r| {
+            let spec: String = r.get(10)?;
+            let invalid = || rusqlite::Error::InvalidQuery;
+            let transport = serde_json::from_str(&spec).map_err(|_| invalid())?;
+            let hosts = ea_mcp::store::department_hosts(&transport).map_err(|_| invalid())?;
+            let approval_required = match policy.evaluate_department_connector(&hosts, r.get(3)?) {
+                ea_policy::PolicyVerdict::Deny { .. } => return Err(invalid()),
+                ea_policy::PolicyVerdict::Ask { .. } => true,
+                ea_policy::PolicyVerdict::Allow => false,
+            };
+            Ok(Binding {
+                identity: r.get(0)?,
+                server: r.get(1)?,
+                approver: r.get(2)?,
+                approval_required,
+                transport_digest: blake3::hash(spec.as_bytes()).to_hex().to_string(),
+                versions: [r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?],
+            })
+        })
 }
 
 /// Resolve both WS entry points before loading a session. Reject ambiguous

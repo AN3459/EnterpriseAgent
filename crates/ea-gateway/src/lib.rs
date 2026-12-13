@@ -503,8 +503,10 @@ impl GatewayState {
                 .unwrap_or_else(|| "Workspace".to_string()),
         };
 
+        let legacy_connectors = department_id.is_none();
         let extra_egress_headers: HashMap<String, Vec<(String, String)>> = agent_profile
             .as_ref()
+            .filter(|_| legacy_connectors)
             .map(|a| self.agent_store.build_egress_header_map(&a.id))
             .unwrap_or_default();
 
@@ -547,7 +549,7 @@ impl GatewayState {
                 allowed_egress_hosts: cfg.allowed_egress_hosts,
                 allow_private_egress_ips: cfg.allow_private_egress_ips,
                 audit_store: Some(self.audit_store.clone()),
-                mcp_hub: Some(self.mcp_hub.clone()),
+                mcp_hub: legacy_connectors.then(|| self.mcp_hub.clone()),
                 memory_store: Some(self.memory_store.clone()),
                 review_store: Some(self.reviews.clone()),
                 caller_can_manage_agent,
@@ -687,6 +689,19 @@ impl GatewayState {
         self.bot_router.remove_worker_sessions(&removed_set);
     }
 
+    fn invalidate_department_sessions(&self, department: &str, principal: &str) {
+        let ids: std::collections::HashSet<_> = self.sessions.iter().filter_map(|entry| {
+            let meta = entry.meta.lock();
+            (meta.department_id.as_deref() == Some(department)
+                && (meta.caller_id.as_deref() == Some(principal) || meta.caller_id.is_none()))
+                .then(|| entry.key().clone())
+        }).collect();
+        for sid in &ids {
+            if let Some((_, handle)) = self.sessions.remove(sid) { handle.retire(); }
+        }
+        self.bot_router.remove_worker_sessions(&ids);
+    }
+
     fn retire_team_bot(&self, agent_id: &str) {
         let removed: std::collections::HashSet<String> = self.sessions.iter()
             .filter(|entry| entry.value().meta.lock().agent_id.as_deref() == Some(agent_id))
@@ -732,9 +747,11 @@ impl GatewayState {
         if meta.agent_kind == Some(AgentKind::TeamBot) && agent_profile.is_none() {
             return None;
         }
+        let legacy_connectors = meta.department_id.is_none();
         let extra_egress_headers = meta
             .agent_id
             .as_deref()
+            .filter(|_| legacy_connectors)
             .map(|aid| self.agent_store.build_egress_header_map(aid))
             .unwrap_or_default();
         let caller_profile = meta
@@ -757,7 +774,7 @@ impl GatewayState {
                 allowed_egress_hosts: cfg.allowed_egress_hosts,
                 allow_private_egress_ips: cfg.allow_private_egress_ips,
                 audit_store: Some(self.audit_store.clone()),
-                mcp_hub: Some(self.mcp_hub.clone()),
+                mcp_hub: legacy_connectors.then(|| self.mcp_hub.clone()),
                 memory_store: Some(self.memory_store.clone()),
                 review_store: Some(self.reviews.clone()),
                 caller_can_manage_agent,
@@ -2140,9 +2157,15 @@ async fn list_audit_handler(
     if !state.is_authorized(&headers, None) {
         return Err(StatusCode::UNAUTHORIZED);
     }
+    if state.departments.has_jobs() {
+        let caller = authz::signed(&state, &headers).map_err(|e| e.0)?;
+        if !caller.system_role.can_configure_system() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
     let rows = state
         .audit_store
-        .list_recent(q.session_id.as_deref(), q.limit.unwrap_or(100))
+        .list_recent(q.session_id.as_deref(), q.limit.unwrap_or(100).min(500))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(rows))
 }
@@ -2173,11 +2196,18 @@ async fn ws_handler(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let caller_id = principal.id.clone();
+    let legacy_open = state.is_open_legacy_request(&headers) && !has_explicit_query_identity;
+    if !legacy_open && !state.sessions.contains_key(&q.session_id) {
+        let Ok(Some(meta)) = state.session_store.get(&q.session_id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if !state.can_read_session(&principal, &meta) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
     let Some(handle) = state.ensure_session_loaded(&q.session_id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let legacy_open =
-        state.is_open_legacy_request(&headers) && !has_explicit_query_identity;
     if !legacy_open && !state.can_read_session(&principal, &handle.meta.lock().clone()) {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -2196,9 +2226,14 @@ async fn handle_ws_connection(
     let (mut ws_tx, mut ws_rx) = socket.split();
     let has_login = session_token.is_some();
     let mut auth_rx = state.user_push_tx.subscribe();
-    if session_token.as_deref().is_some_and(|token| !state.agent_store.is_auth_session_active(token, &caller_id)) {
-        return;
-    }
+    let can_stream = || {
+        session_token.as_deref().map_or_else(
+            || !state.mcp_hub.has_private_history() && !state.departments.has_jobs(),
+            |token| state.agent_store.is_auth_session_active(token, &caller_id)
+                && state.can_read_session(&state.agent_store.resolve_principal(&caller_id), &handle.meta.lock().clone()),
+        )
+    };
+    if !can_stream() { return; }
 
     // Subscribe BEFORE reading rollout.jsonl so no event falls in the gap.
     let mut live_rx = handle.subscribe();
@@ -2206,9 +2241,7 @@ async fn handle_ws_connection(
 
     let mut last_sent_seq = after_seq;
     for ev in replay {
-        if (!has_login && state.mcp_hub.has_private_history())
-            || session_token.as_deref().is_some_and(|token| !state.agent_store.is_auth_session_active(token, &caller_id))
-        { return; }
+        if !can_stream() { return; }
         if ev.seq > last_sent_seq {
             last_sent_seq = ev.seq;
             if let Ok(txt) = serde_json::to_string(&ev)
@@ -2221,6 +2254,7 @@ async fn handle_ws_connection(
 
     // Send current session snapshot as seq=0 synthetic sync if connecting fresh (after_seq == 0)
     if after_seq == 0 {
+        if !can_stream() { return; }
         let mut meta = handle.meta.lock().clone();
         meta.provider = meta.provider.redacted();
         let sync_ev = Event {
@@ -2242,7 +2276,7 @@ async fn handle_ws_connection(
     let event_token = session_token.clone();
     let event_handle = handle.clone();
     let mut send_task = tokio::spawn(async move {
-        let allowed = || event_token.as_deref().is_none_or(|token| {
+        let allowed = || event_token.as_deref().map_or_else(|| !event_state.departments.has_jobs(), |token| {
             event_state.agent_store.is_auth_session_active(token, &event_caller)
                 && event_state.can_read_session(
                     &event_state.agent_store.resolve_principal(&event_caller),
@@ -2314,11 +2348,7 @@ async fn handle_ws_connection(
             _ = &mut send_task => return,
         };
         let Some(Ok(msg)) = incoming else { break };
-        if (!has_login && state.mcp_hub.has_private_history())
-            || session_token.as_deref().is_some_and(|token| !state.agent_store.is_auth_session_active(token, &caller_id))
-        {
-            break;
-        }
+        if !can_stream() { break; }
         match msg {
             Message::Text(text) => {
                 if let Ok(sub) = serde_json::from_str::<Submission>(&text) {

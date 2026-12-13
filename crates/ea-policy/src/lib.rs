@@ -190,6 +190,21 @@ impl SentinelPolicy {
         }
     }
 
+    /// Business grants are checked by the gateway first. Temporary shell or
+    /// egress grants from another operation cannot authorize a service identity.
+    pub fn evaluate_department_connector(&self, hosts: &[String], needs_approval: bool) -> PolicyVerdict {
+        if hosts.is_empty() || hosts.iter().any(|host| host.trim().is_empty()) {
+            return PolicyVerdict::Deny { reason: "Missing connector destination".into() };
+        }
+        let allowed = self.global_egress_allowlist.lock();
+        if needs_approval || self.preset() == SecurityPreset::StrictAsk
+            || hosts.iter().any(|host| !allowed.contains(&normalize_domain(host)))
+        {
+            return PolicyVerdict::Ask { reason: "Department connector approval required".into() };
+        }
+        PolicyVerdict::Allow
+    }
+
     pub fn is_egress_allowed(&self, hostname: &str) -> bool {
         let lower = normalize_domain(hostname);
         if self.session_egress_grants.contains(&lower) {

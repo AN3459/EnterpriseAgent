@@ -34,6 +34,20 @@ fn department_servers_cannot_be_resolved_as_agent_or_global() {
         global.owner_department_id = Some(dept.into());
         store.save(&global).unwrap();
     }
+    let mut unsafe_server = global.clone();
+    unsafe_server.id = "unsafe".into();
+    unsafe_server.name = "Inline".into();
+    unsafe_server.spec = McpTransportSpec::Http {
+        url: "https://example.invalid".into(),
+        headers: [("Authorization".to_string(), "Bearer mock_only".to_string())].into(),
+    };
+    assert!(store.save(&unsafe_server).is_err());
+    assert!(
+        store
+            .department_record("finance", "unsafe")
+            .unwrap()
+            .is_none()
+    );
     drop(store);
     let store = McpStore::open(&path).unwrap();
     assert_eq!(store.list().unwrap().len(), 2);
@@ -322,6 +336,28 @@ async fn reauthorize_at_dispatch_and_bind_approval_to_exact_request() {
     assert_eq!(count.load(Ordering::SeqCst), 1);
     let audit:String=c.query_row("SELECT status FROM connector_receipts WHERE principal_id='usr_bob' AND approval_id=? AND receipt_hash IS NOT NULL",[approval],|r|r.get(0)).unwrap();
     assert_eq!(audit, "completed");
+    let audit_url = format!("{}/audit", url.strip_suffix("/departments").unwrap());
+    assert_eq!(
+        http.get(&audit_url)
+            .headers(bob.clone())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let log = admin
+        .get(&audit_url)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(log.contains("department_connector") && log.contains("request1"));
+    assert!(!log.contains("original") && !log.contains("external-receipt"));
     c.execute("UPDATE departments SET leader_agent_id='agt_team_release_steward',revision=revision+1 WHERE id='eng'",[]).unwrap();
     assert!(
         state

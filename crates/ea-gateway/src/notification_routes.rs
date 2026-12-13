@@ -200,7 +200,7 @@ async fn user_ws_connection(socket: WebSocket, state: Arc<GatewayState>, caller_
                 }
             }
             push = push_rx.recv() => {
-                if !has_login && state.mcp_hub.has_private_history() { break; }
+                if !has_login && (state.mcp_hub.has_private_history() || state.departments.has_jobs()) { break; }
                 match push {
                     Ok((target, event)) if target == caller_id || target == "*" => {
                         let revoked = session_token.as_deref().is_some_and(|token|

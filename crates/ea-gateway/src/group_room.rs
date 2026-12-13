@@ -618,8 +618,13 @@ pub async fn ensure_group_worker_session(
     group_profile: &AgentProfile,
     member: &AgentProfile,
     all_members: &[AgentProfile],
-    _caller_id: &str,
+    caller_id: &str,
 ) -> anyhow::Result<SessionHandle> {
+    let department = state.departments.department_of(&member.id)?;
+    if let Some(id) = &department {
+        anyhow::ensure!(state.departments.active_member(id, &member.id, caller_id),
+            "Department membership required");
+    }
     let room_meta = room_handle.meta.lock().clone();
     let cache_key = (
         format!("room_worker:{}", room_meta.session_id),
@@ -684,6 +689,7 @@ pub async fn ensure_group_worker_session(
     worker_meta.title = format!("[Group Worker] @{} in {}", member.handle, group_profile.name);
     worker_meta.mode = member.default_mode;
     worker_meta.security = member.default_security;
+    worker_meta.department_id = department.clone();
     worker_meta.agent_id = Some(worker_profile.id.clone());
     worker_meta.agent_kind = Some(worker_profile.kind);
     // Shared group workers serve every human in the room and never belong to one employee.
@@ -692,7 +698,7 @@ pub async fn ensure_group_worker_session(
     worker_meta.last_seq = 0;
 
     let cfg = state.config.read().clone();
-    let extra_egress_headers = if is_group_boro {Default::default()}else{state.agent_store.build_egress_header_map(&member.id)};
+    let extra_egress_headers = if is_group_boro || department.is_some() {Default::default()}else{state.agent_store.build_egress_header_map(&member.id)};
     let worker_handle = SessionHandle::spawn(
         worker_meta,
         SessionRuntimeConfig {
@@ -707,7 +713,7 @@ pub async fn ensure_group_worker_session(
             allowed_egress_hosts: cfg.allowed_egress_hosts,
             allow_private_egress_ips: cfg.allow_private_egress_ips,
             audit_store: Some(state.audit_store.clone()),
-            mcp_hub: Some(state.mcp_hub.clone()),
+            mcp_hub: department.is_none().then(|| state.mcp_hub.clone()),
             memory_store: Some(state.memory_store.clone()),
             review_store: Some(state.reviews.clone()),
             // Group workers are reused across human speakers; never bake one caller's manager

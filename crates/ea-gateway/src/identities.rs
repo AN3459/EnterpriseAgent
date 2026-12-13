@@ -285,6 +285,11 @@ fn digest(
     blake3::hash(&bytes).to_hex().to_string()
 }
 impl GatewayState {
+    fn connector_policy(&self) -> ea_policy::SentinelPolicy {
+        let config = self.config.read();
+        ea_policy::SentinelPolicy::new(config.security, config.allowed_egress_hosts.clone(), None)
+    }
+
     /// Both identities are resolved from live sessions. The approval is bound to the
     /// full request, its arguments and every version used in the authorization check.
     pub fn approve_connector_action(
@@ -301,7 +306,8 @@ impl GatewayState {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         let now = now_ms();
-        let binding = authz::binding(&tx, &actor, ctx, now).map_err(|_| denied())?;
+        let binding = authz::binding(&tx, &actor, ctx, now, &self.connector_policy())
+            .map_err(|_| denied())?;
         if !binding.approval_required || binding.approver != approver.id || actor.id == approver.id
         {
             return Err(denied());
@@ -337,7 +343,8 @@ impl GatewayState {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(storage)?;
             let now = now_ms();
-            let binding = authz::binding(&tx, &actor, ctx, now).map_err(|_| denied())?;
+            let binding = authz::binding(&tx, &actor, ctx, now, &self.connector_policy())
+                .map_err(|_| denied())?;
             let digest = digest(&actor, ctx, &binding, &args);
             if binding.approval_required {
                 if tx.execute("UPDATE connector_approvals SET used_at_ms=?1 WHERE approval_id=?2 AND digest=?3
@@ -351,6 +358,33 @@ impl GatewayState {
             tx.commit().map_err(storage)?;
             binding.server
         };
+        // Keep raw arguments and transport details out of the general audit feed.
+        if self
+            .audit_store
+            .record(
+                &ctx.task_id,
+                &actor.id,
+                "department_connector",
+                &ctx.request_id,
+                if approval_id.is_some() {
+                    "approved"
+                } else {
+                    "allowed"
+                },
+                &ctx.department_id,
+            )
+            .is_err()
+        {
+            self.identities
+                .0
+                .lock()
+                .execute(
+                    "UPDATE connector_receipts SET status='not_sent' WHERE request_id=?",
+                    [&ctx.request_id],
+                )
+                .map_err(storage)?;
+            return Err(denied());
+        }
         let result = dispatch(server, ctx.action.clone(), args).await;
         let hash = result
             .as_ref()

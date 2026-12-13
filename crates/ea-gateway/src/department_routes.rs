@@ -149,6 +149,10 @@ async fn member(
             Change::Member(&pid, &req.role, req.active, req.is_primary),
         )
         .map_err(fail)?;
+    if !req.active {
+        s.notify_permissions_updated(&pid, "department_membership_changed");
+        s.invalidate_department_sessions(&id, &pid);
+    }
     view(&s, &actor, &id)
 }
 #[derive(Deserialize)]
@@ -172,6 +176,8 @@ async fn bind(
             Change::Bind(&agent, &req.job_code),
         )
         .map_err(fail)?;
+    // Existing workers and routines were created with the legacy connector scope.
+    s.retire_team_bot(&agent);
     view(&s, &actor, &id)
 }
 

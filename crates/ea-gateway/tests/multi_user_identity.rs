@@ -508,10 +508,30 @@ async fn department_sessions_require_live_membership_and_server_settings() {
     let mut request = pty.into_client_request().unwrap();
     request.headers_mut().insert("x-ea-session-token",alice.session_token.parse().unwrap());
     assert!(matches!(connect_async(request).await,Err(Error::Http(r)) if r.status()==403));
-    db.execute("UPDATE department_members SET status='inactive' WHERE principal_id='usr_bob'",[]).unwrap();
+    use futures_util::StreamExt;
+    let url = format!("{ws}/ws?session_id={}&session_token={}", session.session_id,bob.session_token);
+    let (mut socket,_) = connect_async(&url).await.unwrap();
+    // Drain history up to the synthetic sync boundary before revoking access.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let frame = socket.next().await.unwrap().unwrap();
+            let event: Event = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            if event.seq == 0 && matches!(event.msg, EventMsg::SessionConfigured { .. }) { break; }
+        }
+    }).await.unwrap();
+    client.put(format!("{base}/api/departments/eng/members/usr_bob"))
+        .header("x-ea-session-token",&alice.session_token)
+        .json(&json!({"role":"member","active":false,"expected_revision":1}))
+        .send().await.unwrap().error_for_status().unwrap();
+    assert!(!state.sessions.contains_key(&session.session_id));
+    tokio::time::timeout(Duration::from_secs(3),async {
+        while let Some(Ok(frame)) = socket.next().await {
+            if frame.is_close() { break; }
+            assert!(!frame.is_text(), "unexpected message after revocation");
+        }
+    }).await.unwrap();
     let result = client.get(&sessions).header("x-ea-session-token",&bob.session_token)
         .send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
     assert!(!result.contains(&session.session_id));
-    let url = format!("{ws}/ws?session_id={}&session_token={}", session.session_id,bob.session_token);
     assert!(matches!(connect_async(url).await,Err(Error::Http(r)) if r.status()==403));
 }

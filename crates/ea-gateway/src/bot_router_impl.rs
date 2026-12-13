@@ -129,6 +129,13 @@ impl GatewayBotRouter {
         fallback_cwd: &PathBuf,
         room_session_id: Option<&str>,
     ) -> Result<SessionHandle, BotRouterError> {
+        let department = state.departments.department_of(&target.id)
+            .map_err(|e| BotRouterError::Internal(e.to_string()))?;
+        if let Some(id) = &department
+            && !state.departments.active_member(id, &target.id, caller_principal_id)
+        {
+            return Err(BotRouterError::Unauthorized("Department membership required".into()));
+        }
         let scope_key = room_session_id
             .map(|r| format!("room:{r}"))
             .unwrap_or_else(|| caller_principal_id.to_string());
@@ -166,6 +173,9 @@ impl GatewayBotRouter {
                 .map_err(|e| BotRouterError::Internal(e.to_string()));
             }
 
+            if department.is_some() {
+                return Err(BotRouterError::Unauthorized("Verified group required".into()));
+            }
             let worker_sid = format!("gw_{}", &Uuid::new_v4().to_string()[..10]);
             let mut worker_meta = room_handle.meta.lock().clone();
             worker_meta.session_id = worker_sid.clone();
@@ -233,7 +243,7 @@ impl GatewayBotRouter {
             .create_session_for_agent(
                 Some(format!("@{} · Bot Session", target.handle)),
                 (target.kind != AgentKind::TeamBot).then(|| fallback_cwd.clone()),
-                Some(target.default_mode),
+                department.is_none().then_some(target.default_mode),
                 None,
                 None,
                 Some(target.id.clone()),

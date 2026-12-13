@@ -7,6 +7,43 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 const SELECT: &str = "SELECT id, owner_id, name, preset_id, account_identity,
     enabled, spec_json, created_at_ms,owner_kind FROM mcp_servers";
 
+/// Department transports never carry inline credentials or executable commands.
+/// The same validation is used when an existing row is authorized for dispatch.
+pub fn department_hosts(spec: &McpTransportSpec) -> anyhow::Result<Vec<String>> {
+    anyhow::ensure!(
+        spec.secret_values().is_empty(),
+        "Department credentials must be stored separately"
+    );
+    let endpoints = match spec {
+        McpTransportSpec::Http { url, headers } if headers.is_empty() => vec![url],
+        McpTransportSpec::BuiltinGitea { base_url, .. } => vec![base_url],
+        McpTransportSpec::BuiltinOutlook {
+            graph_base_url,
+            authority_base_url,
+            ..
+        } => vec![graph_base_url, authority_base_url],
+        _ => anyhow::bail!("Unsupported department transport"),
+    };
+    endpoints
+        .into_iter()
+        .map(|endpoint| {
+            let url = url::Url::parse(endpoint)?;
+            anyhow::ensure!(
+                url.scheme() == "https"
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none(),
+                "Invalid department endpoint"
+            );
+            Ok(url
+                .host_str()
+                .ok_or_else(|| anyhow::anyhow!("Missing department host"))?
+                .to_owned())
+        })
+        .collect()
+}
+
 pub struct McpStore {
     conn: Mutex<Connection>,
 }
@@ -67,7 +104,10 @@ impl McpStore {
         {
             ConnectorOwner::Global => ("global", String::new()),
             ConnectorOwner::Agent(id) => ("agent", id),
-            ConnectorOwner::Department(id) => ("department", id),
+            ConnectorOwner::Department(id) => {
+                department_hosts(&record.spec)?;
+                ("department", id)
+            }
         };
         let changed = tx.execute(
             "INSERT INTO mcp_servers (id, owner_id, name, preset_id, account_identity,
@@ -76,7 +116,10 @@ impl McpStore {
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, enabled = excluded.enabled,
                  spec_json = excluded.spec_json, preset_id = excluded.preset_id,
                  account_identity = excluded.account_identity
-             WHERE mcp_servers.owner_kind=excluded.owner_kind AND mcp_servers.owner_id=excluded.owner_id",
+             WHERE mcp_servers.owner_kind=excluded.owner_kind AND mcp_servers.owner_id=excluded.owner_id
+                AND (excluded.owner_kind!='department' OR
+                    (mcp_servers.spec_json=excluded.spec_json AND mcp_servers.account_identity=excluded.account_identity
+                     AND mcp_servers.preset_id=excluded.preset_id))",
             params![
                 record.id,
                 owner,
