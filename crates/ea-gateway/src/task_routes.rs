@@ -52,6 +52,20 @@ fn runtime_state(state: &GatewayState, rec: &crate::tasks::AgentTaskRecord) -> (
     if rec.status == "done" {
         return ("done".to_string(), unread);
     }
+    if meta.as_ref().is_some_and(|m| m.department_id.is_some()) {
+        match state.executions.task_runtime(rec) {
+            Ok(Some(status)) => {
+                let runtime = match status.as_str() {
+                    "accepted" | "queued" | "running" | "verifying" | "waiting_child" => "in_progress",
+                    "completed" | "cancelled" => "idle",
+                    _ => "blocked",
+                };
+                return (runtime.into(), unread);
+            }
+            Err(_) => return ("blocked".into(), unread),
+            Ok(None) => {}
+        }
+    }
     if let Some(handle) = state.sessions.get(&rec.thread_session_id) {
         if handle.has_any_pending_approval() {
             return ("blocked".to_string(), unread);
@@ -275,7 +289,8 @@ pub async fn create_task_thread(
             m.parent_session_id = req.parent_session_id.clone();
             m.task_id = Some(task.task_id.clone());
             m.updated_at_ms = now_ms();
-            let _ = state.session_store.upsert(&m);
+            state.session_store.upsert(&m)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             drop(m);
         }
         let origin = parent_meta.as_ref().map(|parent| {
@@ -297,7 +312,8 @@ pub async fn create_task_thread(
             (None, None) => None,
         };
         if let Some(prompt) = prompt {
-            let _ = submit_initial_prompt(&state, &handle, &meta.session_id, &caller, prompt);
+            submit_initial_prompt(&state, &handle, &meta.session_id, &caller, prompt)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
         }
     }
 

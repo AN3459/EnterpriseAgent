@@ -271,3 +271,31 @@ impl ExecutionStore {
         Ok(())
     }
 }
+
+impl ExecutionStore {
+    // Keep the user's open/done choice independent of the latest model turn.
+    // An earlier active execution takes precedence over newer queued inputs.
+    pub fn task_runtime(
+        &self,
+        task: &crate::tasks::AgentTaskRecord,
+    ) -> rusqlite::Result<Option<String>> {
+        self.db
+            .lock()
+            .query_row(
+                "SELECT r.state FROM task_runs r JOIN queue_entries q USING(run_id)
+             WHERE r.task_id=? AND r.requester_id=? AND r.agent_id=? AND r.session_id=?
+             ORDER BY CASE WHEN r.state IN ('waiting_input','waiting_approval') THEN 0
+                           WHEN r.state IN ('running','verifying','waiting_child') THEN 1
+                           WHEN r.state IN ('accepted','queued') THEN 2 ELSE 3 END,
+                      q.enqueue_seq DESC LIMIT 1",
+                params![
+                    task.task_id,
+                    task.owner_principal_id,
+                    task.agent_id,
+                    task.thread_session_id
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+}

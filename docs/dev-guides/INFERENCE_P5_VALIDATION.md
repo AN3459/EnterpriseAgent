@@ -39,3 +39,11 @@
 - uncertain 表示进程退出或无法确认缓冲内容。禁止用 resume 重做该输入。当前仍只支持单网关。
 
 本轮 durable_run_recovery（5）、team_bot_busy_delivery_e2e（4）、team_bot_shared_workspace_and_queue（8）共 17 项通过，覆盖重复请求、内容冲突、跨员工访问、审批后同回合读取、独立队首回退和重启后拒绝重放。
+
+## 任务线程与执行历史
+
+`GET /api/sessions/{id}/runs` 限本人已授权的部门会话。按接单顺序倒序返回至多 50 条执行摘要，使用末条 run_id 作为 before 查询下一页。列表不返回输入正文、结果正文、全局排队序号。执行详情和步骤仍逐次鉴权。
+
+任务线程的人工 open/done 选择保留。未关闭的线程优先反映审批等待、运行、排队和最近一次执行的复核状态。复核和失败沿用旧客户端的 blocked 表示，具体原因通过执行记录查询。
+
+本轮 durable_run_recovery（6）、team_bot_completion（5）、workspace_visibility_matrix（3）共 14 项通过。新增验证同线程两次执行、按本人分页、跨员工隔离、撤权后拒绝查询和待核对状态。

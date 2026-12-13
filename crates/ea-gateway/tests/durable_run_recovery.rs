@@ -886,3 +886,73 @@ async fn steer_receipt_tracks_consumed_and_promoted_inputs() {
         );
     }
 }
+
+#[tokio::test]
+async fn task_thread_projects_durable_work_and_private_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, alice, bob) = start(dir.path(), true).await;
+    let tasks = format!("{base}/agents/agt_team_sec_fixer/tasks");
+    let task: Value = alice
+        .post(&tasks)
+        .json(&json!({"title":"Run history","initial_prompt":"hold until released"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(task["runtime_state"], "in_progress");
+    let sid = task["thread_session_id"].as_str().unwrap();
+    let history = format!("{base}/sessions/{sid}/runs");
+    let read = |url: String| alice.get(url).send();
+    let initial: Vec<Value> = read(history.clone())
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0]["task_id"], task["task_id"]);
+    let first = initial[0]["run_id"].as_str().unwrap();
+    wait_state(&alice, &base, first, "running").await;
+    let second = submit(&alice, &base, sid, "two", "resume once")
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    let id = second["run_id"].as_str().unwrap();
+    let rows: Vec<Value> = read(history.clone()).await.unwrap().json().await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["run_id"], id);
+    assert_eq!(rows[0]["state"], "queued");
+    assert!(!json!(rows).to_string().contains("resume once"));
+    let prev: Vec<Value> = read(format!("{history}?before={id}"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prev.len(), 1);
+    assert_eq!(prev[0]["run_id"], first);
+    assert_eq!(bob.get(&history).send().await.unwrap().status(), 404);
+    std::fs::write(dir.path().join("release"), "").unwrap();
+    wait_state(&alice, &base, id, "needs_review").await;
+    let open: Vec<Value> = read(tasks.clone()).await.unwrap().json().await.unwrap();
+    assert_eq!(open[0]["status"], "open");
+    assert_eq!(open[0]["runtime_state"], "blocked");
+    let db = rusqlite::Connection::open(dir.path().join("enterprise_agent.db")).unwrap();
+    db.execute(
+        "DELETE FROM department_members WHERE principal_id='usr_alice'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(read(history).await.unwrap().status(), 404);
+    assert_eq!(
+        read(format!("{base}/runs/{id}")).await.unwrap().status(),
+        404
+    );
+}

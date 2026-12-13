@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 pub fn routes() -> Router<Arc<GatewayState>> {
     Router::new()
+        .route("/api/sessions/{id}/runs", get(session_runs))
         .route("/api/runs/{id}", get(status))
         .route("/api/runs/{id}/steps", get(steps))
         .route("/api/runs/{id}/cancel", post(cancel))
@@ -143,4 +144,55 @@ async fn resume(
         });
     }
     Ok(StatusCode::ACCEPTED)
+}
+
+#[derive(Deserialize)]
+struct HistoryPage {
+    before: Option<String>,
+}
+
+// Return IDs and state only. Evidence and steps require a fresh run-level
+// authorization check, even for a viewer who has already paged through history.
+async fn session_runs(
+    State(s): State<Arc<GatewayState>>,
+    h: HeaderMap,
+    Path(sid): Path<String>,
+    axum::extract::Query(page): axum::extract::Query<HistoryPage>,
+) -> Result<Json<Vec<Value>>, StatusCode> {
+    let actor = signed(&s, &h).map_err(|e| e.0)?;
+    let meta = s
+        .session_store
+        .get(&sid)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .filter(|meta| {
+            meta.department_id.is_some()
+                && meta.caller_id.as_ref() == Some(&actor.id)
+                && s.can_read_session(&actor, meta)
+        })
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let db = s.executions.db.lock();
+    let internal = |_: rusqlite::Error| StatusCode::INTERNAL_SERVER_ERROR;
+    let mut query = db
+        .prepare(
+            "SELECT r.run_id,r.state,r.revision,r.source,r.created_at_ms,r.updated_at_ms,
+        r.task_id,l.parent_run_id,l.kind
+        FROM task_runs r JOIN queue_entries q USING(run_id) LEFT JOIN run_links l USING(run_id)
+        WHERE r.session_id=? AND r.requester_id=? AND r.department_id=? AND r.agent_id=?
+        AND r.project_id IS ? AND (?6 IS NULL OR q.enqueue_seq<(
+            SELECT prev.enqueue_seq FROM queue_entries prev JOIN task_runs p USING(run_id)
+            WHERE p.run_id=?6 AND p.session_id=?1 AND p.requester_id=?2
+            AND p.department_id=?3 AND p.agent_id=?4 AND p.project_id IS ?5))
+        ORDER BY q.enqueue_seq DESC LIMIT 50",
+        )
+        .map_err(internal)?;
+    let rows=query.query_map(params![sid,actor.id,meta.department_id,meta.agent_id,meta.project_id,page.before],|r|
+        Ok(json!({
+            "run_id":r.get::<_,String>(0)?, "state":r.get::<_,String>(1)?, "revision":r.get::<_,i64>(2)?,
+            "source":r.get::<_,String>(3)?, "created_at_ms":r.get::<_,i64>(4)?, "updated_at_ms":r.get::<_,i64>(5)?,
+            "task_id":r.get::<_,Option<String>>(6)?, "parent_run_id":r.get::<_,Option<String>>(7)?,
+            "link":r.get::<_,Option<String>>(8)?
+        }))).map_err(internal)?;
+    rows.collect::<rusqlite::Result<_>>()
+        .map(Json)
+        .map_err(internal)
 }

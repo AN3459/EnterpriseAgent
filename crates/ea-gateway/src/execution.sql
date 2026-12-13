@@ -58,3 +58,4 @@ CREATE TABLE IF NOT EXISTS run_links(
  CHECK(run_id<>parent_run_id)
 );
 CREATE INDEX IF NOT EXISTS linked_inputs ON run_links(parent_run_id,kind);
+CREATE INDEX IF NOT EXISTS runs_by_task ON task_runs(task_id,requester_id,session_id);
