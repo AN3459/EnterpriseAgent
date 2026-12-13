@@ -1,0 +1,21 @@
+EnterpriseAgent 增量重构交接  2026-12-13
+
+分支 main，远端 origin/main。先用 git status -sb 和 git log -5 --oneline 确认进度。
+主指南在 docs/dev-guides/DEPARTMENT_LEADER_TEAM_BOT_AND_INFERENCE_SCHEDULING_DEV_GUIDE.md。
+开发约定见根目录 AGENTS.md、DEVELOPMENT_CONVENTIONS.md。按用户要求，每阶段只跑变更相关验证，通过后提交并推送。所有阶段结束后再做全量验证。
+
+当前在 P5 收尾，已先做 P6 的部分委派保护。P0 至 P4 已有增量提交，阶段限制和测试记录见同目录 INFERENCE_P0_BASELINE.md 及 INFERENCE_P*_VALIDATION.md。生产企业模式未开放。
+
+P5 已落地部门 Team Bot 持久接单、去重、租约、审批单次消费、受限恢复、插入消息追踪、任务历史和迟到回调拦截。六个进程退出时点均已用模拟模型和连接器验证。已启动或无法判断外部结果的任务转人工核对，不能直接重发。
+
+建议按以下顺序接手。
+1. 先对照指南 8.2 至 8.4 收尾 P5。重点看 crates/ea-gateway/src/execution_store.rs、run_approvals.rs、recovery.rs 和 run_deliveries.rs。补可安全重建的审批动作、研发与办公交付验收器，以及其他入口和例程的状态同步。当前无独立证据时保持 verified=false。跨项目、群内转委派等尚未实现安全交接。
+2. P6 按第九章补 Leader 路由、独立 QA、Skill 版本与权限、Workflow 宿主、例程绑定和触发去重。用模拟系统跑通流程 A 和 B。不要把委派防重等同于 P6 完成。
+3. P7 补逐收件人投递、回复续办和桌面管理，检查三语言、双主题及前后台通知。
+4. P8 需 IT 配合双机实测、模型评估、异机恢复和 5 至 10 人试点，试点周期 2 至 4 周。模拟结果不能替代现场验收。
+
+最近改动的回归命令在仓库根目录运行。
+cargo test --workspace --locked --test durable_run_recovery --test multimodal_vision_e2e
+最终再跑工作区全量、桌面 npm test 和 npm run smoke。macOS 默认 FSEvents 曾在系统注册时超时，用户已接受 cargo test --workspace --features notify/macos_kqueue --locked 全量通过作为提交依据。保留超时记录，不改生产默认后端。
+
+本次最后一笔代码提交 dd7d28c。已在派发前及入库事务内增加重复委派、循环、深度与根任务总量检查。上述两组回归共 12 项通过。
