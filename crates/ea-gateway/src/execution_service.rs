@@ -16,6 +16,7 @@ pub fn routes() -> Router<Arc<GatewayState>> {
         .route("/api/runs/{id}", get(status))
         .route("/api/runs/{id}/steps", get(steps))
         .route("/api/runs/{id}/cancel", post(cancel))
+        .route("/api/runs/{id}/resume", post(resume))
 }
 fn authorized(s: &GatewayState, h: &HeaderMap, id: &str) -> Result<(String, String), StatusCode> {
     let actor = signed(s, h).map_err(|e| e.0)?;
@@ -63,20 +64,81 @@ async fn steps(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 #[derive(Deserialize)]
-struct Cancel {
+struct Command {
     expected_revision: i64,
+    request_key: Option<String>,
 }
+
+fn apply(s: &GatewayState, id: &str, req: &Command, operation: &str) -> Result<bool, StatusCode> {
+    let key = req.request_key.as_deref();
+    if key.is_some_and(|v| v.trim().is_empty() || v.len() > 256)
+        || (operation == "resume" && key.is_none())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let internal = |_: rusqlite::Error| StatusCode::INTERNAL_SERVER_ERROR;
+    let mut db = s.executions.db.lock();
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(internal)?;
+    let now = now_ms();
+    if let Some(key) = key {
+        let inserted=tx.execute("INSERT INTO run_commands VALUES(?,?,?,?,?) ON CONFLICT(run_id,request_key) DO NOTHING",
+            params![id,key,operation,req.expected_revision,now]).map_err(internal)?;
+        if inserted == 0 {
+            let same:bool=tx.query_row("SELECT operation=? AND expected_revision=? FROM run_commands WHERE run_id=? AND request_key=?",
+                params![operation,req.expected_revision,id,key],|r|r.get(0)).map_err(internal)?;
+            return if same {
+                Ok(false)
+            } else {
+                Err(StatusCode::CONFLICT)
+            };
+        }
+    }
+    let sql=match operation {
+        "cancel"=>"UPDATE task_runs SET state='cancelled',revision=revision+1,updated_at_ms=?1
+                   WHERE run_id=?2 AND revision=?3 AND state IN ('queued','running','waiting_approval')",
+        "resume"=>"UPDATE task_runs SET state='queued',revision=revision+1,updated_at_ms=?1,deadline=?1+3600000
+                   WHERE run_id=?2 AND revision=?3 AND state='needs_review' AND source='human'
+                   AND EXISTS(SELECT 1 FROM queue_entries WHERE run_id=?2 AND lease_epoch=0 AND lease_owner IS NULL)
+                   AND NOT EXISTS(SELECT 1 FROM run_steps WHERE run_id=?2 AND state='running')",
+        _=>return Err(StatusCode::BAD_REQUEST)
+    };
+    if tx
+        .execute(sql, params![now, id, req.expected_revision])
+        .map_err(internal)?
+        != 1
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    tx.commit().map_err(internal)?;
+    Ok(true)
+}
+
 async fn cancel(
     State(s): State<Arc<GatewayState>>,
     h: HeaderMap,
     Path(id): Path<String>,
-    Json(req): Json<Cancel>,
+    Json(req): Json<Command>,
 ) -> Result<StatusCode, StatusCode> {
     let (agent, queue) = authorized(&s, &h, &id)?;
-    let updated=s.executions.db.lock().execute("UPDATE task_runs SET state='cancelled',revision=revision+1,updated_at_ms=? WHERE run_id=? AND revision=? AND state IN ('queued','running','waiting_approval')",params![now_ms(),id,req.expected_revision]).map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?;
-    if updated != 1 {
-        return Err(StatusCode::CONFLICT);
+    if apply(&s, &id, &req, "cancel")? {
+        s.team_bot_queues.cancel_run(&agent, &queue);
     }
-    s.team_bot_queues.cancel_run(&agent, &queue);
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn resume(
+    State(s): State<Arc<GatewayState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<Command>,
+) -> Result<StatusCode, StatusCode> {
+    let (_, queue) = authorized(&s, &h, &id)?;
+    if apply(&s, &id, &req, "resume")? {
+        tokio::spawn(async move {
+            s.replay_queued(&queue).await;
+        });
+    }
+    Ok(StatusCode::ACCEPTED)
 }

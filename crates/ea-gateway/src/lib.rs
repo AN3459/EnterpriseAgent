@@ -7,6 +7,7 @@ mod team_bot_queue;
 mod execution_store;
 mod execution_service;
 mod recovery;
+mod run_approvals;
 pub mod review_routes;
 pub mod group_routes;
 pub mod channels;
@@ -1099,6 +1100,21 @@ impl GatewayState {
                 let msg = "Personal assistant approvals are restricted to the owner.".to_string();
                 handle.emit_error(msg.clone());
                 return Err(msg);
+            }
+
+            if meta.department_id.is_some() {
+                let agent = meta.agent_id.as_deref()
+                    .and_then(|id| self.agent_store.get(id).ok().flatten())
+                    .ok_or("Missing approval scope")?;
+                let requester = meta.caller_id.as_deref().ok_or("Missing requester")?;
+                if !agent.can_approve(caller_id) || !self.department_access(&meta, requester)
+                    || !agent.is_visible_to_principal(&self.agent_store.resolve_principal(requester))
+                    || !handle.has_pending_approval(approval_id)
+                {
+                    return Err("Approval unavailable".into());
+                }
+                self.executions.consume_approval(approval_id, caller_id, decision, &agent, &meta)
+                    .map_err(|_| "Approval unavailable".to_string())?;
             }
 
             if is_group

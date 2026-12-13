@@ -8,7 +8,7 @@ use uuid::Uuid;
 pub(crate) struct ExecutionStore {
     pub db: Mutex<Connection>,
     pub recovered: tokio::sync::OnceCell<()>,
-    owner: String,
+    pub(super) owner: String,
 }
 pub(crate) fn request_key(sub: &Submission) -> Option<String> {
     let Op::UserTurn { client_turn_id, .. } = &sub.op else {
@@ -87,7 +87,7 @@ impl ExecutionStore {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now_ms();
         if tx.execute("UPDATE task_runs SET state='running',revision=revision+1,updated_at_ms=?1 WHERE run_id=(SELECT run_id FROM queue_entries WHERE queue_id=?2) AND state='queued' AND deadline>?1",params![now,queue])?!=1{return Ok(None)}
-        let epoch=tx.query_row("UPDATE queue_entries SET lease_owner=?,lease_epoch=lease_epoch+1,lease_until=? WHERE queue_id=? AND lease_owner IS NULL RETURNING lease_epoch",params![self.owner,now+660000,queue],|r|r.get(0))?;
+        let epoch=tx.query_row("UPDATE queue_entries SET lease_owner=?,lease_epoch=lease_epoch+1,lease_until=? WHERE queue_id=? AND lease_owner IS NULL RETURNING lease_epoch",params![self.owner,now+3660000,queue],|r|r.get(0))?;
         tx.commit()?;
         Ok(Some(epoch))
     }
@@ -102,10 +102,44 @@ impl ExecutionStore {
         to: &str,
         result: Option<Value>,
     ) -> bool {
-        self.db.lock().execute("UPDATE task_runs SET state=?1,revision=revision+1,updated_at_ms=?2,result_json=?3 WHERE state=?4
+        self.db.lock().execute("UPDATE task_runs SET state=?1,revision=revision+1,updated_at_ms=?2,result_json=?3 WHERE state=?4 AND deadline>?2
  AND run_id=(SELECT run_id FROM queue_entries WHERE queue_id=?5 AND lease_epoch=?6 AND lease_owner=?7 AND lease_until>?2)",
  params![to,now_ms(),result.map(|v|v.to_string()),from,queue,epoch,self.owner]).is_ok_and(|n|n==1)
     }
+    pub fn restore_ids(&self, queue: &str, run: &mut ea_llm::Run) -> anyhow::Result<()> {
+        let (id, root): (String, String) = self.db.lock().query_row(
+            "SELECT r.run_id,r.root_run_id FROM task_runs r JOIN queue_entries q USING(run_id)
+           WHERE q.queue_id=? AND r.state='queued'",
+            [queue],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        run.context.run_id = id.parse()?;
+        run.context.root_run_id = root.parse()?;
+        Ok(())
+    }
+
+    // Fence late results even if an approval prompt or resolution was lost
+    // from the broadcast stream. No retry of an already-started action.
+    pub fn expire(&self, queue: &str, epoch: i64) -> rusqlite::Result<bool> {
+        self.db.lock().execute("UPDATE task_runs SET state='needs_review',revision=revision+1,updated_at_ms=?1
+          WHERE state IN ('running','waiting_approval') AND run_id IN (
+            SELECT q.run_id FROM queue_entries q WHERE q.queue_id=?2 AND q.lease_epoch=?3
+            AND (q.lease_until<=?1 OR task_runs.deadline<=?1 OR EXISTS (
+              SELECT 1 FROM approval_requests a WHERE a.run_id=q.run_id AND a.status='pending' AND a.deadline<=?1)))",
+            params![now_ms(),queue,epoch]).map(|n|n==1)
+    }
+
+    pub fn queue_status(&self, queue: &str) -> String {
+        self.db
+            .lock()
+            .query_row(
+                "SELECT state FROM task_runs JOIN queue_entries USING(run_id) WHERE queue_id=?",
+                [queue],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| "needs_review".into())
+    }
+
     pub fn finish(
         &self,
         queue: &str,
@@ -114,13 +148,31 @@ impl ExecutionStore {
         run: &ea_llm::Run,
     ) {
         use ea_protocol::TurnEndStatus;
-        let state = match end {
-            TurnEndStatus::Interrupted => "interrupted",
-            TurnEndStatus::Failed { error } if error.contains("budget") => "budget_exceeded",
-            TurnEndStatus::Failed { .. } => "failed",
-            TurnEndStatus::Completed => "needs_review",
+        if self.expire(queue, epoch).unwrap_or(true) {
+            return;
+        }
+        use ea_protocol::{RunFailure, RunState};
+        let mut evidence = run.evidence();
+        let (status, reason) = match end {
+            TurnEndStatus::Interrupted => (RunState::Interrupted, RunFailure::Interrupted),
+            TurnEndStatus::Failed { error } if error.contains("budget") => {
+                (RunState::BudgetExceeded, RunFailure::BudgetExceeded)
+            }
+            TurnEndStatus::Failed { .. } => (RunState::Failed, RunFailure::TurnFailed),
+            TurnEndStatus::Completed => {
+                evidence.turn_finished = true;
+                let reason = if evidence.tools.iter().any(|t| t.reported_error) {
+                    RunFailure::ToolError
+                } else {
+                    RunFailure::MissingVerification
+                };
+                (RunState::NeedsReview, reason)
+            }
         };
-        let evidence = json!({"turn_finished":matches!(end,TurnEndStatus::Completed),"verified":false,"usage":run.usage()});
+        evidence.failure = Some(reason);
+        let evidence = json!(evidence);
+        let status = json!(status);
+        let state = status.as_str().expect("run states serialize as strings");
         if !self.transition(queue, epoch, "running", state, Some(evidence.clone())) {
             self.transition(queue, epoch, "waiting_approval", state, Some(evidence));
         }

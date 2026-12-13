@@ -45,6 +45,7 @@ pub struct InferenceContext {
 struct Ledger {
     seen: HashSet<Uuid>,
     usage: TurnUsage,
+    evidence: ea_protocol::RunEvidence,
 }
 
 impl Ledger {
@@ -226,6 +227,30 @@ impl Run {
             .saturating_sub(reserved.into())
             .saturating_add(actual);
     }
+    pub fn begin_evidence(&self, turn_id: &str, baseline: Option<String>) {
+        self.local.lock().unwrap().evidence = ea_protocol::RunEvidence {
+            turn_id: Some(turn_id.to_owned()),
+            baseline_checkpoint: baseline,
+            ..Default::default()
+        };
+    }
+
+    pub fn record_tool(&self, evidence: ea_protocol::ToolEvidence) {
+        self.local.lock().unwrap().evidence.tools.push(evidence);
+    }
+
+    pub fn record_checkpoint(&self, id: &str) {
+        self.local.lock().unwrap().evidence.result_checkpoint = Some(id.to_owned());
+    }
+
+    pub fn evidence(&self) -> ea_protocol::RunEvidence {
+        let ledger = self.local.lock().unwrap();
+        ea_protocol::RunEvidence {
+            usage: ledger.usage.clone(),
+            ..ledger.evidence.clone()
+        }
+    }
+
     pub fn usage(&self) -> TurnUsage {
         self.local.lock().unwrap().usage.clone()
     }

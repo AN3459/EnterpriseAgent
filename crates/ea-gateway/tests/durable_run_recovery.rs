@@ -34,13 +34,33 @@ impl LlmClient for Probe {
                 }
             })
             .unwrap();
-        let key = if prompt.contains("never replay") {
-            "first"
-        } else if prompt.contains("resume once") {
-            "second"
-        } else {
-            "unexpected"
-        };
+        if prompt.contains("patch once")
+            && !messages
+                .iter()
+                .rev()
+                .take_while(|m| !matches!(m, LlmMessage::User { .. }))
+                .any(|m| matches!(m, LlmMessage::Tool { .. }))
+        {
+            return Ok(LlmResponse{content:String::new(),tool_calls:vec![ea_llm::ToolCallSpec{
+                id:"patch".into(),name:"apply_patch".into(),arguments:json!({"patch":"*** Begin Patch\n*** Add File: proof.txt\n+once\n*** End Patch"}).to_string()
+            }], reasoning_content:None,usage:LlmUsage::default()});
+        }
+        // Live reminders can quote the interrupted prompt after the new input.
+        // Match the submitted line, never a substring of a reminder.
+        let key = messages
+            .iter()
+            .rev()
+            .find_map(|message| {
+                let LlmMessage::User { content, .. } = message else {
+                    return None;
+                };
+                content.lines().find_map(|line| match line.trim() {
+                    "resume once" => Some("second"),
+                    "never replay" | "patch once never replay" => Some("first"),
+                    _ => None,
+                })
+            })
+            .unwrap_or("unexpected");
         use std::io::Write;
         writeln!(
             std::fs::OpenOptions::new()
@@ -68,6 +88,16 @@ async fn start(dir: &Path, seed: bool) -> (String, Client, Client) {
     let state =
         GatewayState::initialize_with_llm(dir.into(), None, Arc::new(Probe(dir.into()))).unwrap();
     state.config.write().provider = ProviderConfig::mock_default();
+    if dir.join("strict").exists() {
+        state.config.write().provider.kind = ea_protocol::ProviderKind::OpenAiCompat;
+        let mut agent = state
+            .agent_store
+            .get("agt_team_sec_fixer")
+            .unwrap()
+            .unwrap();
+        agent.default_security = ea_protocol::SecurityPreset::StrictAsk;
+        state.agent_store.upsert(&agent).unwrap();
+    }
     if seed {
         let c = rusqlite::Connection::open(dir.join("enterprise_agent.db")).unwrap();
         c.execute_batch("INSERT INTO departments(id,name,owner_principal_id,created_at_ms,updated_at_ms)
@@ -206,9 +236,24 @@ async fn crash_during_running_and_queued_turns() {
                 status
             );
         }
+        let expired = submit(&alice, &base, sid, "d", "resume once")
+            .await
+            .json::<Value>()
+            .await
+            .unwrap();
+        let four = expired["run_id"].as_str().unwrap();
+        let db = rusqlite::Connection::open(dir.join("enterprise_agent.db")).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE task_runs SET deadline=0 WHERE run_id=? AND state='queued'",
+                [four]
+            )
+            .unwrap(),
+            1
+        );
         std::fs::write(
             dir.join("ids"),
-            serde_json::to_vec(&json!([sid, one, two])).unwrap(),
+            serde_json::to_vec(&json!([sid, one, two, four])).unwrap(),
         )
         .unwrap();
         std::process::exit(73)
@@ -236,6 +281,8 @@ async fn crash_during_running_and_queued_turns() {
     wait_state(&alice, &base, &ids[1], "needs_review").await;
     let final_state = wait_state(&alice, &base, &ids[2], "needs_review").await;
     assert_eq!(final_state["result"]["verified"], false);
+    assert_eq!(final_state["result"]["failure"], "missing_verification");
+    assert!(final_state["result"]["turn_id"].is_string());
     let steps: Vec<Value> = alice
         .get(format!("{base}/runs/{}/steps", ids[2]))
         .send()
@@ -269,7 +316,358 @@ async fn crash_during_running_and_queued_turns() {
             db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
                 .get::<_, i64>(0))
                 .unwrap(),
-            3
+            4
         );
     }
+    let resume = |run: &str, revision: i64| {
+        alice
+            .post(format!("{base}/runs/{run}/resume"))
+            .json(&json!({"request_key":"resume-key","expected_revision":revision}))
+            .send()
+    };
+    assert_eq!(resume(&ids[1], 3).await.unwrap().status(), 409);
+    assert_eq!(resume(&ids[3], 1).await.unwrap().status(), 409);
+    assert_eq!(resume(&ids[3], 2).await.unwrap().status(), 202);
+    assert_eq!(resume(&ids[3], 2).await.unwrap().status(), 202);
+    assert_eq!(resume(&ids[3], 3).await.unwrap().status(), 409);
+    assert_eq!(
+        wait_state(&alice, &base, &ids[3], "needs_review").await["revision"],
+        5
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("dispatches")).unwrap(),
+        "first\nsecond\nsecond\n"
+    );
+}
+
+async fn decision(client: &Client, base: &str, sid: &str, id: &str) -> u16 {
+    client.post(format!("{base}/sessions/{sid}/submit")).json(&json!({
+        "id":uuid::Uuid::new_v4().to_string(),"session_id":sid,"op":{"type":"approval_decision","approval_id":id,"decision":{"kind":"approve_once"}}
+    })).send().await.unwrap().status().as_u16()
+}
+
+#[tokio::test]
+async fn restart_at_approval_tool_and_outbox() {
+    if let Some(dir) = std::env::var_os(ENV) {
+        let dir = PathBuf::from(dir);
+        let mode = std::fs::read_to_string(dir.join("strict")).unwrap();
+        let (base, alice, bob) = start(&dir, true).await;
+        let session: SessionMeta = alice
+            .post(format!("{base}/agents/agt_team_sec_fixer/sessions"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sid = &session.session_id;
+        let run = submit(
+            &alice,
+            &base,
+            sid,
+            "patch",
+            if mode == "tool" {
+                "patch once never replay"
+            } else {
+                "patch once"
+            },
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        wait_state(&alice, &base, &run, "waiting_approval").await;
+        let db = rusqlite::Connection::open(dir.join("enterprise_agent.db")).unwrap();
+        let id: String = db
+            .query_row(
+                "SELECT approval_id FROM approval_requests WHERE status='pending'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        std::fs::write(
+            dir.join("ids"),
+            serde_json::to_vec(&json!([sid, run, id, session.cwd])).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decision(&bob, &base, sid, &id).await, 403);
+        if mode == "expired" {
+            db.execute("UPDATE approval_requests SET deadline=0", [])
+                .unwrap();
+            assert_eq!(decision(&alice, &base, sid, &id).await, 403);
+        } else if mode != "waiting" {
+            let (a, b) = tokio::join!(
+                decision(&alice, &base, sid, &id),
+                decision(&alice, &base, sid, &id)
+            );
+            assert!(matches!((a, b), (200, 403) | (403, 200)), "{a} {b}");
+            if mode == "tool" {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !dir.join("dispatches").exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            } else {
+                wait_state(&alice, &base, &run, "needs_review").await;
+            }
+        }
+        std::process::exit(73)
+    }
+    for mode in ["waiting", "expired", "tool", "outbox"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("strict"), mode).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "restart_at_approval_tool_and_outbox",
+                "--nocapture",
+            ])
+            .env(ENV, dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(73),
+            "{mode} {} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let ids: Vec<String> =
+            serde_json::from_slice(&std::fs::read(dir.path().join("ids")).unwrap()).unwrap();
+        let (base, alice, _) = start(dir.path(), false).await;
+        let state = wait_state(&alice, &base, &ids[1], "needs_review").await;
+        assert_eq!(
+            state["result"]["turn_finished"].as_bool() == Some(true),
+            mode == "outbox"
+        );
+        if mode == "outbox" {
+            let tool = &state["result"]["tools"][0];
+            assert_eq!(tool["tool"], "apply_patch");
+            assert_eq!(tool["input_digest"].as_str().unwrap().len(), 64);
+            assert_eq!(tool["output_digest"].as_str().unwrap().len(), 64);
+            assert!(!state.to_string().contains("proof.txt"));
+        }
+        assert_eq!(decision(&alice, &base, &ids[0], &ids[2]).await, 403);
+        let db = rusqlite::Connection::open(dir.path().join("enterprise_agent.db")).unwrap();
+        let status: String = db
+            .query_row("SELECT status FROM approval_requests", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            status,
+            match mode {
+                "waiting" => "invalidated",
+                "expired" => "expired",
+                _ => "approved",
+            }
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM delivery_outbox WHERE state='pending'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        let path = Path::new(&ids[3]).join("proof.txt");
+        if status == "approved" {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "once\n");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("dispatches"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
+        } else {
+            assert!(!path.exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn external_acceptance_before_receipt() {
+    use ea_protocol::{ExecutionContext, McpServerRecord, McpTransportSpec};
+    let child = std::env::var_os(ENV);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = child.as_deref().map(Path::new).unwrap_or(tmp.path());
+    if child.is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "external_acceptance_before_receipt",
+                "--nocapture",
+            ])
+            .env(ENV, dir)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(73),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let state = GatewayState::initialize(dir.into(), None).unwrap();
+    let path = dir.join("enterprise_agent.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    if child.is_some() {
+        db.execute_batch("INSERT INTO departments(id,name,owner_principal_id,created_at_ms,updated_at_ms) VALUES('eng','Engineering','usr_alice',1,1);
+        INSERT INTO department_members(department_id,principal_id,role) VALUES('eng','usr_alice','admin'),('eng','usr_bob','member');
+        INSERT INTO department_bots(agent_id,department_id,job_code) VALUES('agt_team_sec_fixer','eng','dev');
+        UPDATE departments SET leader_agent_id='agt_team_sec_fixer',status='active' WHERE id='eng';
+        INSERT INTO projects VALUES('p','eng','usr_alice','repo1','active');
+        INSERT INTO project_members VALUES('p','usr_bob','editor');").unwrap();
+        ea_mcp::store::McpStore::open(&path)
+            .unwrap()
+            .save(&McpServerRecord {
+                id: "dept_mock".into(),
+                owner_agent_id: None,
+                owner_department_id: Some("eng".into()),
+                preset_id: Some("test".into()),
+                account_identity: Some("service_ref".into()),
+                name: "Mock".into(),
+                enabled: true,
+                spec: McpTransportSpec::Http {
+                    url: "https://mock.invalid".into(),
+                    headers: Default::default(),
+                },
+                created_at_ms: 1,
+            })
+            .unwrap();
+        db.execute_batch("INSERT INTO service_identities(identity_id,department_id,provider,external_ref,display_label) VALUES('service','eng','test','service_ref','Service');
+        INSERT INTO department_connectors(connector_id,identity_id,department_id,mcp_server_id) VALUES('conn','service','eng','dept_mock');
+        INSERT INTO connector_ceiling VALUES('conn','update','repo1',1);
+        INSERT INTO connector_grants(grant_id,connector_id,agent_id,action,resource_scope,approval_policy,expires_at_ms)
+        VALUES('grant1','conn','agt_team_sec_fixer','update','repo1','required',9223372036854775807);").unwrap();
+    }
+    let headers = |who: &str| {
+        let mut h = axum::http::HeaderMap::new();
+        let token = state
+            .agent_store
+            .create_auth_session(who, false, "test")
+            .unwrap()
+            .session_token;
+        h.insert("x-ea-session-token", token.parse().unwrap());
+        h
+    };
+    let (alice, bob) = (headers("usr_alice"), headers("usr_bob"));
+    let ctx = ExecutionContext {
+        request_id: "effect1".into(),
+        agent_id: "agt_team_sec_fixer".into(),
+        task_id: "task1".into(),
+        project_id: "p".into(),
+        source: "human".into(),
+        delegation_id: None,
+        grant_id: "grant1".into(),
+        action: "update".into(),
+        resource: "repo1".into(),
+        department_id: "eng".into(),
+        connector_id: "conn".into(),
+    };
+    let args = json!({"value":"once"});
+    let approval = state
+        .approve_connector_action(&bob, &alice, &ctx, &args)
+        .unwrap();
+    let result = state
+        .execute_connector_action(&bob, &ctx, args, Some(&approval), |_, _, _| async {
+            use std::io::Write;
+            writeln!(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("external"))
+                    .unwrap(),
+                "accepted"
+            )
+            .unwrap();
+            std::process::exit(73)
+        })
+        .await;
+    assert!(result.is_err());
+    assert_eq!(
+        db.query_row(
+            "SELECT status FROM connector_receipts WHERE request_id='effect1'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "unknown"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("external")).unwrap(),
+        "accepted\n"
+    );
+}
+
+#[tokio::test]
+async fn expired_lease_fences_late_completion_and_unblocks_fifo() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, alice, _) = start(dir.path(), true).await;
+    let session: SessionMeta = alice
+        .post(format!("{base}/agents/agt_team_sec_fixer/sessions"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let first = submit(&alice, &base, &session.session_id, "a", "never replay")
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    let id = first["run_id"].as_str().unwrap();
+    wait_state(&alice, &base, id, "running").await;
+    let next = submit(&alice, &base, &session.session_id, "b", "resume once")
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("enterprise_agent.db")).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE queue_entries SET lease_until=0 WHERE run_id=? AND lease_owner IS NOT NULL",
+            [id]
+        )
+        .unwrap(),
+        1
+    );
+    wait_state(&alice, &base, id, "needs_review").await;
+    wait_state(
+        &alice,
+        &base,
+        next["run_id"].as_str().unwrap(),
+        "needs_review",
+    )
+    .await;
+    let state = wait_state(&alice, &base, id, "needs_review").await;
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("dispatches")).unwrap(),
+        "first\nsecond\n"
+    );
+    assert!(state["result"].is_null());
+    assert_eq!(state["revision"], 3);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM delivery_outbox WHERE run_id=?",
+            [id],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
 }

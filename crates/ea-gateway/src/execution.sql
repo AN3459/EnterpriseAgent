@@ -33,3 +33,21 @@ BEGIN
    SELECT NEW.run_id||':'||NEW.revision,NEW.run_id,NEW.requester_id,NEW.updated_at_ms
    WHERE NEW.state IN ('needs_review','completed','failed','cancelled','interrupted','budget_exceeded');
 END;
+CREATE TABLE IF NOT EXISTS approval_requests(
+ approval_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES task_runs(run_id),
+ lease_epoch INTEGER NOT NULL, action_digest TEXT NOT NULL, scope_digest TEXT NOT NULL,
+ deadline INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+ approver_id TEXT, consumed_at_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS approvals_by_run ON approval_requests(run_id,status);
+CREATE TRIGGER IF NOT EXISTS stop_pending_approvals AFTER UPDATE OF state ON task_runs
+WHEN OLD.state='waiting_approval' AND NEW.state!='waiting_approval'
+BEGIN
+ UPDATE approval_requests SET status=CASE WHEN deadline<=NEW.updated_at_ms THEN 'expired' ELSE 'invalidated' END
+ WHERE run_id=NEW.run_id AND status='pending';
+END;
+CREATE TABLE IF NOT EXISTS run_commands(
+ run_id TEXT NOT NULL REFERENCES task_runs(run_id), request_key TEXT NOT NULL,
+ operation TEXT NOT NULL, expected_revision INTEGER NOT NULL, accepted_at_ms INTEGER NOT NULL,
+ PRIMARY KEY(run_id,request_key)
+);

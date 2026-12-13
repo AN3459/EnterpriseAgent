@@ -3,6 +3,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+mod run;
+pub use run::{RunEvidence, RunFailure, RunState, ToolEvidence};
+
 pub use xai_grok_workspace_types as workspace_wire;
 pub use xai_prompt_queue as prompt_queue_wire;
 pub use xai_tool_protocol as tool_protocol_wire;

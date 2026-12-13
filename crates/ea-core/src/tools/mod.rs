@@ -83,6 +83,7 @@ pub type StateChangeNotifierFn = Arc<dyn Fn(&str, &[&str]) + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub struct ApprovalNotice {
+    pub target: String,
     pub session_id: String,
     pub agent_id: Option<String>,
     pub requester_id: Option<String>,

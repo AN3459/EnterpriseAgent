@@ -283,18 +283,35 @@ pub fn approval_notifier(
             .as_deref()
             .and_then(|id| state.agent_store.get(id).ok().flatten());
         let mut recipients = Vec::new();
-        if let Some(requester) = notice.requester_id.as_deref() {
-            recipients.push(requester.to_string());
-        }
-        if let Some(agent) = &agent {
-            recipients.push(agent.owner_id.clone());
-            recipients.extend(agent.approver_ids.iter().cloned());
-            recipients.extend(agent.managers.iter().cloned());
-        }
-        recipients.sort();
-        recipients.dedup();
-        if recipients.is_empty() {
-            recipients.push("usr_alice".to_string());
+        let Ok(meta) = state.session_store.get(&notice.session_id) else { return };
+        if let Some(meta) = meta && meta.department_id.is_some()
+        {
+            let Some(profile) = agent.as_ref() else { return };
+            if state.executions.register_approval(&notice, profile, &meta).is_err() {
+                if let Some(handle) = state.sessions.get(&notice.session_id) {
+                    handle.shutdown();
+                }
+                return;
+            }
+            if let Some(owner) = meta.caller_id.as_deref()
+                && profile.can_approve(owner) && state.department_access(&meta, owner)
+            {
+                recipients.push(owner.to_owned());
+            }
+        } else {
+            if let Some(requester) = notice.requester_id.as_deref() {
+                recipients.push(requester.to_string());
+            }
+            if let Some(agent) = &agent {
+                recipients.push(agent.owner_id.clone());
+                recipients.extend(agent.approver_ids.iter().cloned());
+                recipients.extend(agent.managers.iter().cloned());
+            }
+            recipients.sort();
+            recipients.dedup();
+            if recipients.is_empty() {
+                recipients.push("usr_alice".to_string());
+            }
         }
         let agent_name = agent.as_ref().map(|a| a.name.as_str());
         let body = if notice.detail.trim().is_empty() {

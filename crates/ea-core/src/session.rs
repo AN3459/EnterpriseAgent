@@ -313,6 +313,7 @@ impl SessionHandle {
                     pending.insert(approval_id.clone(), tx_decision);
                     if let Some(notify) = &approval_notify {
                         notify(crate::tools::ApprovalNotice {
+                            target: origin_host.clone(),
                             session_id: sid.clone(),
                             agent_id: approval_agent_id.clone(),
                             requester_id: requested_by.clone(),
@@ -589,7 +590,7 @@ impl SessionHandle {
     }
 
     pub fn has_pending_approval(&self, approval_id: &str) -> bool {
-        self.pending_approvals.contains_key(approval_id)
+        self.pending_approvals.get(approval_id).is_some_and(|tx| !tx.is_closed())
     }
 
     pub fn has_any_pending_approval(&self) -> bool {
@@ -1162,6 +1163,10 @@ async fn run_session_actor(
                 let turn_id = format!("turn_{}", &Uuid::new_v4().to_string()[..8]);
                 turn_number = turn_number.saturating_add(1);
                 let turn_started_at = std::time::Instant::now();
+                let capture_evidence = meta.lock().department_id.is_some();
+                if capture_evidence {
+                    run.begin_evidence(&turn_id, last_tree_sha.clone());
+                }
                 let cancel = run.cancellation().child_token();
                 let linked_cancel=cancel.clone();
                 let linked_root=run.cancellation();
@@ -1316,6 +1321,7 @@ async fn run_session_actor(
                         });
                         if let Some(notify) = &notify_apr {
                             notify(crate::tools::ApprovalNotice {
+                                target: cmd_or_origin.clone(),
                                 session_id: sid_apr.clone(),
                                 agent_id: agent_apr.clone(),
                                 requester_id: approved_by.clone(),
@@ -1618,6 +1624,15 @@ async fn run_session_actor(
                         workspace_touched |= result.modified_files;
                         let is_err = result.output.starts_with("Error:")
                             || result.output.starts_with("error:");
+                        if capture_evidence {
+                            run.record_tool(ea_protocol::ToolEvidence {
+                                tool: result.call.name.clone(),
+                                input_digest: blake3::hash(result.call.arguments.as_bytes()).to_hex().to_string(),
+                                output_digest: blake3::hash(result.output.as_bytes()).to_hex().to_string(),
+                                reported_error: is_err,
+                                modified_files: result.modified_files,
+                            });
+                        }
                         event_writer.emit(SessionEvent::ToolCompleted {
                             tool_name: result.call.name.clone(),
                             duration_ms: tool_elapsed_ms,
@@ -1668,6 +1683,9 @@ async fn run_session_actor(
                         last_tree_sha.as_deref(),
                     ) {
                         if !cp.files_changed.is_empty() || last_tree_sha.as_deref() != Some(&cp.checkpoint_id) {
+                            if capture_evidence {
+                                run.record_checkpoint(&cp.checkpoint_id);
+                            }
                             last_tree_sha = Some(cp.checkpoint_id.clone());
                             checkpoints.lock().push(cp.clone());
                             (emit)(EventMsg::CheckpointCreated {
@@ -1747,6 +1765,10 @@ async fn run_session_actor(
                         ),
                         priority: "success".to_string(),
                     });
+                }
+                if meta.lock().department_id.is_some() {
+                    // A later turn must never inherit an unresolved decision channel.
+                    pending_approvals.clear();
                 }
                 let outcome_label = match &end_status {
                     TurnEndStatus::Completed => TurnOutcomeLabel::Completed,

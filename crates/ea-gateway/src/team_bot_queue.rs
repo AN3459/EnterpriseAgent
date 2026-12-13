@@ -612,6 +612,9 @@ impl TeamBotWorkCoordinator {
         let mut run = if purpose==ea_llm::Purpose::Delegation {
             ea_llm::Run::current().expect("delegation scope")
         } else {ea_llm::Run::child(purpose)};
+        if let Some(queue) = replay {
+            state.executions.restore_ids(queue, &mut run)?;
+        }
         run.context.department_id=state.departments.department_of(&agent.id)?.or_else(|| Some(caller.department.clone()));
         run.context.principal_id=Some(caller.id.clone());
         if agent.kind != AgentKind::TeamBot || meta.source_repo_cwd.is_some() {
@@ -817,6 +820,8 @@ impl TeamBotWorkCoordinator {
                 Ok(mut completion) => {
                     let deadline = tokio::time::sleep(Duration::from_secs(600));
                     tokio::pin!(deadline);
+                    let mut guard = tokio::time::interval(Duration::from_secs(1));
+                    let mut remaining = None;
                     let mut timed_out = false;
                     let mut started = false;
                     let mut pending_approvals = HashSet::new();
@@ -826,7 +831,13 @@ impl TeamBotWorkCoordinator {
                             result = &mut completion => break result.unwrap_or_else(|_| TurnEndStatus::Failed {
                                 error: "Session actor stopped".into(),
                             }),
-                            _ = &mut deadline, if !timed_out => {
+                            _ = guard.tick(), if durable && !timed_out => {
+                                if let Some(epoch) = lease && state.executions.expire(&active_queue_id, epoch).unwrap_or(true) {
+                                    timed_out = true;
+                                    handle.shutdown();
+                                }
+                            }
+                            _ = &mut deadline, if !timed_out && remaining.is_none() => {
                                 timed_out = true;
                                 handle.shutdown();
                                 // Keep the slot until the actor actually stops mutating the workspace.
@@ -842,8 +853,8 @@ impl TeamBotWorkCoordinator {
                                             format!("tool:{}", safe_summary(&tool_name)));
                                     }
                                     EventMsg::ApprovalRequired { approval_id, .. } if started => {
-                                        if let Some(epoch)=lease {
-                                            state.executions.transition(&active_queue_id,epoch,"running","waiting_approval",None);
+                                        if durable && pending_approvals.is_empty() {
+                                            remaining = Some(deadline.deadline().saturating_duration_since(tokio::time::Instant::now()));
                                         }
                                         pending_approvals.insert(approval_id);
                                         Self::update_step(&state, &agent.id, &queue, TeamBotQueueStatus::WaitingApproval,
@@ -851,8 +862,8 @@ impl TeamBotWorkCoordinator {
                                     }
                                     EventMsg::ApprovalResolved { approval_id, .. } if started => {
                                         if pending_approvals.remove(&approval_id) && pending_approvals.is_empty() {
-                                            if let Some(epoch)=lease {
-                                                state.executions.transition(&active_queue_id,epoch,"waiting_approval","running",None);
+                                            if let Some(left) = remaining.take() {
+                                                deadline.as_mut().reset(tokio::time::Instant::now() + left);
                                             }
                                             Self::update_step(&state, &agent.id, &queue, TeamBotQueueStatus::Running,
                                                 "thinking".into());
@@ -886,6 +897,7 @@ impl TeamBotWorkCoordinator {
                 }
             }};
             if let Some(epoch)=lease {state.executions.finish(&active_queue_id,epoch,&end,&run);}
+            let persisted_status = durable.then(|| state.executions.queue_status(&active_queue_id));
             let unconsumed_interjections = handle.drain_unconsumed_interjections();
             let (completed, has_next) = {
                 let mut bot = queue.lock();
@@ -900,7 +912,7 @@ impl TeamBotWorkCoordinator {
                         queue_id: done_task.view.queue_id.clone(),
                         caller_display_name: done_task.view.caller_display_name.clone(),
                         prompt_summary: done_task.view.prompt_summary.clone(),
-                        status: status_str.to_string(),
+                        status: persisted_status.unwrap_or_else(|| status_str.to_string()),
                         finished_at_ms: now_ms(),
                     }));
                     bot.recent_completed.truncate(5);
