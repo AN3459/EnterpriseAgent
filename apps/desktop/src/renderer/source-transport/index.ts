@@ -21,11 +21,14 @@ import type {
   OfficeTemplateUpload,
   AttachmentRef,
   CheckpointRecord,
+  ContinuousSubmitReceipt,
   DecisionKind,
   DeliveryMode,
   Event,
+  InputAttachmentState,
   MessageAuthor,
   PeerTaskSummary,
+  PendingAttachmentSpec,
   ProviderConfig,
   RoutineRecord,
   RoutineTrigger,
@@ -105,11 +108,31 @@ export interface CoordinatorSource {
       mentionedAgentIds?: string[];
       author?: MessageAuthor;
       attachments?: AttachmentRef[];
+      pendingAttachments?: PendingAttachmentSpec[];
+      clientMessageId?: string;
+      clientStreamId?: string;
+      clientSeq?: number;
       replyToSeq?: number;
       deliveryMode?: DeliveryMode;
       inReplyToMessageId?: string | null;
     },
-  ): Promise<unknown>;
+  ): Promise<ContinuousSubmitReceipt>;
+  markInputAttachmentReady?(
+    args: {
+      sessionId: string;
+      clientMessageId: string;
+      attachmentId: string;
+      state: InputAttachmentState;
+      attachment?: AttachmentRef;
+      error?: string;
+    },
+    options?: CallOptions,
+  ): Promise<{ ok: boolean; state: InputAttachmentState }>;
+  getSessionInputStatus?(
+    sessionId: string,
+    clientMessageId: string,
+    options?: CallOptions,
+  ): Promise<ContinuousSubmitReceipt>;
   sendSideQuestion?(
     sessionId: string,
     question: string,
@@ -405,6 +428,12 @@ export function createCoordinatorSource(port: CoordinatorPortClient): Coordinato
         {
           sessionId,
           prompt,
+          ...(opt?.clientMessageId ? { clientMessageId: opt.clientMessageId } : {}),
+          ...(opt?.clientStreamId ? { clientStreamId: opt.clientStreamId } : {}),
+          ...(typeof opt?.clientSeq === 'number' ? { clientSeq: opt.clientSeq } : {}),
+          ...(opt?.pendingAttachments && opt.pendingAttachments.length > 0
+            ? { pendingAttachments: opt.pendingAttachments }
+            : {}),
           ...(opt?.mentionedAgentIds && opt.mentionedAgentIds.length > 0
             ? { mentionedAgentIds: opt.mentionedAgentIds }
             : {}),
@@ -417,7 +446,11 @@ export function createCoordinatorSource(port: CoordinatorPortClient): Coordinato
           ...(opt?.inReplyToMessageId ? { inReplyToMessageId: opt.inReplyToMessageId } : {}),
         },
         opt,
-      ),
+      ) as Promise<ContinuousSubmitReceipt>,
+    markInputAttachmentReady: (args, opt) =>
+      port.call('markInputAttachmentReady', args, opt),
+    getSessionInputStatus: (sessionId, clientMessageId, opt) =>
+      port.call('getSessionInputStatus', { sessionId, clientMessageId }, opt),
     sendSideQuestion: (sessionId, question, opt) =>
       port.call(
         'sendSideQuestion',

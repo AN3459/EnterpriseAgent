@@ -51,6 +51,57 @@ use xai_grok_session_events::types::{
 };
 use xai_grok_session_events::EventWriter;
 
+#[derive(Debug, Clone)]
+pub struct PendingUserInput {
+    pub client_message_id: String,
+    pub server_seq: u64,
+    pub prompt: String,
+    pub attachments: Vec<AttachmentRef>,
+    pub uploading_attachments: Vec<ea_protocol::PendingAttachmentSpec>,
+    pub failed_attachments: Vec<(String, String)>,
+    pub author: Option<MessageAuthor>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewlyReadyAttachment {
+    pub client_message_id: String,
+    pub attachment_id: String,
+    pub attachment: AttachmentRef,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ClaimedInputBatch {
+    pub inputs: Vec<PendingUserInput>,
+    pub newly_ready_attachments: Vec<NewlyReadyAttachment>,
+}
+
+impl ClaimedInputBatch {
+    pub fn is_empty(&self) -> bool {
+        self.inputs.is_empty() && self.newly_ready_attachments.is_empty()
+    }
+}
+
+pub trait SessionInputFeed: Send + Sync {
+    fn subscribe_generation(&self) -> tokio::sync::watch::Receiver<u64>;
+    fn has_pending(&self) -> bool;
+    fn claim_pending(
+        &self,
+        run_id: Option<&str>,
+        step: u32,
+        skip_client_message_id: Option<&str>,
+    ) -> ClaimedInputBatch;
+    fn try_finish_or_claim(
+        &self,
+        run_id: Option<&str>,
+        step: u32,
+        allow_continue: bool,
+    ) -> Option<ClaimedInputBatch>;
+    fn invalidate_pending_approvals(&self, reason: &str) -> Vec<String>;
+    fn on_turn_aborted(&self, run_id: Option<&str>, cancelled: bool) {
+        let _ = (run_id, cancelled);
+    }
+}
+
 pub struct SessionRuntimeConfig {
     pub data_dir: PathBuf,
     /// Extra read-only roots merged with the session's own `attachments/` and `mcp/` directories
@@ -104,6 +155,8 @@ pub struct SessionRuntimeConfig {
     pub skill_job_code: Option<String>,
     /// Optional enterprise allowlist governing visible and activatable skills.
     pub skill_allowlist: Option<Vec<String>>,
+    /// Durable continuous-chat input feed & wakeup notifier backed by gateway storage.
+    pub input_feed: Option<Arc<dyn SessionInputFeed>>,
 }
 
 enum SessionCommand {
@@ -467,6 +520,7 @@ impl SessionHandle {
             runtime_cfg.scheduler,
             runtime_cfg.skill_job_code,
             runtime_cfg.skill_allowlist,
+            runtime_cfg.input_feed,
             runtime_cfg.notification_webhook_url,
             runtime_cfg.agent_profile,
             live_agent_profile,
@@ -799,6 +853,7 @@ impl SessionHandle {
                 });
                 Ok(())
             }
+            Op::AttachmentReady { .. } => Ok(()),
             _ => {
                 self.sq_tx
                     .send(SessionCommand::Submit(sub, None, ea_llm::Run::current().unwrap_or_else(|| ea_llm::Run::new(ea_llm::Purpose::Main))))
@@ -924,6 +979,7 @@ async fn run_session_actor(
     scheduler: Option<Arc<RoutineScheduler>>,
     skill_job_code: Option<String>,
     skill_allowlist: Option<Vec<String>>,
+    input_feed: Option<Arc<dyn SessionInputFeed>>,
     notification_webhook_url: Option<String>,
     agent_profile: Option<AgentProfile>,
     live_agent_profile: Arc<RwLock<Option<AgentProfile>>>,
@@ -1194,6 +1250,9 @@ async fn run_session_actor(
                 initiator,
                 delivery_mode: _,
                 in_reply_to_message_id: _,
+                client_stream_id: _,
+                client_seq: _,
+                pending_attachments,
             } => {
                 let turn_id = format!("turn_{}", &Uuid::new_v4().to_string()[..8]);
                 turn_number = turn_number.saturating_add(1);
@@ -1278,6 +1337,8 @@ async fn run_session_actor(
                     }
                 }
 
+                let run_id_str = Some(run.context.run_id.to_string());
+                let initial_client_turn_id = client_turn_id.clone();
                 (emit)(EventMsg::TurnStarted {
                     turn_id: turn_id.clone(),
                     user_prompt: prompt.clone(),
@@ -1293,7 +1354,11 @@ async fn run_session_actor(
                     proactive_meta: None,
                 });
 
-                let llm_user_content = format_user_turn_with_attachments(&prompt, &attachments);
+                let llm_user_content = format_user_turn_with_attachments_and_pending(
+                    &prompt,
+                    &attachments,
+                    &pending_attachments,
+                );
                 let images = extract_vision_images_from_attachments(&attachments);
                 history.push(LlmMessage::user_with_images(llm_user_content, images));
                 sync_history_state(&history, &live_history, &chat_state);
@@ -1324,6 +1389,7 @@ async fn run_session_actor(
                     let sid_apr = session_id.clone();
                     let notify_apr = approval_notify.clone();
                     let agent_apr = approval_agent_id.clone();
+                    let feed_apr = input_feed.clone();
                     Arc::new(move |approval_id, category, title, detail, cmd_or_origin| {
                         let (inner_tx, inner_rx) = oneshot::channel();
                         let (outer_tx, outer_rx) = oneshot::channel();
@@ -1337,11 +1403,42 @@ async fn run_session_actor(
                         let sid_done = sid_apr.clone();
                         let approval_run = ea_llm::Run::current();
                         let start = std::time::Instant::now();
+                        let feed_wait = feed_apr.clone();
+                        let pending_wait = pending.clone();
+                        let emit_wait = emit.clone();
+                        let approval_id_wait = approval_id.clone();
                         tokio::spawn(async move {
                             let mut outer_tx = outer_tx;
-                            let res = tokio::select! {
-                                res = inner_rx => res.ok(),
-                                _ = outer_tx.closed() => None,
+                            let res = if let Some(feed) = feed_wait {
+                                let mut gen_rx = feed.subscribe_generation();
+                                tokio::select! {
+                                    res = inner_rx => res.ok(),
+                                    _ = outer_tx.closed() => None,
+                                    _ = async {
+                                        loop {
+                                            if feed.has_pending() {
+                                                break;
+                                            }
+                                            if gen_rx.changed().await.is_err() {
+                                                std::future::pending::<()>().await;
+                                            }
+                                        }
+                                    } => {
+                                        pending_wait.remove(&approval_id_wait);
+                                        feed.invalidate_pending_approvals("new_user_input");
+                                        let reason = "Paused due to new user message in this session; re-evaluate the user's latest instructions before retrying or requesting fresh approval.".to_string();
+                                        (emit_wait)(EventMsg::ApprovalResolved {
+                                            approval_id: approval_id_wait.clone(),
+                                            decision: DecisionKind::Deny { reason: Some(reason.clone()) },
+                                        });
+                                        Some(DecisionKind::Deny { reason: Some(reason) })
+                                    }
+                                }
+                            } else {
+                                tokio::select! {
+                                    res = inner_rx => res.ok(),
+                                    _ = outer_tx.closed() => None,
+                                }
                             };
                             if let Some(run) = approval_run {
                                 if res.is_some(){run.resume_after_approval();}
@@ -1382,7 +1479,14 @@ async fn run_session_actor(
                     })
                 };
 
-                for step in 0..32usize {
+                let mut max_steps = 32usize;
+                for step in 0..128usize {
+                    if step >= max_steps {
+                        let error = ea_llm::LlmError::Budget("steps").to_string();
+                        (emit)(EventMsg::Error { message: error.clone() });
+                        end_status = TurnEndStatus::Failed { error };
+                        break;
+                    }
                     if cancel.is_cancelled() {
                         end_status = TurnEndStatus::Interrupted;
                         break;
@@ -1405,6 +1509,26 @@ async fn run_session_actor(
                         let formatted = format_user_turn_with_attachments(&s.text, &s.attachments);
                         let imgs = extract_vision_images_from_attachments(&s.attachments);
                         history.push(LlmMessage::user_with_images(formatted, imgs));
+                    }
+                    if let Some(feed) = &input_feed {
+                        let skip_id = (step == 0)
+                            .then_some(initial_client_turn_id.as_deref())
+                            .flatten();
+                        let batch = feed.claim_pending(run_id_str.as_deref(), step as u32, skip_id);
+                        if !batch.is_empty() {
+                            if !batch.inputs.is_empty() {
+                                max_steps = (step + 16).min(128);
+                            }
+                            apply_claimed_batch(
+                                &batch,
+                                &session_id,
+                                run_id_str.as_deref(),
+                                Some(&turn_id),
+                                step as u32,
+                                &mut history,
+                                &emit,
+                            );
+                        }
                     }
                     sync_history_state(&history, &live_history, &chat_state);
 
@@ -1542,6 +1666,8 @@ async fn run_session_actor(
                     let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<StreamChunk>();
                     let emit_stream = emit.clone();
                     let spk_stream = default_speaker.clone();
+                    let partial_text = Arc::new(Mutex::new(String::new()));
+                    let partial_text_pump = partial_text.clone();
                     let stream_pump = tokio::spawn(async move {
                         while let Some(c) = chunk_rx.recv().await {
                             match c {
@@ -1552,6 +1678,7 @@ async fn run_session_actor(
                                     });
                                 }
                                 StreamChunk::Text(delta) => {
+                                    partial_text_pump.lock().push_str(&delta);
                                     (emit_stream)(EventMsg::TextDelta {
                                         delta,
                                         speaker: spk_stream.clone(),
@@ -1561,18 +1688,62 @@ async fn run_session_actor(
                         }
                     });
 
-                    let llm_res = run.scope(llm.metered(
+                    let step_cancel = cancel.child_token();
+                    let mut interrupted_by_new_input = false;
+                    let llm_res = if let Some(feed) = &input_feed {
+                        let mut gen_rx = feed.subscribe_generation();
+                        let llm_fut = run.scope(llm.metered(
                             ea_llm::Purpose::Main,
                             &provider,
                             &assembled,
                             &tools_schema,
                             chunk_tx,
-                            cancel.clone(),
-                        )).await;
+                            step_cancel.clone(),
+                        ));
+                        tokio::pin!(llm_fut);
+                        tokio::select! {
+                            res = &mut llm_fut => res,
+                            _ = async {
+                                loop {
+                                    if feed.has_pending() {
+                                        break;
+                                    }
+                                    if gen_rx.changed().await.is_err() {
+                                        std::future::pending::<()>().await;
+                                    }
+                                }
+                            } => {
+                                interrupted_by_new_input = !cancel.is_cancelled();
+                                step_cancel.cancel();
+                                llm_fut.await
+                            }
+                        }
+                    } else {
+                        run.scope(llm.metered(
+                            ea_llm::Purpose::Main,
+                            &provider,
+                            &assembled,
+                            &tools_schema,
+                            chunk_tx,
+                            step_cancel,
+                        )).await
+                    };
                     let _ = stream_pump.await;
 
                     let resp = match llm_res {
                         Ok(r) => r,
+                        Err(LlmError::Cancelled) if interrupted_by_new_input && !cancel.is_cancelled() => {
+                            let partial = std::mem::take(&mut *partial_text.lock());
+                            if !partial.trim().is_empty() {
+                                history.push(LlmMessage::Assistant {
+                                    content: partial,
+                                    reasoning_content: None,
+                                    tool_calls: Vec::new(),
+                                });
+                                sync_history_state(&history, &live_history, &chat_state);
+                            }
+                            continue;
+                        }
                         Err(LlmError::Cancelled) => {
                             end_status = TurnEndStatus::Interrupted;
                             break;
@@ -1609,6 +1780,29 @@ async fn run_session_actor(
                     sync_history_state(&history, &live_history, &chat_state);
 
                     if calls.is_empty() {
+                        if !cancel.is_cancelled()
+                            && let Some(feed) = &input_feed
+                            && let Some(batch) = feed.try_finish_or_claim(
+                                run_id_str.as_deref(),
+                                (step + 1) as u32,
+                                true,
+                            )
+                        {
+                            if !batch.inputs.is_empty() {
+                                max_steps = (step + 16).min(128);
+                            }
+                            apply_claimed_batch(
+                                &batch,
+                                &session_id,
+                                run_id_str.as_deref(),
+                                Some(&turn_id),
+                                (step + 1) as u32,
+                                &mut history,
+                                &emit,
+                            );
+                            sync_history_state(&history, &live_history, &chat_state);
+                            continue;
+                        }
                         break;
                     }
 
@@ -1659,6 +1853,10 @@ async fn run_session_actor(
                         provider: provider.clone(),
                         emit: emit.clone(),
                         request_approval: request_approval.clone(),
+                        pending_input_check: input_feed.as_ref().map(|f| {
+                            let f = f.clone();
+                            Arc::new(move || f.has_pending()) as Arc<dyn Fn() -> bool + Send + Sync>
+                        }),
                         cancel: cancel.clone(),
                     });
 
@@ -1717,11 +1915,20 @@ async fn run_session_actor(
                         ));
                     }
                     sync_history_state(&history, &live_history, &chat_state);
-                    if step==31 {
+                    if step + 1 >= max_steps {
                         let error=ea_llm::LlmError::Budget("steps").to_string();
                         (emit)(EventMsg::Error{message:error.clone()});
                         end_status=TurnEndStatus::Failed{error};
+                        break;
                     }
+                }
+                if !matches!(end_status, TurnEndStatus::Completed)
+                    && let Some(feed) = &input_feed
+                {
+                    feed.on_turn_aborted(
+                        run_id_str.as_deref(),
+                        matches!(end_status, TurnEndStatus::Interrupted),
+                    );
                 }
 
                 if workspace_touched {
@@ -1869,6 +2076,7 @@ async fn run_session_actor(
             Op::CreateSession { .. }
             | Op::Steer { .. }
             | Op::Interrupt
+            | Op::AttachmentReady { .. }
             | Op::SideQuestion { .. } => {}
         }
     }
@@ -2050,6 +2258,77 @@ fn extract_vision_images_from_attachments(attachments: &[AttachmentRef]) -> Vec<
             })
         })
         .collect()
+}
+
+fn format_user_turn_with_attachments_and_pending(
+    prompt: &str,
+    attachments: &[AttachmentRef],
+    uploading: &[ea_protocol::PendingAttachmentSpec],
+) -> String {
+    let mut base = format_user_turn_with_attachments(prompt, attachments);
+    if !uploading.is_empty() {
+        let mut extra = vec!["\n<pending_attachments>".to_string()];
+        for spec in uploading {
+            extra.push(format!(
+                "  <uploading id=\"{}\" name=\"{}\" mime=\"{}\" bytes=\"{}\" note=\"Still uploading; do not assume or guess its file contents until it arrives.\" />",
+                crate::office::escape(&spec.attachment_id),
+                crate::office::escape(&spec.filename),
+                crate::office::escape(&spec.mime_type),
+                spec.byte_size,
+            ));
+        }
+        extra.push("</pending_attachments>".to_string());
+        base.push_str(&extra.join("\n"));
+    }
+    base
+}
+
+fn apply_claimed_batch(
+    batch: &ClaimedInputBatch,
+    session_id: &str,
+    run_id: Option<&str>,
+    turn_id: Option<&str>,
+    step: u32,
+    history: &mut Vec<LlmMessage>,
+    emit: &EmitFn,
+) {
+    for input in &batch.inputs {
+        (emit)(EventMsg::InputConsumed {
+            client_turn_id: input.client_message_id.clone(),
+            session_id: session_id.to_string(),
+            server_seq: input.server_seq,
+            run_id: run_id.map(str::to_owned),
+            turn_id: turn_id.map(str::to_owned),
+            step,
+        });
+        let mut formatted = format_user_turn_with_attachments_and_pending(
+            &input.prompt,
+            &input.attachments,
+            &input.uploading_attachments,
+        );
+        if !input.failed_attachments.is_empty() {
+            formatted.push_str("\n<failed_attachments>");
+            for (id, err) in &input.failed_attachments {
+                formatted.push_str(&format!(
+                    "\n  <failed id=\"{}\" error=\"{}\" />",
+                    crate::office::escape(id),
+                    crate::office::escape(err),
+                ));
+            }
+            formatted.push_str("\n</failed_attachments>");
+        }
+        let imgs = extract_vision_images_from_attachments(&input.attachments);
+        history.push(LlmMessage::user_with_images(formatted, imgs));
+    }
+    for ready in &batch.newly_ready_attachments {
+        let notice = format!(
+            "Attached file `{}` (from message `{}`) has finished uploading and is now ready for inspection.",
+            ready.attachment.filename, ready.client_message_id
+        );
+        let formatted = format_user_turn_with_attachments(&notice, std::slice::from_ref(&ready.attachment));
+        let imgs = extract_vision_images_from_attachments(std::slice::from_ref(&ready.attachment));
+        history.push(LlmMessage::user_with_images(formatted, imgs));
+    }
 }
 
 /// Formats user prompt + uploaded session attachments for LLM consumption.

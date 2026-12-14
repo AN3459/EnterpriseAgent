@@ -31,6 +31,7 @@ import type {
   DepartmentView,
   HookRuleRecord,
   HostDaemonDiagnostics,
+  InputAttachmentState,
   McpDoctorReport,
   McpInheritance,
   McpServerStatus,
@@ -43,6 +44,7 @@ import type {
   NotificationRecord,
   NotificationToast,
   PeerTaskSummary,
+  PendingAttachmentSpec,
   PrincipalRecord,
   ProactiveMessageRecord,
   ProactiveResponseResult,
@@ -73,7 +75,7 @@ import type { MutableStore } from '../reactive-store/index.js';
 import { createSidebarUiStore } from '../sidebar-runtime/index.js';
 import type { SidebarUiState } from '../sidebar-runtime/index.js';
 import { createCoordinatorSource, createPortSession } from '../source-transport/index.js';
-import { sessionIsGroup, shouldSendAsSteer } from '../chat-stage-identity/index.js';
+import { sessionIsGroup } from '../chat-stage-identity/index.js';
 import { planNotificationDelivery } from '../notification-delivery.js';
 import { UserNotificationStream } from '../user-notification-stream.js';
 import type {
@@ -217,6 +219,31 @@ export class AppRuntime {
   private agentWorkRequest: { key: string; request: Promise<void> } | null = null;
   private readonly memoryRefreshInFlight = new Set<string>();
   private readonly memoryRefreshPending = new Set<string>();
+  private outboxGeneration = 0;
+  private clientStreamId: string =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `stream_${Date.now()}`;
+  private clientSeqCounter = 0;
+  private readonly pendingSessionCreates = new Map<string, Promise<SessionMeta>>();
+  private readonly sessionSendQueues = new Map<string, Promise<void>>();
+  private readonly failedOutboxPayloads = new Map<
+    string,
+    {
+      sessionId: string;
+      clientMessageId: string;
+      clientStreamId: string;
+      clientSeq: number;
+      prompt: string;
+      stagedAttachments: StagedAttachment[];
+      pendingAttachments: PendingAttachmentSpec[];
+      uploadedAttachments: AttachmentRef[];
+      mentionedAgentIds?: string[];
+      author?: MessageAuthor;
+      replyToSeq?: number;
+      inReplyToMessageId?: string;
+    }
+  >();
   private readonly userStream = new UserNotificationStream(
     (event) => this.handleUserPushEvent(event),
     () => void this.syncNotifications(),
@@ -454,6 +481,15 @@ export class AppRuntime {
     for (const key of Object.keys(this.teamSummaryCache)) delete this.teamSummaryCache[key];
     this.memoryRefreshInFlight.clear();
     this.memoryRefreshPending.clear();
+    this.outboxGeneration += 1;
+    this.clientStreamId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `stream_${Date.now()}`;
+    this.clientSeqCounter = 0;
+    this.pendingSessionCreates.clear();
+    this.sessionSendQueues.clear();
+    this.failedOutboxPayloads.clear();
     this.userStream.close();
     void this.mainRpc.setUnreadBadgeCount({ count: 0 }).catch(() => {});
     for (const timer of this.toastTimers.values()) clearTimeout(timer);
@@ -1342,6 +1378,143 @@ export class AppRuntime {
     }
   }
 
+  private resolveOrCreateSessionForSend(
+    gen: number,
+    options?: {
+      preferredSessionId?: string;
+      targetAgentId?: string;
+      workspaceCwd?: string;
+    },
+  ): Promise<SessionMeta> | { immediateSessionId: string } {
+    const state = this.appStore.get();
+    const preferredSessionValid = Boolean(
+      options?.preferredSessionId &&
+        state.sessions.some((s) => s.session_id === options.preferredSessionId),
+    );
+    const existingSelected = preferredSessionValid
+      ? options!.preferredSessionId!
+      : state.selectedSessionId;
+    if (existingSelected && (!options?.targetAgentId || preferredSessionValid)) {
+      return { immediateSessionId: existingSelected };
+    }
+
+    const targetId = options?.targetAgentId ?? state.selectedAgentId;
+    const teamFallbackId = resolveTeamEntry(
+      state.agents,
+      state.sessions,
+      state.authSession?.principal.id,
+      state.authSession?.server?.primary_leader_agent_id,
+    );
+    const agent =
+      state.agents.find((a) => a.id === targetId) ??
+      resolvePrimaryBoroAgent(state.agents) ??
+      (teamFallbackId ? state.agents.find((a) => a.id === teamFallbackId) : undefined);
+    if (!agent) {
+      throw new Error(translate(getActiveLocale(), 'app.errors.boroUnavailable'));
+    }
+    const callerId = state.authSession?.principal.id ?? state.activePrincipalId;
+    const ownSessions = state.sessions.filter(
+      (s) =>
+        s.agent_id === agent.id &&
+        !s.title.startsWith('[Routine]') &&
+        !s.parent_session_id &&
+        !s.task_id &&
+        (!callerId || !s.caller_id || s.caller_id === callerId),
+    );
+    const existing = agent.viewer_session_id
+      ? ownSessions.find((s) => s.session_id === agent.viewer_session_id)
+      : ownSessions[0];
+    if (existing) {
+      if (!existingSelected || existingSelected !== existing.session_id) {
+        void this.selectSession(existing.session_id).catch(() => {});
+      }
+      return { immediateSessionId: existing.session_id };
+    }
+
+    const createKey = `${callerId}::${agent.id}::${options?.workspaceCwd ?? ''}`;
+    const inFlight = this.pendingSessionCreates.get(createKey);
+    if (inFlight) {
+      return inFlight;
+    }
+    const promise = this.createSession({
+      agentId: agent.id,
+      cwd: options?.workspaceCwd ?? '',
+      title: agent.name,
+      mode: agent.kind === 'group' ? agent.default_mode : 'execute',
+      security: agent.default_security,
+      useWorktree: false,
+    }).finally(() => {
+      if (this.outboxGeneration === gen) {
+        this.pendingSessionCreates.delete(createKey);
+      }
+    });
+    this.pendingSessionCreates.set(createKey, promise);
+    return promise;
+  }
+
+  private enqueueSessionSend<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.sessionSendQueues.get(sessionId) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.sessionSendQueues.set(sessionId, tail);
+    void tail.then(() => {
+      if (this.sessionSendQueues.get(sessionId) === tail) {
+        this.sessionSendQueues.delete(sessionId);
+      }
+    });
+    return next;
+  }
+
+  private uploadPendingAttachmentsInBackground(
+    gen: number,
+    coord: CoordinatorSource,
+    sessionId: string,
+    clientMessageId: string,
+    staged: StagedAttachment[],
+    specs: PendingAttachmentSpec[],
+    uploadedStore: AttachmentRef[],
+  ): void {
+    if (staged.length === 0 || !coord.markInputAttachmentReady) return;
+    staged.forEach((item, index) => {
+      const spec = specs[index];
+      if (!spec) return;
+      void (async () => {
+        try {
+          const uploaded = await coord.uploadSessionAttachment({
+            sessionId,
+            filename: item.filename,
+            mimeType: item.mimeType,
+            dataBase64: item.bytesBase64,
+          });
+          if (this.outboxGeneration !== gen) return;
+          uploadedStore.push(uploaded);
+          await this.refreshSessionAttachments(sessionId).catch(() => {});
+          if (this.outboxGeneration !== gen) return;
+          await coord.markInputAttachmentReady!({
+            sessionId,
+            clientMessageId,
+            attachmentId: spec.attachment_id,
+            state: 'ready',
+            attachment: uploaded,
+          });
+        } catch (err) {
+          if (this.outboxGeneration !== gen) return;
+          const message = err instanceof Error ? err.message : String(err);
+          await coord.markInputAttachmentReady!({
+            sessionId,
+            clientMessageId,
+            attachmentId: spec.attachment_id,
+            state: 'failed',
+            error: message,
+          }).catch(() => {});
+        }
+      })();
+    });
+  }
+
   async sendOrCreateAndSend(
     prompt: string,
     options?: {
@@ -1360,76 +1533,24 @@ export class AppRuntime {
     if (!text && staged.length === 0) return;
 
     const coord = this.requireCoordinator();
-    const state = this.appStore.get();
-    const preferredSessionValid = Boolean(
-      options?.preferredSessionId &&
-        state.sessions.some((s) => s.session_id === options.preferredSessionId),
-    );
-    let sessionId = preferredSessionValid
-      ? options!.preferredSessionId!
-      : state.selectedSessionId;
-    if (!preferredSessionValid && (!sessionId || options?.targetAgentId)) {
-      const targetId = options?.targetAgentId ?? state.selectedAgentId;
-      const teamFallbackId = resolveTeamEntry(
-        state.agents,
-        state.sessions,
-        state.authSession?.principal.id,
-        state.authSession?.server?.primary_leader_agent_id,
-      );
-      const agent =
-        state.agents.find((a) => a.id === targetId) ??
-        resolvePrimaryBoroAgent(state.agents) ??
-        (teamFallbackId ? state.agents.find((a) => a.id === teamFallbackId) : undefined);
-      if (!agent) {
-        throw new Error(translate(getActiveLocale(), 'app.errors.boroUnavailable'));
-      }
-      const callerId = state.authSession?.principal.id;
-      const ownSessions = state.sessions.filter(
-        (s) =>
-          s.agent_id === agent.id &&
-          !s.title.startsWith('[Routine]') &&
-          !s.parent_session_id &&
-          !s.task_id &&
-          (!callerId || !s.caller_id || s.caller_id === callerId),
-      );
-      const existing = agent.viewer_session_id
-        ? ownSessions.find((s) => s.session_id === agent.viewer_session_id)
-        : ownSessions[0];
-      if (existing) {
-        sessionId = existing.session_id;
-        await this.selectSession(sessionId);
-      } else {
-        const created = await this.createSession({
-          agentId: agent.id,
-          cwd: options?.workspaceCwd ?? '',
-          title: agent.kind === 'group' ? agent.name : agent.name,
-          mode: agent.kind === 'group' ? agent.default_mode : 'execute',
-          security: agent.default_security,
-          useWorktree: false,
-        });
-        sessionId = created.session_id;
-      }
-    }
+    const gen = this.outboxGeneration;
+    const streamId = this.clientStreamId;
+    const seq = ++this.clientSeqCounter;
+    const clientMessageId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `msg_${crypto.randomUUID()}`
+        : `msg_${Date.now()}_${seq}`;
+    const pendingAttachments: PendingAttachmentSpec[] = staged.map((item, idx) => ({
+      attachment_id: item.localId || `att_${clientMessageId}_${idx}`,
+      filename: item.filename,
+      mime_type: item.mimeType,
+      byte_size: item.byteSize,
+    }));
 
-    let uploadedRefs: AttachmentRef[] = [];
-    if (staged.length > 0) {
-      uploadedRefs = await Promise.all(
-        staged.map((item) =>
-          coord.uploadSessionAttachment({
-            sessionId: sessionId!,
-            filename: item.filename,
-            mimeType: item.mimeType,
-            dataBase64: item.bytesBase64,
-          }),
-        ),
-      );
-      await this.refreshSessionAttachments(sessionId!).catch(() => {});
-    }
-
-    const freshState = this.appStore.get();
+    const initState = this.appStore.get();
     const activePrincipal =
-      freshState.authSession?.principal ??
-      freshState.principals.find((p) => p.id === freshState.activePrincipalId);
+      initState.authSession?.principal ??
+      initState.principals.find((p) => p.id === initState.activePrincipalId);
     const author: MessageAuthor | undefined = activePrincipal
       ? {
           kind: 'human',
@@ -1438,17 +1559,20 @@ export class AppRuntime {
         }
       : undefined;
 
-    // Natural human-like follow-up in 1:1 chats: steer mid-turn. Group rooms must always send a
-    // full authoritative UserTurn so every human message carries its own sender identity.
+    const sessionResolution = this.resolveOrCreateSessionForSend(gen, {
+      preferredSessionId: options?.preferredSessionId,
+      targetAgentId: options?.targetAgentId,
+      workspaceCwd: options?.workspaceCwd,
+    });
+    const sessionId =
+      'immediateSessionId' in sessionResolution
+        ? sessionResolution.immediateSessionId
+        : (await sessionResolution).session_id;
+    if (this.outboxGeneration !== gen) return;
+
+    const freshState = this.appStore.get();
     const targetSession = freshState.sessions.find((s) => s.session_id === sessionId);
-    const targetAgent = freshState.agents.find((a) =>
-      a.id === (targetSession?.agent_id ?? options?.targetAgentId ?? freshState.selectedAgentId),
-    );
-    const isTeamBotSession = Boolean(
-      !targetSession?.source_repo_cwd &&
-      (targetSession?.agent_kind === 'team_bot' || targetAgent?.kind === 'team_bot'),
-    );
-    const requestedDeliveryMode = options?.deliveryMode ?? 'auto';
+    const isGroup = sessionIsGroup(targetSession);
     const activeProactiveTarget = freshState.replyToProactiveMessage;
     const inReplyToMessageId =
       options?.inReplyToMessageId ??
@@ -1456,52 +1580,241 @@ export class AppRuntime {
       (!activeProactiveTarget.sessionId || activeProactiveTarget.sessionId === sessionId)
         ? activeProactiveTarget.messageId
         : undefined);
-    const isSlashBtw = text.startsWith('/btw ');
-    if ((requestedDeliveryMode === 'btw' || isSlashBtw) && coord.sendSideQuestion) {
-      const cleanQuestion = isSlashBtw ? text.slice('/btw '.length).trimStart() : text;
-      if (!cleanQuestion) return;
-      await coord.sendSideQuestion(sessionId!, cleanQuestion, {
-        author,
-        attachments: uploadedRefs.length > 0 ? uploadedRefs : undefined,
-      });
-      return;
-    }
-
-    if (requestedDeliveryMode === 'steer' && isTeamBotSession && !inReplyToMessageId) {
-      await coord.sendPrompt(sessionId!, text, {
-        mentionedAgentIds: options?.mentionedAgentIds,
-        author,
-        attachments: uploadedRefs.length > 0 ? uploadedRefs : undefined,
-        replyToSeq: options?.replyToSeq,
-        deliveryMode: 'steer',
-      });
-      return;
-    }
-
-    if (
-      !inReplyToMessageId &&
-      requestedDeliveryMode !== 'queue' &&
-      shouldSendAsSteer({
-        isGroupChat: sessionIsGroup(targetSession),
-        isTeamBot: isTeamBotSession,
-        hasNewAttachments: uploadedRefs.length > 0,
-        turnActive: this.transcripts.getOrCreate(sessionId!).get().turnActive,
-      })
-    ) {
-      await coord.steerAgentRun(sessionId!, text);
-      return;
-    }
-    await coord.sendPrompt(sessionId!, text, {
-      mentionedAgentIds: options?.mentionedAgentIds,
-      author,
-      attachments: uploadedRefs.length > 0 ? uploadedRefs : undefined,
-      replyToSeq: options?.replyToSeq,
-      ...(inReplyToMessageId ? { inReplyToMessageId } : {}),
-      ...(requestedDeliveryMode !== 'auto' ? { deliveryMode: requestedDeliveryMode } : {}),
-    });
     if (inReplyToMessageId) {
       this.appStore.update((prev) => ({ ...prev, replyToProactiveMessage: null }));
     }
+
+    const supportsBackgroundAttachments =
+      !isGroup && !inReplyToMessageId && Boolean(coord.markInputAttachmentReady);
+    this.transcripts.addOptimisticUserMessage(sessionId, {
+      id: `u-in-${clientMessageId}`,
+      kind: 'user',
+      prompt: text,
+      mode: targetSession?.mode ?? 'execute',
+      author,
+      mentionedAgentIds: options?.mentionedAgentIds,
+      clientMessageId,
+      deliveryState: staged.length > 0 ? 'uploading' : 'sending',
+      ...(pendingAttachments.length > 0
+        ? {
+            pendingAttachments: pendingAttachments.map((p) => ({
+              attachmentId: p.attachment_id,
+              filename: p.filename,
+              mimeType: p.mime_type,
+              byteSize: p.byte_size,
+              state: 'uploading' as InputAttachmentState,
+            })),
+          }
+        : {}),
+      timestampMs: Date.now(),
+    });
+
+    const isLegacyBusyServer =
+      freshState.authSession?.server?.continuous_chat_v1 === false &&
+      this.transcripts.getOrCreate(sessionId).get().turnActive;
+    const retryKey = `${sessionId}::${clientMessageId}`;
+    const uploadedAttachments: AttachmentRef[] = [];
+    this.failedOutboxPayloads.set(retryKey, {
+      sessionId,
+      clientMessageId,
+      clientStreamId: streamId,
+      clientSeq: seq,
+      prompt: text,
+      stagedAttachments: staged,
+      pendingAttachments,
+      uploadedAttachments,
+      mentionedAgentIds: options?.mentionedAgentIds,
+      author,
+      replyToSeq: options?.replyToSeq,
+      inReplyToMessageId,
+    });
+
+    if (isLegacyBusyServer) {
+      const msg = translate(getActiveLocale(), 'chat.msgServerUpgradeRequired');
+      this.transcripts.updateOptimisticUserMessage(sessionId, clientMessageId, {
+        deliveryState: 'failed',
+        deliveryReasonCode: 'server_upgrade_required',
+        deliveryError: msg,
+      });
+      return;
+    }
+
+    await this.enqueueSessionSend(sessionId, async () => {
+      if (this.outboxGeneration !== gen) return;
+      try {
+        let syncUploadedRefs: AttachmentRef[] = [];
+        if (staged.length > 0 && !supportsBackgroundAttachments) {
+          syncUploadedRefs = await Promise.all(
+            staged.map((item) =>
+              coord.uploadSessionAttachment({
+                sessionId,
+                filename: item.filename,
+                mimeType: item.mimeType,
+                dataBase64: item.bytesBase64,
+              }),
+            ),
+          );
+          if (this.outboxGeneration !== gen) return;
+          uploadedAttachments.push(...syncUploadedRefs);
+          await this.refreshSessionAttachments(sessionId).catch(() => {});
+        }
+
+        if (supportsBackgroundAttachments && staged.length > 0) {
+          this.uploadPendingAttachmentsInBackground(
+            gen,
+            coord,
+            sessionId,
+            clientMessageId,
+            staged,
+            pendingAttachments,
+            uploadedAttachments,
+          );
+        }
+
+        const receipt = await coord.sendPrompt(sessionId, text, {
+          clientMessageId,
+          clientStreamId: streamId,
+          clientSeq: seq,
+          pendingAttachments: supportsBackgroundAttachments ? pendingAttachments : undefined,
+          mentionedAgentIds: options?.mentionedAgentIds,
+          author,
+          attachments: syncUploadedRefs.length > 0 ? syncUploadedRefs : undefined,
+          replyToSeq: options?.replyToSeq,
+          ...(inReplyToMessageId ? { inReplyToMessageId } : {}),
+        });
+        if (this.outboxGeneration !== gen) return;
+
+        if (receipt && receipt.accepted === false) {
+          this.transcripts.updateOptimisticUserMessage(sessionId, clientMessageId, {
+            deliveryState: 'failed',
+            deliveryReasonCode: receipt.reason_code ?? null,
+            deliveryError:
+              receipt.error ?? translate(getActiveLocale(), 'chat.msgFailed'),
+          });
+          return;
+        }
+
+        this.failedOutboxPayloads.delete(retryKey);
+        const cur = this.transcripts
+          .getOrCreate(sessionId)
+          .get()
+          .items.find(
+            (i) => i.kind === 'user' && i.clientMessageId === clientMessageId,
+          );
+        const curState =
+          cur && cur.kind === 'user' ? cur.deliveryState : undefined;
+        if (curState !== 'consumed') {
+          const nextState = receipt?.reason_code
+            ? 'waiting'
+            : staged.length > 0 && supportsBackgroundAttachments
+              ? 'uploading'
+              : 'accepted';
+          this.transcripts.updateOptimisticUserMessage(sessionId, clientMessageId, {
+            ...(receipt?.server_seq ? { serverSeq: receipt.server_seq } : {}),
+            ...(syncUploadedRefs.length > 0 ? { attachments: syncUploadedRefs } : {}),
+            deliveryState: nextState,
+            deliveryReasonCode: receipt?.reason_code ?? null,
+            deliveryError: null,
+          });
+        }
+      } catch (err) {
+        if (this.outboxGeneration !== gen) return;
+        const message = err instanceof Error ? err.message : String(err);
+        this.transcripts.updateOptimisticUserMessage(sessionId, clientMessageId, {
+          deliveryState: 'failed',
+          deliveryError: message,
+        });
+      }
+    });
+  }
+
+  async retryContinuousMessage(sessionId: string, clientMessageId: string): Promise<void> {
+    const retryKey = `${sessionId}::${clientMessageId}`;
+    const entry = this.failedOutboxPayloads.get(retryKey);
+    if (!entry) return;
+    const coord = this.requireCoordinator();
+    const gen = this.outboxGeneration;
+    this.transcripts.updateOptimisticUserMessage(sessionId, clientMessageId, {
+      deliveryState: 'sending',
+      deliveryReasonCode: null,
+      deliveryError: null,
+    });
+    await this.enqueueSessionSend(sessionId, async () => {
+      if (this.outboxGeneration !== gen) return;
+      try {
+        const supportsBackgroundAttachments =
+          !entry.inReplyToMessageId && Boolean(coord.markInputAttachmentReady);
+        let readyAttachments = [...entry.uploadedAttachments];
+        if (
+          entry.stagedAttachments.length > 0 &&
+          readyAttachments.length < entry.stagedAttachments.length &&
+          !supportsBackgroundAttachments
+        ) {
+          readyAttachments = await Promise.all(
+            entry.stagedAttachments.map((item) =>
+              coord.uploadSessionAttachment({
+                sessionId,
+                filename: item.filename,
+                mimeType: item.mimeType,
+                dataBase64: item.bytesBase64,
+              }),
+            ),
+          );
+          if (this.outboxGeneration !== gen) return;
+          entry.uploadedAttachments = readyAttachments;
+        }
+        const receipt = await coord.sendPrompt(sessionId, entry.prompt, {
+          clientMessageId: entry.clientMessageId,
+          clientStreamId: entry.clientStreamId,
+          clientSeq: entry.clientSeq,
+          pendingAttachments: supportsBackgroundAttachments ? entry.pendingAttachments : undefined,
+          mentionedAgentIds: entry.mentionedAgentIds,
+          author: entry.author,
+          attachments: readyAttachments.length > 0 ? readyAttachments : undefined,
+          replyToSeq: entry.replyToSeq,
+          ...(entry.inReplyToMessageId ? { inReplyToMessageId: entry.inReplyToMessageId } : {}),
+        });
+        if (this.outboxGeneration !== gen) return;
+        if (receipt && receipt.accepted === false) {
+          this.transcripts.updateOptimisticUserMessage(sessionId, clientMessageId, {
+            deliveryState: 'failed',
+            deliveryReasonCode: receipt.reason_code ?? null,
+            deliveryError:
+              receipt.error ?? translate(getActiveLocale(), 'chat.msgFailed'),
+          });
+          return;
+        }
+        if (
+          supportsBackgroundAttachments &&
+          entry.stagedAttachments.length > 0 &&
+          entry.uploadedAttachments.length === 0
+        ) {
+          this.uploadPendingAttachmentsInBackground(
+            gen,
+            coord,
+            sessionId,
+            clientMessageId,
+            entry.stagedAttachments,
+            entry.pendingAttachments,
+            entry.uploadedAttachments,
+          );
+        }
+        this.failedOutboxPayloads.delete(retryKey);
+        this.transcripts.updateOptimisticUserMessage(sessionId, clientMessageId, {
+          ...(receipt?.server_seq ? { serverSeq: receipt.server_seq } : {}),
+          deliveryState: receipt?.reason_code ? 'waiting' : 'accepted',
+          deliveryReasonCode: receipt?.reason_code ?? null,
+          deliveryError: null,
+        });
+      } catch (err) {
+        if (this.outboxGeneration !== gen) return;
+        const message = err instanceof Error ? err.message : String(err);
+        this.transcripts.updateOptimisticUserMessage(sessionId, clientMessageId, {
+          deliveryState: 'failed',
+          deliveryError: message,
+        });
+      }
+    });
   }
 
   /**

@@ -229,6 +229,7 @@ impl GatewayBotRouter {
                     caller_profile: None,
                     skill_job_code: None,
                     skill_allowlist: None,
+                    input_feed: None,
                 },
                 state.llm.clone(),
                 Arc::new(|_| {}),
@@ -528,6 +529,9 @@ impl BotRouter for GatewayBotRouter {
                 initiator: Some("bot_delegation".into()),
                 delivery_mode: None,
                 in_reply_to_message_id: None,
+                client_stream_id: None,
+                client_seq: None,
+                pending_attachments: Vec::new(),
             },
         }, None,None,binding.as_ref())) {
             self.deliveries.remove(&delivery_id);
@@ -736,6 +740,9 @@ impl BotRouter for GatewayBotRouter {
                             initiator: Some("bot_callback".to_string()),
                             delivery_mode: None,
                             in_reply_to_message_id: None,
+                            client_stream_id: None,
+                            client_seq: None,
+                            pending_attachments: Vec::new(),
                         },
                     };
                     let meta = sender_h.meta.lock().clone();

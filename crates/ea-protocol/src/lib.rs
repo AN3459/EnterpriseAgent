@@ -414,6 +414,37 @@ pub struct AttachmentRef {
     pub office_count: Option<usize>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAttachmentSpec {
+    pub attachment_id: String,
+    pub filename: String,
+    pub mime_type: String,
+    #[serde(default)]
+    pub byte_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_digest: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionInputState {
+    Received,
+    Attached,
+    Consumed,
+    Completed,
+    Rejected,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputAttachmentState {
+    Uploading,
+    Ready,
+    Failed,
+    Removed,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryMode {
@@ -462,6 +493,25 @@ pub enum Op {
         /// Optional proactive message ID when replying to / resuming a Leader proactive message.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         in_reply_to_message_id: Option<String>,
+        /// Client composer stream identifier for ordered continuous chat.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_stream_id: Option<String>,
+        /// Monotonic per-stream client sequence number.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_seq: Option<u64>,
+        /// Attachment slots reserved for background upload without blocking subsequent text turns.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending_attachments: Vec<PendingAttachmentSpec>,
+    },
+    /// Idempotent notification that a previously reserved attachment finished uploading, failed, or was removed.
+    AttachmentReady {
+        client_turn_id: String,
+        attachment_id: String,
+        state: InputAttachmentState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachment: Option<AttachmentRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     Steer {
         message: String,
@@ -618,6 +668,55 @@ pub enum EventMsg {
     },
     SessionConfigured {
         session: SessionMeta,
+    },
+    InputAccepted {
+        client_turn_id: String,
+        session_id: String,
+        server_seq: u64,
+        state: SessionInputState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_stream_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_seq: Option<u64>,
+        #[serde(default)]
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<AttachmentRef>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending_attachments: Vec<PendingAttachmentSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<MessageAuthor>,
+    },
+    InputRejected {
+        client_turn_id: String,
+        session_id: String,
+        reason_code: String,
+        message: String,
+    },
+    InputConsumed {
+        client_turn_id: String,
+        session_id: String,
+        server_seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+        #[serde(default)]
+        step: u32,
+    },
+    InputAttachmentUpdated {
+        client_turn_id: String,
+        session_id: String,
+        attachment_id: String,
+        state: InputAttachmentState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachment: Option<AttachmentRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     TurnStarted {
         turn_id: String,

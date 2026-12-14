@@ -344,6 +344,9 @@ async fn notify_user_tool_and_approval_urgent_notification_e2e() {
                 initiator: None,
                 delivery_mode: None,
                 in_reply_to_message_id: None,
+                client_stream_id: None,
+                client_seq: None,
+                pending_attachments: Vec::new(),
             },
         })
         .unwrap();

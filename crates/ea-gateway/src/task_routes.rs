@@ -168,6 +168,9 @@ fn submit_initial_prompt(
                     initiator: None,
                     delivery_mode: None,
                     in_reply_to_message_id: None,
+                    client_stream_id: None,
+                    client_seq: None,
+                    pending_attachments: Vec::new(),
                 },
             },
         )

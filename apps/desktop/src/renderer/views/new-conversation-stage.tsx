@@ -701,8 +701,7 @@ export const NewConversationStage: React.FC = () => {
         onBrowserFilesSelected={(files) => void handleBrowserFiles(files)}
         attachmentNotice={attachmentNotice}
         onSend={() => void handleLaunch()}
-        disabled={!canLaunch}
-        busy={busy}
+        disabled={!canLaunch || busy}
         placeholder={
           !canLaunch
             ? t('newChat.placeholderEmpty')

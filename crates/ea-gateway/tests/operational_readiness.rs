@@ -181,6 +181,9 @@ async fn readiness_and_drain_gate_turns_and_workflows_while_preserving_reads_and
                     initiator: None,
                     delivery_mode: None,
                     in_reply_to_message_id: None,
+                    client_stream_id: None,
+                    client_seq: None,
+                    pending_attachments: Vec::new(),
                 },
             },
         )
@@ -257,6 +260,9 @@ async fn readiness_and_drain_gate_turns_and_workflows_while_preserving_reads_and
                     initiator: None,
                     delivery_mode: None,
                     in_reply_to_message_id: None,
+                    client_stream_id: None,
+                    client_seq: None,
+                    pending_attachments: Vec::new(),
                 },
             },
         )

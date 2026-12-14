@@ -81,3 +81,42 @@ BEGIN
  AND status IN ('dispatched','queued');
 END;
 CREATE INDEX IF NOT EXISTS runs_by_root ON task_runs(root_run_id);
+CREATE TABLE IF NOT EXISTS session_inputs(
+ principal_id TEXT NOT NULL,
+ session_id TEXT NOT NULL,
+ client_message_id TEXT NOT NULL,
+ client_stream_id TEXT,
+ client_seq INTEGER,
+ server_seq INTEGER NOT NULL,
+ payload_json TEXT NOT NULL,
+ payload_digest TEXT NOT NULL,
+ attachments_json TEXT NOT NULL DEFAULT '[]',
+ pending_attachment_count INTEGER NOT NULL DEFAULT 0,
+ run_id TEXT,
+ consumed_step INTEGER,
+ state TEXT NOT NULL CHECK(state IN ('received','attached','consumed','completed','rejected','cancelled')),
+ reason_code TEXT,
+ version INTEGER NOT NULL DEFAULT 1,
+ created_at_ms INTEGER NOT NULL,
+ updated_at_ms INTEGER NOT NULL,
+ PRIMARY KEY(principal_id, session_id, client_message_id),
+ UNIQUE(session_id, server_seq)
+);
+CREATE INDEX IF NOT EXISTS session_inputs_pending ON session_inputs(session_id, principal_id, state, server_seq);
+CREATE INDEX IF NOT EXISTS session_inputs_by_run ON session_inputs(run_id, state, server_seq);
+CREATE TABLE IF NOT EXISTS session_input_attachments(
+ principal_id TEXT NOT NULL,
+ session_id TEXT NOT NULL,
+ client_message_id TEXT NOT NULL,
+ attachment_id TEXT NOT NULL,
+ filename TEXT NOT NULL,
+ mime_type TEXT NOT NULL,
+ byte_size INTEGER NOT NULL DEFAULT 0,
+ expected_digest TEXT,
+ state TEXT NOT NULL CHECK(state IN ('uploading','ready','failed','removed')),
+ attachment_ref_json TEXT,
+ delivered_to_model INTEGER NOT NULL DEFAULT 0,
+ error TEXT,
+ updated_at_ms INTEGER NOT NULL,
+ PRIMARY KEY(principal_id, session_id, client_message_id, attachment_id)
+);

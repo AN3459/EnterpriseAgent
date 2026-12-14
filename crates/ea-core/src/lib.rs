@@ -18,4 +18,7 @@ pub use bot_router::{
 };
 pub use pty_manager::PtySessionManager;
 pub use repo_ledger::RepoTaskLedger;
-pub use session::{SessionHandle, SessionRuntimeConfig, read_rollout_events_after};
+pub use session::{
+    ClaimedInputBatch, NewlyReadyAttachment, PendingUserInput, SessionHandle, SessionInputFeed,
+    SessionRuntimeConfig, read_rollout_events_after,
+};

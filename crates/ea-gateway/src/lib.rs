@@ -4,6 +4,7 @@ mod office_routes;
 pub mod tasks;
 pub mod task_routes;
 mod team_bot_queue;
+mod continuous_chat;
 mod execution_store;
 mod execution_service;
 mod recovery;
@@ -100,6 +101,7 @@ pub struct GatewayState {
     pub workflows: Arc<workflow_host::WorkflowStore>,
     executions: execution_store::ExecutionStore,
     pub team_bot_queues: Arc<team_bot_queue::TeamBotWorkCoordinator>,
+    pub(crate) session_hubs: DashMap<String, Arc<continuous_chat::ContinuousSessionHub>>,
     pub llm: Arc<dyn LlmClient>,
     pub inference_scheduler: Arc<ea_llm::scheduler::ScheduledLlmClient>,
     pub bot_router: Arc<GatewayBotRouter>,
@@ -248,6 +250,7 @@ impl GatewayState {
             workflows,
             executions,
             team_bot_queues: Arc::default(),
+            session_hubs: DashMap::new(),
             llm: inference_scheduler.clone(),
             inference_scheduler,
             bot_router: Arc::new(GatewayBotRouter::new(weak.clone())),
@@ -589,6 +592,7 @@ impl GatewayState {
             .as_ref()
             .and_then(|_| agent_profile.as_ref().map(|a| a.skill_names.clone()));
 
+        let input_feed = self.build_input_feed(&meta);
         let store_ref = self.session_store.clone();
         let handle = SessionHandle::spawn(
             meta.clone(),
@@ -633,6 +637,7 @@ impl GatewayState {
                 caller_profile: Some(caller),
                 skill_job_code,
                 skill_allowlist,
+                input_feed: Some(input_feed),
             },
             self.llm.clone(),
             Arc::new(move |updated| {
@@ -826,6 +831,7 @@ impl GatewayState {
             .department_id
             .as_ref()
             .and_then(|_| agent_profile.as_ref().map(|a| a.skill_names.clone()));
+        let input_feed = self.build_input_feed(&meta);
         let store_ref = self.session_store.clone();
         let handle = SessionHandle::spawn(
             meta,
@@ -870,6 +876,7 @@ impl GatewayState {
                 caller_profile,
                 skill_job_code,
                 skill_allowlist,
+                input_feed: Some(input_feed),
             },
             self.llm.clone(),
             Arc::new(move |updated| {
@@ -1003,15 +1010,43 @@ impl GatewayState {
         self: &Arc<Self>,
         handle: &SessionHandle,
         caller_id: &str,
-        mut sub: Submission,
+        sub: Submission,
     ) -> Result<(), String> {
+        self.submit_with_rbac_receipt(handle, caller_id, sub)
+            .map(|_| ())
+            .map_err(|rej| rej.message)
+    }
+
+    /// Validates RBAC before delivering a `Submission` to a session, enforces Team Bot escalation
+    /// and group-chat `AllowForSession` locks, coordinates continuous chat & Composite Group Chat routing,
+    /// and returns a structured durability receipt or rejection.
+    pub fn submit_with_rbac_receipt(
+        self: &Arc<Self>,
+        handle: &SessionHandle,
+        caller_id: &str,
+        mut sub: Submission,
+    ) -> Result<continuous_chat::SubmissionReceipt, continuous_chat::SubmissionRejection> {
+        use continuous_chat::{SubmissionReceipt, SubmissionRejection};
+
         let meta = handle.meta.lock().clone();
+        let client_id_hint = match &sub.op {
+            Op::UserTurn { client_turn_id, .. } => client_turn_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| (!sub.id.trim().is_empty()).then(|| sub.id.clone())),
+            Op::AttachmentReady { client_turn_id, .. } => Some(client_turn_id.clone()),
+            _ => None,
+        };
+        let reject = |status: StatusCode, code: &str, msg: String| {
+            SubmissionRejection::new(status, code, msg).with_client_turn_id(client_id_hint.clone())
+        };
+
         let is_group = meta.agent_kind == Some(AgentKind::Group) || handle.is_group_session();
         let caller = self.agent_store.resolve_principal(caller_id);
         if !self.department_access(&meta, caller_id) || !WorkspaceResolver(self).check(&meta)
             || (meta.department_id.is_some() && matches!(sub.op, Op::ConfigureSession { .. }))
         {
-            return Err("Department session access denied".into());
+            return Err(reject(StatusCode::FORBIDDEN, "forbidden", "Department session access denied".into()));
         }
         let authoritative_author = MessageAuthor::from_principal(&caller);
         if let Op::ConfigureSession { provider: Some(provider), .. } = &mut sub.op {
@@ -1019,7 +1054,7 @@ impl GatewayState {
             inherit_endpoint_key(provider, &cfg.provider);
         }
         if matches!(sub.op, Op::DeliverProactiveMessage { .. }) {
-            return Err("DeliverProactiveMessage is internal-only".to_string());
+            return Err(reject(StatusCode::BAD_REQUEST, "forbidden", "DeliverProactiveMessage is internal-only".to_string()));
         }
         if self.is_draining()
             && matches!(
@@ -1027,9 +1062,11 @@ impl GatewayState {
                 Op::UserTurn { .. } | Op::Steer { .. } | Op::SideQuestion { .. }
             )
         {
-            return Err(
+            return Err(reject(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "draining",
                 "Daemon is draining for maintenance; new turns are temporarily paused.".to_string(),
-            );
+            ));
         }
 
         if let Op::UserTurn {
@@ -1043,7 +1080,11 @@ impl GatewayState {
                 || !(meta.caller_id.as_deref() == Some(caller.id.as_str())
                     || (meta.agent_id.is_none() && meta.caller_id.is_none()))
             {
-                return Err("proactive reply requires matching private recipient session".into());
+                return Err(reject(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "proactive reply requires matching private recipient session".into(),
+                ));
             }
             let req = proactive::ProactiveResponseRequest {
                 response_key: client_turn_id.clone(),
@@ -1057,7 +1098,7 @@ impl GatewayState {
             let outcome = self
                 .proactive
                 .handle_response_sync(pmsg_id, caller_id, req)
-                .map_err(|(_, msg)| msg)?;
+                .map_err(|(st, msg)| reject(st, "proactive_rejected", msg))?;
             let status = outcome["status"].as_str().unwrap_or("handled");
             if status != "handled" {
                 let note = outcome["reason"]
@@ -1070,7 +1111,17 @@ impl GatewayState {
                     None,
                 );
             }
-            return Ok(());
+            return Ok(SubmissionReceipt {
+                accepted: true,
+                client_turn_id: client_id_hint,
+                session_id: meta.session_id,
+                server_seq: None,
+                state: Some(ea_protocol::SessionInputState::Completed),
+                run_id: None,
+                reason_code: None,
+                is_duplicate: false,
+                duplicate_event: None,
+            });
         }
 
         // Zero-trust client author: every human turn or side question is stamped from the authenticated token.
@@ -1094,6 +1145,7 @@ impl GatewayState {
             Op::UserTurn { .. }
                 | Op::Steer { .. }
                 | Op::SideQuestion { .. }
+                | Op::AttachmentReady { .. }
                 | Op::UndoToCheckpoint { .. }
                 | Op::CompactNow
                 | Op::Interrupt
@@ -1107,29 +1159,29 @@ impl GatewayState {
             let msg = "Session belongs to another employee; start your own conversation with this bot."
                 .to_string();
             handle.emit_error(msg.clone());
-            return Err(msg);
+            return Err(reject(StatusCode::FORBIDDEN, "forbidden_other_user_session", msg));
         }
 
         if is_group && matches!(sub.op, Op::Steer { .. }) {
             let msg = "Group chat messages must be sent as complete UserTurn operations, not Steer."
                 .to_string();
             handle.emit_error(msg.clone());
-            return Err(msg);
+            return Err(reject(StatusCode::BAD_REQUEST, "group_no_steer", msg));
         }
 
         let bound_agent = meta.agent_id.as_deref()
             .map(|id| self.agent_store.get(id)).transpose()
-            .map_err(|error| error.to_string())?.flatten();
+            .map_err(|error| reject(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", error.to_string()))?.flatten();
         if meta.agent_kind == Some(AgentKind::TeamBot) && bound_agent.is_none() {
-            return Err("This Team Bot was deleted".into());
+            return Err(reject(StatusCode::NOT_FOUND, "agent_deleted", "This Team Bot was deleted".into()));
         }
         if let Some(agent) = &bound_agent {
             let role = agent.effective_role_for(&caller);
             if agent.kind == AgentKind::TeamBot
                 && role.is_none()
-                && matches!(sub.op, Op::UserTurn { .. } | Op::SideQuestion { .. })
+                && matches!(sub.op, Op::UserTurn { .. } | Op::SideQuestion { .. } | Op::AttachmentReady { .. })
             {
-                return Err("Team Bot is not visible to this employee".into());
+                return Err(reject(StatusCode::FORBIDDEN, "forbidden", "Team Bot is not visible to this employee".into()));
             }
             let viewer_read_only = role == Some(ea_protocol::BotAccessRole::Viewer);
             let mutating_control = matches!(
@@ -1141,7 +1193,7 @@ impl GatewayState {
                     "Viewer access is read-only; configuration and workspace mutations are forbidden."
                         .to_string();
                 handle.emit_error(msg.clone());
-                return Err(msg);
+                return Err(reject(StatusCode::FORBIDDEN, "viewer_read_only", msg));
             }
         }
 
@@ -1156,7 +1208,7 @@ impl GatewayState {
                     caller.system_role.as_str()
                 );
                 handle.emit_error(msg.clone());
-                return Err(msg);
+                return Err(reject(StatusCode::FORBIDDEN, "admin_required", msg));
             }
         }
 
@@ -1168,7 +1220,7 @@ impl GatewayState {
             if is_group && matches!(decision, DecisionKind::AllowForSession) {
                 let msg = "AllowForSession is disabled in group-chat rooms; only ApproveOnce or Deny is permitted.".to_string();
                 handle.emit_error(msg.clone());
-                return Err(msg);
+                return Err(reject(StatusCode::BAD_REQUEST, "group_no_allow_for_session", msg));
             }
             if let Some(aid) = &meta.agent_id
                 && let Ok(Some(agent)) = self.agent_store.get(aid)
@@ -1187,7 +1239,7 @@ impl GatewayState {
                         agent.approver_ids.join(", ")
                     );
                     handle.emit_error(msg.clone());
-                    return Err(msg);
+                    return Err(reject(StatusCode::FORBIDDEN, "approval_escalation_required", msg));
                 }
             } else if let Some(aid) = &meta.agent_id
                 && let Ok(Some(agent)) = self.agent_store.get(aid)
@@ -1196,22 +1248,22 @@ impl GatewayState {
             {
                 let msg = "Personal assistant approvals are restricted to the owner.".to_string();
                 handle.emit_error(msg.clone());
-                return Err(msg);
+                return Err(reject(StatusCode::FORBIDDEN, "forbidden", msg));
             }
 
             if meta.department_id.is_some() {
                 let agent = meta.agent_id.as_deref()
                     .and_then(|id| self.agent_store.get(id).ok().flatten())
-                    .ok_or("Missing approval scope")?;
-                let requester = meta.caller_id.as_deref().ok_or("Missing requester")?;
+                    .ok_or_else(|| reject(StatusCode::BAD_REQUEST, "approval_unavailable", "Missing approval scope".into()))?;
+                let requester = meta.caller_id.as_deref().ok_or_else(|| reject(StatusCode::BAD_REQUEST, "approval_unavailable", "Missing requester".into()))?;
                 if !agent.can_approve(caller_id) || !self.department_access(&meta, requester)
                     || !agent.is_visible_to_principal(&self.agent_store.resolve_principal(requester))
                     || !handle.has_pending_approval(approval_id)
                 {
-                    return Err("Approval unavailable".into());
+                    return Err(reject(StatusCode::FORBIDDEN, "approval_unavailable", "Approval unavailable".into()));
                 }
                 self.executions.consume_approval(approval_id, caller_id, decision, &agent, &meta)
-                    .map_err(|_| "Approval unavailable".to_string())?;
+                    .map_err(|_| reject(StatusCode::FORBIDDEN, "approval_unavailable", "Approval unavailable".to_string()))?;
             }
 
             if is_group
@@ -1232,10 +1284,69 @@ impl GatewayState {
                                 decision: decision.clone(),
                             },
                         })
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| reject(StatusCode::INTERNAL_SERVER_ERROR, "actor_stopped", e.to_string()))?;
                 }
-                return Ok(());
+                return Ok(SubmissionReceipt {
+                    accepted: true,
+                    client_turn_id: client_id_hint,
+                    session_id: meta.session_id,
+                    server_seq: None,
+                    state: None,
+                    run_id: None,
+                    reason_code: None,
+                    is_duplicate: false,
+                    duplicate_event: None,
+                });
             }
+        }
+
+        if let Op::Interrupt = &sub.op {
+            self.mark_session_hub_stopped(&meta.session_id, caller_id);
+            handle
+                .submit(sub)
+                .map_err(|e| reject(StatusCode::INTERNAL_SERVER_ERROR, "actor_stopped", e.to_string()))?;
+            return Ok(SubmissionReceipt {
+                accepted: true,
+                client_turn_id: None,
+                session_id: meta.session_id,
+                server_seq: None,
+                state: None,
+                run_id: None,
+                reason_code: None,
+                is_duplicate: false,
+                duplicate_event: None,
+            });
+        }
+
+        if let Op::AttachmentReady {
+            ref client_turn_id,
+            ref attachment_id,
+            state: att_state,
+            ref attachment,
+            ref error,
+        } = sub.op
+        {
+            self.handle_attachment_ready(
+                handle,
+                &caller,
+                &meta,
+                client_turn_id,
+                attachment_id,
+                att_state,
+                attachment.clone(),
+                error.clone(),
+            )?;
+            return Ok(SubmissionReceipt {
+                accepted: true,
+                client_turn_id: Some(client_turn_id.clone()),
+                session_id: meta.session_id,
+                server_seq: None,
+                state: None,
+                run_id: None,
+                reason_code: None,
+                is_duplicate: false,
+                duplicate_event: None,
+            });
         }
 
         match &mut sub.op {
@@ -1247,7 +1358,7 @@ impl GatewayState {
                 )
                 .map_err(|error| {
                     handle.emit_error(error.clone());
-                    error
+                    reject(StatusCode::BAD_REQUEST, "invalid_attachment", error)
                 })?;
             }
             _ => {}
@@ -1306,7 +1417,17 @@ impl GatewayState {
                     handle_c.emit_error(err.to_string());
                 }
             });
-            return Ok(());
+            return Ok(SubmissionReceipt {
+                accepted: true,
+                client_turn_id: client_id_hint,
+                session_id: meta.session_id,
+                server_seq: None,
+                state: Some(ea_protocol::SessionInputState::Completed),
+                run_id: None,
+                reason_code: None,
+                is_duplicate: false,
+                duplicate_event: None,
+            });
         }
 
         if is_group
@@ -1327,7 +1448,17 @@ impl GatewayState {
                     .insert((meta.session_id.clone(), caller_id.to_string(), nonce.to_string()), ())
                     .is_some()
             {
-                return Ok(());
+                return Ok(SubmissionReceipt {
+                    accepted: true,
+                    client_turn_id: Some(nonce.to_string()),
+                    session_id: meta.session_id,
+                    server_seq: None,
+                    state: Some(ea_protocol::SessionInputState::Consumed),
+                    run_id: None,
+                    reason_code: None,
+                    is_duplicate: true,
+                    duplicate_event: None,
+                });
             }
             group_room::spawn_group_user_turn(
                 self.clone(),
@@ -1339,7 +1470,72 @@ impl GatewayState {
                 reply_to_seq,
                 attachments.clone(),
             );
-            return Ok(());
+            if let Some(cid) = client_id_hint.clone() {
+                handle.emit_event_msg(EventMsg::InputAccepted {
+                    client_turn_id: cid,
+                    session_id: meta.session_id.clone(),
+                    server_seq: 0,
+                    state: ea_protocol::SessionInputState::Consumed,
+                    run_id: None,
+                    reason_code: None,
+                    client_stream_id: None,
+                    client_seq: None,
+                    prompt: prompt.clone(),
+                    attachments: attachments.clone(),
+                    pending_attachments: Vec::new(),
+                    author: Some(authoritative_author),
+                });
+            }
+            return Ok(SubmissionReceipt {
+                accepted: true,
+                client_turn_id: client_id_hint,
+                session_id: meta.session_id,
+                server_seq: None,
+                state: Some(ea_protocol::SessionInputState::Consumed),
+                run_id: None,
+                reason_code: None,
+                is_duplicate: false,
+                duplicate_event: None,
+            });
+        }
+
+        // Continuous chat path for 1:1 non-group UserTurn submissions.
+        // Department TeamBot lanes preserve legacy P5 durable-queue semantics for bare payloads
+        // that carry neither continuous-chat metadata nor explicit DeliveryMode::Auto.
+        let is_dept_team_bot_lane = meta.department_id.is_some()
+            && bound_agent
+                .as_ref()
+                .is_some_and(|a| a.kind == AgentKind::TeamBot && meta.source_repo_cwd.is_none());
+        let continuous_eligible = if !is_group
+            && let Op::UserTurn {
+                delivery_mode,
+                in_reply_to_message_id: None,
+                ref client_stream_id,
+                client_seq,
+                ref pending_attachments,
+                ..
+            } = sub.op
+        {
+            let has_continuous_meta = delivery_mode == Some(DeliveryMode::Auto)
+                || client_stream_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || client_seq.is_some()
+                || !pending_attachments.is_empty();
+            if is_dept_team_bot_lane {
+                has_continuous_meta
+            } else {
+                matches!(delivery_mode, None | Some(DeliveryMode::Auto))
+            }
+        } else {
+            false
+        };
+        if continuous_eligible {
+            return self.submit_continuous_user_turn(
+                handle,
+                &caller,
+                bound_agent.as_ref(),
+                &meta,
+                sub,
+            );
         }
 
         if let Some(agent) = meta.agent_id.as_deref().and_then(|id| self.agent_store.get(id).ok().flatten())
@@ -1355,15 +1551,32 @@ impl GatewayState {
                         &sub,
                         true,
                     ) {
-                        Ok(true) => Ok(()),
-                        Ok(false) => Err(
+                        Ok(true) => Ok(SubmissionReceipt {
+                            accepted: true,
+                            client_turn_id: client_id_hint,
+                            session_id: meta.session_id,
+                            server_seq: None,
+                            state: None,
+                            run_id: None,
+                            reason_code: None,
+                            is_duplicate: false,
+                            duplicate_event: None,
+                        }),
+                        Ok(false) => Err(reject(
+                            StatusCode::CONFLICT,
+                            "no_active_turn",
                             "A Team Bot turn must be active in this session before it can be steered"
                                 .into(),
-                        ),
+                        )),
                         Err(err) => {
                             let msg = err.to_string();
                             handle.emit_error(msg.clone());
-                            Err(msg)
+                            let status = if msg == "request_key_conflict" {
+                                StatusCode::CONFLICT
+                            } else {
+                                StatusCode::FORBIDDEN
+                            };
+                            Err(reject(status, "submit_failed", msg))
                         }
                     };
                 }
@@ -1374,10 +1587,27 @@ impl GatewayState {
                         {
                             handle.shutdown();
                         }
-                        return self
-                            .team_bot_queues
+                        self.team_bot_queues
                             .submit(self, &agent, handle, &caller, sub, None)
-                            .map_err(|error| error.to_string());
+                            .map_err(|error| {
+                                let status = if error.to_string() == "request_key_conflict" {
+                                    StatusCode::CONFLICT
+                                } else {
+                                    StatusCode::FORBIDDEN
+                                };
+                                reject(status, "submit_failed", error.to_string())
+                            })?;
+                        return Ok(SubmissionReceipt {
+                            accepted: true,
+                            client_turn_id: client_id_hint,
+                            session_id: meta.session_id,
+                            server_seq: None,
+                            state: None,
+                            run_id: None,
+                            reason_code: None,
+                            is_duplicate: false,
+                            duplicate_event: None,
+                        });
                     }
                     Some(DeliveryMode::Steer) if self.team_bot_queues.is_busy(&agent.id) => {
                         if let Ok(true) = self.team_bot_queues.submit_steer(
@@ -1388,18 +1618,62 @@ impl GatewayState {
                             &sub,
                             false,
                         ) {
-                            return Ok(());
+                            return Ok(SubmissionReceipt {
+                                accepted: true,
+                                client_turn_id: client_id_hint,
+                                session_id: meta.session_id,
+                                server_seq: None,
+                                state: None,
+                                run_id: None,
+                                reason_code: None,
+                                is_duplicate: false,
+                                duplicate_event: None,
+                            });
                         }
-                        return self
-                            .team_bot_queues
+                        self.team_bot_queues
                             .submit(self, &agent, handle, &caller, sub, None)
-                            .map_err(|error| error.to_string());
+                            .map_err(|error| {
+                                let status = if error.to_string() == "request_key_conflict" {
+                                    StatusCode::CONFLICT
+                                } else {
+                                    StatusCode::FORBIDDEN
+                                };
+                                reject(status, "submit_failed", error.to_string())
+                            })?;
+                        return Ok(SubmissionReceipt {
+                            accepted: true,
+                            client_turn_id: client_id_hint,
+                            session_id: meta.session_id,
+                            server_seq: None,
+                            state: None,
+                            run_id: None,
+                            reason_code: None,
+                            is_duplicate: false,
+                            duplicate_event: None,
+                        });
                     }
                     _ => {
-                        return self
-                            .team_bot_queues
+                        self.team_bot_queues
                             .submit(self, &agent, handle, &caller, sub, None)
-                            .map_err(|error| error.to_string());
+                            .map_err(|error| {
+                                let status = if error.to_string() == "request_key_conflict" {
+                                    StatusCode::CONFLICT
+                                } else {
+                                    StatusCode::FORBIDDEN
+                                };
+                                reject(status, "submit_failed", error.to_string())
+                            })?;
+                        return Ok(SubmissionReceipt {
+                            accepted: true,
+                            client_turn_id: client_id_hint,
+                            session_id: meta.session_id,
+                            server_seq: None,
+                            state: None,
+                            run_id: None,
+                            reason_code: None,
+                            is_duplicate: false,
+                            duplicate_event: None,
+                        });
                     }
                 },
                 _ => {}
@@ -1425,7 +1699,20 @@ impl GatewayState {
                 _ => {}
             }
         }
-        handle.submit(sub).map_err(|e| e.to_string())
+        handle
+            .submit(sub)
+            .map_err(|e| reject(StatusCode::INTERNAL_SERVER_ERROR, "actor_stopped", e.to_string()))?;
+        Ok(SubmissionReceipt {
+            accepted: true,
+            client_turn_id: client_id_hint,
+            session_id: meta.session_id,
+            server_seq: None,
+            state: None,
+            run_id: None,
+            reason_code: None,
+            is_duplicate: false,
+            duplicate_event: None,
+        })
     }
 }
 
@@ -1604,6 +1891,9 @@ impl RoutineExecutor for GatewayState {
                     initiator: Some("routine".into()),
                     delivery_mode: None,
                     in_reply_to_message_id: None,
+                    client_stream_id: None,
+                    client_seq: None,
+                    pending_attachments: Vec::new(),
                 },
             };
 
@@ -2089,6 +2379,8 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/api/office/ppt-templates", get(office_routes::list_templates).post(office_routes::upload_template))
         .route("/api/office/ppt-templates/{id}", axum::routing::delete(office_routes::delete_template))
         .route("/api/sessions/{id}/submit", post(routes_ext::submit_session_op))
+        .route("/api/sessions/{id}/inputs/{message_id}", get(routes_ext::get_session_input_status))
+        .route("/api/sessions/{id}/inputs/{message_id}/attachments/{attachment_id}/ready", post(routes_ext::mark_session_input_attachment_ready))
         .route(
             "/api/sessions/{id}/group-turns/{agent_id}/cancel",
             post(group_routes::cancel_group_member_turn),
@@ -2292,6 +2584,8 @@ async fn capabilities_handler(
     Ok(Json(serde_json::json!({
         "protocol_version": 2, "minimum_client_version": minimum,
         "negotiated_version": version.min(2),
+        "continuous_chat_v1": true,
+        "protocol_features": ["continuous_chat_v1"],
         "capabilities": state.agent_store.compute_capabilities(&caller),
         "features": cfg.enterprise,
         "primary_leader_agent_id":primary_leader,
@@ -2591,6 +2885,7 @@ async fn handle_ws_connection(
     }
 
     let mut global_rx = state.global_events_tx.subscribe();
+    let (direct_tx, mut direct_rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
     let hub = state.mcp_hub.clone();
     let event_state = state.clone();
     let event_caller = caller_id.clone();
@@ -2618,6 +2913,13 @@ async fn handle_ws_connection(
                         && !allowed()
                     {
                         let _ = ws_tx.send(Message::Close(None)).await;
+                        break;
+                    }
+                }
+                Some(ev) = direct_rx.recv() => {
+                    if let Ok(txt) = serde_json::to_string(&ev)
+                        && ws_tx.send(Message::Text(txt.into())).await.is_err()
+                    {
                         break;
                     }
                 }
@@ -2673,7 +2975,43 @@ async fn handle_ws_connection(
         match msg {
             Message::Text(text) => {
                 if let Ok(sub) = serde_json::from_str::<Submission>(&text) {
-                    let _ = state.submit_with_rbac(&handle, &caller_id, sub);
+                    let sid_copy = sub.session_id.clone();
+                    match state.submit_with_rbac_receipt(&handle, &caller_id, sub) {
+                        Ok(receipt) => {
+                            if let Some(ev_msg) = receipt.duplicate_event {
+                                let seq = handle.meta.lock().last_seq;
+                                let _ = direct_tx.send(Event {
+                                    seq,
+                                    timestamp_ms: now_ms(),
+                                    session_id: sid_copy,
+                                    turn_id: None,
+                                    msg: ev_msg,
+                                });
+                            }
+                        }
+                        Err(rej) => {
+                            if let Some(client_turn_id) = rej.client_turn_id {
+                                let (seq, session_id) = {
+                                    let meta = handle.meta.lock();
+                                    (meta.last_seq, meta.session_id.clone())
+                                };
+                                let _ = direct_tx.send(Event {
+                                    seq,
+                                    timestamp_ms: now_ms(),
+                                    session_id: sid_copy,
+                                    turn_id: None,
+                                    msg: EventMsg::InputRejected {
+                                        client_turn_id,
+                                        session_id,
+                                        reason_code: rej.reason_code,
+                                        message: rej.message,
+                                    },
+                                });
+                            } else {
+                                handle.emit_error(rej.message);
+                            }
+                        }
+                    }
                 }
             }
             Message::Close(_) => break,
@@ -2787,6 +3125,9 @@ mod tests {
                 initiator: None,
                 delivery_mode: None,
                 in_reply_to_message_id: None,
+                client_stream_id: None,
+                client_seq: None,
+                pending_attachments: Vec::new(),
             },
         };
         socket
@@ -3218,6 +3559,9 @@ mod tests {
                         initiator: None,
                         delivery_mode: None,
                         in_reply_to_message_id: None,
+                        client_stream_id: None,
+                        client_seq: None,
+                        pending_attachments: Vec::new(),
                     },
                 })
                 .unwrap()
@@ -3319,6 +3663,9 @@ mod tests {
                         initiator: None,
                         delivery_mode: None,
                         in_reply_to_message_id: None,
+                        client_stream_id: None,
+                        client_seq: None,
+                        pending_attachments: Vec::new(),
                     },
                 })
                 .unwrap()
@@ -3489,6 +3836,9 @@ mod tests {
                         initiator: None,
                         delivery_mode: None,
                         in_reply_to_message_id: None,
+                        client_stream_id: None,
+                        client_seq: None,
+                        pending_attachments: Vec::new(),
                     },
                 })
                 .unwrap()
@@ -3607,6 +3957,9 @@ mod tests {
                         initiator: None,
                         delivery_mode: None,
                         in_reply_to_message_id: None,
+                        client_stream_id: None,
+                        client_seq: None,
+                        pending_attachments: Vec::new(),
                     },
                 })
                 .unwrap()
@@ -3871,6 +4224,9 @@ mod tests {
                         initiator: None,
                         delivery_mode: None,
                         in_reply_to_message_id: None,
+                        client_stream_id: None,
+                        client_seq: None,
+                        pending_attachments: Vec::new(),
                     },
                 })
                 .unwrap()
@@ -3927,6 +4283,9 @@ mod tests {
                         initiator: None,
                         delivery_mode: None,
                         in_reply_to_message_id: None,
+                        client_stream_id: None,
+                        client_seq: None,
+                        pending_attachments: Vec::new(),
                     },
                 })
                 .unwrap()
@@ -3970,6 +4329,9 @@ mod tests {
                         initiator: None,
                         delivery_mode: None,
                         in_reply_to_message_id: None,
+                        client_stream_id: None,
+                        client_seq: None,
+                        pending_attachments: Vec::new(),
                     },
                 })
                 .unwrap()
@@ -4459,6 +4821,9 @@ mod tests {
                         initiator: None,
                         delivery_mode: None,
                         in_reply_to_message_id: None,
+                        client_stream_id: None,
+                        client_seq: None,
+                        pending_attachments: Vec::new(),
                     },
                 })
                 .unwrap()
@@ -4561,6 +4926,9 @@ mod tests {
                         initiator: None,
                         delivery_mode: None,
                         in_reply_to_message_id: None,
+                        client_stream_id: None,
+                        client_seq: None,
+                        pending_attachments: Vec::new(),
                     },
                 })
                 .unwrap()
@@ -4910,6 +5278,9 @@ mod tests {
                     initiator: None,
                     delivery_mode: None,
                     in_reply_to_message_id: None,
+                    client_stream_id: None,
+                    client_seq: None,
+                    pending_attachments: Vec::new(),
                 },
             })
             .unwrap();
@@ -4970,6 +5341,9 @@ mod tests {
                         initiator: None,
                         delivery_mode: None,
                         in_reply_to_message_id: None,
+                        client_stream_id: None,
+                        client_seq: None,
+                        pending_attachments: Vec::new(),
                     },
                 })
                 .unwrap()
@@ -5119,6 +5493,9 @@ mod tests {
                         initiator: None,
                         delivery_mode: None,
                         in_reply_to_message_id: None,
+                        client_stream_id: None,
+                        client_seq: None,
+                        pending_attachments: Vec::new(),
                     },
                 })
                 .unwrap()
@@ -5148,6 +5525,9 @@ mod tests {
                         initiator: None,
                         delivery_mode: None,
                         in_reply_to_message_id: None,
+                        client_stream_id: None,
+                        client_seq: None,
+                        pending_attachments: Vec::new(),
                     },
                 })
                 .unwrap()
@@ -5427,6 +5807,9 @@ mod tests {
                         initiator: None,
                         delivery_mode: None,
                         in_reply_to_message_id: None,
+                        client_stream_id: None,
+                        client_seq: None,
+                        pending_attachments: Vec::new(),
                     },
                 })
                 .unwrap()
@@ -5472,6 +5855,9 @@ mod tests {
                         initiator: None,
                         delivery_mode: None,
                         in_reply_to_message_id: None,
+                        client_stream_id: None,
+                        client_seq: None,
+                        pending_attachments: Vec::new(),
                     },
                 })
                 .unwrap()

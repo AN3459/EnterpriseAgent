@@ -2,7 +2,6 @@
 import React, { act, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { DeliveryMode } from '../../shared/ea-types.js';
 import { translate } from '../../shared/i18n/index.js';
 import { ChatComposer } from '../components/chat-composer.js';
 import { setActiveLocale } from '../i18n/index.js';
@@ -24,11 +23,11 @@ afterEach(async () => {
   container.remove();
 });
 
-it('renders busy delivery capsules and updates selected delivery mode cleanly', async () => {
-  const onMode = vi.fn();
+it('renders unified composer without delivery mode selectors even while running and allows immediate follow-ups', async () => {
+  const sent: string[] = [];
+  const onInterrupt = vi.fn();
   function Wrapper() {
-    const [draft, setDraft] = useState('What are you working on?');
-    const [mode, setMode] = useState<DeliveryMode>('auto');
+    const [draft, setDraft] = useState('');
     return (
       <ChatComposer
         draft={draft}
@@ -37,66 +36,60 @@ it('renders busy delivery capsules and updates selected delivery mode cleanly', 
         onRemoveAttachment={() => {}}
         onPickFiles={() => {}}
         onBrowserFilesSelected={() => {}}
-        onSend={() => {}}
+        onSend={() => {
+          const text = draft.trim();
+          if (!text) return;
+          sent.push(text);
+          setDraft('');
+        }}
+        onInterrupt={onInterrupt}
+        isRunning={true}
         placeholder="Message"
         activeModelLabel="Test model"
         canConfigureModels={false}
         onOpenModelSettings={() => {}}
-        showBusyDelivery={true}
-        deliveryMode={mode}
-        onDeliveryModeChange={(next) => {
-          setMode(next);
-          onMode(next);
-        }}
-        allowedOperations={['queue', 'steer', 'btw']}
       />
     );
   }
 
   await act(async () => root.render(<Wrapper />));
-  const group = container.querySelector('[role="radiogroup"]');
-  expect(group).not.toBeNull();
-  const radios = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
-  expect(radios).toHaveLength(4);
-  expect(radios.map((b) => b.textContent)).toEqual([
-    translate('en-US', 'composer.deliveryAuto'),
-    translate('en-US', 'composer.deliveryBtw'),
-    translate('en-US', 'composer.deliverySteer'),
-    translate('en-US', 'composer.deliveryQueue'),
-  ]);
-  expect(radios[0]?.getAttribute('aria-checked')).toBe('true');
+  // Zero delivery mode radiogroups or capsules
+  expect(container.querySelector('[role="radiogroup"]')).toBeNull();
+  expect(container.querySelectorAll('[role="radio"]')).toHaveLength(0);
+  expect(container.querySelector('.sand-delivery-capsules')).toBeNull();
 
-  await act(async () => radios[1]?.click());
-  expect(onMode).toHaveBeenCalledWith('btw');
-  expect(radios[1]?.getAttribute('aria-checked')).toBe('true');
-});
+  const textarea = container.querySelector('textarea')!;
+  const attachBtn = container.querySelector<HTMLButtonElement>('.sand-prompt-attach')!;
+  const stopBtn = container.querySelector<HTMLButtonElement>('.sand-prompt-stop')!;
+  expect(textarea.disabled).toBe(false);
+  expect(attachBtn.disabled).toBe(false);
+  expect(stopBtn).not.toBeNull();
 
-it('disables Steer capsule when caller lacks steer permission or inside group rooms', async () => {
-  await act(async () =>
-    root.render(
-      <ChatComposer
-        draft="Hello"
-        onDraftChange={() => {}}
-        stagedAttachments={[]}
-        onRemoveAttachment={() => {}}
-        onPickFiles={() => {}}
-        onBrowserFilesSelected={() => {}}
-        onSend={() => {}}
-        placeholder="Message"
-        activeModelLabel="Test model"
-        canConfigureModels={false}
-        onOpenModelSettings={() => {}}
-        showBusyDelivery={true}
-        deliveryMode="auto"
-        onDeliveryModeChange={() => {}}
-        allowedOperations={['queue', 'btw']}
-      />,
-    ),
-  );
+  // Send 3 messages rapidly while still running
+  for (const msg of ['First check logs', 'Also run lint', 'Do not commit yet']) {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, msg);
+      textarea.dispatchEvent(new InputEvent('input', { bubbles: true, data: msg }));
+    });
+    const sendBtn = container.querySelector<HTMLButtonElement>('.sand-prompt-send')!;
+    expect(sendBtn.getAttribute('aria-label')).toBe(translate('en-US', 'composer.send'));
+    expect(sendBtn.disabled).toBe(false);
+    // Stop button stays independently available alongside Send
+    expect(container.querySelector('.sand-prompt-stop')).not.toBeNull();
 
-  const radios = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
-  const steerBtn = radios[2];
-  expect(steerBtn?.disabled).toBe(true);
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe('');
+    expect(textarea.disabled).toBe(false);
+  }
+
+  expect(sent).toEqual(['First check logs', 'Also run lint', 'Do not commit yet']);
+
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('.sand-prompt-stop')?.click();
+  });
+  expect(onInterrupt).toHaveBeenCalledTimes(1);
 });
 
 it('reduces side_question_started and side_question_answered without mutating turnActive', () => {
@@ -154,10 +147,27 @@ it('reduces side_question_started and side_question_answered without mutating tu
     elapsedMs: 100,
   });
 
-  // Verify three-locale parity without emojis
+  // Verify three-locale parity without emojis for continuous chat & composer keys
   for (const loc of ['en-US', 'zh-CN', 'ja-JP'] as const) {
-    const badge = translate(loc, 'composer.sideQuestionBadge');
-    expect(badge.length).toBeGreaterThan(0);
-    expect(/\p{Extended_Pictographic}/u.test(badge)).toBe(false);
+    const keys = [
+      'composer.sideQuestionBadge',
+      'composer.send',
+      'chat.msgSending',
+      'chat.msgUploading',
+      'chat.msgWaitingBotBusy',
+      'chat.msgWaitingPending',
+      'chat.msgFailed',
+      'chat.msgRetry',
+      'chat.msgServerUpgradeRequired',
+      'details.runsTitle',
+      'details.runCancel',
+      'details.runResume',
+    ] as const;
+    for (const key of keys) {
+      const value = translate(loc, key, { count: 2 });
+      expect(value).not.toBe(key);
+      expect(value.length).toBeGreaterThan(0);
+      expect(/\p{Extended_Pictographic}/u.test(value)).toBe(false);
+    }
   }
 });

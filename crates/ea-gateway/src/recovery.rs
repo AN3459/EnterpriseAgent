@@ -19,6 +19,108 @@ impl GatewayState {
                 for id in pending {
                     self.replay_queued(&id).await;
                 }
+                if let Ok(pending_inputs) = self.executions.list_pending_session_inputs_for_recovery() {
+                    let mut seen_pairs = std::collections::HashSet::new();
+                    for (sid, pid, mid, payload, atts_json) in pending_inputs {
+                        if !seen_pairs.insert((sid.clone(), pid.clone())) {
+                            continue;
+                        }
+                        if self.sessions.contains_key(&sid)
+                            && self.session_hub(&sid).lock.lock().is_some()
+                        {
+                            continue;
+                        }
+                        let Some(meta) = self.session_store.get(&sid).ok().flatten() else {
+                            let _ = self.executions.cancel_unconsumed_inputs_for_session(&sid, &pid);
+                            continue;
+                        };
+                        let caller = self.agent_store.resolve_principal(&pid);
+                        let access_ok = meta.caller_id.as_deref() == Some(pid.as_str())
+                            && self.can_read_session(&caller, &meta)
+                            && (meta.department_id.is_none() || WorkspaceResolver(self).check(&meta));
+                        let agent_ok = meta.agent_id.as_deref().is_none_or(|aid| {
+                            self.agent_store
+                                .get(aid)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|a| a.is_visible_to_principal(&caller))
+                        });
+                        if !access_ok || !agent_ok {
+                            let _ = self.executions.cancel_unconsumed_inputs_for_session(&sid, &pid);
+                            continue;
+                        }
+                        let has_attachments = serde_json::from_str::<Vec<ea_protocol::AttachmentRef>>(&atts_json)
+                            .is_ok_and(|v| !v.is_empty());
+                        if has_attachments {
+                            let _ = self.executions.cancel_unconsumed_inputs_for_session(&sid, &pid);
+                            continue;
+                        }
+                        if let Some(handle) = self.ensure_session_loaded(&sid).await {
+                            let recovery_sub = Submission {
+                                id: format!("rec_{}", uuid::Uuid::new_v4().simple()),
+                                session_id: sid.clone(),
+                                op: Op::UserTurn {
+                                    prompt: if payload.prompt.trim().is_empty() {
+                                        "Continue processing pending messages.".to_string()
+                                    } else {
+                                        payload.prompt
+                                    },
+                                    author: Some(ea_protocol::MessageAuthor::from_principal(&caller)),
+                                    mentioned_agent_ids: payload.mentioned_agent_ids,
+                                    reply_to_seq: payload.reply_to_seq,
+                                    attachments: Vec::new(),
+                                    client_turn_id: Some(mid),
+                                    display_text: payload.display_text,
+                                    initiator: payload.initiator,
+                                    delivery_mode: None,
+                                    in_reply_to_message_id: None,
+                                    client_stream_id: None,
+                                    client_seq: None,
+                                    pending_attachments: Vec::new(),
+                                },
+                            };
+                            let hub = self.session_hub(&sid);
+                            let mut guard = hub.lock.lock();
+                            let bound_agent = meta
+                                .agent_id
+                                .as_deref()
+                                .and_then(|aid| self.agent_store.get(aid).ok().flatten());
+                            if let Some(agent) = bound_agent.as_ref().filter(|a| {
+                                a.kind == ea_protocol::AgentKind::TeamBot
+                                    && meta.source_repo_cwd.is_none()
+                            }) {
+                                if let Ok((qid, rid)) = self.team_bot_queues.submit_with_run(
+                                    self,
+                                    agent,
+                                    &handle,
+                                    &caller,
+                                    recovery_sub,
+                                    None,
+                                ) {
+                                    *guard = Some(crate::continuous_chat::ActiveTurnRegistration {
+                                        run_id: Some(rid),
+                                        queue_id: Some(qid),
+                                        principal_id: pid,
+                                        explicit_stopped: false,
+                                        legacy_mode: false,
+                                    });
+                                }
+                            } else {
+                                let run = ea_llm::Run::new(ea_llm::Purpose::Main);
+                                let rid = run.context.run_id.to_string();
+                                if run.enter(|| handle.submit(recovery_sub)).is_ok() {
+                                    *guard = Some(crate::continuous_chat::ActiveTurnRegistration {
+                                        run_id: Some(rid),
+                                        queue_id: None,
+                                        principal_id: pid,
+                                        explicit_stopped: false,
+                                        legacy_mode: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
                 Ok::<(), anyhow::Error>(())
             })
             .await?;

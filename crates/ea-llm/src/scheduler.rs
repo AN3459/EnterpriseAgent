@@ -334,7 +334,7 @@ impl LlmClient for ScheduledLlmClient {
         let stop = stream_cancel.clone().drop_guard();
         let result = tokio::select! {
             biased;
-            _=cancel.cancelled()=>{run.cancel();Err(LlmError::Cancelled)},
+            _=cancel.cancelled()=>Err(LlmError::Cancelled),
             _=root_cancel.cancelled()=>Err(LlmError::Cancelled),
             _=tokio::time::sleep_until(deadline.into())=>Err(LlmError::Budget("deadline")),
             result=async {

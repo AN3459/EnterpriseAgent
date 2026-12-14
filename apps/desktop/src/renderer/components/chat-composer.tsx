@@ -5,7 +5,7 @@
  * `@mention` popover, reply quote pill, Model selector chip, and Stop/Send CTA.
  */
 import React, { useEffect, useRef } from 'react';
-import type { AgentProfile, DeliveryMode, StagedAttachment } from '../../shared/ea-types.js';
+import type { AgentProfile, StagedAttachment } from '../../shared/ea-types.js';
 import type { ReplyTarget } from '../chat-composer-input/index.js';
 import { composerContentHeight } from '../chat-composer-input/index.js';
 import { useI18n } from '../i18n/index.js';
@@ -46,10 +46,6 @@ export interface ChatComposerProps {
   canConfigureModels: boolean;
   onOpenModelSettings: () => void;
   onInsertMentionChar?: () => void;
-  showBusyDelivery?: boolean;
-  deliveryMode?: DeliveryMode;
-  onDeliveryModeChange?: (mode: DeliveryMode) => void;
-  allowedOperations?: readonly string[];
   textareaRef?: React.RefObject<HTMLTextAreaElement | null>;
 }
 
@@ -81,10 +77,6 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   canConfigureModels,
   onOpenModelSettings,
   onInsertMentionChar,
-  showBusyDelivery = false,
-  deliveryMode = 'auto',
-  onDeliveryModeChange,
-  allowedOperations,
   textareaRef: externalTextareaRef,
 }) => {
   const { t } = useI18n();
@@ -100,55 +92,11 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   }, [draft, textareaRef]);
 
   const hasPayload = draft.trim().length > 0 || stagedAttachments.length > 0;
-  const showStop = isRunning && !hasPayload && Boolean(onInterrupt);
-  const canSteer =
-    !isGroupRoom && (!allowedOperations || allowedOperations.includes('steer'));
-  const deliveryOptions: Array<{
-    mode: DeliveryMode;
-    label: string;
-    disabled?: boolean;
-    title?: string;
-  }> = [
-    { mode: 'auto', label: t('composer.deliveryAuto') },
-    { mode: 'btw', label: t('composer.deliveryBtw') },
-    {
-      mode: 'steer',
-      label: t('composer.deliverySteer'),
-      disabled: !canSteer,
-      title: !canSteer ? t('composer.deliverySteerRestricted') : undefined,
-    },
-    { mode: 'queue', label: t('composer.deliveryQueue') },
-  ];
+  const showStop = isRunning && Boolean(onInterrupt);
 
   return (
     <div className="sand-chat-input-dock">
       <div className="sand-composer-inner">
-        {showBusyDelivery && onDeliveryModeChange && (
-          <div
-            className="sand-delivery-capsules"
-            role="radiogroup"
-            aria-label={t('composer.deliveryModeLabel')}
-          >
-            {deliveryOptions.map((opt) => {
-              const selected = deliveryMode === opt.mode;
-              return (
-                <button
-                  key={opt.mode}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  disabled={opt.disabled}
-                  title={opt.title}
-                  className="sand-delivery-capsule"
-                  data-selected={selected ? 'true' : 'false'}
-                  onClick={() => onDeliveryModeChange(opt.mode)}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
-        )}
         <div
           className="sand-prompt-shell"
           onPasteCapture={(e) => {
@@ -247,7 +195,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
             className="sand-prompt-textarea sand-prompt-field"
             placeholder={placeholder}
             value={draft}
-            disabled={disabled || busy}
+            disabled={disabled}
             onChange={(e) => onDraftChange(e.target.value, e.target.selectionStart)}
             onClick={(e) => onDraftChange(e.currentTarget.value, e.currentTarget.selectionStart)}
             onKeyDown={(e) => {
@@ -313,7 +261,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
                 className="sand-prompt-attach"
                 aria-label={t('composer.addFile')}
                 title={t('composer.addFile')}
-                disabled={disabled || busy}
+                disabled={disabled}
                 onClick={onPickFiles}
               >
                 <Icon name="plus" size="sm" />
@@ -352,27 +300,31 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
               )}
             </div>
 
-            {showStop ? (
-              <button
-                type="button"
-                className="sand-prompt-send"
-                aria-label={t('composer.stopGenerating')}
-                title={t('composer.stopTitle')}
-                onClick={onInterrupt}
-              >
-                <Icon name="stop" size="sm" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="sand-prompt-send"
-                aria-label={isRunning ? t('composer.sendFollowUp') : t('composer.send')}
-                disabled={disabled || busy || !hasPayload}
-                onClick={onSend}
-              >
-                <Icon name="arrow-up" size="md" />
-              </button>
-            )}
+            <div className="sand-composer-submit-group">
+              {showStop && (
+                <button
+                  type="button"
+                  className="sand-prompt-stop"
+                  aria-label={t('composer.stopGenerating')}
+                  title={t('composer.stopTitle')}
+                  onClick={onInterrupt}
+                >
+                  <Icon name="stop" size="sm" />
+                </button>
+              )}
+              {(hasPayload || !showStop) && (
+                <button
+                  type="button"
+                  className="sand-prompt-send"
+                  aria-label={t('composer.send')}
+                  title={t('composer.send')}
+                  disabled={disabled || !hasPayload}
+                  onClick={onSend}
+                >
+                  <Icon name="arrow-up" size="md" />
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </div>

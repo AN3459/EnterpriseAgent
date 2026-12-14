@@ -138,6 +138,7 @@ pub struct ToolExecEnv {
     pub provider: ProviderConfig,
     pub emit: EmitFn,
     pub request_approval: ApprovalWaiterFn,
+    pub pending_input_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub cancel: CancellationToken,
 }
 
@@ -215,6 +216,36 @@ pub async fn execute_tool_batch(
                 _write_guard = gate.write().await;
             } else {
                 _read_guard = gate.read().await;
+            }
+            if mutating
+                && env
+                    .pending_input_check
+                    .as_ref()
+                    .is_some_and(|check| check())
+            {
+                let raw_args: Value =
+                    serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+                let norm_args = normalize_lenient_args(&call.name, &raw_args);
+                (env.emit)(EventMsg::ToolCallStarted {
+                    call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    args_summary: summarize_args(&norm_args),
+                    is_mutating: true,
+                    speaker: env.default_speaker.clone(),
+                });
+                let paused_msg = "Paused before execution: a new user message arrived in this session. Read the user's latest message before retrying or skipping this action.".to_string();
+                (env.emit)(EventMsg::ToolOutputDelta {
+                    call_id: call.id.clone(),
+                    stream: "stderr".to_string(),
+                    chunk: paused_msg.clone(),
+                    speaker: env.default_speaker.clone(),
+                });
+                return ToolExecOutcome {
+                    call,
+                    output: paused_msg,
+                    modified_files: false,
+                    images: Vec::new(),
+                };
             }
             let mut images = Vec::new();
             let started = std::time::Instant::now();
@@ -500,6 +531,7 @@ pub(crate) mod tests {
             provider: ProviderConfig::mock_default(),
             emit,
             request_approval: req_apr,
+            pending_input_check: None,
             cancel: CancellationToken::new(),
         }
     }

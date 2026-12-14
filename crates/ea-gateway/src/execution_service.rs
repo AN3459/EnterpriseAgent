@@ -155,8 +155,17 @@ async fn cancel(
     Json(req): Json<Command>,
 ) -> Result<StatusCode, StatusCode> {
     let (agent, queue) = authorized(&s, &h, &id)?;
+    let sid: Option<String> = s
+        .executions
+        .db
+        .lock()
+        .query_row("SELECT session_id FROM task_runs WHERE run_id=?", [&id], |r| r.get(0))
+        .ok();
     if apply(&s, &id, &req, "cancel")? {
         s.team_bot_queues.cancel_run(&agent, &queue);
+        if let Some(sid) = sid {
+            s.clear_session_hub_if_stopped(&sid, true);
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }

@@ -322,6 +322,9 @@ async fn office_workflow_upload_patch_render_deliver_and_preview() -> anyhow::Re
                 initiator: None,
                 delivery_mode: None,
                 in_reply_to_message_id: None,
+                client_stream_id: None,
+                client_seq: None,
+                pending_attachments: Vec::new(),
             },
         })
         .send()

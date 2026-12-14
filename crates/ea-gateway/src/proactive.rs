@@ -1131,6 +1131,9 @@ impl ProactiveDeliveryService {
                     initiator: Some("proactive_reply".into()),
                     delivery_mode: None,
                     in_reply_to_message_id: None,
+                    client_stream_id: None,
+                    client_seq: None,
+                    pending_attachments: Vec::new(),
                 },
             };
             if let Some(agent) = state.agent_store.get(active_leader).ok().flatten() {

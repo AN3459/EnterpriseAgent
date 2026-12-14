@@ -8,9 +8,9 @@ use ea_core::{repo_ledger::tokenize_for_overlap, session::SessionHandle};
 use ea_llm::LlmMessage;
 use ea_protocol::{
     AgentKind, AgentProfile, AttachmentRef, BotAccessRole, DeliveryMode, EventMsg,
-    NotificationPriority, Op, PrincipalRecord, ProviderConfig, ProviderKind, Submission,
-    TeamBotCompletedTaskSummary, TeamBotDuplicateTask, TeamBotQueueItemView, TeamBotQueueSnapshot,
-    TeamBotQueueStatus, TurnEndStatus, now_ms,
+    NotificationPriority, Op, PrincipalRecord, ProviderConfig, ProviderKind, SessionMeta,
+    Submission, TeamBotCompletedTaskSummary, TeamBotDuplicateTask, TeamBotQueueItemView,
+    TeamBotQueueSnapshot, TeamBotQueueStatus, TurnEndStatus, now_ms,
 };
 use parking_lot::Mutex;
 use regex::Regex;
@@ -511,10 +511,31 @@ fn combine_queued_front(bot: &mut BotQueue) -> Option<Task> {
 }
 
 impl TeamBotWorkCoordinator {
+    fn matching_lane_keys(&self, agent_id: &str) -> Vec<String> {
+        let ro_prefix = format!("{agent_id}:ro:");
+        self.bots
+            .iter()
+            .filter_map(|entry| {
+                let k = entry.key();
+                (k == agent_id || k.starts_with(&ro_prefix)).then(|| k.clone())
+            })
+            .collect()
+    }
+
     pub(crate) fn is_busy(&self, agent_id: &str) -> bool {
-        self.bots.get(agent_id).is_some_and(|queue| {
+        self.matching_lane_keys(agent_id).into_iter().any(|key| {
+            self.bots.get(&key).is_some_and(|queue| {
+                let bot = queue.lock();
+                bot.active.is_some() || bot.admitting || !bot.incoming.is_empty()
+            })
+        })
+    }
+
+    pub(crate) fn lane_busy_for_meta(&self, meta: &SessionMeta) -> bool {
+        let lane_key = crate::execution_store::ExecutionStore::lane_id_for(meta);
+        self.bots.get(&lane_key).is_some_and(|queue| {
             let bot = queue.lock();
-            bot.active.is_some() || bot.admitting || !bot.incoming.is_empty()
+            bot.active.is_some() || bot.admitting || !bot.incoming.is_empty() || !bot.queued.is_empty()
         })
     }
 
@@ -541,7 +562,7 @@ impl TeamBotWorkCoordinator {
                     prompt:message.clone(), attachments:attachments.clone(),
                     author:Some(ea_protocol::MessageAuthor::from_principal(caller)),
                     mentioned_agent_ids:Vec::new(),reply_to_seq:None,display_text:None,
-                    client_turn_id:Some(sub.id.clone()),initiator:None,delivery_mode:Some(DeliveryMode::Steer),in_reply_to_message_id:None,
+                    client_turn_id:Some(sub.id.clone()),initiator:None,delivery_mode:Some(DeliveryMode::Steer),in_reply_to_message_id:None,client_stream_id:None,client_seq:None,pending_attachments:Vec::new(),
                 };
             } else if let Op::UserTurn{client_turn_id,..}=&mut input.op
                 && client_turn_id.as_deref().is_none_or(|k|k.trim().is_empty()){
@@ -634,7 +655,66 @@ impl TeamBotWorkCoordinator {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_with_run(
+        &self,
+        state: &Arc<GatewayState>,
+        agent: &AgentProfile,
+        handle: &SessionHandle,
+        caller: &PrincipalRecord,
+        submission: Submission,
+        run_override: Option<ea_llm::Run>,
+    ) -> anyhow::Result<(String, String)> {
+        let queue_id = format!("tbq_{}", Uuid::new_v4().simple());
+        let purpose = ea_llm::Run::current().map_or(ea_llm::Purpose::Main, |r| r.context.purpose);
+        let run = run_override.unwrap_or_else(|| {
+            if purpose == ea_llm::Purpose::Delegation {
+                ea_llm::Run::current().expect("delegation scope")
+            } else {
+                ea_llm::Run::child(purpose)
+            }
+        });
+        let run_id = run.context.run_id.to_string();
+        self.submit_inner_with_ids(
+            state,
+            agent,
+            handle,
+            caller,
+            submission,
+            None,
+            None,
+            None,
+            Some((queue_id.clone(), run)),
+        )?;
+        Ok((queue_id, run_id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit_inner(
+        &self,
+        state: &Arc<GatewayState>,
+        agent: &AgentProfile,
+        handle: &SessionHandle,
+        caller: &PrincipalRecord,
+        submission: Submission,
+        summary_prompt: Option<&str>,
+        replay: Option<&str>,
+        delegation: Option<&crate::run_deliveries::Delegation<'_>>,
+    ) -> anyhow::Result<()> {
+        self.submit_inner_with_ids(
+            state,
+            agent,
+            handle,
+            caller,
+            submission,
+            summary_prompt,
+            replay,
+            delegation,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_inner_with_ids(
         &self,
         state: &Arc<GatewayState>,
         agent: &AgentProfile,
@@ -644,12 +724,21 @@ impl TeamBotWorkCoordinator {
         summary_prompt: Option<&str>,
         replay: Option<&str>,
         delegation: Option<&crate::run_deliveries::Delegation<'_>>,
+        preset: Option<(String, ea_llm::Run)>,
     ) -> anyhow::Result<()> {
         let meta = handle.meta.lock().clone();
         let purpose = ea_llm::Run::current().map_or(ea_llm::Purpose::Main, |r| r.context.purpose);
-        let mut run = if purpose==ea_llm::Purpose::Delegation {
-            ea_llm::Run::current().expect("delegation scope")
-        } else {ea_llm::Run::child(purpose)};
+        let (preset_queue_id, mut run) = match preset {
+            Some((qid, r)) => (Some(qid), r),
+            None => (
+                None,
+                if purpose == ea_llm::Purpose::Delegation {
+                    ea_llm::Run::current().expect("delegation scope")
+                } else {
+                    ea_llm::Run::child(purpose)
+                },
+            ),
+        };
         if let Some(queue) = replay {
             state.executions.restore_ids(queue, &mut run)?;
         }
@@ -695,12 +784,16 @@ impl TeamBotWorkCoordinator {
         run.context.session_id = Some(meta.session_id.clone());
         run.context.principal_id = Some(caller.id.clone());
         run.context.agent_id = Some(agent.id.clone());
+        let resolved_queue_id = replay
+            .map(str::to_owned)
+            .or(preset_queue_id)
+            .unwrap_or_else(|| format!("tbq_{}", Uuid::new_v4().simple()));
         let task = Task {
             durable: meta.department_id.is_some(),
             own_only: meta.department_id.is_some(),
             run,
             view: TeamBotQueueItemView {
-                queue_id: replay.map(str::to_owned).unwrap_or_else(||format!("tbq_{}", Uuid::new_v4().simple())),
+                queue_id: resolved_queue_id,
                 agent_id: agent.id.clone(),
                 session_id: meta.session_id.clone(),
                 caller_id: caller.id.clone(),
@@ -772,6 +865,7 @@ impl TeamBotWorkCoordinator {
             let mut bot = queue.lock();
             if !state.sessions.contains_key(&task.view.session_id) {
                 if task.durable {state.executions.reject_queued(&task.view.queue_id,"needs_review");}
+                state.clear_session_hub_if_stopped(&task.view.session_id, false);
                 task.emit_dequeued("cancelled");
                 continue;
             }
@@ -782,6 +876,7 @@ impl TeamBotWorkCoordinator {
                     .chain(queued)
                     .find(|candidate| candidate.view.queue_id == id)
             }) {
+                state.clear_session_hub_if_stopped(&task.view.session_id, false);
                 let subscribed = task.view.caller_id != matched.view.caller_id;
                 if subscribed {
                     let private_chat = (!task.handle.is_group_session()
@@ -863,6 +958,8 @@ impl TeamBotWorkCoordinator {
             let mut events = handle.subscribe();
             let end = if durable && lease.is_none(){
                 state.executions.reject_queued(&active_queue_id,"needs_review");
+                let sid = handle.meta.lock().session_id.clone();
+                state.clear_session_hub_if_stopped(&sid, false);
                 handle.emit_event_msg(EventMsg::TurnDequeued {
                     queue_id: active_queue_id.clone(),
                     reason: "cancelled".into(),
@@ -943,6 +1040,8 @@ impl TeamBotWorkCoordinator {
                     if let Some(active) = queue.lock().active.as_ref() {
                         active.emit_dequeued("cancelled");
                     }
+                    let sid = handle.meta.lock().session_id.clone();
+                    state.clear_session_hub_if_stopped(&sid, false);
                     handle.emit_error(error.to_string());
                     TurnEndStatus::Failed {
                         error: error.to_string(),
@@ -1079,6 +1178,9 @@ impl TeamBotWorkCoordinator {
                                         initiator: None,
                                         delivery_mode: Some(DeliveryMode::Queue),
                                         in_reply_to_message_id: None,
+                                        client_stream_id: None,
+                                        client_seq: None,
+                                        pending_attachments: Vec::new(),
                                     },
                                 },
                                 workspace: payload.workspace,
@@ -1259,41 +1361,61 @@ impl TeamBotWorkCoordinator {
             ),
             ..Default::default()
         };
-        if let Some(queue) = self.bots.get(&agent.id) {
-            let bot = queue.lock();
-            let active_caller = bot.active.as_ref().map(|t| t.view.caller_id.as_str());
-            snapshot.allowed_operations = operation_names(
-                allowed_operation_set_for(agent, caller, active_caller),
-                visible,
-            );
-            if own_only && active_caller != Some(caller.id.as_str()) {
-                snapshot.allowed_operations = operation_names(OperationSet::QUEUE, visible);
+        let keys = self.matching_lane_keys(&agent.id);
+        for key in keys {
+            if let Some(queue) = self.bots.get(&key) {
+                let bot = queue.lock();
+                let active_caller = bot.active.as_ref().map(|t| t.view.caller_id.as_str());
+                if key == agent.id {
+                    snapshot.allowed_operations = operation_names(
+                        allowed_operation_set_for(agent, caller, active_caller),
+                        visible,
+                    );
+                    if own_only && active_caller != Some(caller.id.as_str()) {
+                        snapshot.allowed_operations = operation_names(OperationSet::QUEUE, visible);
+                    }
+                }
+                snapshot.waiting_count += bot.queued.len() + bot.incoming.len();
+                if snapshot.active.is_none() {
+                    snapshot.active = bot
+                        .active
+                        .as_ref()
+                        .filter(|t| !own_only || t.view.caller_id == caller.id)
+                        .map(|task| task.view.clone());
+                }
+                snapshot.queued.extend(
+                    bot.queued
+                        .iter()
+                        .filter(|t| !own_only || t.view.caller_id == caller.id)
+                        .map(|task| {
+                            let mut view = task.view.clone();
+                            view.can_cancel =
+                                view.caller_id == caller.id || can_manage_queue(agent, caller);
+                            view
+                        }),
+                );
+                snapshot.recent_completed.extend(
+                    bot.recent_completed
+                        .iter()
+                        .filter(|(owner, _)| !own_only || owner == &caller.id)
+                        .map(|(_, view)| view.clone()),
+                );
             }
-            snapshot.waiting_count = bot.queued.len() + bot.incoming.len();
-            snapshot.active = bot.active.as_ref().filter(|t| !own_only || t.view.caller_id == caller.id).map(|task| task.view.clone());
-            snapshot.queued = bot
-                .queued
-                .iter()
-                .filter(|t| !own_only || t.view.caller_id == caller.id)
-                .map(|task| {
-                    let mut view = task.view.clone();
-                    view.can_cancel =
-                        view.caller_id == caller.id || can_manage_queue(agent, caller);
-                    view
-                })
-                .collect();
-            snapshot.recent_completed = bot.recent_completed.iter().filter(|(owner,_)| !own_only || owner == &caller.id).map(|(_,view)|view.clone()).collect();
         }
+        snapshot.recent_completed.sort_by(|a, b| b.finished_at_ms.cmp(&a.finished_at_ms));
+        snapshot.recent_completed.truncate(5);
         Ok(snapshot)
     }
 
     pub(crate) fn active_in_session(&self, agent_id: &str, session_id: &str) -> bool {
-        self.bots.get(agent_id).is_some_and(|queue| {
-            queue
-                .lock()
-                .active
-                .as_ref()
-                .is_some_and(|task| task.view.session_id == session_id)
+        self.matching_lane_keys(agent_id).into_iter().any(|key| {
+            self.bots.get(&key).is_some_and(|queue| {
+                queue
+                    .lock()
+                    .active
+                    .as_ref()
+                    .is_some_and(|task| task.view.session_id == session_id)
+            })
         })
     }
 
@@ -1305,39 +1427,49 @@ impl TeamBotWorkCoordinator {
         queue_id: &str,
     ) -> Result<(), axum::http::StatusCode> {
         use axum::http::StatusCode;
-        let queue = self
-            .bots
-            .get(&agent.id)
-            .map(|queue| queue.clone())
-            .ok_or(StatusCode::NOT_FOUND)?;
-        let removed = {
+        let keys = self.matching_lane_keys(&agent.id);
+        if keys.is_empty() {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let mut saw_conflict = false;
+        let mut found_removed: Option<Task> = None;
+        for key in keys {
+            let Some(queue) = self.bots.get(&key).map(|q| q.clone()) else {
+                continue;
+            };
             let mut bot = queue.lock();
             let Some(index) = bot
                 .queued
                 .iter()
                 .position(|task| task.view.queue_id == queue_id && (!task.own_only || task.view.caller_id == caller.id))
             else {
-                return Err(
-                    if bot
-                        .active
-                        .as_ref()
-                        .is_some_and(|task| task.view.queue_id == queue_id && (!task.own_only || task.view.caller_id == caller.id))
-                    {
-                        StatusCode::CONFLICT
-                    } else {
-                        StatusCode::NOT_FOUND
-                    },
-                );
+                if bot
+                    .active
+                    .as_ref()
+                    .is_some_and(|task| task.view.queue_id == queue_id && (!task.own_only || task.view.caller_id == caller.id))
+                {
+                    saw_conflict = true;
+                }
+                continue;
             };
             if bot.queued[index].view.caller_id != caller.id && !can_manage_queue(agent, caller) {
                 return Err(StatusCode::FORBIDDEN);
             }
             let task = bot.queued.remove(index).ok_or(StatusCode::NOT_FOUND)?;
             if task.durable {state.executions.reject_queued(queue_id,"cancelled");}
+            state.clear_session_hub_if_stopped(&task.view.session_id, true);
             task.emit_dequeued("cancelled");
             bot.emit_waiting_positions(None);
             state.notify_agent_state_changed(&agent.id, &["work", "queue"]);
-            task
+            found_removed = Some(task);
+            break;
+        }
+        let Some(removed) = found_removed else {
+            return Err(if saw_conflict {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::NOT_FOUND
+            });
         };
         let durable = removed.durable;
         Self::notify_watchers(

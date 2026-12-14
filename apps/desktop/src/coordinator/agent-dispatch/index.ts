@@ -10,10 +10,13 @@ import type {
   OfficeTemplate,
   AttachmentRef,
   CheckpointRecord,
+  ContinuousSubmitReceipt,
   DecisionKind,
   DeliveryMode,
+  InputAttachmentState,
   MessageAuthor,
   PeerTaskSummary,
+  PendingAttachmentSpec,
   ProviderConfig,
   RoutineRecord,
   RoutineTrigger,
@@ -42,6 +45,8 @@ export function createCoordinatorHandlers(deps: {
   getPrincipalId(): string;
 }): Record<string, CoordinatorCommandHandler> {
   const { http, ws } = deps;
+  const defaultClientStreamId = `desktop_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  let fallbackClientSeq = 0;
 
   return {
     getServerAgentRoster: async (_args, signal) => {
@@ -123,7 +128,10 @@ export function createCoordinatorHandlers(deps: {
       const attachments = Array.isArray(args.attachments)
         ? (args.attachments as AttachmentRef[])
         : [];
-      if (!prompt.trim() && attachments.length === 0) {
+      const pendingAttachments = Array.isArray(args.pendingAttachments)
+        ? (args.pendingAttachments as PendingAttachmentSpec[])
+        : [];
+      if (!prompt.trim() && attachments.length === 0 && pendingAttachments.length === 0) {
         throw new Error('Missing prompt and attachments for sendPrompt');
       }
       const mentionedAgentIds = Array.isArray(args.mentionedAgentIds)
@@ -137,14 +145,33 @@ export function createCoordinatorHandlers(deps: {
         typeof args.deliveryMode === 'string' && args.deliveryMode.length > 0
           ? (args.deliveryMode as DeliveryMode)
           : undefined;
-      const submissionId = `sub_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      const clientMessageId =
+        typeof args.clientMessageId === 'string' && args.clientMessageId.trim().length > 0
+          ? args.clientMessageId.trim()
+          : `sub_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      const isContinuous = !deliveryMode || deliveryMode === 'auto';
+      const clientStreamId =
+        typeof args.clientStreamId === 'string' && args.clientStreamId.trim().length > 0
+          ? args.clientStreamId.trim()
+          : isContinuous
+            ? defaultClientStreamId
+            : undefined;
+      const clientSeq =
+        typeof args.clientSeq === 'number' && Number.isFinite(args.clientSeq)
+          ? args.clientSeq
+          : isContinuous
+            ? ++fallbackClientSeq
+            : undefined;
       const submission = {
-        id: submissionId,
+        id: clientMessageId,
         session_id: sessionId,
         op: {
           type: 'user_turn' as const,
           prompt,
-          client_turn_id: submissionId,
+          client_turn_id: clientMessageId,
+          ...(clientStreamId ? { client_stream_id: clientStreamId } : {}),
+          ...(clientSeq !== undefined ? { client_seq: clientSeq } : {}),
+          ...(pendingAttachments.length > 0 ? { pending_attachments: pendingAttachments } : {}),
           ...(mentionedAgentIds && mentionedAgentIds.length > 0
             ? { mentioned_agent_ids: mentionedAgentIds }
             : {}),
@@ -159,14 +186,70 @@ export function createCoordinatorHandlers(deps: {
             : {}),
         },
       };
-      if (!ws.sendSubmission(sessionId, submission)) {
-        await http.post(
-          `/api/sessions/${encodeURIComponent(sessionId)}/submit`,
-          submission,
-          signal,
-        );
+      const receiptPromise =
+        !deliveryMode || deliveryMode === 'auto'
+          ? ws.waitForInputReceipt(sessionId, clientMessageId, 2500)
+          : null;
+      if (ws.sendSubmission(sessionId, submission)) {
+        if (!receiptPromise) {
+          return {
+            accepted: true,
+            client_turn_id: clientMessageId,
+            session_id: sessionId,
+          } satisfies ContinuousSubmitReceipt;
+        }
+        const ev = await receiptPromise;
+        if (ev?.type === 'input_accepted') {
+          return {
+            accepted: true,
+            client_turn_id: ev.client_turn_id,
+            session_id: ev.session_id,
+            server_seq: ev.server_seq,
+            state: ev.state,
+            run_id: ev.run_id ?? null,
+            reason_code: ev.reason_code ?? null,
+          } satisfies ContinuousSubmitReceipt;
+        }
+        if (ev?.type === 'input_rejected') {
+          return {
+            accepted: false,
+            client_turn_id: ev.client_turn_id,
+            session_id: ev.session_id,
+            reason_code: ev.reason_code,
+            error: ev.message,
+          } satisfies ContinuousSubmitReceipt;
+        }
       }
-      return { accepted: true };
+      return http.post<ContinuousSubmitReceipt>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/submit`,
+        submission,
+        signal,
+      );
+    },
+
+    markInputAttachmentReady: async (args, signal) => {
+      const sessionId = reqStr(args, 'sessionId');
+      const clientMessageId = reqStr(args, 'clientMessageId');
+      const attachmentId = reqStr(args, 'attachmentId');
+      const state = reqStr(args, 'state') as InputAttachmentState;
+      return http.post<{ ok: boolean; state: InputAttachmentState }>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/inputs/${encodeURIComponent(clientMessageId)}/attachments/${encodeURIComponent(attachmentId)}/ready`,
+        {
+          state,
+          ...(args.attachment ? { attachment: args.attachment } : {}),
+          ...(typeof args.error === 'string' ? { error: args.error } : {}),
+        },
+        signal,
+      );
+    },
+
+    getSessionInputStatus: async (args, signal) => {
+      const sessionId = reqStr(args, 'sessionId');
+      const clientMessageId = reqStr(args, 'clientMessageId');
+      return http.get<ContinuousSubmitReceipt>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/inputs/${encodeURIComponent(clientMessageId)}`,
+        signal,
+      );
     },
 
     uploadSessionAttachment: async (args, signal) => {

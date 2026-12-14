@@ -29,6 +29,9 @@ import type {
   NotificationRecord,
   ProactiveMessageRecord,
   ProactiveResponseResult,
+  PersistedRunApproval,
+  PersistedRunStep,
+  PersistedRunSummary,
   SessionMeta,
   TeamReviewItem,
 } from '../../shared/ea-types.js';
@@ -435,5 +438,30 @@ export function createBotHandlers(host: MainHandlerHost) {
         `/api/proactive-messages/${encodeURIComponent(messageId)}/responses`,
         body,
       ),
+
+    listSessionRuns: async ({ sessionId, before }: MainArguments<'listSessionRuns'>) =>
+      http.get<PersistedRunSummary[]>(
+        before
+          ? `/api/sessions/${encodeURIComponent(sessionId)}/runs?before=${encodeURIComponent(before)}`
+          : `/api/sessions/${encodeURIComponent(sessionId)}/runs`,
+      ),
+
+    getRunSteps: async ({ runId }: MainArguments<'getRunSteps'>) =>
+      http.get<PersistedRunStep[]>(`/api/runs/${encodeURIComponent(runId)}/steps`),
+
+    getRunApprovals: async ({ runId }: MainArguments<'getRunApprovals'>) =>
+      http.get<PersistedRunApproval[]>(`/api/runs/${encodeURIComponent(runId)}/approvals`),
+
+    cancelRun: async ({ runId, expectedRevision, requestKey }: MainArguments<'cancelRun'>) =>
+      http.post<unknown>(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
+        expected_revision: expectedRevision,
+        ...(requestKey ? { request_key: requestKey } : {}),
+      }),
+
+    resumeRun: async ({ runId, expectedRevision, requestKey }: MainArguments<'resumeRun'>) =>
+      http.post<unknown>(`/api/runs/${encodeURIComponent(runId)}/resume`, {
+        expected_revision: expectedRevision,
+        request_key: requestKey,
+      }),
   };
 }

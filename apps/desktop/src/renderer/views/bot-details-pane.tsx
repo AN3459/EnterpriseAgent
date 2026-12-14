@@ -14,6 +14,9 @@ import type {
   AttachmentRef,
   GroupSharedArtifact,
   GroupSharedArtifactContent,
+  PersistedRunApproval,
+  PersistedRunStep,
+  PersistedRunSummary,
   TeamReviewItem,
 } from '../../shared/ea-types.js';
 import { BoroCompanion3D, resolveBoroMoodFromActivity } from '../boro-3d/index.js';
@@ -75,6 +78,10 @@ export const BotDetailsPane: React.FC = () => {
   const [humanQuery, setHumanQuery] = useState('');
   const [sharedArtifacts, setSharedArtifacts] = useState<GroupSharedArtifact[]>([]);
   const [artifactPreview, setArtifactPreview] = useState<GroupSharedArtifactContent | null>(null);
+  const [sessionRuns, setSessionRuns] = useState<PersistedRunSummary[]>([]);
+  const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
+  const [runSteps, setRunSteps] = useState<PersistedRunStep[]>([]);
+  const [runApprovals, setRunApprovals] = useState<PersistedRunApproval[]>([]);
 
   const loadAgentPanels = async () => {
     const agentId = state.selectedAgentId;
@@ -83,26 +90,52 @@ export const BotDetailsPane: React.FC = () => {
       setTaskThreads([]);
       setPendingReviews([]);
       setSharedArtifacts([]);
+      setSessionRuns([]);
       return;
     }
     const agent = state.agents.find((a) => a.id === agentId);
     const principal = state.authSession?.principal ?? null;
     const canReview = agent?.kind === 'team_bot' && canManageTeamBot(agent, principal);
-    const [tasks, reviews, artifacts] = await Promise.all([
-      runtime.mainRpc.listAgentTasks({ agentId }).catch(() => []),
+    const [tasks, reviews, artifacts, runs] = await Promise.all([
+      runtime.mainRpc.listAgentTasks?.({ agentId }).catch(() => []) ?? Promise.resolve([]),
       canReview
         ? runtime.mainRpc
-            .listAgentReviews({ agentId, status: 'pending' })
-            .catch(() => [])
+            .listAgentReviews?.({ agentId, status: 'pending' })
+            .catch(() => []) ?? Promise.resolve([])
         : Promise.resolve([]),
       sessionId
-        ? runtime.mainRpc.listSessionArtifacts({ sessionId }).catch(() => [])
+        ? runtime.mainRpc.listSessionArtifacts?.({ sessionId }).catch(() => []) ?? Promise.resolve([])
+        : Promise.resolve([]),
+      sessionId && agent?.kind === 'team_bot'
+        ? runtime.mainRpc.listSessionRuns?.({ sessionId }).catch(() => []) ?? Promise.resolve([])
         : Promise.resolve([]),
     ]);
     setTaskThreads(tasks);
     setPendingReviews(reviews);
     setSharedArtifacts(artifacts);
+    setSessionRuns(runs);
   };
+
+  useEffect(() => {
+    if (!expandedRunId) {
+      setRunSteps([]);
+      setRunApprovals([]);
+      return;
+    }
+    let cancelled = false;
+    void Promise.all([
+      runtime.mainRpc.getRunSteps?.({ runId: expandedRunId }).catch(() => []) ?? Promise.resolve([]),
+      runtime.mainRpc.getRunApprovals?.({ runId: expandedRunId }).catch(() => []) ?? Promise.resolve([]),
+    ]).then(([steps, apprs]) => {
+      if (cancelled) return;
+      setRunSteps(steps);
+      setRunApprovals(apprs);
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [expandedRunId, state.stateRevisions.work]);
 
   useEffect(() => {
     void loadAgentPanels();
@@ -435,6 +468,116 @@ export const BotDetailsPane: React.FC = () => {
         ))}
       </CardItems>
     ) : null;
+
+  const runStateLabel = (rawState: string) => {
+    switch (rawState) {
+      case 'queued':
+        return t('details.runStateQueued');
+      case 'running':
+        return t('details.runStateRunning');
+      case 'waiting_approval':
+        return t('details.runStateWaitingApproval');
+      case 'needs_review':
+        return t('details.runStateNeedsReview');
+      case 'completed':
+        return t('details.runStateCompleted');
+      case 'cancelled':
+        return t('details.runStateCancelled');
+      case 'failed':
+        return t('details.runStateFailed');
+      default:
+        return rawState;
+    }
+  };
+
+  const renderRunsSection = () => {
+    if (!activeSession || !isTeamBot) return null;
+    if (sessionRuns.length === 0) return null;
+    return (
+      <CardItems title={t('details.runsTitle', { count: sessionRuns.length })}>
+        {sessionRuns.slice(0, 6).map((run) => {
+          const isExpanded = expandedRunId === run.run_id;
+          const canCancel =
+            run.state === 'queued' || run.state === 'running' || run.state === 'waiting_approval';
+          const canResume = run.state === 'needs_review';
+          return (
+            <div key={run.run_id}>
+              <CardItem
+                title={`${runStateLabel(run.state)} · ${run.run_id.slice(0, 10)}`}
+                description={new Date(run.updated_at_ms).toLocaleTimeString()}
+                onClick={() => setExpandedRunId(isExpanded ? null : run.run_id)}
+                trailing={
+                  <div
+                    style={{ display: 'flex', alignItems: 'center', gap: '4px' }}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {canCancel && (
+                      <button
+                        type="button"
+                        className="sand-btn"
+                        data-size="sm"
+                        onClick={() =>
+                          void runtime.mainRpc
+                            .cancelRun?.({
+                              runId: run.run_id,
+                              expectedRevision: run.revision,
+                              requestKey: `cancel_${Date.now()}`,
+                            })
+                            .then(() => loadAgentPanels())
+                            .catch((err) =>
+                              runtime.setError(err instanceof Error ? err.message : String(err)),
+                            )
+                        }
+                      >
+                        {t('details.runCancel')}
+                      </button>
+                    )}
+                    {canResume && (
+                      <button
+                        type="button"
+                        className="sand-btn"
+                        data-size="sm"
+                        onClick={() =>
+                          void runtime.mainRpc
+                            .resumeRun?.({
+                              runId: run.run_id,
+                              expectedRevision: run.revision,
+                              requestKey: `resume_${Date.now()}`,
+                            })
+                            .then(() => loadAgentPanels())
+                            .catch((err) =>
+                              runtime.setError(err instanceof Error ? err.message : String(err)),
+                            )
+                        }
+                      >
+                        {t('details.runResume')}
+                      </button>
+                    )}
+                  </div>
+                }
+              />
+              {isExpanded && (
+                <div className="sand-run-detail-steps">
+                  {runSteps.length > 0 && (
+                    <div>
+                      <strong>{t('details.runSteps')}:</strong>{' '}
+                      {runSteps.map((s) => `${s.revision}:${runStateLabel(s.state)}`).join(' -> ')}
+                    </div>
+                  )}
+                  {runApprovals.length > 0 && (
+                    <div>
+                      <strong>{t('details.runApprovals')}:</strong>{' '}
+                      {runApprovals.map((a) => `${a.action_summary || a.approval_id} (${a.status})`).join(', ')}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </CardItems>
+    );
+  };
 
   const renderArtifactsSection = () =>
     sharedArtifacts.length > 0 ? (
@@ -867,6 +1010,7 @@ export const BotDetailsPane: React.FC = () => {
 
           {renderSharedFilesSection()}
           {renderTaskSection()}
+          {renderRunsSection()}
           {renderBackgroundWorkSection()}
           {renderReviewsSection()}
           {renderArtifactsSection()}
@@ -979,6 +1123,7 @@ export const BotDetailsPane: React.FC = () => {
 
           {renderSharedFilesSection()}
           {renderTaskSection()}
+          {renderRunsSection()}
           {renderBackgroundWorkSection()}
           {renderArtifactsSection()}
 

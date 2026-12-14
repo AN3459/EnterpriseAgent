@@ -3,8 +3,17 @@
  * Maintains authenticated `/ws` subscriptions to `ea-daemon` with monotonic `after_seq`
  * incremental rollout replay, reconnect backoff, and live event emission onto the Coordinator DataEndpoint.
  */
-import type { Event, Submission } from '../../shared/ea-types.js';
+import type { Event, EventMsg, Submission } from '../../shared/ea-types.js';
 import type { GatewayConnectionContext } from './gateway-http.js';
+
+type ReceiptMsg =
+  | Extract<EventMsg, { type: 'input_accepted' }>
+  | Extract<EventMsg, { type: 'input_rejected' }>;
+
+interface ReceiptWaiter {
+  resolve: (msg: ReceiptMsg | null) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
 
 interface ActiveSubscription {
   sessionId: string;
@@ -18,6 +27,7 @@ export class GatewayWsManager {
   readonly #ctx: GatewayConnectionContext;
   readonly #onEvent: (sessionId: string, ev: Event) => void;
   readonly #subs = new Map<string, ActiveSubscription>();
+  readonly #receiptWaiters = new Map<string, ReceiptWaiter>();
 
   constructor(ctx: GatewayConnectionContext, onEvent: (sessionId: string, ev: Event) => void) {
     this.#ctx = ctx;
@@ -84,8 +94,36 @@ export class GatewayWsManager {
     return true;
   }
 
+  waitForInputReceipt(
+    sessionId: string,
+    clientTurnId: string,
+    timeoutMs = 2500,
+  ): Promise<ReceiptMsg | null> {
+    const key = `${sessionId}::${clientTurnId}`;
+    const existing = this.#receiptWaiters.get(key);
+    if (existing) {
+      clearTimeout(existing.timer);
+      existing.resolve(null);
+      this.#receiptWaiters.delete(key);
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.#receiptWaiters.get(key)?.timer === timer) {
+          this.#receiptWaiters.delete(key);
+          resolve(null);
+        }
+      }, timeoutMs);
+      this.#receiptWaiters.set(key, { resolve, timer });
+    });
+  }
+
   /** Closes every live subscription and cancels all pending reconnect timers. */
   closeAllStreams(): void {
+    for (const waiter of this.#receiptWaiters.values()) {
+      clearTimeout(waiter.timer);
+      waiter.resolve(null);
+    }
+    this.#receiptWaiters.clear();
     for (const sid of [...this.#subs.keys()]) {
       this.closeSessionStream(sid);
     }
@@ -130,6 +168,15 @@ export class GatewayWsManager {
           const ev = JSON.parse(raw) as Event;
           if (ev.session_id !== 'global' && ev.seq > sub.lastSeq) {
             sub.lastSeq = ev.seq;
+          }
+          if (ev.msg.type === 'input_accepted' || ev.msg.type === 'input_rejected') {
+            const key = `${sub.sessionId}::${ev.msg.client_turn_id}`;
+            const waiter = this.#receiptWaiters.get(key);
+            if (waiter) {
+              clearTimeout(waiter.timer);
+              this.#receiptWaiters.delete(key);
+              waiter.resolve(ev.msg);
+            }
           }
           this.#onEvent(sub.sessionId, ev);
         } catch {

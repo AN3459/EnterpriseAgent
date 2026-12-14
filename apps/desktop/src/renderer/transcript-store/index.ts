@@ -10,9 +10,12 @@ import type {
   DecisionKind,
   Event,
   GroupMemberActivity,
+  InputAttachmentState,
   MessageAuthor,
+  PendingAttachmentSpec,
   ProactiveMessageMeta,
   RepoPeerActivityState,
+  SessionInputState,
   TeamBotDuplicateTask,
   TurnUsage,
 } from '../../shared/ea-types.js';
@@ -59,6 +62,23 @@ export function localizeApproval(approval: ApprovalEntry, t: TranslateFn): { tit
 
 export type AssistantTurnEntry = Extract<TranscriptItem, { kind: 'assistant-turn' }>;
 
+export type UserDeliveryState =
+  | 'sending'
+  | 'uploading'
+  | 'accepted'
+  | 'waiting'
+  | 'consumed'
+  | 'failed';
+
+export interface PendingUserAttachmentView {
+  attachmentId: string;
+  filename: string;
+  mimeType: string;
+  byteSize: number;
+  state: InputAttachmentState;
+  error?: string;
+}
+
 export type TranscriptItem =
   | {
       id: string;
@@ -68,6 +88,12 @@ export type TranscriptItem =
       author?: MessageAuthor;
       mentionedAgentIds?: string[];
       attachments?: AttachmentRef[];
+      pendingAttachments?: PendingUserAttachmentView[];
+      clientMessageId?: string;
+      serverSeq?: number;
+      deliveryState?: UserDeliveryState;
+      deliveryReasonCode?: string | null;
+      deliveryError?: string | null;
       queue?: { id: string; position: number; cancelled?: boolean };
       timestampMs?: number;
     }
@@ -161,10 +187,15 @@ function withSpeakerAssistantTurn(
   const turnId = state.activeTurnId ?? 'synthetic';
   const targetKey = speakerKeyOf(speaker);
 
-  // Stop searching at the most recent user message boundary so earlier turns aren't mutated
+  // Stop searching at the most recent consumed (or settled legacy) user message boundary
+  // so unconsumed mid-turn user bubbles don't split an earlier step's in-flight assistant reply.
   let lowerBound = 0;
   for (let i = next.length - 1; i >= 0; i -= 1) {
-    if (next[i].kind === 'user') {
+    const cur = next[i];
+    if (
+      cur.kind === 'user' &&
+      (cur.deliveryState === undefined || cur.deliveryState === 'consumed')
+    ) {
       lowerBound = i + 1;
       break;
     }
@@ -198,8 +229,8 @@ function withSpeakerAssistantTurn(
     }
   }
 
-  // Fallback for synthetic single-bot streams with no user turn yet
-  if (!targetKey) {
+  // Fallback for synthetic single-bot streams with no consumed user turn yet
+  if (!targetKey && lowerBound === 0 && !next.some((item) => item.kind === 'user')) {
     for (let i = next.length - 1; i >= 0; i -= 1) {
       const entry = next[i];
       if (entry.kind === 'assistant-turn') {
@@ -221,7 +252,17 @@ function withSpeakerAssistantTurn(
     status: 'running',
     timestampMs: Date.now(),
   };
-  next.push(transform(created));
+  let insertAt = next.length;
+  while (
+    insertAt > 0 &&
+    next[insertAt - 1].kind === 'user' &&
+    next[insertAt - 1].kind === 'user' &&
+    (next[insertAt - 1] as Extract<TranscriptItem, { kind: 'user' }>).deliveryState !== undefined &&
+    (next[insertAt - 1] as Extract<TranscriptItem, { kind: 'user' }>).deliveryState !== 'consumed'
+  ) {
+    insertAt -= 1;
+  }
+  next.splice(insertAt, 0, transform(created));
   return next;
 }
 
@@ -236,7 +277,6 @@ function finalizeTurnItems(
   let settledAny = false;
   for (let i = next.length - 1; i >= 0; i -= 1) {
     const entry = next[i];
-    if (entry.kind === 'user') break;
     if (
       entry.kind === 'assistant-turn' &&
       (entry.turnId === turnId || entry.status === 'running')
@@ -282,6 +322,135 @@ export function reduceSessionEvent(
     case 'agent_state_changed':
       return { ...prev, maxSeq };
 
+    case 'input_accepted': {
+      const targetState: UserDeliveryState =
+        msg.state === 'consumed'
+          ? 'consumed'
+          : msg.reason_code
+            ? 'waiting'
+            : (msg.pending_attachments?.length ?? 0) > 0
+              ? 'uploading'
+              : 'accepted';
+      const idx = prev.items.findIndex(
+        (item) => item.kind === 'user' && item.clientMessageId === msg.client_turn_id,
+      );
+      if (idx !== -1) {
+        const next = [...prev.items];
+        const existing = next[idx] as Extract<TranscriptItem, { kind: 'user' }>;
+        next[idx] = {
+          ...existing,
+          serverSeq: msg.server_seq || existing.serverSeq,
+          deliveryState:
+            existing.deliveryState === 'consumed' ? 'consumed' : targetState,
+          deliveryReasonCode: msg.reason_code ?? null,
+          deliveryError: null,
+          ...(msg.attachments && msg.attachments.length > 0
+            ? { attachments: msg.attachments }
+            : {}),
+        };
+        return { ...prev, maxSeq, items: next };
+      }
+      const pendingViews: PendingUserAttachmentView[] | undefined =
+        msg.pending_attachments && msg.pending_attachments.length > 0
+          ? msg.pending_attachments.map((p: PendingAttachmentSpec) => ({
+              attachmentId: p.attachment_id,
+              filename: p.filename,
+              mimeType: p.mime_type,
+              byteSize: p.byte_size,
+              state: 'uploading',
+            }))
+          : undefined;
+      return {
+        ...prev,
+        maxSeq,
+        items: [
+          ...prev.items,
+          {
+            id: `u-in-${msg.client_turn_id}`,
+            kind: 'user',
+            prompt: msg.prompt ?? '',
+            mode: 'execute',
+            clientMessageId: msg.client_turn_id,
+            serverSeq: msg.server_seq,
+            deliveryState: targetState,
+            deliveryReasonCode: msg.reason_code ?? null,
+            author: msg.author ?? undefined,
+            attachments: msg.attachments,
+            pendingAttachments: pendingViews,
+            timestampMs: ev.timestamp_ms,
+          },
+        ],
+      };
+    }
+
+    case 'input_rejected': {
+      const idx = prev.items.findIndex(
+        (item) => item.kind === 'user' && item.clientMessageId === msg.client_turn_id,
+      );
+      if (idx === -1) return { ...prev, maxSeq };
+      const next = [...prev.items];
+      const existing = next[idx] as Extract<TranscriptItem, { kind: 'user' }>;
+      next[idx] = {
+        ...existing,
+        deliveryState: 'failed',
+        deliveryReasonCode: msg.reason_code,
+        deliveryError: msg.message,
+      };
+      return { ...prev, maxSeq, items: next };
+    }
+
+    case 'input_consumed': {
+      const idx = prev.items.findIndex(
+        (item) => item.kind === 'user' && item.clientMessageId === msg.client_turn_id,
+      );
+      if (idx === -1) return { ...prev, maxSeq };
+      const next = [...prev.items];
+      const existing = next[idx] as Extract<TranscriptItem, { kind: 'user' }>;
+      next[idx] = {
+        ...existing,
+        serverSeq: msg.server_seq || existing.serverSeq,
+        deliveryState: 'consumed',
+        deliveryReasonCode: null,
+        deliveryError: null,
+      };
+      return { ...prev, maxSeq, items: next };
+    }
+
+    case 'input_attachment_updated': {
+      const idx = prev.items.findIndex(
+        (item) => item.kind === 'user' && item.clientMessageId === msg.client_turn_id,
+      );
+      if (idx === -1) return { ...prev, maxSeq };
+      const next = [...prev.items];
+      const existing = next[idx] as Extract<TranscriptItem, { kind: 'user' }>;
+      const updatedPending = (existing.pendingAttachments ?? []).map((att) =>
+        att.attachmentId === msg.attachment_id
+          ? { ...att, state: msg.state, error: msg.error ?? undefined }
+          : att,
+      );
+      const readyAtt = msg.state === 'ready' && msg.attachment ? msg.attachment : null;
+      const mergedAtts = readyAtt
+        ? [
+            ...(existing.attachments ?? []).filter(
+              (a) => a.attachment_id !== readyAtt.attachment_id,
+            ),
+            readyAtt,
+          ]
+        : existing.attachments;
+      const hasStillUploading = updatedPending.some((a) => a.state === 'uploading');
+      const nextDeliveryState: UserDeliveryState | undefined =
+        existing.deliveryState === 'uploading' && !hasStillUploading
+          ? 'accepted'
+          : existing.deliveryState;
+      next[idx] = {
+        ...existing,
+        attachments: mergedAtts,
+        pendingAttachments: updatedPending,
+        deliveryState: nextDeliveryState,
+      };
+      return { ...prev, maxSeq, items: next };
+    }
+
     case 'turn_queued': {
       const items = prev.items.map((item) => item.kind === 'user' && item.queue?.id === msg.queue_id
         ? { ...item, queue: { id: msg.queue_id, position: msg.position } }
@@ -311,35 +480,61 @@ export function reduceSessionEvent(
         }),
       };
 
-    case 'turn_started':
+    case 'turn_started': {
+      const isProactive = msg.initiator === 'proactive_routine' || Boolean(msg.proactive_meta);
+      const clientId = msg.client_turn_id ?? undefined;
+      const hasMatchedUser = Boolean(
+        !isProactive &&
+        clientId &&
+        prev.items.some(
+          (item) => item.kind === 'user' && item.clientMessageId === clientId,
+        ),
+      );
+      const updatedItems: TranscriptItem[] = hasMatchedUser
+        ? prev.items.map((item) =>
+            item.kind === 'user' && item.clientMessageId === clientId
+              ? {
+                  ...item,
+                  ...(item.attachments?.length ? {} : { attachments: msg.attachments }),
+                  deliveryState:
+                    item.deliveryState === 'consumed'
+                      ? ('consumed' as const)
+                      : item.deliveryState,
+                }
+              : item,
+          )
+        : [
+            ...prev.items,
+            ...(isProactive
+              ? [
+                  {
+                    id: `p-${ev.seq}-${msg.turn_id}`,
+                    kind: 'proactive' as const,
+                    title: (msg.display_text ?? '').replace(/^Scheduled update:\s*/, ''),
+                    ...(msg.proactive_meta ? { proactiveMeta: msg.proactive_meta } : {}),
+                    timestampMs: ev.timestamp_ms,
+                  },
+                ]
+              : [
+                  {
+                    id: `u-${ev.seq}-${msg.turn_id}`,
+                    kind: 'user' as const,
+                    prompt: msg.display_text?.trim() || msg.user_prompt,
+                    mode: msg.mode,
+                    ...(clientId ? { clientMessageId: clientId } : {}),
+                    author: msg.author ?? undefined,
+                    mentionedAgentIds: msg.mentioned_agent_ids,
+                    attachments: msg.attachments,
+                    timestampMs: ev.timestamp_ms,
+                  },
+                ]),
+          ];
       return {
         ...prev,
         maxSeq,
         ...(!msg.duplicate_task && { turnActive: true, activeTurnId: msg.turn_id }),
         items: [
-          ...prev.items,
-          ...(msg.initiator === 'proactive_routine' || msg.proactive_meta
-            ? [
-                {
-                  id: `p-${ev.seq}-${msg.turn_id}`,
-                  kind: 'proactive' as const,
-                  title: (msg.display_text ?? '').replace(/^Scheduled update:\s*/, ''),
-                  ...(msg.proactive_meta ? { proactiveMeta: msg.proactive_meta } : {}),
-                  timestampMs: ev.timestamp_ms,
-                },
-              ]
-            : [
-                {
-                  id: `u-${ev.seq}-${msg.turn_id}`,
-                  kind: 'user' as const,
-                  prompt: msg.display_text?.trim() || msg.user_prompt,
-                  mode: msg.mode,
-                  author: msg.author ?? undefined,
-                  mentionedAgentIds: msg.mentioned_agent_ids,
-                  attachments: msg.attachments,
-                  timestampMs: ev.timestamp_ms,
-                },
-              ]),
+          ...updatedItems,
           {
             id: `a-${ev.seq}-${msg.turn_id}`,
             kind: 'assistant-turn',
@@ -356,6 +551,7 @@ export function reduceSessionEvent(
           },
         ],
       };
+    }
 
     case 'reasoning_delta':
       return {
@@ -660,6 +856,44 @@ export class TranscriptStoreRegistry {
   applyEvent(sessionId: string, ev: Event): void {
     const store = this.getOrCreate(sessionId);
     store.update((prev) => reduceSessionEvent(prev, ev));
+  }
+
+  addOptimisticUserMessage(
+    sessionId: string,
+    item: Extract<TranscriptItem, { kind: 'user' }>,
+  ): void {
+    const store = this.getOrCreate(sessionId);
+    store.update((prev) => {
+      if (
+        item.clientMessageId &&
+        prev.items.some(
+          (existing) =>
+            existing.kind === 'user' && existing.clientMessageId === item.clientMessageId,
+        )
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        items: [...prev.items, item],
+      };
+    });
+  }
+
+  updateOptimisticUserMessage(
+    sessionId: string,
+    clientMessageId: string,
+    patch: Partial<Extract<TranscriptItem, { kind: 'user' }>>,
+  ): void {
+    const store = this.getOrCreate(sessionId);
+    store.update((prev) => ({
+      ...prev,
+      items: prev.items.map((item) =>
+        item.kind === 'user' && item.clientMessageId === clientMessageId
+          ? { ...item, ...patch }
+          : item,
+      ),
+    }));
   }
 
   delete(sessionId: string): void {

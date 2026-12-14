@@ -377,6 +377,9 @@ pub async fn inbound_channel_event(
             initiator: Some("channel_message".to_string()),
             delivery_mode: None,
             in_reply_to_message_id: None,
+            client_stream_id: None,
+            client_seq: None,
+            pending_attachments: Vec::new(),
         },
     };
     state

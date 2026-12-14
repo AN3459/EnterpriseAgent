@@ -343,6 +343,9 @@ pub async fn import_memory(
             initiator: Some("memory_import".to_string()),
             delivery_mode: None,
             in_reply_to_message_id: None,
+            client_stream_id: None,
+            client_seq: None,
+            pending_attachments: Vec::new(),
         },
     };
     state

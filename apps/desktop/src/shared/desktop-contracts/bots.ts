@@ -31,6 +31,9 @@ import type {
   NotificationRecord,
   ProactiveMessageRecord,
   ProactiveResponseResult,
+  PersistedRunApproval,
+  PersistedRunStep,
+  PersistedRunSummary,
   SessionMeta,
   TeamContextSummaryView,
   SidebarSectionConfig,
@@ -404,6 +407,26 @@ export function createBotMethods() {
     putBotMemoryDoc: rpcMethod<BotMarkdownDocView>().args({
       agentId: agentIdField,
       markdown: rpcString(),
+    }),
+    listSessionRuns: rpcMethod<PersistedRunSummary[]>().args({
+      sessionId: nonBlankString,
+      before: rpcOptional(rpcString()),
+    }),
+    getRunSteps: rpcMethod<PersistedRunStep[]>().args({
+      runId: nonBlankString,
+    }),
+    getRunApprovals: rpcMethod<PersistedRunApproval[]>().args({
+      runId: nonBlankString,
+    }),
+    cancelRun: rpcMethod<unknown>().args({
+      runId: nonBlankString,
+      expectedRevision: rpcNumber(),
+      requestKey: rpcOptional(rpcString()),
+    }),
+    resumeRun: rpcMethod<unknown>().args({
+      runId: nonBlankString,
+      expectedRevision: rpcNumber(),
+      requestKey: nonBlankString,
     }),
   };
 }

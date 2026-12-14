@@ -16,7 +16,6 @@ import type {
   AgentProfile,
   AttachmentPreviewPayload,
   AttachmentRef,
-  DeliveryMode,
   PickedAttachmentPayload,
   StagedAttachment,
 } from '../../shared/ea-types.js';
@@ -103,8 +102,6 @@ export const TranscriptStage: React.FC = () => {
   const [draft, setDraft] = useState('');
   const [stagedAttachments, setStagedAttachments] = useState<StagedAttachment[]>([]);
   const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [deliveryMode, setDeliveryMode] = useState<DeliveryMode>('auto');
   const [replyTarget, setReplyTarget] = useState<ReplyTarget | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [justCompleted, setJustCompleted] = useState(false);
@@ -206,18 +203,6 @@ export const TranscriptStage: React.FC = () => {
   }, [state.selectedSessionId]);
 
   const isRunning = Boolean(transcript?.turnActive);
-  const isTeamBotBusy = Boolean(
-    activeAgent?.kind === 'team_bot' &&
-    !activeSession?.source_repo_cwd &&
-    teamBotQueue?.active,
-  );
-  const showBusyDelivery = isRunning || isTeamBotBusy;
-
-  useEffect(() => {
-    if (!showBusyDelivery) {
-      setDeliveryMode('auto');
-    }
-  }, [showBusyDelivery]);
   const lastItem = transcript?.items.at(-1);
   const hasStreamingText = Boolean(
     isRunning && lastItem?.kind === 'assistant-turn' && lastItem.text.trim().length > 0,
@@ -450,12 +435,13 @@ export const TranscriptStage: React.FC = () => {
     }
   };
 
-  const handleSend = async (promptText?: string) => {
+  const handleSend = (promptText?: string) => {
     const raw = (promptText ?? draft).trim();
     const filesToSend = promptText ? [] : stagedAttachments;
-    if ((!raw && filesToSend.length === 0) || busy) return;
+    if ((!raw && filesToSend.length === 0) || !activeAgent) return;
 
-    const packaged = promptText ? raw : buildPromptWithReplyQuote(raw, replyTarget);
+    const currentReplyTarget = promptText ? null : replyTarget;
+    const packaged = promptText ? raw : buildPromptWithReplyQuote(raw, currentReplyTarget);
     const mentionedAgentIds: string[] = [];
     if (isGroupRoom && packaged) {
       for (const m of groupMembers) {
@@ -466,27 +452,24 @@ export const TranscriptStage: React.FC = () => {
       }
     }
 
-    setBusy(true);
-    try {
-      if (!promptText) {
-        setDraft('');
-        setStagedAttachments([]);
-        setReplyTarget(null);
-        setMentionMatch(null);
-      }
-      scrollToLatest();
-      await runtime.sendOrCreateAndSend(packaged, {
+    if (!promptText) {
+      setDraft('');
+      setStagedAttachments([]);
+      setReplyTarget(null);
+      setMentionMatch(null);
+      textareaRef.current?.focus();
+    }
+    scrollToLatest();
+    void runtime
+      .sendOrCreateAndSend(packaged, {
         mentionedAgentIds: mentionedAgentIds.length > 0 ? mentionedAgentIds : undefined,
         stagedAttachments: filesToSend,
-        replyToSeq: replyTarget?.seq,
+        replyToSeq: currentReplyTarget?.seq,
         inReplyToMessageId: promptText ? undefined : activeProactiveReply?.messageId,
-        deliveryMode: showBusyDelivery ? deliveryMode : undefined,
+      })
+      .catch((err) => {
+        runtime.setError(err instanceof Error ? err.message : String(err));
       });
-    } catch (err) {
-      runtime.setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
   };
 
   const handleCopy = (id: string, text: string) => {
@@ -1010,6 +993,26 @@ export const TranscriptStage: React.FC = () => {
                         />
                       )}
 
+                      {item.pendingAttachments &&
+                        item.pendingAttachments.some((p) => p.state !== 'ready') && (
+                          <div className="sand-attachment-uploading-strip">
+                            {item.pendingAttachments
+                              .filter((p) => p.state !== 'ready')
+                              .map((p) => (
+                                <span
+                                  key={p.attachmentId}
+                                  className="sand-attachment-uploading-chip"
+                                  data-state={p.state}
+                                >
+                                  {p.filename} ·{' '}
+                                  {p.state === 'failed'
+                                    ? p.error || t('chat.attachmentFailed')
+                                    : t('chat.attachmentUploading')}
+                                </span>
+                              ))}
+                          </div>
+                        )}
+
                       {hasText && (
                         <div className="sand-user-bubble-wrap">
                           <div className="sand-message-hover-actions" data-align="right">
@@ -1018,6 +1021,44 @@ export const TranscriptStage: React.FC = () => {
                           <div className="sand-user-bubble">{item.prompt}</div>
                         </div>
                       )}
+                      {item.deliveryState &&
+                        item.deliveryState !== 'accepted' &&
+                        item.deliveryState !== 'consumed' && (
+                          <div
+                            className="sand-user-msg-status"
+                            data-state={item.deliveryState}
+                          >
+                            <span>
+                              {item.deliveryState === 'sending'
+                                ? t('chat.msgSending')
+                                : item.deliveryState === 'uploading'
+                                  ? t('chat.msgUploading')
+                                  : item.deliveryState === 'waiting'
+                                    ? item.deliveryReasonCode === 'queued_behind_own_pending'
+                                      ? t('chat.msgWaitingPending')
+                                      : t('chat.msgWaitingBotBusy')
+                                    : item.deliveryReasonCode === 'server_upgrade_required'
+                                      ? t('chat.msgServerUpgradeRequired')
+                                      : item.deliveryError || t('chat.msgFailed')}
+                            </span>
+                            {item.deliveryState === 'failed' &&
+                              item.clientMessageId &&
+                              activeSession && (
+                                <button
+                                  type="button"
+                                  className="sand-user-msg-retry"
+                                  onClick={() =>
+                                    void runtime.retryContinuousMessage(
+                                      activeSession.session_id,
+                                      item.clientMessageId!,
+                                    )
+                                  }
+                                >
+                                  {t('chat.msgRetry')}
+                                </button>
+                              )}
+                          </div>
+                        )}
                       {item.queue && (
                         <span className="sand-team-queue__message-state">
                           {item.queue.cancelled
@@ -1500,7 +1541,6 @@ export const TranscriptStage: React.FC = () => {
         onInterrupt={() => void runtime.interruptActiveRun()}
         isRunning={isRunning}
         disabled={!activeAgent}
-        busy={busy}
         placeholder={
           isGroupRoom
             ? t('chat.composerGroup', { lead: primaryLead?.handle ?? 'boro' })
@@ -1521,10 +1561,6 @@ export const TranscriptStage: React.FC = () => {
         activeModelLabel={activeModelLabel}
         canConfigureModels={isSysAdmin}
         onOpenModelSettings={() => runtime.openModal({ kind: 'settings', section: 'models' })}
-        showBusyDelivery={showBusyDelivery}
-        deliveryMode={deliveryMode}
-        onDeliveryModeChange={setDeliveryMode}
-        allowedOperations={isTeamBot ? teamBotQueue?.allowed_operations : undefined}
         onInsertMentionChar={
           isGroupRoom
             ? () => {

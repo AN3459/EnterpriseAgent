@@ -745,6 +745,7 @@ pub async fn ensure_group_worker_session(
             skill_allowlist: department
                 .as_ref()
                 .and_then(|_| (!is_group_boro).then(|| member.skill_names.clone())),
+            input_feed: None,
         },
         state.llm.clone(),
         Arc::new(|_| {}),
@@ -1196,6 +1197,9 @@ async fn run_single_group_member_turn(
             initiator: None,
             delivery_mode: None,
             in_reply_to_message_id: None,
+            client_stream_id: None,
+            client_seq: None,
+            pending_attachments: Vec::new(),
         },
     };
     let team_bot_busy = member.kind == AgentKind::TeamBot

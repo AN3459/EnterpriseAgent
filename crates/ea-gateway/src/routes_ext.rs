@@ -7,8 +7,8 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use ea_extensions::SkillRegistry;
 use ea_protocol::{
-    AgentKind, BotAccessGrant, BotAccessRole, BotVisibility, AgentMode, AgentProfile, AuthSessionInfo, BotSecretView, HookRuleRecord,
-    McpServerStatus, McpTransportSpec, MemoryRecord, MemoryScope, MemoryTier, PeerTaskSummary,
+    AgentKind, AttachmentRef, BotAccessGrant, BotAccessRole, BotVisibility, AgentMode, AgentProfile, AuthSessionInfo, BotSecretView, HookRuleRecord,
+    InputAttachmentState, McpServerStatus, McpTransportSpec, MemoryRecord, MemoryScope, MemoryTier, PeerTaskSummary,
     PrincipalRecord, ProviderConfig, RoutineRecord, RoutineTrigger, SecurityPreset, SessionMeta,
     SkillDocument, SkillRecord, Submission, SystemRole, now_ms,
 };
@@ -3303,13 +3303,101 @@ pub async fn submit_session_op(
         return Err((StatusCode::FORBIDDEN, "access denied to session".to_string()));
     }
     let key=crate::execution_store::request_key(&sub);
-    state.submit_with_rbac(&handle, &caller.id, sub)
-        .map_err(|e| (if e=="request_key_conflict" {StatusCode::CONFLICT} else {StatusCode::FORBIDDEN},e))?;
-    if meta.department_id.is_some() && let Some(key)=key
-        && let Some(run)=state.executions.lookup(&id,&caller.id,&key) {
-        return Ok(Json(json!({"accepted":true,"run_id":run})));
+    let mut receipt = state
+        .submit_with_rbac_receipt(&handle, &caller.id, sub)
+        .map_err(|rej| (rej.status, rej.message))?;
+    if receipt.run_id.is_none()
+        && meta.department_id.is_some()
+        && let Some(key) = key
+        && let Some(run) = state.executions.lookup(&id, &caller.id, &key)
+    {
+        receipt.run_id = Some(run);
     }
-    Ok(Json(json!({ "accepted": true })))
+    Ok(Json(serde_json::to_value(&receipt).unwrap_or_else(|_| json!({ "accepted": true }))))
+}
+
+#[derive(Deserialize)]
+pub struct AttachmentReadyRequest {
+    pub state: InputAttachmentState,
+    #[serde(default)]
+    pub attachment: Option<AttachmentRef>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+pub async fn get_session_input_status(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath((id, message_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let Some(meta) = state
+        .session_store
+        .get(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    else {
+        return Err((StatusCode::NOT_FOUND, "session not found".to_string()));
+    };
+    if !session_read_allowed(&state, &headers, &caller, &meta) {
+        return Err((StatusCode::FORBIDDEN, "access denied to session".to_string()));
+    }
+    let Some(rec) = state
+        .executions
+        .get_session_input(&caller.id, &id, &message_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    else {
+        return Err((StatusCode::NOT_FOUND, "session input not found".to_string()));
+    };
+    Ok(Json(serde_json::to_value(
+        crate::continuous_chat::receipt_from_record(&rec),
+    ).unwrap_or_else(|_| json!({ "accepted": true }))))
+}
+
+pub async fn mark_session_input_attachment_ready(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath((id, message_id, attachment_id)): AxumPath<(String, String, String)>,
+    Json(req): Json<AttachmentReadyRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let Some(handle) = state.ensure_session_loaded(&id).await else {
+        return Err((StatusCode::NOT_FOUND, "session not found".to_string()));
+    };
+    let meta = handle.meta.lock().clone();
+    if !session_read_allowed(&state, &headers, &caller, &meta) {
+        return Err((StatusCode::FORBIDDEN, "access denied to session".to_string()));
+    }
+    let is_group = meta.agent_kind == Some(AgentKind::Group) || handle.is_group_session();
+    if !is_group
+        && !(meta.caller_id.as_deref() == Some(caller.id.as_str())
+            || (meta.agent_id.is_none() && meta.caller_id.is_none()))
+    {
+        return Err((StatusCode::FORBIDDEN, "Session belongs to another employee".to_string()));
+    }
+    state
+        .handle_attachment_ready(
+            &handle,
+            &caller,
+            &meta,
+            &message_id,
+            &attachment_id,
+            req.state,
+            req.attachment,
+            req.error,
+        )
+        .map_err(|rej| (rej.status, rej.message))?;
+    Ok(Json(json!({
+        "ok": true,
+        "client_turn_id": message_id,
+        "attachment_id": attachment_id,
+        "state": req.state,
+    })))
 }
 
 #[derive(Deserialize)]

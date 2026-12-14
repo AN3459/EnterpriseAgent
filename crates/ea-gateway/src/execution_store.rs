@@ -1,9 +1,104 @@
 //! Durable admission and fenced transitions. Live handles are never serialized.
-use ea_protocol::{Op, SessionMeta, Submission, now_ms};
+use ea_core::{ClaimedInputBatch, NewlyReadyAttachment, PendingUserInput};
+use ea_protocol::{
+    AttachmentRef, InputAttachmentState, MessageAuthor, Op, PendingAttachmentSpec,
+    SessionInputState, SessionMeta, Submission, now_ms,
+};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct StoredInputPayload {
+    pub prompt: String,
+    #[serde(default)]
+    pub mentioned_agent_ids: Vec<String>,
+    #[serde(default)]
+    pub reply_to_seq: Option<u64>,
+    #[serde(default)]
+    pub display_text: Option<String>,
+    #[serde(default)]
+    pub initiator: Option<String>,
+    #[serde(default)]
+    pub author: Option<MessageAuthor>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SessionInputRecord {
+    #[allow(dead_code)]
+    pub principal_id: String,
+    pub session_id: String,
+    pub client_message_id: String,
+    pub client_stream_id: Option<String>,
+    pub client_seq: Option<i64>,
+    pub server_seq: u64,
+    pub state: SessionInputState,
+    pub run_id: Option<String>,
+    pub reason_code: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum SessionInputRecordOutcome {
+    Inserted(SessionInputRecord),
+    Duplicate(SessionInputRecord),
+    Conflict,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct UpdatedAttachmentOutcome {
+    #[allow(dead_code)]
+    pub state: InputAttachmentState,
+    pub attachment: Option<AttachmentRef>,
+    pub error: Option<String>,
+    pub input_state: SessionInputState,
+    #[allow(dead_code)]
+    pub input_run_id: Option<String>,
+    pub input_payload: StoredInputPayload,
+}
+
+fn parse_input_state(raw: &str) -> SessionInputState {
+    match raw {
+        "received" => SessionInputState::Received,
+        "attached" => SessionInputState::Attached,
+        "consumed" => SessionInputState::Consumed,
+        "completed" => SessionInputState::Completed,
+        "rejected" => SessionInputState::Rejected,
+        "cancelled" => SessionInputState::Cancelled,
+        _ => SessionInputState::Received,
+    }
+}
+
+fn input_state_str(state: SessionInputState) -> &'static str {
+    match state {
+        SessionInputState::Received => "received",
+        SessionInputState::Attached => "attached",
+        SessionInputState::Consumed => "consumed",
+        SessionInputState::Completed => "completed",
+        SessionInputState::Rejected => "rejected",
+        SessionInputState::Cancelled => "cancelled",
+    }
+}
+
+fn parse_attachment_state(raw: &str) -> InputAttachmentState {
+    match raw {
+        "uploading" => InputAttachmentState::Uploading,
+        "ready" => InputAttachmentState::Ready,
+        "failed" => InputAttachmentState::Failed,
+        "removed" => InputAttachmentState::Removed,
+        _ => InputAttachmentState::Uploading,
+    }
+}
+
+fn attachment_state_str(state: InputAttachmentState) -> &'static str {
+    match state {
+        InputAttachmentState::Uploading => "uploading",
+        InputAttachmentState::Ready => "ready",
+        InputAttachmentState::Failed => "failed",
+        InputAttachmentState::Removed => "removed",
+    }
+}
 
 pub(crate) struct ExecutionStore {
     pub db: Mutex<Connection>,
@@ -387,5 +482,560 @@ impl ExecutionStore {
                 |row| row.get(0),
             )
             .optional()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_session_input(
+        &self,
+        principal_id: &str,
+        session_id: &str,
+        client_message_id: &str,
+        client_stream_id: Option<&str>,
+        client_seq: Option<u64>,
+        payload: &StoredInputPayload,
+        attachments: &[AttachmentRef],
+        pending_attachments: &[PendingAttachmentSpec],
+        initial_state: SessionInputState,
+        run_id: Option<&str>,
+        reason_code: Option<&str>,
+    ) -> anyhow::Result<SessionInputRecordOutcome> {
+        let payload_json = serde_json::to_string(payload)?;
+        let attachments_json = serde_json::to_string(attachments)?;
+        let digest_bytes = serde_json::to_vec(&(payload, attachments, pending_attachments))?;
+        let digest = blake3::hash(&digest_bytes).to_hex().to_string();
+        let now = now_ms();
+        let mut db = self.db.lock();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((existing_digest, server_seq, state_str, run_id_opt, reason_opt, stream_opt, cseq_opt)) = tx
+            .query_row(
+                "SELECT payload_digest, server_seq, state, run_id, reason_code, client_stream_id, client_seq
+                 FROM session_inputs
+                 WHERE principal_id=?1 AND session_id=?2 AND client_message_id=?3",
+                params![principal_id, session_id, client_message_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                    ))
+                },
+            )
+            .optional()?
+        {
+            if existing_digest != digest {
+                return Ok(SessionInputRecordOutcome::Conflict);
+            }
+            return Ok(SessionInputRecordOutcome::Duplicate(SessionInputRecord {
+                principal_id: principal_id.to_string(),
+                session_id: session_id.to_string(),
+                client_message_id: client_message_id.to_string(),
+                client_stream_id: stream_opt,
+                client_seq: cseq_opt,
+                server_seq: server_seq.max(0) as u64,
+                state: parse_input_state(&state_str),
+                run_id: run_id_opt,
+                reason_code: reason_opt,
+            }));
+        }
+        let next_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(server_seq), 0) + 1 FROM session_inputs WHERE session_id=?1",
+            [session_id],
+            |r| r.get(0),
+        )?;
+        let state_str = input_state_str(initial_state);
+        tx.execute(
+            "INSERT INTO session_inputs(
+                principal_id, session_id, client_message_id, client_stream_id, client_seq,
+                server_seq, payload_json, payload_digest, attachments_json, pending_attachment_count,
+                run_id, state, reason_code, created_at_ms, updated_at_ms
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14)",
+            params![
+                principal_id,
+                session_id,
+                client_message_id,
+                client_stream_id,
+                client_seq.map(|v| v as i64),
+                next_seq,
+                payload_json,
+                digest,
+                attachments_json,
+                pending_attachments.len() as i64,
+                run_id,
+                state_str,
+                reason_code,
+                now,
+            ],
+        )?;
+        for spec in pending_attachments {
+            tx.execute(
+                "INSERT INTO session_input_attachments(
+                    principal_id, session_id, client_message_id, attachment_id,
+                    filename, mime_type, byte_size, expected_digest, state, updated_at_ms
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'uploading',?9)
+                 ON CONFLICT(principal_id, session_id, client_message_id, attachment_id) DO NOTHING",
+                params![
+                    principal_id,
+                    session_id,
+                    client_message_id,
+                    spec.attachment_id,
+                    spec.filename,
+                    spec.mime_type,
+                    spec.byte_size as i64,
+                    spec.expected_digest,
+                    now,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(SessionInputRecordOutcome::Inserted(SessionInputRecord {
+            principal_id: principal_id.to_string(),
+            session_id: session_id.to_string(),
+            client_message_id: client_message_id.to_string(),
+            client_stream_id: client_stream_id.map(str::to_owned),
+            client_seq: client_seq.map(|v| v as i64),
+            server_seq: next_seq.max(0) as u64,
+            state: initial_state,
+            run_id: run_id.map(str::to_owned),
+            reason_code: reason_code.map(str::to_owned),
+        }))
+    }
+
+    pub fn update_session_input_routing(
+        &self,
+        principal_id: &str,
+        session_id: &str,
+        client_message_id: &str,
+        state: SessionInputState,
+        run_id: Option<&str>,
+        reason_code: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let now = now_ms();
+        self.db.lock().execute(
+            "UPDATE session_inputs
+             SET state=?1, run_id=COALESCE(?2, run_id), reason_code=?3, updated_at_ms=?4
+             WHERE principal_id=?5 AND session_id=?6 AND client_message_id=?7
+               AND state IN ('received','attached')",
+            params![
+                input_state_str(state),
+                run_id,
+                reason_code,
+                now,
+                principal_id,
+                session_id,
+                client_message_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_session_input(
+        &self,
+        principal_id: &str,
+        session_id: &str,
+        client_message_id: &str,
+    ) -> anyhow::Result<Option<SessionInputRecord>> {
+        self.db
+            .lock()
+            .query_row(
+                "SELECT client_stream_id, client_seq, server_seq, state, run_id, reason_code
+                 FROM session_inputs
+                 WHERE principal_id=?1 AND session_id=?2 AND client_message_id=?3",
+                params![principal_id, session_id, client_message_id],
+                |r| {
+                    Ok(SessionInputRecord {
+                        principal_id: principal_id.to_string(),
+                        session_id: session_id.to_string(),
+                        client_message_id: client_message_id.to_string(),
+                        client_stream_id: r.get(0)?,
+                        client_seq: r.get(1)?,
+                        server_seq: r.get::<_, i64>(2)?.max(0) as u64,
+                        state: parse_input_state(&r.get::<_, String>(3)?),
+                        run_id: r.get(4)?,
+                        reason_code: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn has_unconsumed_inputs_or_ready_attachments(
+        &self,
+        session_id: &str,
+        principal_id: &str,
+    ) -> bool {
+        let db = self.db.lock();
+        db.query_row(
+            "SELECT
+                EXISTS(
+                    SELECT 1 FROM session_inputs
+                    WHERE session_id=?1 AND principal_id=?2 AND state IN ('received','attached')
+                )
+                OR EXISTS(
+                    SELECT 1 FROM session_input_attachments a
+                    JOIN session_inputs i
+                      ON a.principal_id=i.principal_id
+                     AND a.session_id=i.session_id
+                     AND a.client_message_id=i.client_message_id
+                    WHERE i.session_id=?1 AND i.principal_id=?2
+                      AND i.state IN ('consumed','completed')
+                      AND a.state='ready' AND a.delivered_to_model=0
+                )",
+            params![session_id, principal_id],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    }
+
+    pub fn claim_unconsumed_inputs(
+        &self,
+        session_id: &str,
+        principal_id: &str,
+        run_id: Option<&str>,
+        step: u32,
+        skip_client_message_id: Option<&str>,
+    ) -> anyhow::Result<ClaimedInputBatch> {
+        let mut db = self.db.lock();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_ms();
+        let mut stmt = tx.prepare(
+            "SELECT client_message_id, server_seq, payload_json, attachments_json
+             FROM session_inputs
+             WHERE session_id=?1 AND principal_id=?2 AND state IN ('received','attached')
+             ORDER BY server_seq ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![session_id, principal_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+
+        let mut inputs = Vec::new();
+        for (client_message_id, server_seq, payload_json, attachments_json) in rows {
+            tx.execute(
+                "UPDATE session_inputs
+                 SET state='consumed', consumed_step=?1, run_id=COALESCE(?2, run_id), updated_at_ms=?3
+                 WHERE principal_id=?4 AND session_id=?5 AND client_message_id=?6",
+                params![step as i64, run_id, now, principal_id, session_id, client_message_id],
+            )?;
+            let is_skipped = skip_client_message_id == Some(client_message_id.as_str());
+            if is_skipped {
+                continue;
+            }
+            let payload: StoredInputPayload = serde_json::from_str(&payload_json)?;
+            let mut attachments: Vec<AttachmentRef> = serde_json::from_str(&attachments_json)?;
+            let mut uploading = Vec::new();
+            let mut failed = Vec::new();
+            let mut att_stmt = tx.prepare(
+                "SELECT attachment_id, filename, mime_type, byte_size, expected_digest, state, attachment_ref_json, error
+                 FROM session_input_attachments
+                 WHERE principal_id=?1 AND session_id=?2 AND client_message_id=?3
+                 ORDER BY attachment_id ASC",
+            )?;
+            let att_rows = att_stmt
+                .query_map(params![principal_id, session_id, client_message_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(att_stmt);
+            for (att_id, filename, mime_type, byte_size, expected_digest, att_state, ref_json, err) in att_rows {
+                match parse_attachment_state(&att_state) {
+                    InputAttachmentState::Uploading => {
+                        uploading.push(PendingAttachmentSpec {
+                            attachment_id: att_id,
+                            filename,
+                            mime_type,
+                            byte_size: byte_size.max(0) as u64,
+                            expected_digest,
+                        });
+                    }
+                    InputAttachmentState::Ready => {
+                        if let Some(json_str) = ref_json
+                            && let Ok(att_ref) = serde_json::from_str::<AttachmentRef>(&json_str)
+                        {
+                            if !attachments.iter().any(|a| a.attachment_id == att_ref.attachment_id) {
+                                attachments.push(att_ref);
+                            }
+                            tx.execute(
+                                "UPDATE session_input_attachments SET delivered_to_model=1
+                                 WHERE principal_id=?1 AND session_id=?2 AND client_message_id=?3 AND attachment_id=?4",
+                                params![principal_id, session_id, client_message_id, att_id],
+                            )?;
+                        }
+                    }
+                    InputAttachmentState::Failed => {
+                        failed.push((att_id, err.unwrap_or_else(|| "Upload failed".to_string())));
+                    }
+                    InputAttachmentState::Removed => {}
+                }
+            }
+            inputs.push(PendingUserInput {
+                client_message_id,
+                server_seq: server_seq.max(0) as u64,
+                prompt: payload.prompt,
+                attachments,
+                uploading_attachments: uploading,
+                failed_attachments: failed,
+                author: payload.author,
+            });
+        }
+
+        // Also claim any newly ready attachments on already-consumed inputs (including skipped step-0 prompt)
+        // so higher server_seq text messages never mask a slow attachment finishing later.
+        let mut ready_stmt = tx.prepare(
+            "SELECT a.client_message_id, a.attachment_id, a.attachment_ref_json
+             FROM session_input_attachments a
+             JOIN session_inputs i
+               ON a.principal_id=i.principal_id
+              AND a.session_id=i.session_id
+              AND a.client_message_id=i.client_message_id
+             WHERE i.session_id=?1 AND i.principal_id=?2
+               AND i.state IN ('consumed','completed')
+               AND a.state='ready' AND a.delivered_to_model=0
+             ORDER BY i.server_seq ASC, a.attachment_id ASC",
+        )?;
+        let ready_rows = ready_stmt
+            .query_map(params![session_id, principal_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(ready_stmt);
+
+        let mut newly_ready_attachments = Vec::new();
+        for (client_msg_id, att_id, ref_json) in ready_rows {
+            tx.execute(
+                "UPDATE session_input_attachments SET delivered_to_model=1
+                 WHERE principal_id=?1 AND session_id=?2 AND client_message_id=?3 AND attachment_id=?4",
+                params![principal_id, session_id, client_msg_id, att_id],
+            )?;
+            if let Some(json_str) = ref_json
+                && let Ok(attachment) = serde_json::from_str::<AttachmentRef>(&json_str)
+            {
+                newly_ready_attachments.push(NewlyReadyAttachment {
+                    client_message_id: client_msg_id,
+                    attachment_id: att_id,
+                    attachment,
+                });
+            }
+        }
+        tx.commit()?;
+        Ok(ClaimedInputBatch {
+            inputs,
+            newly_ready_attachments,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_session_input_attachment(
+        &self,
+        principal_id: &str,
+        session_id: &str,
+        client_message_id: &str,
+        attachment_id: &str,
+        state: InputAttachmentState,
+        attachment: Option<&AttachmentRef>,
+        error: Option<&str>,
+    ) -> anyhow::Result<Option<UpdatedAttachmentOutcome>> {
+        let mut db = self.db.lock();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = tx
+            .query_row(
+                "SELECT i.state, i.run_id, i.payload_json, a.state, a.attachment_ref_json
+                 FROM session_inputs i
+                 JOIN session_input_attachments a
+                   ON a.principal_id=i.principal_id
+                  AND a.session_id=i.session_id
+                  AND a.client_message_id=i.client_message_id
+                 WHERE i.principal_id=?1 AND i.session_id=?2
+                   AND i.client_message_id=?3 AND a.attachment_id=?4",
+                params![principal_id, session_id, client_message_id, attachment_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((in_state_str, in_run_id, payload_json, cur_att_state, cur_ref_json)) = row else {
+            return Ok(None);
+        };
+        let input_payload: StoredInputPayload = serde_json::from_str(&payload_json)?;
+        let cur_state = parse_attachment_state(&cur_att_state);
+        if cur_state == state
+            && (state != InputAttachmentState::Ready
+                || cur_ref_json.is_some())
+        {
+            return Ok(Some(UpdatedAttachmentOutcome {
+                state,
+                attachment: cur_ref_json.and_then(|s| serde_json::from_str(&s).ok()),
+                error: error.map(str::to_owned),
+                input_state: parse_input_state(&in_state_str),
+                input_run_id: in_run_id,
+                input_payload,
+            }));
+        }
+        let now = now_ms();
+        let ref_json = attachment.map(serde_json::to_string).transpose()?;
+        tx.execute(
+            "UPDATE session_input_attachments
+             SET state=?1, attachment_ref_json=COALESCE(?2, attachment_ref_json), error=?3, updated_at_ms=?4
+             WHERE principal_id=?5 AND session_id=?6 AND client_message_id=?7 AND attachment_id=?8",
+            params![
+                attachment_state_str(state),
+                ref_json,
+                error,
+                now,
+                principal_id,
+                session_id,
+                client_message_id,
+                attachment_id,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE session_inputs
+             SET pending_attachment_count=(
+                 SELECT COUNT(*) FROM session_input_attachments
+                 WHERE principal_id=?1 AND session_id=?2 AND client_message_id=?3 AND state='uploading'
+             ), updated_at_ms=?4
+             WHERE principal_id=?1 AND session_id=?2 AND client_message_id=?3",
+            params![principal_id, session_id, client_message_id, now],
+        )?;
+        tx.commit()?;
+        Ok(Some(UpdatedAttachmentOutcome {
+            state,
+            attachment: attachment.cloned(),
+            error: error.map(str::to_owned),
+            input_state: parse_input_state(&in_state_str),
+            input_run_id: in_run_id,
+            input_payload,
+        }))
+    }
+
+    pub fn invalidate_pending_approvals_for_session(
+        &self,
+        session_id: &str,
+        _reason: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut db = self.db.lock();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_ms();
+        let mut stmt = tx.prepare(
+            "SELECT a.approval_id
+             FROM approval_requests a
+             JOIN task_runs r ON a.run_id=r.run_id
+             WHERE r.session_id=?1 AND a.status='pending'",
+        )?;
+        let ids = stmt
+            .query_map([session_id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        tx.execute(
+            "UPDATE approval_requests
+             SET status='invalidated', consumed_at_ms=?1
+             WHERE status='pending'
+               AND run_id IN (SELECT run_id FROM task_runs WHERE session_id=?2)",
+            params![now, session_id],
+        )?;
+        tx.execute(
+            "UPDATE task_runs
+             SET state='running', revision=revision+1, updated_at_ms=?1
+             WHERE session_id=?2 AND state='waiting_approval'",
+            params![now, session_id],
+        )?;
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    pub fn complete_session_inputs_for_run(
+        &self,
+        session_id: &str,
+        principal_id: &str,
+        run_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let now = now_ms();
+        self.db.lock().execute(
+            "UPDATE session_inputs
+             SET state='completed', updated_at_ms=?1
+             WHERE session_id=?2 AND principal_id=?3
+               AND state='consumed'
+               AND (?4 IS NULL OR run_id IS NULL OR run_id=?4)",
+            params![now, session_id, principal_id, run_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn cancel_unconsumed_inputs_for_session(
+        &self,
+        session_id: &str,
+        principal_id: &str,
+    ) -> anyhow::Result<()> {
+        let now = now_ms();
+        self.db.lock().execute(
+            "UPDATE session_inputs
+             SET state='cancelled', updated_at_ms=?1
+             WHERE session_id=?2 AND principal_id=?3
+               AND state IN ('received','attached')",
+            params![now, session_id, principal_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_pending_session_inputs_for_recovery(&self) -> anyhow::Result<Vec<(String, String, String, StoredInputPayload, String)>> {
+        let db = self.db.lock();
+        let mut stmt = db.prepare(
+            "SELECT i.session_id, i.principal_id, i.client_message_id, i.payload_json, i.attachments_json
+             FROM session_inputs i
+             WHERE i.state IN ('received','attached')
+               AND NOT EXISTS(
+                   SELECT 1 FROM task_runs r
+                   WHERE r.run_id=i.run_id AND r.state IN ('queued','running','waiting_approval')
+               )
+             ORDER BY i.created_at_ms ASC, i.server_seq ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (sid, pid, mid, payload_json, atts_json) in rows {
+            if let Ok(payload) = serde_json::from_str::<StoredInputPayload>(&payload_json) {
+                out.push((sid, pid, mid, payload, atts_json));
+            }
+        }
+        Ok(out)
     }
 }

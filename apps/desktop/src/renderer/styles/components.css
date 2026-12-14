@@ -3153,6 +3153,32 @@ code,
   white-space: nowrap;
 }
 
+.sand-composer-submit-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.sand-prompt-stop {
+  width: 32px;
+  height: 32px;
+  border-radius: 9999px;
+  border: 1px solid var(--sand-border-primary);
+  background: var(--sand-bg-elevated-secondary);
+  color: var(--sand-text-primary);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 110ms ease, border-color 110ms ease;
+}
+
+.sand-prompt-stop:hover {
+  background: var(--sand-bg-hover);
+  border-color: var(--sand-border-hover);
+}
+
 .sand-prompt-send {
   width: 32px;
   height: 32px;
@@ -4382,36 +4408,68 @@ code,
   flex-wrap: wrap;
 }
 
-.sand-delivery-capsules {
+.sand-attachment-uploading-strip {
   display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 0 4px 8px;
   flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-bottom: 4px;
 }
 
-.sand-delivery-capsule {
-  appearance: none;
+.sand-attachment-uploading-chip {
+  font-size: 11px;
+  line-height: 15px;
+  padding: 2px 8px;
+  border-radius: var(--sand-radius-full);
   border: 1px solid var(--sand-border-primary-translucent);
   background: var(--sand-bg-secondary);
   color: var(--sand-text-secondary);
+}
+
+.sand-attachment-uploading-chip[data-state='failed'] {
+  color: var(--sand-danger-bright, #ef4444);
+  border-color: var(--sand-danger-translucent, rgba(239, 68, 68, 0.35));
+}
+
+.sand-user-msg-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  font-size: 11px;
+  line-height: 15px;
+  margin-top: 3px;
+  color: var(--sand-text-tertiary);
+}
+
+.sand-user-msg-status[data-state='failed'] {
+  color: var(--sand-danger-bright, #ef4444);
+}
+
+.sand-user-msg-retry {
+  appearance: none;
+  border: 1px solid var(--sand-border-primary);
+  background: var(--sand-bg-secondary);
+  color: var(--sand-text-primary);
   border-radius: var(--sand-radius-full);
-  padding: 3px 10px;
-  font-size: 11.5px;
+  padding: 1px 8px;
+  font-size: 11px;
   font-weight: 500;
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 
-.sand-delivery-capsule[data-selected='true'] {
-  background: var(--sand-bg-primary);
-  color: var(--sand-text-inverted);
-  border-color: var(--sand-bg-primary);
+.sand-user-msg-retry:hover {
+  background: var(--sand-bg-hover);
 }
 
-.sand-delivery-capsule:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
+.sand-run-detail-steps {
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--sand-text-secondary);
+  padding: 4px 10px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
 }
 
 .sand-side-question-card {

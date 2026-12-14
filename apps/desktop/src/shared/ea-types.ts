@@ -142,6 +142,8 @@ export interface ServerCapabilities {
   protocol_version: number;
   minimum_client_version: number;
   negotiated_version: number;
+  continuous_chat_v1?: boolean;
+  protocol_features?: string[];
   features: EnterpriseConfig;
   capabilities: AuthCapabilities;
   visible_departments: string[];
@@ -773,6 +775,63 @@ export interface StagedAttachment extends PickedAttachmentPayload {
 
 export type DeliveryMode = 'auto' | 'btw' | 'steer' | 'queue' | 'interrupt_and_send';
 
+export interface PendingAttachmentSpec {
+  attachment_id: string;
+  filename: string;
+  mime_type: string;
+  byte_size: number;
+  expected_digest?: string | null;
+}
+
+export type SessionInputState =
+  | 'received'
+  | 'attached'
+  | 'consumed'
+  | 'completed'
+  | 'rejected'
+  | 'cancelled';
+
+export type InputAttachmentState = 'uploading' | 'ready' | 'failed' | 'removed';
+
+export interface ContinuousSubmitReceipt {
+  accepted: boolean;
+  client_turn_id: string;
+  session_id: string;
+  server_seq?: number;
+  state?: SessionInputState;
+  run_id?: string | null;
+  reason_code?: string | null;
+  error?: string | null;
+}
+
+export interface PersistedRunSummary {
+  run_id: string;
+  state: string;
+  revision: number;
+  source: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+  task_id?: string | null;
+  parent_run_id?: string | null;
+  link?: string | null;
+}
+
+export interface PersistedRunStep {
+  revision: number;
+  state: string;
+  at_ms: number;
+}
+
+export interface PersistedRunApproval {
+  approval_id: string;
+  run_id?: string;
+  status: string;
+  category?: string;
+  action_summary?: string;
+  deadline?: number;
+  approver_id?: string | null;
+}
+
 export type Op =
   | {
       type: 'configure_session';
@@ -792,6 +851,17 @@ export type Op =
       initiator?: string | null;
       delivery_mode?: DeliveryMode | null;
       in_reply_to_message_id?: string | null;
+      client_stream_id?: string | null;
+      client_seq?: number | null;
+      pending_attachments?: PendingAttachmentSpec[];
+    }
+  | {
+      type: 'attachment_ready';
+      client_turn_id: string;
+      attachment_id: string;
+      state: InputAttachmentState;
+      attachment?: AttachmentRef | null;
+      error?: string | null;
     }
   | { type: 'steer'; message: string; attachments?: AttachmentRef[] }
   | {
@@ -825,6 +895,46 @@ export interface TurnUsage {
 
 export type EventMsg =
   | { type: 'session_configured'; session: SessionMeta }
+  | {
+      type: 'input_accepted';
+      client_turn_id: string;
+      session_id: string;
+      server_seq: number;
+      state: SessionInputState;
+      run_id?: string | null;
+      reason_code?: string | null;
+      client_stream_id?: string | null;
+      client_seq?: number | null;
+      prompt?: string;
+      attachments?: AttachmentRef[];
+      pending_attachments?: PendingAttachmentSpec[];
+      author?: MessageAuthor | null;
+    }
+  | {
+      type: 'input_rejected';
+      client_turn_id: string;
+      session_id: string;
+      reason_code: string;
+      message: string;
+    }
+  | {
+      type: 'input_consumed';
+      client_turn_id: string;
+      session_id: string;
+      server_seq: number;
+      run_id?: string | null;
+      turn_id?: string | null;
+      step: number;
+    }
+  | {
+      type: 'input_attachment_updated';
+      client_turn_id: string;
+      session_id: string;
+      attachment_id: string;
+      state: InputAttachmentState;
+      attachment?: AttachmentRef | null;
+      error?: string | null;
+    }
   | {
       type: 'turn_started';
       turn_id: string;
