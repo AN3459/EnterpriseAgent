@@ -3,16 +3,143 @@ use std::time::Duration;
 
 use ea_llm::ToolCallSpec;
 use ea_policy::{PolicyVerdict, normalize_shell_key};
-use ea_protocol::{ApprovalCategory, DecisionKind, EventMsg, SecurityPreset};
-use ea_sandbox::ShellExecRequest;
-use ea_sandbox::git_relay::{GitPushApproval, GitRelayConfig};
-use ea_sandbox::run_sandboxed_shell_with_git;
+use ea_protocol::{AgentMode, ApprovalCategory, DecisionKind, EventMsg, SecurityPreset};
+use ea_sandbox::git_relay::{GitPushApproval, GitPushRequest, GitRelayConfig};
+use ea_sandbox::{ShellExecRequest, prepare_pty_sandbox_launch, run_sandboxed_shell_with_git};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use super::fs::acquire_raw_dir_guard;
 use super::{ApprovalWaiterFn, ToolExecEnv};
+
+/// Strictly permits read-only `git` inspection queries in Plan / Viewer mode
+/// (paired with OS sandbox `read_only = true` kernel write denial).
+pub fn is_read_only_git_query(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    const FORBIDDEN_CHARS: &[char] = &[
+        ';', '&', '|', '`', '$', '>', '<', '\n', '\r', '\0', '(', ')', '{', '}', '\\',
+    ];
+    if trimmed.chars().any(|c| FORBIDDEN_CHARS.contains(&c)) {
+        return false;
+    }
+
+    let Some(tokens) = split_simple_shell_tokens(trimmed) else {
+        return false;
+    };
+    if tokens.first().map(String::as_str) != Some("git") {
+        return false;
+    }
+
+    let mut idx = 1;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if !tok.starts_with('-') {
+            break;
+        }
+        if matches!(tok, "--no-pager" | "--literal-pathspecs" | "--no-optional-locks") {
+            idx += 1;
+            continue;
+        }
+        // Reject `-c`, `-C`, `--git-dir`, `--work-tree`, `--exec-path`, `--config-env`, `--upload-pack`, etc.
+        return false;
+    }
+
+    let Some(subcmd) = tokens.get(idx).map(String::as_str) else {
+        return false;
+    };
+    let rest = &tokens[idx + 1..];
+    if rest.iter().any(|arg| {
+        let s = arg.as_str();
+        matches!(s, "--output" | "--ext-diff" | "--exec" | "-x" | "--textconv")
+            || s.starts_with("--output=")
+            || s.starts_with("--exec=")
+    }) {
+        return false;
+    }
+
+    match subcmd {
+        "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "merge-base"
+        | "shortlog" | "describe" => true,
+        "branch" => {
+            let mut expect_pattern_arg = false;
+            for arg in rest {
+                let s = arg.as_str();
+                if expect_pattern_arg {
+                    expect_pattern_arg = false;
+                    continue;
+                }
+                if matches!(
+                    s,
+                    "--contains" | "--no-contains" | "--merged" | "--no-merged" | "--list"
+                ) {
+                    expect_pattern_arg = true;
+                    continue;
+                }
+                if matches!(
+                    s,
+                    "-a" | "--all"
+                        | "-r"
+                        | "--remotes"
+                        | "-v"
+                        | "-vv"
+                        | "--verbose"
+                        | "--show-current"
+                ) || s.starts_with("--format=")
+                {
+                    continue;
+                }
+                return false;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn split_simple_shell_tokens(input: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+
+    for ch in input.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                in_token = true;
+            }
+            Some(_) => {
+                cur.push(ch);
+                in_token = true;
+            }
+            None if ch == '\'' || ch == '"' => {
+                quote = Some(ch);
+                in_token = true;
+            }
+            None if ch.is_whitespace() => {
+                if in_token {
+                    out.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            None => {
+                cur.push(ch);
+                in_token = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if in_token {
+        out.push(cur);
+    }
+    Some(out)
+}
 
 pub(crate) async fn execute_run_shell(
     env: &ToolExecEnv,
@@ -117,6 +244,9 @@ pub(crate) async fn execute_run_shell(
         data_dir: env.data_dir.clone(),
         extra_read_dirs: env.extra_read_roots.clone(),
         timeout: Duration::from_secs(120),
+        require_sandbox: env.require_sandbox,
+        read_only: env.mode == AgentMode::Plan,
+        sandbox_exec_override: None,
     };
     let git = git_relay_config(env);
     let res = run_sandboxed_shell_with_git(
@@ -131,7 +261,7 @@ pub(crate) async fn execute_run_shell(
     let _ = pump.await;
 
     match res {
-        Ok(r) => (r.llm_output, true),
+        Ok(r) => (r.llm_output, env.mode != AgentMode::Plan && r.exit_code == 0),
         Err(e) => (format!("run_shell sandbox failure: {e}"), false),
     }
 }
@@ -146,24 +276,53 @@ pub(crate) fn git_relay_config(env: &ToolExecEnv) -> Option<GitRelayConfig> {
         .gitea_git_credentials(env.agent_id.as_deref()?)?;
     let login = account.account_login.clone();
     let waiter = env.request_approval.clone();
-    let approve_push: Option<GitPushApproval> =
-        if account.require_write_approval || env.policy.preset() == SecurityPreset::StrictAsk {
-            Some(Arc::new(move || {
-                let rx = connector_approval(&waiter, "git push", &format!("@{login}"), None);
-                let (tx, decision) = oneshot::channel();
-                tokio::spawn(async move {
-                    let _ = tx.send(matches!(rx.await, Ok(DecisionKind::ApproveOnce)));
-                });
-                decision
-            }))
-        } else {
-            None
-        };
+    let push_authz = env.git_push_authz.clone();
+    let require_interactive =
+        account.require_write_approval || env.policy.preset() == SecurityPreset::StrictAsk;
+    let approve_push: Option<GitPushApproval> = if push_authz.is_some() || require_interactive {
+        Some(Arc::new(move |req: GitPushRequest| {
+            let (tx, decision) = oneshot::channel();
+            if let Some(authz) = &push_authz {
+                match authz(&req.repo, req.target_ref.as_deref(), req.new_sha.as_deref()) {
+                    Ok(true) => {
+                        let _ = tx.send(true);
+                        return decision;
+                    }
+                    Err(_) => {
+                        let _ = tx.send(false);
+                        return decision;
+                    }
+                    Ok(false) => {
+                        if !require_interactive {
+                            let _ = tx.send(false);
+                            return decision;
+                        }
+                    }
+                }
+            }
+            let target_desc = format!(
+                "{} {}",
+                req.repo,
+                req.target_ref.as_deref().unwrap_or("unknown-ref")
+            );
+            let rx = connector_approval(&waiter, "git push", &format!("@{login}"), Some(&target_desc));
+            tokio::spawn(async move {
+                let _ = tx.send(matches!(rx.await, Ok(DecisionKind::ApproveOnce)));
+            });
+            decision
+        }))
+    } else {
+        None
+    };
     Some(GitRelayConfig {
         base_url: account.base_url,
         username: account.account_login,
         token: account.access_token,
         approve_push,
+        allowed_repos: Vec::new(),
+        protected_refs: Vec::new(),
+        expires_at_ms: None,
+        max_pushes: None,
     })
 }
 
@@ -263,9 +422,36 @@ pub(crate) async fn execute_pty_exec_or_open(
         return (deny, false);
     }
 
+    let is_existing_pty = pty_id.is_some_and(|id| env.pty_manager.has_session(id));
+    let sandbox_launch = if !is_existing_pty {
+        match prepare_pty_sandbox_launch(
+            command,
+            &env.workspace_cwd,
+            &env.data_dir,
+            &env.extra_read_roots,
+            env.egress.as_deref(),
+            env.require_sandbox,
+        )
+        .await
+        {
+            Ok(launch) => Some(launch),
+            Err(e) => return (format!("pty_exec_or_open sandbox failure: {e}"), false),
+        }
+    } else {
+        None
+    };
+
     match env
         .pty_manager
-        .exec_or_open(pty_id, command, &env.workspace_cwd, cols, rows)
+        .exec_or_open(
+            pty_id,
+            command,
+            &env.workspace_cwd,
+            cols,
+            rows,
+            sandbox_launch.as_ref(),
+            env.require_sandbox,
+        )
         .await
     {
         Ok((id, snap, created)) => {

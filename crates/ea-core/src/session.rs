@@ -167,6 +167,10 @@ pub struct SessionRuntimeConfig {
     pub tool_policy_revision: Option<i64>,
     /// Stage C: live authorization callback evaluated on every tool invocation.
     pub tool_authz_check: Option<crate::tools::ToolAuthzFn>,
+    /// Stage D: live remote Git push authorization hook.
+    pub git_push_authz: Option<crate::tools::GitPushAuthzFn>,
+    /// Stage D: enforce OS sandbox fail-closed (no unsandboxed fallback).
+    pub require_sandbox: bool,
 }
 
 enum SessionCommand {
@@ -536,6 +540,8 @@ impl SessionHandle {
             runtime_cfg.system_prompt_variant,
             runtime_cfg.tool_policy_revision,
             runtime_cfg.tool_authz_check,
+            runtime_cfg.git_push_authz,
+            runtime_cfg.require_sandbox,
             runtime_cfg.notification_webhook_url,
             runtime_cfg.agent_profile,
             live_agent_profile,
@@ -1000,6 +1006,8 @@ async fn run_session_actor(
     system_prompt_variant: Option<String>,
     tool_policy_revision: Option<i64>,
     tool_authz_check: Option<crate::tools::ToolAuthzFn>,
+    git_push_authz: Option<crate::tools::GitPushAuthzFn>,
+    require_sandbox: bool,
     notification_webhook_url: Option<String>,
     agent_profile: Option<AgentProfile>,
     live_agent_profile: Arc<RwLock<Option<AgentProfile>>>,
@@ -1961,6 +1969,8 @@ async fn run_session_actor(
                         provider: provider.clone(),
                         allowed_tool_names: allowed_tool_names_set.clone(),
                         tool_authz_check: tool_authz_check.clone(),
+                        git_push_authz: git_push_authz.clone(),
+                        require_sandbox,
                         emit: emit.clone(),
                         request_approval: request_approval.clone(),
                         pending_input_check: input_feed.as_ref().map(|f| {

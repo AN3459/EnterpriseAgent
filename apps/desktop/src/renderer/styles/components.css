@@ -6241,3 +6241,86 @@ code,
   align-items: center;
   gap: 6px;
 }
+
+.sand-workspace-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--sand-radius-lg);
+  background: var(--sand-bg-secondary);
+  border: 1px solid var(--sand-border-secondary-translucent);
+  font-size: var(--sand-font-size-xs);
+}
+
+.sand-workspace-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.sand-workspace-card select,
+.sand-workspace-card input {
+  padding: 4px 8px;
+  border-radius: var(--sand-radius-md);
+  border: 1px solid var(--sand-border-secondary-translucent);
+  background: var(--sand-bg-quaternary);
+  color: var(--sand-text-primary);
+  font-size: var(--sand-font-size-xs);
+}
+
+.sand-diag-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sand-diag-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: var(--sand-radius-md);
+  background: var(--sand-bg-quaternary);
+  border: 1px solid var(--sand-border-tertiary-translucent);
+}
+
+.sand-diag-item[data-status='pass'] {
+  border-color: var(--sand-success-soft);
+}
+
+.sand-diag-item[data-status='warn'],
+.sand-diag-item[data-status='fail'] {
+  background: var(--sand-warn-soft);
+}
+
+.sand-project-changes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sand-project-change-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--sand-radius-md);
+  background: var(--sand-bg-quaternary);
+  border: 1px solid var(--sand-border-tertiary-translucent);
+}
+
+.sand-project-change-row[data-conflict='true'] {
+  background: var(--sand-warn-soft);
+}
+
+.sand-dept-projects-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--sand-border-tertiary-translucent);
+}

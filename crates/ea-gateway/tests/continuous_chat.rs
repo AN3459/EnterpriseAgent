@@ -583,6 +583,8 @@ async fn mutating_tool_pauses_before_execution_when_new_user_input_is_pending() 
         provider: ProviderConfig::mock_default(),
         allowed_tool_names: None,
         tool_authz_check: None,
+        git_push_authz: None,
+        require_sandbox: false,
         emit: Arc::new(|_| {}),
         request_approval: Arc::new(|_, _, _, _, _| {
             let (tx, rx) = tokio::sync::oneshot::channel();

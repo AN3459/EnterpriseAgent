@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use ea_protocol::{AgentKind, ProviderConfig, SessionMeta};
+use ea_protocol::{AgentKind, ProviderConfig, SessionMeta, WorkspaceKind};
 use parking_lot::Mutex;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,14 @@ struct SessionMetaExtra {
     tool_policy_revision: Option<i64>,
     #[serde(default)]
     pinned_tool_ids: Option<Vec<String>>,
+    #[serde(default)]
+    workspace_kind: Option<WorkspaceKind>,
+    #[serde(default)]
+    baseline_sha: Option<String>,
+    #[serde(default)]
+    task_branch: Option<String>,
+    #[serde(default)]
+    git_initialized: Option<bool>,
 }
 
 pub struct SessionStore {
@@ -89,6 +97,10 @@ impl SessionStore {
             tool_schema_hash: meta.tool_schema_hash.clone(),
             tool_policy_revision: meta.tool_policy_revision,
             pinned_tool_ids: meta.pinned_tool_ids.clone(),
+            workspace_kind: meta.workspace_kind,
+            baseline_sha: meta.baseline_sha.clone(),
+            task_branch: meta.task_branch.clone(),
+            git_initialized: meta.git_initialized,
         })?;
         let conn = self.conn.lock();
         conn.execute(
@@ -171,6 +183,10 @@ impl SessionStore {
                 tool_schema_hash: ext.tool_schema_hash,
                 tool_policy_revision: ext.tool_policy_revision,
                 pinned_tool_ids: ext.pinned_tool_ids,
+                workspace_kind: ext.workspace_kind,
+                baseline_sha: ext.baseline_sha,
+                task_branch: ext.task_branch,
+                git_initialized: ext.git_initialized,
             })
         })?;
         let mut out = Vec::new();

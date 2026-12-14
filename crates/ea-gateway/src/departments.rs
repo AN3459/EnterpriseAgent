@@ -40,6 +40,7 @@ impl Departments {
         tx.execute_batch(include_str!("department_artifacts.sql"))?;
         tx.execute_batch(include_str!("project_workspace.sql"))?;
         tx.execute_batch(include_str!("knowledge.sql"))?;
+        tx.execute_batch(include_str!("workspace_provisioner.sql"))?;
         tx.commit()?;
         Ok(Self(Mutex::new(conn)))
     }
@@ -50,6 +51,18 @@ impl Departments {
         Ok(self.0.lock().query_row(
             "SELECT workspace_policy FROM department_bots WHERE department_id=? AND agent_id=? AND status='active'",
             params![department,agent],|r|r.get(0))?)
+    }
+
+    pub fn bot_department_info(&self, agent: &str) -> Result<Option<(String, String, String)>> {
+        Ok(self
+            .0
+            .lock()
+            .query_row(
+                "SELECT department_id, job_code, workspace_policy FROM department_bots WHERE agent_id=? AND status='active'",
+                [agent],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
     }
 
     pub fn has_jobs(&self) -> bool {

@@ -44,6 +44,10 @@ impl PtySessionManager {
         self.sessions.iter().map(|e| e.key().clone()).collect()
     }
 
+    pub fn has_session(&self, pty_id: &str) -> bool {
+        self.sessions.contains_key(pty_id)
+    }
+
     #[cfg(windows)]
     pub async fn exec_or_open(
         &self,
@@ -52,11 +56,17 @@ impl PtySessionManager {
         _cwd: &Path,
         _cols: u16,
         _rows: u16,
+        _sandbox: Option<&ea_sandbox::PtySandboxLaunch>,
+        require_sandbox: bool,
     ) -> anyhow::Result<(String, String, bool)> {
+        if require_sandbox {
+            anyhow::bail!("Mandatory POSIX PTY sandbox is unavailable on Windows");
+        }
         anyhow::bail!(WINDOWS_PTY_UNAVAILABLE)
     }
 
     #[cfg(not(windows))]
+    #[allow(clippy::too_many_arguments)]
     pub async fn exec_or_open(
         &self,
         pty_id: Option<&str>,
@@ -64,6 +74,8 @@ impl PtySessionManager {
         cwd: &Path,
         cols: u16,
         rows: u16,
+        sandbox: Option<&ea_sandbox::PtySandboxLaunch>,
+        require_sandbox: bool,
     ) -> anyhow::Result<(String, String, bool)> {
         if let Some(id) = pty_id
             && let Some(existing) = self.sessions.get(id).map(|e| e.value().clone())
@@ -83,11 +95,20 @@ impl PtySessionManager {
             .map(ToString::to_string)
             .unwrap_or_else(|| format!("pty_{}", &Uuid::new_v4().to_string()[..8]));
 
-        let argv = if let Some(cmd) = command.filter(|s| !s.trim().is_empty()) {
-            vec!["/bin/zsh".to_string(), "-lc".to_string(), cmd.to_string()]
+        if require_sandbox && sandbox.is_none() {
+            anyhow::bail!("Mandatory OS sandbox launch configuration is missing for PTY session");
+        }
+
+        let (argv, env) = if let Some(sbx) = sandbox {
+            (sbx.argv.clone(), sbx.env.clone())
         } else {
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
-            vec![shell]
+            let argv = if let Some(cmd) = command.filter(|s| !s.trim().is_empty()) {
+                vec!["/bin/zsh".to_string(), "-lc".to_string(), cmd.to_string()]
+            } else {
+                let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
+                vec![shell]
+            };
+            (argv, HashMap::new())
         };
 
         let cfg = SessionConfig {
@@ -96,7 +117,7 @@ impl PtySessionManager {
                 cols: cols.clamp(40, 240),
                 rows: rows.clamp(12, 120),
                 cwd: Some(cwd.to_path_buf()),
-                env: HashMap::new(),
+                env,
             },
             timeout: None,
             linger: true,

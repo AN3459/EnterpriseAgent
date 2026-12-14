@@ -12,13 +12,16 @@ import type {
   AgentTaskView,
   AttachmentPreviewPayload,
   AttachmentRef,
+  DepartmentProjectView,
   EffectiveTools,
   GroupSharedArtifact,
   GroupSharedArtifactContent,
   PersistedRunApproval,
   PersistedRunStep,
   PersistedRunSummary,
+  ProjectChangeSetPreview,
   TeamReviewItem,
+  WorkspaceDiagnosticReport,
 } from '../../shared/ea-types.js';
 import { BoroCompanion3D, resolveBoroMoodFromActivity } from '../boro-3d/index.js';
 import {
@@ -53,6 +56,8 @@ import { connectorLoadErrorLabel, useAgentConnectors } from './tabs/connectors-t
 import { useI18n } from '../i18n/index.js';
 import { TeamBotQueueDetails } from '../components/team-bot-live-queue.js';
 
+const EMPTY_PROJECTS: DepartmentProjectView[] = [];
+
 export const BotDetailsPane: React.FC = () => {
   const runtime = useAppRuntime();
   const loadAttachmentPreview = useCallback((sid: string, aid: string) => runtime.getAttachmentPreview(sid, aid), [runtime]);
@@ -84,6 +89,15 @@ export const BotDetailsPane: React.FC = () => {
   const [runSteps, setRunSteps] = useState<PersistedRunStep[]>([]);
   const [runApprovals, setRunApprovals] = useState<PersistedRunApproval[]>([]);
   const [effectiveTools, setEffectiveTools] = useState<EffectiveTools | null>(null);
+  const [workspaceDiag, setWorkspaceDiag] = useState<WorkspaceDiagnosticReport | null>(null);
+  const [diagBusy, setDiagBusy] = useState(false);
+  const [diagCopied, setDiagCopied] = useState(false);
+  const [projectChanges, setProjectChanges] = useState<ProjectChangeSetPreview | null>(null);
+  const [publishingChanges, setPublishingChanges] = useState(false);
+  const [publishFeedback, setPublishFeedback] = useState<string | null>(null);
+  const [publishError, setPublishError] = useState<string | null>(null);
+  const [authorizedProjects, setAuthorizedProjects] = useState<DepartmentProjectView[]>(EMPTY_PROJECTS);
+  const [selectedProjectForNewSession, setSelectedProjectForNewSession] = useState('');
 
   const loadAgentPanels = async () => {
     const agentId = state.selectedAgentId;
@@ -93,12 +107,19 @@ export const BotDetailsPane: React.FC = () => {
       setPendingReviews([]);
       setSharedArtifacts([]);
       setSessionRuns([]);
+      setProjectChanges(null);
+      setAuthorizedProjects(EMPTY_PROJECTS);
       return;
     }
     const agent = state.agents.find((a) => a.id === agentId);
+    const activeSess = state.sessions.find((s) => s.session_id === sessionId) ?? null;
+    const deptId =
+      activeSess?.department_id ??
+      state.departments.find((d) => d.bots.some((b) => b.agent_id === agentId))?.id ??
+      null;
     const principal = state.authSession?.principal ?? null;
     const canReview = agent?.kind === 'team_bot' && canManageTeamBot(agent, principal);
-    const [tasks, reviews, artifacts, runs, effTools] = await Promise.all([
+    const [tasks, reviews, artifacts, runs, effTools, projChanges, deptProjs] = await Promise.all([
       runtime.mainRpc.listAgentTasks?.({ agentId }).catch(() => []) ?? Promise.resolve([]),
       canReview
         ? runtime.mainRpc
@@ -114,12 +135,27 @@ export const BotDetailsPane: React.FC = () => {
       sessionId && agent?.kind === 'team_bot'
         ? runtime.getSessionEffectiveTools?.(sessionId).catch(() => null) ?? Promise.resolve(null)
         : Promise.resolve(null),
+      sessionId && activeSess?.project_id
+        ? runtime.getSessionProjectChanges?.(sessionId).catch(() => null) ?? Promise.resolve(null)
+        : Promise.resolve(null),
+      deptId && agent?.kind === 'team_bot'
+        ? runtime.listDepartmentProjects?.(deptId).catch(() => EMPTY_PROJECTS) ??
+          Promise.resolve(EMPTY_PROJECTS)
+        : Promise.resolve(EMPTY_PROJECTS),
     ]);
     setTaskThreads(tasks);
     setPendingReviews(reviews);
     setSharedArtifacts(artifacts);
     setSessionRuns(runs);
     setEffectiveTools(effTools);
+    setProjectChanges(projChanges);
+    const matchingProjects = (deptProjs ?? EMPTY_PROJECTS).filter(
+      (p) => p.allowed_bots.length === 0 || p.allowed_bots.includes(agentId),
+    );
+    setAuthorizedProjects(matchingProjects);
+    if (matchingProjects.length > 0 && !selectedProjectForNewSession) {
+      setSelectedProjectForNewSession(matchingProjects[0].id);
+    }
   };
 
   useEffect(() => {
@@ -917,6 +953,230 @@ export const BotDetailsPane: React.FC = () => {
               ))}
             </CardItems>
           )}
+          {activeSession && activeAgent && (
+            <div className="sand-workspace-card" data-testid="bot-workspace-card">
+              <div className="sand-workspace-meta-row">
+                <strong>{t('workspaceGovernance.workspaceKindLabel')}:</strong>
+                <span className="sand-tool-pill" data-testid="bot-workspace-kind-badge">
+                  {activeSession.workspace_kind === 'managed_git_repo'
+                    ? t('workspaceGovernance.kindManagedGitRepo')
+                    : activeSession.workspace_kind === 'authorized_project_copy'
+                      ? t('workspaceGovernance.kindAuthorizedProjectCopy')
+                      : activeSession.workspace_kind === 'legacy_shared'
+                        ? t('workspaceGovernance.kindLegacyShared')
+                        : t('workspaceGovernance.kindDocumentDir')}
+                </span>
+                {activeSession.git_initialized && (
+                  <span className="sand-tool-pill" data-testid="bot-workspace-git-pill">
+                    {t('workspaceGovernance.gitReadyLabel')}
+                  </span>
+                )}
+              </div>
+              {(activeSession.task_branch || activeSession.baseline_sha) && (
+                <div className="sand-workspace-meta-row">
+                  {activeSession.task_branch && (
+                    <span>
+                      {t('workspaceGovernance.branchLabel')}: {activeSession.task_branch}
+                    </span>
+                  )}
+                  {activeSession.baseline_sha && (
+                    <span data-testid="bot-workspace-sha">
+                      {t('workspaceGovernance.shaLabel')}: {activeSession.baseline_sha.slice(0, 7)}
+                    </span>
+                  )}
+                </div>
+              )}
+              <div className="sand-workspace-meta-row">
+                <button
+                  type="button"
+                  className="sand-btn"
+                  data-size="sm"
+                  data-testid="bot-check-env-btn"
+                  disabled={diagBusy}
+                  onClick={() => {
+                    setDiagBusy(true);
+                    setDiagCopied(false);
+                    void runtime
+                      .diagnoseWorkspace?.({
+                        sessionId: activeSession.session_id,
+                        agentId: activeAgent.id,
+                        probe_write: activeSession.mode === 'execute',
+                      })
+                      .then((res) => setWorkspaceDiag(res))
+                      .catch((err) =>
+                        runtime.setError(err instanceof Error ? err.message : String(err)),
+                      )
+                      .finally(() => setDiagBusy(false));
+                  }}
+                >
+                  {diagBusy
+                    ? t('workspaceGovernance.checkingEnvironment')
+                    : t('workspaceGovernance.checkEnvironmentBtn')}
+                </button>
+                {workspaceDiag && (
+                  <button
+                    type="button"
+                    className="sand-btn"
+                    data-size="sm"
+                    data-testid="bot-copy-diag-btn"
+                    onClick={() => {
+                      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                        void navigator.clipboard.writeText(workspaceDiag.copyable_report);
+                      }
+                      setDiagCopied(true);
+                    }}
+                  >
+                    {diagCopied
+                      ? t('workspaceGovernance.copiedReport')
+                      : t('workspaceGovernance.copyReportBtn')}
+                  </button>
+                )}
+              </div>
+              {workspaceDiag && (
+                <div className="sand-diag-list" data-testid="bot-workspace-diag-results">
+                  {workspaceDiag.checks.map((chk) => (
+                    <div key={chk.id} className="sand-diag-item" data-status={chk.status}>
+                      <strong>
+                        {chk.label} ({chk.status.toUpperCase()})
+                      </strong>
+                      <span>{chk.detail}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {authorizedProjects.length > 0 && (
+                <div className="sand-workspace-meta-row">
+                  <select
+                    data-testid="bot-session-project-select"
+                    aria-label={t('workspaceGovernance.defaultProjectLabel')}
+                    value={selectedProjectForNewSession || authorizedProjects[0]?.id || ''}
+                    onChange={(e) => setSelectedProjectForNewSession(e.target.value)}
+                  >
+                    {authorizedProjects.map((proj) => (
+                      <option key={proj.id} value={proj.id}>
+                        {proj.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="sand-btn"
+                    data-size="sm"
+                    data-testid="bot-open-project-session-btn"
+                    onClick={() => {
+                      const pid = selectedProjectForNewSession || authorizedProjects[0]?.id;
+                      if (!pid) return;
+                      void runtime.createSession({
+                        agentId: activeAgent.id,
+                        projectId: pid,
+                      });
+                    }}
+                  >
+                    {t('workspaceGovernance.openWithProjectBtn')}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeSession?.project_id && projectChanges && (
+            <div className="sand-workspace-card" data-testid="bot-project-changes-card">
+              <div className="sand-workspace-meta-row">
+                <strong>
+                  {t('workspaceGovernance.projectChangesTitle', {
+                    count: String(projectChanges.changes.length),
+                  })}
+                </strong>
+                <button
+                  type="button"
+                  className="sand-btn"
+                  data-size="sm"
+                  data-testid="bot-refresh-project-changes-btn"
+                  onClick={() => void loadAgentPanels()}
+                >
+                  {t('workspaceGovernance.refreshBtn')}
+                </button>
+              </div>
+              {projectChanges.changes.length === 0 ? (
+                <span className="sand-admin-empty">
+                  {t('workspaceGovernance.noProjectChanges')}
+                </span>
+              ) : (
+                <div className="sand-project-changes-list">
+                  {projectChanges.changes.map((chg) => (
+                    <div
+                      key={chg.relative_path}
+                      className="sand-project-change-row"
+                      data-conflict={chg.conflict ? 'true' : 'false'}
+                      data-testid={`project-change-${chg.relative_path}`}
+                    >
+                      <span>
+                        [{chg.kind}] {chg.relative_path}
+                      </span>
+                      {chg.conflict && (
+                        <span className="sand-tool-pill">{chg.conflict_reason || 'conflict'}</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {publishError && (
+                <p className="sand-admin-error" role="alert" data-testid="bot-publish-error">
+                  {publishError}
+                </p>
+              )}
+              {publishFeedback && (
+                <p className="sand-tool-status" data-testid="bot-publish-success">
+                  {publishFeedback}
+                </p>
+              )}
+              {projectChanges.changes.length > 0 && projectChanges.can_publish && (
+                <button
+                  type="button"
+                  className="sand-btn"
+                  data-size="sm"
+                  data-variant="primary"
+                  data-testid="bot-publish-changes-btn"
+                  disabled={publishingChanges}
+                  onClick={() => {
+                    setPublishingChanges(true);
+                    setPublishError(null);
+                    setPublishFeedback(null);
+                    void runtime
+                      .publishSessionProjectChanges?.(activeSession.session_id, {
+                        changes: projectChanges.changes.map((c) => ({
+                          relative_path: c.relative_path,
+                          expected_root_digest: c.root_digest ?? null,
+                          expected_copy_digest: c.copy_digest ?? null,
+                        })),
+                      })
+                      .then((res) => {
+                        setPublishFeedback(
+                          t('workspaceGovernance.publishSuccess', {
+                            count: String(res.published_count),
+                          }),
+                        );
+                        return loadAgentPanels();
+                      })
+                      .catch((err) => {
+                        const msg = err instanceof Error ? err.message : String(err);
+                        setPublishError(
+                          msg.includes('conflict') || msg.includes('409')
+                            ? t('workspaceGovernance.publishConflictError')
+                            : msg,
+                        );
+                      })
+                      .finally(() => setPublishingChanges(false));
+                  }}
+                >
+                  {publishingChanges
+                    ? t('workspaceGovernance.publishingChanges')
+                    : t('workspaceGovernance.publishChangesBtn')}
+                </button>
+              )}
+            </div>
+          )}
+
           {renderSharedFilesSection()}
           {renderArtifactsSection()}
 
@@ -1032,6 +1292,230 @@ export const BotDetailsPane: React.FC = () => {
             />
           )}
 
+          {activeSession && activeAgent && (
+            <div className="sand-workspace-card" data-testid="bot-workspace-card">
+              <div className="sand-workspace-meta-row">
+                <strong>{t('workspaceGovernance.workspaceKindLabel')}:</strong>
+                <span className="sand-tool-pill" data-testid="bot-workspace-kind-badge">
+                  {activeSession.workspace_kind === 'managed_git_repo'
+                    ? t('workspaceGovernance.kindManagedGitRepo')
+                    : activeSession.workspace_kind === 'authorized_project_copy'
+                      ? t('workspaceGovernance.kindAuthorizedProjectCopy')
+                      : activeSession.workspace_kind === 'legacy_shared'
+                        ? t('workspaceGovernance.kindLegacyShared')
+                        : t('workspaceGovernance.kindDocumentDir')}
+                </span>
+                {activeSession.git_initialized && (
+                  <span className="sand-tool-pill" data-testid="bot-workspace-git-pill">
+                    {t('workspaceGovernance.gitReadyLabel')}
+                  </span>
+                )}
+              </div>
+              {(activeSession.task_branch || activeSession.baseline_sha) && (
+                <div className="sand-workspace-meta-row">
+                  {activeSession.task_branch && (
+                    <span>
+                      {t('workspaceGovernance.branchLabel')}: {activeSession.task_branch}
+                    </span>
+                  )}
+                  {activeSession.baseline_sha && (
+                    <span data-testid="bot-workspace-sha">
+                      {t('workspaceGovernance.shaLabel')}: {activeSession.baseline_sha.slice(0, 7)}
+                    </span>
+                  )}
+                </div>
+              )}
+              <div className="sand-workspace-meta-row">
+                <button
+                  type="button"
+                  className="sand-btn"
+                  data-size="sm"
+                  data-testid="bot-check-env-btn"
+                  disabled={diagBusy}
+                  onClick={() => {
+                    setDiagBusy(true);
+                    setDiagCopied(false);
+                    void runtime
+                      .diagnoseWorkspace?.({
+                        sessionId: activeSession.session_id,
+                        agentId: activeAgent.id,
+                        probe_write: activeSession.mode === 'execute',
+                      })
+                      .then((res) => setWorkspaceDiag(res))
+                      .catch((err) =>
+                        runtime.setError(err instanceof Error ? err.message : String(err)),
+                      )
+                      .finally(() => setDiagBusy(false));
+                  }}
+                >
+                  {diagBusy
+                    ? t('workspaceGovernance.checkingEnvironment')
+                    : t('workspaceGovernance.checkEnvironmentBtn')}
+                </button>
+                {workspaceDiag && (
+                  <button
+                    type="button"
+                    className="sand-btn"
+                    data-size="sm"
+                    data-testid="bot-copy-diag-btn"
+                    onClick={() => {
+                      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                        void navigator.clipboard.writeText(workspaceDiag.copyable_report);
+                      }
+                      setDiagCopied(true);
+                    }}
+                  >
+                    {diagCopied
+                      ? t('workspaceGovernance.copiedReport')
+                      : t('workspaceGovernance.copyReportBtn')}
+                  </button>
+                )}
+              </div>
+              {workspaceDiag && (
+                <div className="sand-diag-list" data-testid="bot-workspace-diag-results">
+                  {workspaceDiag.checks.map((chk) => (
+                    <div key={chk.id} className="sand-diag-item" data-status={chk.status}>
+                      <strong>
+                        {chk.label} ({chk.status.toUpperCase()})
+                      </strong>
+                      <span>{chk.detail}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {authorizedProjects.length > 0 && (
+                <div className="sand-workspace-meta-row">
+                  <select
+                    data-testid="bot-session-project-select"
+                    aria-label={t('workspaceGovernance.defaultProjectLabel')}
+                    value={selectedProjectForNewSession || authorizedProjects[0]?.id || ''}
+                    onChange={(e) => setSelectedProjectForNewSession(e.target.value)}
+                  >
+                    {authorizedProjects.map((proj) => (
+                      <option key={proj.id} value={proj.id}>
+                        {proj.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="sand-btn"
+                    data-size="sm"
+                    data-testid="bot-open-project-session-btn"
+                    onClick={() => {
+                      const pid = selectedProjectForNewSession || authorizedProjects[0]?.id;
+                      if (!pid) return;
+                      void runtime.createSession({
+                        agentId: activeAgent.id,
+                        projectId: pid,
+                      });
+                    }}
+                  >
+                    {t('workspaceGovernance.openWithProjectBtn')}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeSession?.project_id && projectChanges && (
+            <div className="sand-workspace-card" data-testid="bot-project-changes-card">
+              <div className="sand-workspace-meta-row">
+                <strong>
+                  {t('workspaceGovernance.projectChangesTitle', {
+                    count: String(projectChanges.changes.length),
+                  })}
+                </strong>
+                <button
+                  type="button"
+                  className="sand-btn"
+                  data-size="sm"
+                  data-testid="bot-refresh-project-changes-btn"
+                  onClick={() => void loadAgentPanels()}
+                >
+                  {t('workspaceGovernance.refreshBtn')}
+                </button>
+              </div>
+              {projectChanges.changes.length === 0 ? (
+                <span className="sand-admin-empty">
+                  {t('workspaceGovernance.noProjectChanges')}
+                </span>
+              ) : (
+                <div className="sand-project-changes-list">
+                  {projectChanges.changes.map((chg) => (
+                    <div
+                      key={chg.relative_path}
+                      className="sand-project-change-row"
+                      data-conflict={chg.conflict ? 'true' : 'false'}
+                      data-testid={`project-change-${chg.relative_path}`}
+                    >
+                      <span>
+                        [{chg.kind}] {chg.relative_path}
+                      </span>
+                      {chg.conflict && (
+                        <span className="sand-tool-pill">{chg.conflict_reason || 'conflict'}</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {publishError && (
+                <p className="sand-admin-error" role="alert" data-testid="bot-publish-error">
+                  {publishError}
+                </p>
+              )}
+              {publishFeedback && (
+                <p className="sand-tool-status" data-testid="bot-publish-success">
+                  {publishFeedback}
+                </p>
+              )}
+              {projectChanges.changes.length > 0 && projectChanges.can_publish && (
+                <button
+                  type="button"
+                  className="sand-btn"
+                  data-size="sm"
+                  data-variant="primary"
+                  data-testid="bot-publish-changes-btn"
+                  disabled={publishingChanges}
+                  onClick={() => {
+                    setPublishingChanges(true);
+                    setPublishError(null);
+                    setPublishFeedback(null);
+                    void runtime
+                      .publishSessionProjectChanges?.(activeSession.session_id, {
+                        changes: projectChanges.changes.map((c) => ({
+                          relative_path: c.relative_path,
+                          expected_root_digest: c.root_digest ?? null,
+                          expected_copy_digest: c.copy_digest ?? null,
+                        })),
+                      })
+                      .then((res) => {
+                        setPublishFeedback(
+                          t('workspaceGovernance.publishSuccess', {
+                            count: String(res.published_count),
+                          }),
+                        );
+                        return loadAgentPanels();
+                      })
+                      .catch((err) => {
+                        const msg = err instanceof Error ? err.message : String(err);
+                        setPublishError(
+                          msg.includes('conflict') || msg.includes('409')
+                            ? t('workspaceGovernance.publishConflictError')
+                            : msg,
+                        );
+                      })
+                      .finally(() => setPublishingChanges(false));
+                  }}
+                >
+                  {publishingChanges
+                    ? t('workspaceGovernance.publishingChanges')
+                    : t('workspaceGovernance.publishChangesBtn')}
+                </button>
+              )}
+            </div>
+          )}
+
           {renderSharedFilesSection()}
           {renderTaskSection()}
           {renderRunsSection()}
@@ -1144,6 +1628,230 @@ export const BotDetailsPane: React.FC = () => {
           </div>
 
           <BotBrainDocsCards agent={boro} refreshTrigger={brainRefreshTrigger} />
+
+          {activeSession && activeAgent && (
+            <div className="sand-workspace-card" data-testid="bot-workspace-card">
+              <div className="sand-workspace-meta-row">
+                <strong>{t('workspaceGovernance.workspaceKindLabel')}:</strong>
+                <span className="sand-tool-pill" data-testid="bot-workspace-kind-badge">
+                  {activeSession.workspace_kind === 'managed_git_repo'
+                    ? t('workspaceGovernance.kindManagedGitRepo')
+                    : activeSession.workspace_kind === 'authorized_project_copy'
+                      ? t('workspaceGovernance.kindAuthorizedProjectCopy')
+                      : activeSession.workspace_kind === 'legacy_shared'
+                        ? t('workspaceGovernance.kindLegacyShared')
+                        : t('workspaceGovernance.kindDocumentDir')}
+                </span>
+                {activeSession.git_initialized && (
+                  <span className="sand-tool-pill" data-testid="bot-workspace-git-pill">
+                    {t('workspaceGovernance.gitReadyLabel')}
+                  </span>
+                )}
+              </div>
+              {(activeSession.task_branch || activeSession.baseline_sha) && (
+                <div className="sand-workspace-meta-row">
+                  {activeSession.task_branch && (
+                    <span>
+                      {t('workspaceGovernance.branchLabel')}: {activeSession.task_branch}
+                    </span>
+                  )}
+                  {activeSession.baseline_sha && (
+                    <span data-testid="bot-workspace-sha">
+                      {t('workspaceGovernance.shaLabel')}: {activeSession.baseline_sha.slice(0, 7)}
+                    </span>
+                  )}
+                </div>
+              )}
+              <div className="sand-workspace-meta-row">
+                <button
+                  type="button"
+                  className="sand-btn"
+                  data-size="sm"
+                  data-testid="bot-check-env-btn"
+                  disabled={diagBusy}
+                  onClick={() => {
+                    setDiagBusy(true);
+                    setDiagCopied(false);
+                    void runtime
+                      .diagnoseWorkspace?.({
+                        sessionId: activeSession.session_id,
+                        agentId: activeAgent.id,
+                        probe_write: activeSession.mode === 'execute',
+                      })
+                      .then((res) => setWorkspaceDiag(res))
+                      .catch((err) =>
+                        runtime.setError(err instanceof Error ? err.message : String(err)),
+                      )
+                      .finally(() => setDiagBusy(false));
+                  }}
+                >
+                  {diagBusy
+                    ? t('workspaceGovernance.checkingEnvironment')
+                    : t('workspaceGovernance.checkEnvironmentBtn')}
+                </button>
+                {workspaceDiag && (
+                  <button
+                    type="button"
+                    className="sand-btn"
+                    data-size="sm"
+                    data-testid="bot-copy-diag-btn"
+                    onClick={() => {
+                      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                        void navigator.clipboard.writeText(workspaceDiag.copyable_report);
+                      }
+                      setDiagCopied(true);
+                    }}
+                  >
+                    {diagCopied
+                      ? t('workspaceGovernance.copiedReport')
+                      : t('workspaceGovernance.copyReportBtn')}
+                  </button>
+                )}
+              </div>
+              {workspaceDiag && (
+                <div className="sand-diag-list" data-testid="bot-workspace-diag-results">
+                  {workspaceDiag.checks.map((chk) => (
+                    <div key={chk.id} className="sand-diag-item" data-status={chk.status}>
+                      <strong>
+                        {chk.label} ({chk.status.toUpperCase()})
+                      </strong>
+                      <span>{chk.detail}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {authorizedProjects.length > 0 && (
+                <div className="sand-workspace-meta-row">
+                  <select
+                    data-testid="bot-session-project-select"
+                    aria-label={t('workspaceGovernance.defaultProjectLabel')}
+                    value={selectedProjectForNewSession || authorizedProjects[0]?.id || ''}
+                    onChange={(e) => setSelectedProjectForNewSession(e.target.value)}
+                  >
+                    {authorizedProjects.map((proj) => (
+                      <option key={proj.id} value={proj.id}>
+                        {proj.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="sand-btn"
+                    data-size="sm"
+                    data-testid="bot-open-project-session-btn"
+                    onClick={() => {
+                      const pid = selectedProjectForNewSession || authorizedProjects[0]?.id;
+                      if (!pid) return;
+                      void runtime.createSession({
+                        agentId: activeAgent.id,
+                        projectId: pid,
+                      });
+                    }}
+                  >
+                    {t('workspaceGovernance.openWithProjectBtn')}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeSession?.project_id && projectChanges && (
+            <div className="sand-workspace-card" data-testid="bot-project-changes-card">
+              <div className="sand-workspace-meta-row">
+                <strong>
+                  {t('workspaceGovernance.projectChangesTitle', {
+                    count: String(projectChanges.changes.length),
+                  })}
+                </strong>
+                <button
+                  type="button"
+                  className="sand-btn"
+                  data-size="sm"
+                  data-testid="bot-refresh-project-changes-btn"
+                  onClick={() => void loadAgentPanels()}
+                >
+                  {t('workspaceGovernance.refreshBtn')}
+                </button>
+              </div>
+              {projectChanges.changes.length === 0 ? (
+                <span className="sand-admin-empty">
+                  {t('workspaceGovernance.noProjectChanges')}
+                </span>
+              ) : (
+                <div className="sand-project-changes-list">
+                  {projectChanges.changes.map((chg) => (
+                    <div
+                      key={chg.relative_path}
+                      className="sand-project-change-row"
+                      data-conflict={chg.conflict ? 'true' : 'false'}
+                      data-testid={`project-change-${chg.relative_path}`}
+                    >
+                      <span>
+                        [{chg.kind}] {chg.relative_path}
+                      </span>
+                      {chg.conflict && (
+                        <span className="sand-tool-pill">{chg.conflict_reason || 'conflict'}</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {publishError && (
+                <p className="sand-admin-error" role="alert" data-testid="bot-publish-error">
+                  {publishError}
+                </p>
+              )}
+              {publishFeedback && (
+                <p className="sand-tool-status" data-testid="bot-publish-success">
+                  {publishFeedback}
+                </p>
+              )}
+              {projectChanges.changes.length > 0 && projectChanges.can_publish && (
+                <button
+                  type="button"
+                  className="sand-btn"
+                  data-size="sm"
+                  data-variant="primary"
+                  data-testid="bot-publish-changes-btn"
+                  disabled={publishingChanges}
+                  onClick={() => {
+                    setPublishingChanges(true);
+                    setPublishError(null);
+                    setPublishFeedback(null);
+                    void runtime
+                      .publishSessionProjectChanges?.(activeSession.session_id, {
+                        changes: projectChanges.changes.map((c) => ({
+                          relative_path: c.relative_path,
+                          expected_root_digest: c.root_digest ?? null,
+                          expected_copy_digest: c.copy_digest ?? null,
+                        })),
+                      })
+                      .then((res) => {
+                        setPublishFeedback(
+                          t('workspaceGovernance.publishSuccess', {
+                            count: String(res.published_count),
+                          }),
+                        );
+                        return loadAgentPanels();
+                      })
+                      .catch((err) => {
+                        const msg = err instanceof Error ? err.message : String(err);
+                        setPublishError(
+                          msg.includes('conflict') || msg.includes('409')
+                            ? t('workspaceGovernance.publishConflictError')
+                            : msg,
+                        );
+                      })
+                      .finally(() => setPublishingChanges(false));
+                  }}
+                >
+                  {publishingChanges
+                    ? t('workspaceGovernance.publishingChanges')
+                    : t('workspaceGovernance.publishChangesBtn')}
+                </button>
+              )}
+            </div>
+          )}
 
           {renderSharedFilesSection()}
           {renderTaskSection()}

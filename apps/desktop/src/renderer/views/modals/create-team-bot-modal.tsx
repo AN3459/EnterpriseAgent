@@ -4,8 +4,11 @@ import type {
   AgentMode,
   BotTemplateRecipe,
   BotVisibility,
+  DepartmentProjectView,
   SecurityPreset,
   ServerWorkspaceEntry,
+  WorkspaceDiagnosticReport,
+  WorkspaceKind,
 } from '../../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import { canCreateTeamBot } from '../../bot-config-navigation/index.js';
@@ -63,6 +66,42 @@ export function teamBotHandle(name: string): string {
 }
 
 const EMPTY_TOOLS: string[] = [];
+const EMPTY_PROJECTS: DepartmentProjectView[] = [];
+
+export function defaultWorkspaceKindForJob(jobCode: string): WorkspaceKind {
+  const j = jobCode.trim().toLowerCase();
+  if (
+    ['dev', 'qa', 'backend', 'frontend', 'fullstack', 'secops', 'release', 'sre', 'engineer'].includes(
+      j,
+    ) ||
+    j.startsWith('dev_') ||
+    j.startsWith('dev-') ||
+    j.startsWith('qa_') ||
+    j.startsWith('qa-')
+  ) {
+    return 'managed_git_repo';
+  }
+  return 'document_dir';
+}
+
+function workspaceKindHintKey(
+  kind: WorkspaceKind,
+):
+  | 'workspaceGovernance.kindHintManagedGitRepo'
+  | 'workspaceGovernance.kindHintAuthorizedProjectCopy'
+  | 'workspaceGovernance.kindHintLegacyShared'
+  | 'workspaceGovernance.kindHintDocumentDir' {
+  switch (kind) {
+    case 'managed_git_repo':
+      return 'workspaceGovernance.kindHintManagedGitRepo';
+    case 'authorized_project_copy':
+      return 'workspaceGovernance.kindHintAuthorizedProjectCopy';
+    case 'legacy_shared':
+      return 'workspaceGovernance.kindHintLegacyShared';
+    default:
+      return 'workspaceGovernance.kindHintDocumentDir';
+  }
+}
 
 export function CreateTeamBotModal() {
   const runtime = useAppRuntime();
@@ -84,7 +123,13 @@ export function CreateTeamBotModal() {
   const [security, setSecurity] = useState<SecurityPreset>('auto_safe');
   const [departmentId, setDepartmentId] = useState('');
   const [jobCode, setJobCode] = useState('general');
-  const [workspacePolicy, setWorkspacePolicy] = useState<'isolated' | 'shared'>('isolated');
+  const [workspaceKind, setWorkspaceKind] = useState<WorkspaceKind>('document_dir');
+  const [manualWorkspaceKind, setManualWorkspaceKind] = useState(false);
+  const [defaultProjectId, setDefaultProjectId] = useState('');
+  const [deptProjects, setDeptProjects] = useState<DepartmentProjectView[]>(EMPTY_PROJECTS);
+  const [diagLoading, setDiagLoading] = useState(false);
+  const [diagReport, setDiagReport] = useState<WorkspaceDiagnosticReport | null>(null);
+  const [diagError, setDiagError] = useState<string | null>(null);
   const [useJobDefaultTools, setUseJobDefaultTools] = useState(true);
   const [customToolDraft, setCustomToolDraft] = useState<ToolPolicyDraft | null>(null);
   const templateSkillNames = useMemo(
@@ -119,6 +164,32 @@ export function CreateTeamBotModal() {
       active = false;
     };
   }, [runtime]);
+
+  useEffect(() => {
+    if (!departmentId) {
+      setDeptProjects(EMPTY_PROJECTS);
+      setDefaultProjectId('');
+      return;
+    }
+    let active = true;
+    void runtime
+      .listDepartmentProjects?.(departmentId)
+      .then((list) => {
+        if (!active) return;
+        const rows = list ?? EMPTY_PROJECTS;
+        setDeptProjects(rows);
+        if (rows.length > 0 && !rows.some((p) => p.id === defaultProjectId)) {
+          setDefaultProjectId(rows[0].id);
+        }
+      })
+      .catch(() => {
+        if (active) setDeptProjects(EMPTY_PROJECTS);
+      });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [departmentId, runtime]);
 
   if (!canCreateTeamBot(principal) || !principal) return null;
   const handle = draft.handle.trim().toLowerCase();
@@ -211,7 +282,13 @@ export function CreateTeamBotModal() {
               department_id: selectedDepartment.id,
               expected_revision: selectedDepartment.revision,
               job_code: jobCode.trim() || 'general',
-              workspace_policy: workspacePolicy,
+              workspace_policy: workspaceKind === 'legacy_shared' ? 'shared' : 'isolated',
+              ...(manualWorkspaceKind || workspaceKind !== 'document_dir'
+                ? { workspace_kind: workspaceKind }
+                : {}),
+              ...(workspaceKind === 'authorized_project_copy' && defaultProjectId
+                ? { default_project_id: defaultProjectId }
+                : {}),
             }
           : null,
         tool_binding:
@@ -470,21 +547,58 @@ export function CreateTeamBotModal() {
                       <input
                         data-testid="create-bot-job-code"
                         value={jobCode}
-                        onChange={(e) => setJobCode(e.target.value)}
+                        onChange={(e) => {
+                          const next = e.target.value;
+                          setJobCode(next);
+                          if (!manualWorkspaceKind) {
+                            setWorkspaceKind(defaultWorkspaceKindForJob(next));
+                          }
+                        }}
                       />
                     </CardField>
-                    <CardField label={t('teamBotCreation.workspacePolicy')}>
+                    <CardField
+                      label={t('workspaceGovernance.workspaceKindLabel')}
+                      hint={t(workspaceKindHintKey(workspaceKind))}
+                    >
                       <select
-                        data-testid="create-bot-workspace-policy"
-                        value={workspacePolicy}
-                        onChange={(e) =>
-                          setWorkspacePolicy(e.target.value as 'isolated' | 'shared')
-                        }
+                        data-testid="create-bot-workspace-kind"
+                        value={workspaceKind}
+                        onChange={(e) => {
+                          setWorkspaceKind(e.target.value as WorkspaceKind);
+                          setManualWorkspaceKind(true);
+                          setDiagReport(null);
+                        }}
                       >
-                        <option value="isolated">{t('teamBotCreation.workspaceIsolated')}</option>
-                        <option value="shared">{t('teamBotCreation.workspaceShared')}</option>
+                        <option value="managed_git_repo">
+                          {t('workspaceGovernance.kindManagedGitRepo')}
+                        </option>
+                        <option value="document_dir">
+                          {t('workspaceGovernance.kindDocumentDir')}
+                        </option>
+                        <option value="authorized_project_copy">
+                          {t('workspaceGovernance.kindAuthorizedProjectCopy')}
+                        </option>
+                        <option value="legacy_shared">
+                          {t('workspaceGovernance.kindLegacyShared')}
+                        </option>
                       </select>
                     </CardField>
+                    {workspaceKind === 'authorized_project_copy' && (
+                      <CardField label={t('workspaceGovernance.defaultProjectLabel')}>
+                        <select
+                          data-testid="create-bot-project-select"
+                          value={defaultProjectId}
+                          onChange={(e) => setDefaultProjectId(e.target.value)}
+                        >
+                          <option value="">{t('workspaceGovernance.selectProjectPlaceholder')}</option>
+                          {deptProjects.map((proj) => (
+                            <option key={proj.id} value={proj.id}>
+                              {proj.name}
+                            </option>
+                          ))}
+                        </select>
+                      </CardField>
+                    )}
                   </>
                 )}
               </>
@@ -505,6 +619,60 @@ export function CreateTeamBotModal() {
                 <option value="full_auto">{t('tabs.overview.fullAuto')}</option>
               </select>
             </CardField>
+          </div>
+          <div className="sand-team-create__tools" data-testid="create-bot-workspace-diag">
+            <div className="sand-workspace-meta-row">
+              <button
+                type="button"
+                className="sand-btn"
+                data-size="sm"
+                data-testid="create-bot-diagnose-btn"
+                disabled={diagLoading}
+                onClick={() => {
+                  setDiagLoading(true);
+                  setDiagError(null);
+                  void runtime
+                    .diagnoseWorkspace?.({
+                      workspace_kind: workspaceKind,
+                      job_code: jobCode.trim() || 'general',
+                      mode,
+                      probe_write: mode === 'execute',
+                    })
+                    .then((res) => setDiagReport(res))
+                    .catch((err) => setDiagError(err instanceof Error ? err.message : String(err)))
+                    .finally(() => setDiagLoading(false));
+                }}
+              >
+                {diagLoading
+                  ? t('workspaceGovernance.checkingEnvironment')
+                  : t('workspaceGovernance.checkEnvironmentBtn')}
+              </button>
+              {diagReport && (
+                <span className="sand-tool-pill" data-testid="create-bot-diag-status">
+                  {t('workspaceGovernance.overallStatus', { status: diagReport.overall_status })} ·{' '}
+                  {diagReport.git_initialized
+                    ? t('workspaceGovernance.gitReadyLabel')
+                    : t('workspaceGovernance.gitNoneLabel')}
+                </span>
+              )}
+            </div>
+            {diagError && (
+              <p className="sand-admin-error" role="alert">
+                {diagError}
+              </p>
+            )}
+            {diagReport && (
+              <div className="sand-diag-list" data-testid="create-bot-diag-checks">
+                {diagReport.checks.map((chk) => (
+                  <div key={chk.id} className="sand-diag-item" data-status={chk.status}>
+                    <strong>
+                      {chk.label} ({chk.status.toUpperCase()})
+                    </strong>
+                    <span>{chk.detail}</span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
           <div className="sand-team-create__tools" data-testid="create-bot-tools-section">
             <label className="sand-checkbox-row">

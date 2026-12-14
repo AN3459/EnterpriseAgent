@@ -43,6 +43,16 @@ import type {
   SaveDepartmentProfileResponse,
   SaveAgentToolBindingResponse,
   DepartmentToolProfilesView,
+  BotWorkspaceConfig,
+  WorkspaceDiagnosticReport,
+  ProjectRootEntry,
+  DepartmentProjectView,
+  ProjectMemberView,
+  ProjectChangeSetPreview,
+  ProjectPublishResult,
+  LegacyWorkspaceMigrationPreview,
+  LegacyWorkspaceMigrationResult,
+  GitRemoteApprovalView,
 } from '../../shared/ea-types.js';
 import type { MainHandlerHost } from './types.js';
 
@@ -532,5 +542,119 @@ export function createBotHandlers(host: MainHandlerHost) {
 
     applyToolEnvMigration: async (body: MainArguments<'applyToolEnvMigration'>) =>
       http.post<ToolEnvMigrationPreview>('/api/tool-profiles/env-migration-apply', body),
+
+    listProjectRoots: async () => http.get<ProjectRootEntry[]>('/api/project-roots'),
+
+    listDepartmentProjects: async ({ departmentId }: MainArguments<'listDepartmentProjects'>) =>
+      http.get<DepartmentProjectView[]>(
+        `/api/departments/${encodeURIComponent(departmentId)}/projects`,
+      ),
+
+    createDepartmentProject: async ({
+      departmentId,
+      ...body
+    }: MainArguments<'createDepartmentProject'>) =>
+      http.post<{ project_id: string; name: string; write_policy: string }>(
+        `/api/departments/${encodeURIComponent(departmentId)}/projects`,
+        body,
+      ),
+
+    updateDepartmentProject: async ({
+      projectId,
+      ...body
+    }: MainArguments<'updateDepartmentProject'>) =>
+      http.patch<{ project_id: string; name: string; write_policy: string }>(
+        `/api/projects/${encodeURIComponent(projectId)}`,
+        body,
+      ),
+
+    upsertProjectMember: async ({
+      projectId,
+      ...body
+    }: MainArguments<'upsertProjectMember'>) =>
+      http.put<ProjectMemberView>(
+        `/api/projects/${encodeURIComponent(projectId)}/members`,
+        body,
+      ),
+
+    removeProjectMember: async ({ projectId, memberId }: MainArguments<'removeProjectMember'>) => {
+      await http.delete<unknown>(
+        `/api/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(memberId)}`,
+      );
+      return { deleted: true };
+    },
+
+    getBotWorkspaceConfig: async ({ agentId }: MainArguments<'getBotWorkspaceConfig'>) =>
+      http.get<BotWorkspaceConfig>(`/api/agents/${encodeURIComponent(agentId)}/workspace-config`),
+
+    updateBotWorkspaceConfig: async ({
+      agentId,
+      ...body
+    }: MainArguments<'updateBotWorkspaceConfig'>) =>
+      http.put<BotWorkspaceConfig>(
+        `/api/agents/${encodeURIComponent(agentId)}/workspace-config`,
+        body,
+      ),
+
+    diagnoseWorkspace: async ({ agentId, sessionId, ...body }: MainArguments<'diagnoseWorkspace'>) => {
+      if (sessionId) {
+        return http.post<WorkspaceDiagnosticReport>(
+          `/api/sessions/${encodeURIComponent(sessionId)}/workspace/diagnose`,
+          body,
+        );
+      }
+      if (agentId) {
+        return http.post<WorkspaceDiagnosticReport>(
+          `/api/agents/${encodeURIComponent(agentId)}/workspace/diagnose`,
+          body,
+        );
+      }
+      return http.post<WorkspaceDiagnosticReport>('/api/workspaces/diagnose', body);
+    },
+
+    getSessionProjectChanges: async ({ sessionId }: MainArguments<'getSessionProjectChanges'>) =>
+      http.get<ProjectChangeSetPreview>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/project-changes`,
+      ),
+
+    publishSessionProjectChanges: async ({
+      sessionId,
+      ...body
+    }: MainArguments<'publishSessionProjectChanges'>) =>
+      http.post<ProjectPublishResult>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/project-changes/publish`,
+        body,
+      ),
+
+    getLegacyWorkspaceMigrationPreview: async ({
+      agentId,
+    }: MainArguments<'getLegacyWorkspaceMigrationPreview'>) =>
+      http.get<LegacyWorkspaceMigrationPreview>(
+        `/api/agents/${encodeURIComponent(agentId)}/workspace/migration-preview`,
+      ),
+
+    migrateLegacyWorkspace: async ({
+      agentId,
+      ...body
+    }: MainArguments<'migrateLegacyWorkspace'>) =>
+      http.post<LegacyWorkspaceMigrationResult>(
+        `/api/agents/${encodeURIComponent(agentId)}/workspace/migrate`,
+        body,
+      ),
+
+    listGitRemoteApprovals: async ({ sessionId }: MainArguments<'listGitRemoteApprovals'>) =>
+      http.get<GitRemoteApprovalView[]>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/git-remote-approvals`,
+      ),
+
+    decideGitRemoteApproval: async ({
+      sessionId,
+      approvalId,
+      ...body
+    }: MainArguments<'decideGitRemoteApproval'>) =>
+      http.post<GitRemoteApprovalView>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/git-remote-approvals/${encodeURIComponent(approvalId)}/decision`,
+        body,
+      ),
   };
 }

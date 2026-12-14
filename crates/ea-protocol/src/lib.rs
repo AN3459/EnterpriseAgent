@@ -295,6 +295,18 @@ pub struct SessionMeta {
     /// Explicit tool IDs exposed in this session's immutable Block 0 schema (`None` = legacy full).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_tool_ids: Option<Vec<String>>,
+    /// Provisioned workspace classification for this session (`document_dir`, `managed_git_repo`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_kind: Option<WorkspaceKind>,
+    /// Initialized or pinned baseline Git commit SHA (when `git_initialized` is `Some(true)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_sha: Option<String>,
+    /// Dedicated branch name provisioned for a task worktree or authorized project copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_branch: Option<String>,
+    /// Whether the session workspace contains an initialized local Git repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_initialized: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2549,4 +2561,221 @@ pub struct ExecutionContext {
     pub grant_id:String,
     pub action:String,
     pub resource:String,
+}
+
+/// Server-enforced workspace classification for Team Bots and sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceKind {
+    DocumentDir,
+    ManagedGitRepo,
+    AuthorizedProjectCopy,
+    LegacyShared,
+}
+
+impl WorkspaceKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::DocumentDir => "document_dir",
+            Self::ManagedGitRepo => "managed_git_repo",
+            Self::AuthorizedProjectCopy => "authorized_project_copy",
+            Self::LegacyShared => "legacy_shared",
+        }
+    }
+
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "document_dir" | "document" => Some(Self::DocumentDir),
+            "managed_git_repo" | "managed_git" | "git" => Some(Self::ManagedGitRepo),
+            "authorized_project_copy" | "project_copy" => Some(Self::AuthorizedProjectCopy),
+            "legacy_shared" | "shared" => Some(Self::LegacyShared),
+            _ => None,
+        }
+    }
+
+    pub fn is_engineering_job(job_code: &str) -> bool {
+        let j = job_code.trim().to_ascii_lowercase();
+        matches!(
+            j.as_str(),
+            "dev" | "qa" | "backend" | "frontend" | "fullstack" | "secops" | "release" | "sre" | "engineer"
+        ) || j.starts_with("dev_")
+            || j.starts_with("dev-")
+            || j.starts_with("qa_")
+            || j.starts_with("qa-")
+    }
+
+    pub fn default_for_job(job_code: &str, workspace_policy: &str) -> Self {
+        if workspace_policy.eq_ignore_ascii_case("shared") {
+            return Self::LegacyShared;
+        }
+        if Self::is_engineering_job(job_code) {
+            Self::ManagedGitRepo
+        } else {
+            Self::DocumentDir
+        }
+    }
+
+    pub fn to_workspace_policy(&self) -> &'static str {
+        match self {
+            Self::LegacyShared => "shared",
+            Self::DocumentDir | Self::ManagedGitRepo | Self::AuthorizedProjectCopy => "isolated",
+        }
+    }
+}
+
+/// Persistent workspace configuration attached to a department/team bot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotWorkspaceConfig {
+    pub agent_id: String,
+    pub workspace_kind: WorkspaceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_baseline_ref: Option<String>,
+    pub author_name: String,
+    pub author_email: String,
+    pub allow_remote_git: bool,
+    pub updated_at_ms: i64,
+    pub updated_by: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDiagnosticCheck {
+    pub id: String,
+    pub label: String,
+    pub status: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDiagnosticReport {
+    pub checked_at_ms: i64,
+    pub workspace_kind: WorkspaceKind,
+    pub mode: String,
+    pub sandbox_enforced: bool,
+    pub git_initialized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_email: Option<String>,
+    pub overall_status: String,
+    pub checks: Vec<WorkspaceDiagnosticCheck>,
+    pub copyable_report: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectMemberView {
+    pub principal_id: String,
+    pub role: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DepartmentProjectView {
+    pub id: String,
+    pub department_id: String,
+    pub name: String,
+    pub root_path: String,
+    pub write_policy: String,
+    pub allowed_bots: Vec<String>,
+    pub members: Vec<ProjectMemberView>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectFileChange {
+    pub relative_path: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_digest: Option<String>,
+    pub conflict: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectChangeSetPreview {
+    pub session_id: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub write_policy: String,
+    pub can_publish: bool,
+    pub has_conflicts: bool,
+    pub changes: Vec<ProjectFileChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectPublishSelection {
+    pub relative_path: String,
+    #[serde(default)]
+    pub expected_root_digest: Option<String>,
+    #[serde(default)]
+    pub expected_copy_digest: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectPublishResult {
+    pub published_count: usize,
+    pub published_paths: Vec<String>,
+    pub skipped_paths: Vec<String>,
+    pub baseline_updated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyWorkspaceMigrationPreview {
+    pub agent_id: String,
+    pub legacy_path_label: String,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub sample_files: Vec<String>,
+    pub has_git_dir: bool,
+    pub active_session_count: usize,
+    pub can_migrate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyWorkspaceMigrationResult {
+    pub agent_id: String,
+    pub target_workspace_kind: WorkspaceKind,
+    pub copied_files: usize,
+    pub backup_id: String,
+    pub switched: bool,
+    pub legacy_preserved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitRemoteApprovalView {
+    pub id: String,
+    pub session_id: String,
+    pub agent_id: String,
+    pub department_id: String,
+    pub requester_id: String,
+    pub job_code: String,
+    pub repo: String,
+    pub target_ref: String,
+    pub baseline_sha: String,
+    pub commit_sha: String,
+    pub diff_summary: String,
+    pub status: String,
+    pub expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub created_at_ms: i64,
 }

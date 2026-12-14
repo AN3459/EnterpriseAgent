@@ -20,6 +20,7 @@ const domSuites = [
   'p7-departments-ops-proactive.test.tsx',
   'stage-a-admin-proactive.test.tsx',
   'stage-c-tool-skill-governance.test.tsx',
+  'stage-d-managed-git-workspace.test.tsx',
 ];
 const testFiles = [
   ...readdirSync('tests')

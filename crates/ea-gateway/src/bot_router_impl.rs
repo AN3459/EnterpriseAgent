@@ -235,6 +235,8 @@ impl GatewayBotRouter {
                     system_prompt_variant: None,
                     tool_policy_revision: None,
                     tool_authz_check: None,
+                    git_push_authz: None,
+                    require_sandbox: cfg!(target_os = "macos") || cfg!(target_os = "windows"),
                 },
                 state.llm.clone(),
                 Arc::new(|_| {}),

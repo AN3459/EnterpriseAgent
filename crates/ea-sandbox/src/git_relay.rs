@@ -1,5 +1,6 @@
 //! Host-side smart Git HTTP relay. The child receives an expiring loopback URL only.
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -11,16 +12,38 @@ use reqwest::Url;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-pub type GitPushApproval = Arc<dyn Fn() -> oneshot::Receiver<bool> + Send + Sync>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitPushRequest {
+    pub repo: String,
+    pub target_ref: Option<String>,
+    pub old_sha: Option<String>,
+    pub new_sha: Option<String>,
+}
+
+pub type GitPushApproval = Arc<dyn Fn(GitPushRequest) -> oneshot::Receiver<bool> + Send + Sync>;
 
 pub struct GitRelayConfig {
     pub base_url: String,
     pub username: String,
     pub token: String,
     pub approve_push: Option<GitPushApproval>,
+    pub allowed_repos: Vec<String>,
+    pub protected_refs: Vec<String>,
+    pub expires_at_ms: Option<i64>,
+    pub max_pushes: Option<usize>,
 }
 
-pub(crate) struct GitRelay {
+impl GitRelayConfig {
+    pub fn effective_protected_refs(&self) -> Vec<&str> {
+        if self.protected_refs.is_empty() {
+            vec!["refs/heads/main", "refs/heads/master"]
+        } else {
+            self.protected_refs.iter().map(String::as_str).collect()
+        }
+    }
+}
+
+pub struct GitRelay {
     pub port: u16,
     pub remote: String,
     pub local: String,
@@ -32,10 +55,11 @@ struct GitRemote {
     origin: Url,
     prefix: String,
     config: GitRelayConfig,
+    pushes_used: AtomicUsize,
 }
 
 impl GitRelay {
-    pub(crate) async fn open(config: GitRelayConfig) -> anyhow::Result<Self> {
+    pub async fn open(config: GitRelayConfig) -> anyhow::Result<Self> {
         let mut origin = Url::parse(&config.base_url)?;
         anyhow::ensure!(
             matches!(origin.scheme(), "http" | "https")
@@ -70,6 +94,7 @@ impl GitRelay {
                 origin,
                 prefix,
                 config,
+                pushes_used: AtomicUsize::new(0),
             }));
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
@@ -124,18 +149,60 @@ async fn forward(State(remote): State<Arc<GitRemote>>, request: Request) -> Resp
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    if let Some(exp) = remote.config.expires_at_ms
+        && ea_protocol::now_ms() > exp
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !remote.config.allowed_repos.is_empty()
+        && !remote
+            .config
+            .allowed_repos
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(repo))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let mut target = remote.origin.clone();
     let origin_path = target.path().to_owned();
     target.set_path(&format!("{origin_path}{repo}.git/{operation}"));
     target.set_query(parts.uri.query());
 
-    if is_write
-        && parts.method == Method::POST
-        && let Some(approve) = &remote.config.approve_push
-        && !approve().await.unwrap_or(false)
-    {
-        return StatusCode::FORBIDDEN.into_response();
-    }
+    let (buffered_body, stream_body) = if is_write && parts.method == Method::POST {
+        let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024 * 1024).await else {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        };
+        let (target_ref, old_sha, new_sha) = parse_receive_pack_pktline(&bytes);
+        let is_protected = target_ref.as_deref().is_some_and(|r| {
+            remote
+                .config
+                .effective_protected_refs()
+                .iter()
+                .any(|p| *p == r)
+        });
+        let req_meta = GitPushRequest {
+            repo: repo.to_string(),
+            target_ref,
+            old_sha,
+            new_sha,
+        };
+        if let Some(approve) = &remote.config.approve_push {
+            if !approve(req_meta).await.unwrap_or(false) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+        } else if is_protected {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        if let Some(limit) = remote.config.max_pushes {
+            let prev = remote.pushes_used.fetch_add(1, Ordering::SeqCst);
+            if prev >= limit {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+        }
+        (Some(bytes), None)
+    } else {
+        (None, Some(body))
+    };
 
     let mut upstream = remote
         .client
@@ -153,7 +220,11 @@ async fn forward(State(remote): State<Arc<GitRemote>>, request: Request) -> Resp
             upstream = upstream.header(key, value);
         }
     }
-    if parts.method == Method::POST {
+    if let Some(bytes) = buffered_body {
+        upstream = upstream.body(bytes);
+    } else if parts.method == Method::POST
+        && let Some(body) = stream_body
+    {
         upstream = upstream.body(reqwest::Body::wrap_stream(body.into_data_stream()));
     }
     let Ok(response) = upstream.send().await else {
@@ -176,6 +247,37 @@ async fn forward(State(remote): State<Arc<GitRemote>>, request: Request) -> Resp
     downstream
         .body(Body::from_stream(response.bytes_stream()))
         .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+}
+
+fn parse_receive_pack_pktline(bytes: &[u8]) -> (Option<String>, Option<String>, Option<String>) {
+    if bytes.len() < 4 {
+        return (None, None, None);
+    }
+    let Ok(len_hex) = std::str::from_utf8(&bytes[..4]) else {
+        return (None, None, None);
+    };
+    let Ok(pkt_len) = usize::from_str_radix(len_hex, 16) else {
+        return (None, None, None);
+    };
+    if pkt_len <= 4 || pkt_len > bytes.len() {
+        return (None, None, None);
+    }
+    let payload = &bytes[4..pkt_len];
+    let cmd_part = payload.split(|b| *b == 0 || *b == b'\n').next().unwrap_or(payload);
+    let Ok(line) = std::str::from_utf8(cmd_part) else {
+        return (None, None, None);
+    };
+    let mut parts = line.split_whitespace();
+    let (Some(old_sha), Some(new_sha), Some(target_ref)) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return (None, None, None);
+    };
+    (
+        Some(target_ref.to_string()),
+        Some(old_sha.to_string()),
+        Some(new_sha.to_string()),
+    )
 }
 
 #[cfg(test)]
@@ -223,12 +325,16 @@ mod tests {
             base_url: upstream,
             username: "team-bot".into(),
             token: "test-credential".into(),
-            approve_push: Some(Arc::new(move || {
+            approve_push: Some(Arc::new(move |_req| {
                 let (tx, rx) = oneshot::channel();
                 tx.send(approve_toggle.load(std::sync::atomic::Ordering::SeqCst))
                     .unwrap();
                 rx
             })),
+            allowed_repos: vec!["team/demo".into()],
+            protected_refs: Vec::new(),
+            expires_at_ms: None,
+            max_pushes: None,
         })
         .await
         .unwrap();
@@ -292,6 +398,114 @@ mod tests {
             hits.iter()
                 .all(|(_, _, headers, _)| headers["authorization"]
                     == "Basic dGVhbS1ib3Q6dGVzdC1jcmVkZW50aWFs")
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn git_relay_parses_pktline_blocks_protected_refs_expiry_and_single_use() {
+        async fn mock_ok() -> Response {
+            "ok".into_response()
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = format!("http://{}/gitea", listener.local_addr().unwrap());
+        let app = Router::new().fallback(mock_ok);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let cmd = format!(
+            "{} {} refs/heads/main\0report-status\n",
+            "0".repeat(40),
+            "a".repeat(40)
+        );
+        let pkt = format!("{:04x}{cmd}0000PACK", cmd.len() + 4);
+        let feat_cmd = format!(
+            "{} {} refs/heads/ea/task-1\0report-status\n",
+            "0".repeat(40),
+            "b".repeat(40)
+        );
+        let feat_pkt = format!("{:04x}{feat_cmd}0000PACK", feat_cmd.len() + 4);
+
+        let relay = GitRelay::open(GitRelayConfig {
+            base_url: upstream.clone(),
+            username: "bot".into(),
+            token: "tok".into(),
+            approve_push: None,
+            allowed_repos: vec!["team/demo".into()],
+            protected_refs: Vec::new(),
+            expires_at_ms: Some(ea_protocol::now_ms() + 60_000),
+            max_pushes: Some(1),
+        })
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        // Protected ref `refs/heads/main` denied when no approval callback exists
+        assert_eq!(
+            client
+                .post(format!("{}team/demo.git/git-receive-pack", relay.local))
+                .body(pkt.clone())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        // Unlisted repo denied
+        assert_eq!(
+            client
+                .post(format!("{}team/other.git/git-receive-pack", relay.local))
+                .body(feat_pkt.clone())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        // Non-protected feature ref allowed once, then second push blocked by max_pushes=1
+        assert_eq!(
+            client
+                .post(format!("{}team/demo.git/git-receive-pack", relay.local))
+                .body(feat_pkt.clone())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{}team/demo.git/git-receive-pack", relay.local))
+                .body(feat_pkt)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let expired_relay = GitRelay::open(GitRelayConfig {
+            base_url: upstream,
+            username: "bot".into(),
+            token: "tok".into(),
+            approve_push: None,
+            allowed_repos: vec![],
+            protected_refs: vec![],
+            expires_at_ms: Some(1),
+            max_pushes: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            client
+                .get(format!(
+                    "{}team/demo.git/info/refs?service=git-upload-pack",
+                    expired_relay.local
+                ))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
         );
         server.abort();
     }

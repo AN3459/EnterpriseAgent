@@ -5,7 +5,9 @@ pub mod seatbelt;
 #[cfg(windows)]
 mod windows;
 
-pub use seatbelt::{run_sandboxed_shell, run_sandboxed_shell_with_git};
+pub use seatbelt::{
+    PtySandboxLaunch, prepare_pty_sandbox_launch, run_sandboxed_shell, run_sandboxed_shell_with_git,
+};
 pub use xai_grok_sandbox as grok_sandbox;
 
 use std::path::PathBuf;
@@ -36,6 +38,34 @@ pub struct ShellExecRequest {
     /// Session-scoped read-only directories (e.g. session attachments / spilled MCP outputs)
     /// exempted from `<data_dir>` read denial without exposing sibling sessions or DB files.
     pub extra_read_dirs: Vec<PathBuf>,
+    /// Refuse execution if mandatory OS sandboxing is unavailable (never fall back silently).
+    pub require_sandbox: bool,
+    /// Restrict the OS sandbox to read-only access inside the workspace (e.g. Plan / Viewer mode).
+    pub read_only: bool,
+    /// Optional binary path override for Seatbelt (`None` uses `/usr/bin/sandbox-exec`).
+    pub sandbox_exec_override: Option<PathBuf>,
+}
+
+impl ShellExecRequest {
+    pub fn simple(
+        call_id: impl Into<String>,
+        command: impl Into<String>,
+        workspace_cwd: PathBuf,
+        data_dir: PathBuf,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            call_id: call_id.into(),
+            command: command.into(),
+            workspace_cwd,
+            data_dir,
+            timeout,
+            extra_read_dirs: Vec::new(),
+            require_sandbox: false,
+            read_only: false,
+            sandbox_exec_override: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +79,8 @@ pub struct ShellExecResult {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
+    #[error("mandatory sandbox unavailable: {0}")]
+    Unavailable(String),
     #[error("sandbox spawn failed: {0}")]
     Spawn(String),
     #[error("egress proxy error: {0}")]

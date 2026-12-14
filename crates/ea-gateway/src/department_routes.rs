@@ -9,7 +9,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{get, put},
 };
-use ea_protocol::{DepartmentView, PrincipalRecord};
+use ea_protocol::{BotWorkspaceConfig, DepartmentView, PrincipalRecord, WorkspaceKind, now_ms};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -191,18 +191,46 @@ pub(crate) struct Placement {
     pub department_id: String,
     pub expected_revision: i64,
     pub job_code: String,
+    #[serde(default)]
     pub workspace_policy: String,
+    #[serde(default)]
+    pub workspace_kind: Option<WorkspaceKind>,
+    #[serde(default)]
+    pub default_project_id: Option<String>,
 }
 
 impl Placement {
+    pub fn effective_kind(&self) -> WorkspaceKind {
+        self.workspace_kind.unwrap_or_else(|| {
+            let pol = if self.workspace_policy.trim().is_empty() {
+                "isolated"
+            } else {
+                self.workspace_policy.as_str()
+            };
+            WorkspaceKind::default_for_job(&self.job_code, pol)
+        })
+    }
+
+    pub fn effective_policy(&self) -> &'static str {
+        if self.workspace_kind.is_some() {
+            self.effective_kind().to_workspace_policy()
+        } else if self.workspace_policy == "shared" {
+            "shared"
+        } else {
+            "isolated"
+        }
+    }
+
     pub fn check(
         &self,
         s: &GatewayState,
         h: &HeaderMap,
         kind: ea_protocol::AgentKind,
     ) -> std::result::Result<(), Failure> {
+        let valid_policy = self.workspace_kind.is_some()
+            || matches!(self.workspace_policy.as_str(), "isolated" | "shared");
         if kind != ea_protocol::AgentKind::TeamBot
-            || !matches!(self.workspace_policy.as_str(), "isolated" | "shared")
+            || !valid_policy
             || self.job_code.trim().is_empty()
             || self.job_code.len() > 128
         {
@@ -224,7 +252,7 @@ impl Placement {
         profile.mcp_inheritance = ea_protocol::McpInheritance::None;
         profile.mcp_server_ids.clear();
         profile.default_workspace_cwd = None;
-        profile.isolate_worktree = self.workspace_policy == "isolated";
+        profile.isolate_worktree = self.effective_policy() == "isolated";
         profile.service_account_label = None;
         profile.published = false;
         profile.visibility = ea_protocol::BotVisibility::Private;
@@ -236,15 +264,42 @@ impl Placement {
         actor: &PrincipalRecord,
         profile: &ea_protocol::AgentProfile,
     ) -> std::result::Result<(), Failure> {
+        let policy = self.effective_policy();
+        let kind = self.effective_kind();
         state
             .departments
             .change(
                 actor,
                 &self.department_id,
                 self.expected_revision,
-                Change::Provision(profile, &self.job_code, &self.workspace_policy),
+                Change::Provision(profile, &self.job_code, policy),
             )
-            .map_err(fail)
+            .map_err(fail)?;
+        let (author_name, author_email) = crate::workspace_provisioner::default_author_for_bot(
+            Some(&profile.name),
+            &self.job_code,
+            Some(&self.department_id),
+        );
+        let cfg = BotWorkspaceConfig {
+            agent_id: profile.id.clone(),
+            workspace_kind: kind,
+            default_project_id: self
+                .default_project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            pinned_baseline_ref: None,
+            author_name,
+            author_email,
+            allow_remote_git: false,
+            updated_at_ms: now_ms(),
+            updated_by: actor.id.clone(),
+        };
+        if let Err(err) = state.upsert_bot_workspace_config(&actor.id, &cfg) {
+            tracing::warn!(%err, agent_id = %profile.id, "failed to persist bot workspace config");
+        }
+        Ok(())
     }
 }
 

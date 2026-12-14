@@ -12,7 +12,11 @@ import type {
   DepartmentServiceIdentity,
   DepartmentToolProfilesView,
   DepartmentView,
+  DepartmentProjectView,
+  LegacyWorkspaceMigrationPreview,
+  LegacyWorkspaceMigrationResult,
   PrincipalRecord,
+  ProjectRootEntry,
   SystemRole,
   ToolEnvMigrationPreview,
   ToolProfileRevision,
@@ -157,6 +161,21 @@ export const AdminConsolePanel: React.FC = () => {
   const [deptToolProfiles, setDeptToolProfiles] = React.useState<DepartmentToolProfilesView | null>(null);
   const [deptToolJobCode, setDeptToolJobCode] = React.useState('dev');
   const [envToolMigration, setEnvToolMigration] = React.useState<ToolEnvMigrationPreview | null>(null);
+  const [projectRoots, setProjectRoots] = React.useState<ProjectRootEntry[]>([]);
+  const [deptProjects, setDeptProjects] = React.useState<DepartmentProjectView[]>([]);
+  const [projRootPick, setProjRootPick] = React.useState('');
+  const [projNameDraft, setProjNameDraft] = React.useState('');
+  const [projWritePolicy, setProjWritePolicy] = React.useState<'publish_via_copy' | 'read_only'>(
+    'publish_via_copy',
+  );
+  const [projMemberUser, setProjMemberUser] = React.useState<Record<string, string>>({});
+  const [projMemberRole, setProjMemberRole] = React.useState<Record<string, string>>({});
+  const [legacyPreviews, setLegacyPreviews] = React.useState<
+    Record<string, LegacyWorkspaceMigrationPreview>
+  >({});
+  const [legacyResults, setLegacyResults] = React.useState<
+    Record<string, LegacyWorkspaceMigrationResult>
+  >({});
 
   const load = React.useCallback(async () => {
     try {
@@ -546,16 +565,24 @@ export const AdminConsolePanel: React.FC = () => {
   const loadDeptGovernance = async (deptId: string) => {
     setExpandedGovDeptId(deptId);
     try {
-      const [ids, conns, dels, profilesView] = await Promise.all([
+      const [ids, conns, dels, profilesView, rootsView, projectsView] = await Promise.all([
         runtime.mainRpc.listDepartmentIdentities?.({ departmentId: deptId }).catch(() => []) ?? [],
         runtime.mainRpc.listDepartmentConnectors?.({ departmentId: deptId }).catch(() => []) ?? [],
         runtime.mainRpc.listDepartmentDelegations?.({ departmentId: deptId }).catch(() => []) ?? [],
         runtime.listDepartmentToolProfiles?.(deptId).catch(() => null) ?? Promise.resolve(null),
+        systemAdmin ? runtime.listProjectRoots?.().catch(() => []) ?? [] : Promise.resolve([]),
+        runtime.listDepartmentProjects?.(deptId).catch(() => []) ?? [],
       ]);
       setDeptIdentities(ids ?? []);
       setDeptConnectors(conns ?? []);
       setDeptDelegations(dels ?? []);
       setDeptToolProfiles(profilesView);
+      const nextRoots = rootsView ?? [];
+      setProjectRoots(nextRoots);
+      if (nextRoots.length > 0 && !projRootPick) {
+        setProjRootPick(nextRoots[0].resource_id);
+      }
+      setDeptProjects(projectsView ?? []);
       const grantsMap: Record<string, DepartmentConnectorGrant[]> = {};
       await Promise.all(
         (conns ?? []).map(async (c) => {
@@ -1863,6 +1890,364 @@ export const AdminConsolePanel: React.FC = () => {
                           </>
                         );
                       })()}
+                    </div>
+
+                    <div
+                      className="sand-dept-projects-section"
+                      data-testid={`dept-projects-section-${dept.id}`}
+                    >
+                      <h4>{t('workspaceGovernance.projectsSectionTitle')}</h4>
+                      {systemAdmin && (
+                        <div className="sand-admin-card__actions">
+                          {projectRoots.length > 0 ? (
+                            <>
+                              <select
+                                data-testid={`dept-project-root-select-${dept.id}`}
+                                aria-label={t('workspaceGovernance.projectRootLabel')}
+                                value={projRootPick || projectRoots[0]?.resource_id || ''}
+                                onChange={(e) => setProjRootPick(e.target.value)}
+                              >
+                                {projectRoots.map((r) => (
+                                  <option key={r.resource_id} value={r.resource_id}>
+                                    {r.name || r.resource_id}
+                                  </option>
+                                ))}
+                              </select>
+                              <input
+                                data-testid={`dept-project-name-input-${dept.id}`}
+                                placeholder={t('workspaceGovernance.projectNameLabel')}
+                                value={projNameDraft}
+                                onChange={(e) => setProjNameDraft(e.target.value)}
+                              />
+                              <select
+                                data-testid={`dept-project-policy-select-${dept.id}`}
+                                aria-label={t('workspaceGovernance.projectWritePolicyLabel')}
+                                value={projWritePolicy}
+                                onChange={(e) =>
+                                  setProjWritePolicy(
+                                    e.target.value as 'publish_via_copy' | 'read_only',
+                                  )
+                                }
+                              >
+                                <option value="publish_via_copy">
+                                  {t('workspaceGovernance.writePolicyPublishCopy')}
+                                </option>
+                                <option value="read_only">
+                                  {t('workspaceGovernance.writePolicyReadOnly')}
+                                </option>
+                              </select>
+                              <button
+                                type="button"
+                                className="sand-btn"
+                                data-size="sm"
+                                data-testid={`dept-project-create-btn-${dept.id}`}
+                                disabled={
+                                  saving ||
+                                  !(projRootPick || projectRoots[0]?.resource_id) ||
+                                  dept.bots.length === 0
+                                }
+                                onClick={() => {
+                                  const resId = projRootPick || projectRoots[0]?.resource_id;
+                                  if (!resId || dept.bots.length === 0) return;
+                                  setSaving(true);
+                                  setError(null);
+                                  const ownerId = dept.owner_principal_id || principal?.id || '';
+                                  void runtime
+                                    .createDepartmentProject?.(dept.id, {
+                                      resource_id: resId,
+                                      name: projNameDraft.trim() || undefined,
+                                      write_policy: projWritePolicy,
+                                      agents: dept.bots
+                                        .filter((b) => b.status === 'active')
+                                        .map((b) => b.agent_id),
+                                      members: ownerId ? [{ principal_id: ownerId, role: 'owner' }] : [],
+                                    })
+                                    .then(() => {
+                                      setProjNameDraft('');
+                                      return loadDeptGovernance(dept.id);
+                                    })
+                                    .catch((err) =>
+                                      setError(err instanceof Error ? err.message : String(err)),
+                                    )
+                                    .finally(() => setSaving(false));
+                                }}
+                              >
+                                {t('workspaceGovernance.createProjectBtn')}
+                              </button>
+                            </>
+                          ) : (
+                            <span className="sand-admin-empty">
+                              {t('workspaceGovernance.noProjectRoots')}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {deptProjects.filter((p) => p.department_id === dept.id).length === 0 ? (
+                        <div className="sand-admin-empty">
+                          {t('workspaceGovernance.noProjects')}
+                        </div>
+                      ) : (
+                        deptProjects
+                          .filter((p) => p.department_id === dept.id)
+                          .map((proj) => {
+                            const pickedUser =
+                              projMemberUser[proj.id] ??
+                              dept.members.find(
+                                (m) => !proj.members.some((pm) => pm.principal_id === m.principal_id),
+                              )?.principal_id ??
+                              '';
+                            const pickedRole = projMemberRole[proj.id] ?? 'editor';
+                            return (
+                              <div
+                                key={proj.id}
+                                className="sand-workspace-card"
+                                data-testid={`dept-project-card-${proj.id}`}
+                              >
+                                <div className="sand-workspace-meta-row">
+                                  <strong>{proj.name}</strong>
+                                  <span className="sand-tool-pill">
+                                    {proj.write_policy === 'read_only'
+                                      ? t('workspaceGovernance.writePolicyReadOnly')
+                                      : t('workspaceGovernance.writePolicyPublishCopy')}
+                                  </span>
+                                  <span>
+                                    {t('workspaceGovernance.projectBotsLabel')}:{' '}
+                                    {proj.allowed_bots.length}
+                                  </span>
+                                </div>
+                                <div className="sand-admin-badges">
+                                  {proj.members.map((pm) => (
+                                    <span key={pm.principal_id}>
+                                      {principalsById.get(pm.principal_id)?.display_name ??
+                                        pm.principal_id}{' '}
+                                      ({pm.role})
+                                      {dept.can_manage && (
+                                        <button
+                                          type="button"
+                                          className="sand-btn"
+                                          data-size="sm"
+                                          data-testid={`project-remove-member-${proj.id}-${pm.principal_id}`}
+                                          disabled={saving}
+                                          onClick={() => {
+                                            setSaving(true);
+                                            void runtime
+                                              .removeProjectMember?.(proj.id, pm.principal_id)
+                                              .then(() => loadDeptGovernance(dept.id))
+                                              .finally(() => setSaving(false));
+                                          }}
+                                        >
+                                          {t('workspaceGovernance.removeMemberBtn')}
+                                        </button>
+                                      )}
+                                    </span>
+                                  ))}
+                                </div>
+                                {dept.can_manage && (
+                                  <div className="sand-admin-card__actions">
+                                    <select
+                                      data-testid={`project-policy-select-${proj.id}`}
+                                      value={proj.write_policy}
+                                      disabled={saving}
+                                      onChange={(e) => {
+                                        setSaving(true);
+                                        void runtime
+                                          .updateDepartmentProject?.(proj.id, {
+                                            write_policy: e.target.value,
+                                          })
+                                          .then(() => loadDeptGovernance(dept.id))
+                                          .finally(() => setSaving(false));
+                                      }}
+                                    >
+                                      <option value="publish_via_copy">
+                                        {t('workspaceGovernance.writePolicyPublishCopy')}
+                                      </option>
+                                      <option value="read_only">
+                                        {t('workspaceGovernance.writePolicyReadOnly')}
+                                      </option>
+                                    </select>
+                                    {dept.members.length > 0 && (
+                                      <>
+                                        <select
+                                          data-testid={`project-member-user-${proj.id}`}
+                                          value={pickedUser}
+                                          onChange={(e) =>
+                                            setProjMemberUser((prev) => ({
+                                              ...prev,
+                                              [proj.id]: e.target.value,
+                                            }))
+                                          }
+                                        >
+                                          <option value="">{t('adminConsole.adminSelectUser')}</option>
+                                          {dept.members.map((m) => (
+                                            <option key={m.principal_id} value={m.principal_id}>
+                                              {principalsById.get(m.principal_id)?.display_name ??
+                                                m.principal_id}
+                                            </option>
+                                          ))}
+                                        </select>
+                                        <select
+                                          data-testid={`project-member-role-${proj.id}`}
+                                          value={pickedRole}
+                                          onChange={(e) =>
+                                            setProjMemberRole((prev) => ({
+                                              ...prev,
+                                              [proj.id]: e.target.value,
+                                            }))
+                                          }
+                                        >
+                                          <option value="editor">
+                                            {t('workspaceGovernance.roleEditor')}
+                                          </option>
+                                          <option value="viewer">
+                                            {t('workspaceGovernance.roleViewer')}
+                                          </option>
+                                          <option value="owner">
+                                            {t('workspaceGovernance.roleOwner')}
+                                          </option>
+                                        </select>
+                                        <button
+                                          type="button"
+                                          className="sand-btn"
+                                          data-size="sm"
+                                          data-testid={`project-add-member-btn-${proj.id}`}
+                                          disabled={saving || !pickedUser}
+                                          onClick={() => {
+                                            if (!pickedUser) return;
+                                            setSaving(true);
+                                            void runtime
+                                              .upsertProjectMember?.(proj.id, pickedUser, pickedRole)
+                                              .then(() => loadDeptGovernance(dept.id))
+                                              .finally(() => setSaving(false));
+                                          }}
+                                        >
+                                          {t('workspaceGovernance.addMemberBtn')}
+                                        </button>
+                                      </>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })
+                      )}
+
+                      {dept.can_manage && dept.bots.length > 0 && (
+                        <div
+                          className="sand-workspace-card"
+                          data-testid={`dept-legacy-migration-${dept.id}`}
+                        >
+                          <strong>{t('workspaceGovernance.legacyMigrationTitle')}</strong>
+                          {dept.bots.map((botRow) => {
+                            const prev = legacyPreviews[botRow.agent_id];
+                            const migRes = legacyResults[botRow.agent_id];
+                            return (
+                              <div key={botRow.agent_id} className="sand-workspace-meta-row">
+                                <span>
+                                  {botRow.agent_id} ({botRow.job_code})
+                                </span>
+                                <button
+                                  type="button"
+                                  className="sand-btn"
+                                  data-size="sm"
+                                  data-testid={`legacy-preview-btn-${botRow.agent_id}`}
+                                  disabled={saving}
+                                  onClick={() => {
+                                    void runtime
+                                      .getLegacyWorkspaceMigrationPreview?.(botRow.agent_id)
+                                      .then((r) =>
+                                        setLegacyPreviews((cur) => ({
+                                          ...cur,
+                                          [botRow.agent_id]: r,
+                                        })),
+                                      )
+                                      .catch((err) =>
+                                        setError(err instanceof Error ? err.message : String(err)),
+                                      );
+                                  }}
+                                >
+                                  {t('workspaceGovernance.previewMigrationBtn')}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="sand-btn"
+                                  data-size="sm"
+                                  data-testid={`legacy-migrate-btn-${botRow.agent_id}`}
+                                  disabled={saving || (prev ? !prev.can_migrate : false)}
+                                  onClick={() => {
+                                    setSaving(true);
+                                    void runtime
+                                      .migrateLegacyWorkspace?.(botRow.agent_id, {
+                                        target_kind: 'managed_git_repo',
+                                        confirm_switch: true,
+                                      })
+                                      .then((r) =>
+                                        setLegacyResults((cur) => ({
+                                          ...cur,
+                                          [botRow.agent_id]: r,
+                                        })),
+                                      )
+                                      .catch((err) =>
+                                        setError(err instanceof Error ? err.message : String(err)),
+                                      )
+                                      .finally(() => setSaving(false));
+                                  }}
+                                >
+                                  {t('workspaceGovernance.migrateConfirmBtn')}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="sand-btn"
+                                  data-size="sm"
+                                  data-testid={`legacy-rollback-btn-${botRow.agent_id}`}
+                                  disabled={saving}
+                                  onClick={() => {
+                                    setSaving(true);
+                                    void runtime
+                                      .migrateLegacyWorkspace?.(botRow.agent_id, {
+                                        rollback: true,
+                                      })
+                                      .then((r) =>
+                                        setLegacyResults((cur) => ({
+                                          ...cur,
+                                          [botRow.agent_id]: r,
+                                        })),
+                                      )
+                                      .catch((err) =>
+                                        setError(err instanceof Error ? err.message : String(err)),
+                                      )
+                                      .finally(() => setSaving(false));
+                                  }}
+                                >
+                                  {t('workspaceGovernance.rollbackMigrationBtn')}
+                                </button>
+                                {prev && (
+                                  <span data-testid={`legacy-preview-summary-${botRow.agent_id}`}>
+                                    {t('workspaceGovernance.migrationPreviewSummary', {
+                                      files: String(prev.file_count),
+                                      bytes: String(prev.total_bytes),
+                                      active: String(prev.active_session_count),
+                                    })}
+                                    {!prev.can_migrate &&
+                                      ` · ${t('workspaceGovernance.migrationBlockedActive')}`}
+                                  </span>
+                                )}
+                                {migRes && (
+                                  <span
+                                    className="sand-tool-status"
+                                    data-testid={`legacy-migrate-result-${botRow.agent_id}`}
+                                  >
+                                    {t('workspaceGovernance.migrationCompleted', {
+                                      count: String(migRes.copied_files),
+                                      backupId: migRes.backup_id,
+                                    })}
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}

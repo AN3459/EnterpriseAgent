@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 #[cfg(not(windows))]
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -17,6 +18,116 @@ use crate::{SandboxError, ShellExecRequest, ShellExecResult};
 
 #[cfg(not(windows))]
 use crate::output::{format_dual_output, read_stream_bounded};
+
+#[derive(Debug, Clone)]
+pub struct PtySandboxLaunch {
+    pub argv: Vec<String>,
+    pub env: HashMap<String, String>,
+    pub tmp_dir: PathBuf,
+    pub sandbox_mode: String,
+}
+
+#[cfg(windows)]
+pub async fn prepare_pty_sandbox_launch(
+    _command: Option<&str>,
+    _workspace_cwd: &Path,
+    _data_dir: &Path,
+    _extra_read_dirs: &[PathBuf],
+    _egress: Option<&EgressProxyBridge>,
+    require_sandbox: bool,
+) -> Result<PtySandboxLaunch, SandboxError> {
+    if require_sandbox {
+        return Err(SandboxError::Unavailable(
+            "Mandatory POSIX PTY sandbox is unavailable on this platform".into(),
+        ));
+    }
+    let tmp_dir = std::env::temp_dir();
+    Ok(PtySandboxLaunch {
+        argv: Vec::new(),
+        env: HashMap::new(),
+        tmp_dir,
+        sandbox_mode: "windows".into(),
+    })
+}
+
+#[cfg(not(windows))]
+pub async fn prepare_pty_sandbox_launch(
+    command: Option<&str>,
+    workspace_cwd: &Path,
+    data_dir: &Path,
+    extra_read_dirs: &[PathBuf],
+    egress: Option<&EgressProxyBridge>,
+    require_sandbox: bool,
+) -> Result<PtySandboxLaunch, SandboxError> {
+    let ws_canon = canon_or_self(workspace_cwd);
+    let data_canon = canon_or_self(data_dir);
+    let call_id = format!("pty_{}", uuid::Uuid::new_v4().simple());
+    let raw_tmp = std::env::temp_dir().join(format!("ea-pty-sbx-{}-{call_id}", std::process::id()));
+    std::fs::create_dir_all(&raw_tmp)?;
+    let tmp_canon = canon_or_self(&raw_tmp);
+    let sandbox_home = tmp_canon.join("home");
+    std::fs::create_dir_all(&sandbox_home)?;
+    let host_home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/Users"));
+    let host_home_canon = canon_or_self(&host_home);
+
+    let proxy_cred = if let Some(bridge) = egress {
+        Some((bridge.address(), bridge.mint_call_credential(&call_id)?))
+    } else {
+        None
+    };
+    let proxy_port = proxy_cred.as_ref().map(|(addr, _)| addr.port());
+    let sbpl = build_seatbelt_sbpl_with_options(
+        &ws_canon,
+        &data_canon,
+        &tmp_canon,
+        &host_home_canon,
+        proxy_port,
+        extra_read_dirs,
+        false,
+    );
+
+    let sandbox_exec = PathBuf::from(xai_grok_sandbox::command::detect::SANDBOX_EXEC);
+    let use_seatbelt = cfg!(target_os = "macos") && sandbox_exec.is_file();
+    if require_sandbox && !use_seatbelt {
+        let _ = std::fs::remove_dir_all(&tmp_canon);
+        return Err(SandboxError::Unavailable(
+            "Mandatory OS sandbox is unavailable for PTY session".into(),
+        ));
+    }
+
+    let inner = if let Some(cmd) = command.filter(|s| !s.trim().is_empty()) {
+        vec!["/bin/zsh".to_string(), "-lc".to_string(), cmd.to_string()]
+    } else {
+        vec!["/bin/zsh".to_string()]
+    };
+    let argv = if use_seatbelt {
+        let mut out = vec![sandbox_exec.to_string_lossy().into_owned(), "-p".to_string(), sbpl];
+        out.extend(inner);
+        out
+    } else {
+        inner
+    };
+
+    let env = build_scrubbed_env_map(
+        &tmp_canon,
+        &sandbox_home,
+        proxy_cred.as_ref().map(|(a, c)| (*a, c.proxy_url(*a))),
+        None,
+    );
+
+    Ok(PtySandboxLaunch {
+        argv,
+        env,
+        tmp_dir: tmp_canon,
+        sandbox_mode: if use_seatbelt {
+            "macos-seatbelt".into()
+        } else {
+            "unsandboxed".into()
+        },
+    })
+}
 
 /// Runs a shell command with the host's sandbox and bounded output capture.
 pub async fn run_sandboxed_shell(
@@ -72,6 +183,8 @@ async fn run_unix_shell(
     ));
     std::fs::create_dir_all(&raw_call_tmp)?;
     let tmp_canon = canon_or_self(&raw_call_tmp);
+    let sandbox_home = tmp_canon.join("home");
+    std::fs::create_dir_all(&sandbox_home)?;
     let home_dir = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/Users"));
@@ -84,22 +197,34 @@ async fn run_unix_shell(
     };
 
     let proxy_port = proxy_cred.as_ref().map(|(addr, _)| addr.port());
-    let mut sbpl = build_seatbelt_sbpl_with_reads(
+    let mut sbpl = build_seatbelt_sbpl_with_options(
         &ws_canon,
         &data_canon,
         &tmp_canon,
         &home_canon,
         proxy_port,
         &req.extra_read_dirs,
+        req.read_only,
     );
 
     if let Some(relay) = &git_relay {
         sbpl.push_str(&format!("(allow network-outbound (remote tcp \"localhost:{}\"))\n", relay.port));
     }
 
-    let use_seatbelt = cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").exists();
+    let sandbox_bin = req
+        .sandbox_exec_override
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/sandbox-exec"));
+    let use_seatbelt = cfg!(target_os = "macos") && sandbox_bin.is_file();
+    if req.require_sandbox && !use_seatbelt {
+        let _ = std::fs::remove_dir_all(&tmp_canon);
+        return Err(SandboxError::Unavailable(format!(
+            "Mandatory OS sandbox executable `{}` is unavailable; refusing unsandboxed execution",
+            sandbox_bin.display()
+        )));
+    }
     let mut cmd = if use_seatbelt {
-        let mut c = Command::new("/usr/bin/sandbox-exec");
+        let mut c = Command::new(&sandbox_bin);
         c.arg("-p").arg(&sbpl).arg("/bin/zsh").arg("-lc").arg(&req.command);
         c
     } else {
@@ -112,19 +237,10 @@ async fn run_unix_shell(
         &mut cmd,
         &ws_canon,
         &tmp_canon,
-        &home_canon,
+        &sandbox_home,
         proxy_cred.as_ref().map(|(a, c)| (*a, c.proxy_url(*a))),
+        git_relay.as_ref().map(|r| (r.local.as_str(), r.remote.as_str())),
     );
-
-    if let Some(relay) = &git_relay {
-        cmd.env("GIT_CONFIG_COUNT", "2")
-            .env("GIT_CONFIG_KEY_0", format!("url.{}.insteadOf", relay.local))
-            .env("GIT_CONFIG_VALUE_0", &relay.remote)
-            .env("GIT_CONFIG_KEY_1", format!("http.{}.proxy", relay.local))
-            .env("GIT_CONFIG_VALUE_1", "")
-            .env("NO_PROXY", "127.0.0.1")
-            .env("no_proxy", "127.0.0.1");
-    }
 
     // Detach from the controlling TTY and put child into its own session/process group so
     // timeouts/interrupts reap the whole tree and interactive prompts cannot block on /dev/tty.
@@ -218,6 +334,27 @@ pub fn build_seatbelt_sbpl_with_reads(
     egress_proxy_port: Option<u16>,
     extra_read_dirs: &[PathBuf],
 ) -> String {
+    build_seatbelt_sbpl_with_options(
+        workspace_canon,
+        data_dir_canon,
+        tmp_canon,
+        home_canon,
+        egress_proxy_port,
+        extra_read_dirs,
+        false,
+    )
+}
+
+/// Builds a strict macOS Seatbelt SBPL profile with optional workspace read-only enforcement.
+pub fn build_seatbelt_sbpl_with_options(
+    workspace_canon: &Path,
+    data_dir_canon: &Path,
+    tmp_canon: &Path,
+    home_canon: &Path,
+    egress_proxy_port: Option<u16>,
+    extra_read_dirs: &[PathBuf],
+    read_only: bool,
+) -> String {
     // Accept raw temp paths from tests/callers as well as pre-canonicalized paths from
     // `run_sandboxed_shell`; macOS resolves `/var` to `/private/var`, which would otherwise
     // break precise session-subpath exemptions.
@@ -231,6 +368,10 @@ pub fn build_seatbelt_sbpl_with_reads(
     let ssh = sbpl_escape(&home_canon.join(".ssh").to_string_lossy());
     let aws = sbpl_escape(&home_canon.join(".aws").to_string_lossy());
     let gnupg = sbpl_escape(&home_canon.join(".gnupg").to_string_lossy());
+    let host_gitconfig = sbpl_escape(&home_canon.join(".gitconfig").to_string_lossy());
+    let host_git_config_dir = sbpl_escape(&home_canon.join(".config/git").to_string_lossy());
+    let host_netrc = sbpl_escape(&home_canon.join(".netrc").to_string_lossy());
+    let host_keychains = sbpl_escape(&home_canon.join("Library/Keychains").to_string_lossy());
     let db = sbpl_escape(&data_dir_canon.join("enterprise_agent.db").to_string_lossy());
     let runtime = sbpl_escape(&data_dir_canon.join("mcp-runtime").to_string_lossy());
     let mcp_credentials = sbpl_escape(&data_dir_canon.join("mcp_credentials.json").to_string_lossy());
@@ -289,6 +430,16 @@ pub fn build_seatbelt_sbpl_with_reads(
         }
     }
 
+    let write_allow_rule = if read_only {
+        format!(
+            "         (allow file-write* (subpath \"{tmp}\") (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))"
+        )
+    } else {
+        format!(
+            "         (allow file-write* (subpath \"{ws}\") (subpath \"{tmp}\") (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))"
+        )
+    };
+
     let net_rule = match egress_proxy_port {
         // macOS Seatbelt `(remote tcp ...)` only accepts `*` or `localhost` (which covers loopback 127.0.0.1 / ::1);
         // passing a literal IP like "127.0.0.1:{port}" causes `sandbox-exec: host must be * or localhost` (exit 65).
@@ -304,9 +455,9 @@ pub fn build_seatbelt_sbpl_with_reads(
          (deny default)\n\
          (allow process* signal sysctl-read mach-lookup ipc-posix-shm* pseudo-tty)\n\
          (allow file-read*)\n\
-         (deny file-read* (subpath \"{ssh}\") (subpath \"{aws}\") (subpath \"{gnupg}\") (subpath \"{data}\"))\n\
+         (deny file-read* (subpath \"{ssh}\") (subpath \"{aws}\") (subpath \"{gnupg}\") (literal \"{host_gitconfig}\") (subpath \"{host_git_config_dir}\") (literal \"{host_netrc}\") (subpath \"{host_keychains}\") (subpath \"{data}\"))\n\
 {read_exemptions}\
-         (allow file-write* (subpath \"{ws}\") (subpath \"{tmp}\") (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))\n\
+{write_allow_rule}\n\
          (deny file-write* (subpath \"{git_hooks}\") (literal \"{git_config}\") (subpath \"{vscode}\"){extra_write_denies})\n\
          (deny file-read* file-write* (literal \"{db}\") (literal \"{db}-wal\") (literal \"{db}-shm\") (literal \"{mcp_credentials}\") (subpath \"{runtime}\"))\n\
          {net_rule}\n"
@@ -314,59 +465,95 @@ pub fn build_seatbelt_sbpl_with_reads(
 }
 
 #[cfg(not(windows))]
-fn configure_child_env(
-    cmd: &mut Command,
-    ws_canon: &Path,
+fn build_scrubbed_env_map(
     tmp_canon: &Path,
-    home_canon: &Path,
+    sandbox_home: &Path,
     proxy: Option<(SocketAddr, String)>,
-) {
+    git_relay: Option<(&str, &str)>,
+) -> HashMap<String, String> {
     let inherited_path = std::env::var("PATH")
         .unwrap_or_else(|_| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string());
     let lang = std::env::var("LANG").unwrap_or_else(|_| "en_US.UTF-8".to_string());
 
+    let mut env: HashMap<String, String> = HashMap::new();
+    env.insert("PATH".into(), inherited_path);
+    env.insert("HOME".into(), sandbox_home.to_string_lossy().into_owned());
+    env.insert("TMPDIR".into(), tmp_canon.to_string_lossy().into_owned());
+    env.insert("LANG".into(), lang);
+    env.insert("TERM".into(), "xterm-256color".into());
+    env.insert("CI".into(), "1".into());
+    env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
+    env.insert("GIT_CONFIG_GLOBAL".into(), "/dev/null".into());
+    env.insert("GIT_TEMPLATE_DIR".into(), String::new());
+    env.insert("GIT_ASKPASS".into(), String::new());
+    env.insert("SSH_ASKPASS".into(), String::new());
+    env.insert("GCM_INTERACTIVE".into(), "never".into());
+    env.insert(
+        "MPLCONFIGDIR".into(),
+        tmp_canon.join("mpl").to_string_lossy().into_owned(),
+    );
+    env.insert("PYTHONIOENCODING".into(), "utf-8".into());
+    if let Some(path) = std::env::var_os("EA_OFFICE_PYTHON").map(PathBuf::from)
+        && path.is_absolute()
+        && path.is_file()
+    {
+        env.insert("EA_OFFICE_PYTHON".into(), path.to_string_lossy().into_owned());
+    }
+
+    if let Some((_addr, proxy_url)) = proxy {
+        env.insert("HTTP_PROXY".into(), proxy_url.clone());
+        env.insert("HTTPS_PROXY".into(), proxy_url.clone());
+        env.insert("ALL_PROXY".into(), proxy_url.clone());
+        env.insert("http_proxy".into(), proxy_url.clone());
+        env.insert("https_proxy".into(), proxy_url);
+        env.insert("NO_PROXY".into(), String::new());
+    }
+
+    if let Some((local, remote)) = git_relay {
+        env.insert("GIT_CONFIG_COUNT".into(), "2".into());
+        env.insert("GIT_CONFIG_KEY_0".into(), format!("url.{local}.insteadOf"));
+        env.insert("GIT_CONFIG_VALUE_0".into(), remote.to_string());
+        env.insert("GIT_CONFIG_KEY_1".into(), format!("http.{local}.proxy"));
+        env.insert("GIT_CONFIG_VALUE_1".into(), String::new());
+        env.insert("NO_PROXY".into(), "127.0.0.1".into());
+        env.insert("no_proxy".into(), "127.0.0.1".into());
+    }
+
+    // Defense-in-depth env filter powered by `xai-grok-sandbox::command::env::EnvGlobs`
+    // ensuring no secret-shaped variables or agent sockets ever survive.
+    if let Ok(secret_globs) = xai_grok_sandbox::command::env::EnvGlobs::new(vec![
+        "*_API_KEY".to_string(),
+        "*_SECRET*".to_string(),
+        "*_TOKEN".to_string(),
+        "EA_BROKER_HEADER_*".to_string(),
+        "AWS_*".to_string(),
+        "SSH_*".to_string(),
+        "GPG_AGENT_INFO".to_string(),
+    ]) {
+        env.retain(|k, _| !secret_globs.is_match(std::ffi::OsStr::new(k)) || k == "SSH_ASKPASS");
+    }
+
+    env
+}
+
+#[cfg(not(windows))]
+fn configure_child_env(
+    cmd: &mut Command,
+    ws_canon: &Path,
+    tmp_canon: &Path,
+    sandbox_home: &Path,
+    proxy: Option<(SocketAddr, String)>,
+    git_relay: Option<(&str, &str)>,
+) {
+    let env = build_scrubbed_env_map(tmp_canon, sandbox_home, proxy, git_relay);
     cmd.current_dir(ws_canon)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env_clear()
-        .env("PATH", inherited_path)
-        .env("HOME", home_canon)
-        .env("TMPDIR", tmp_canon)
-        .env("LANG", lang)
-        .env("TERM", "xterm-256color")
-        .env("CI", "1")
-        .env("GIT_TERMINAL_PROMPT", "0");
-
-    cmd.env("MPLCONFIGDIR", tmp_canon.join("mpl"))
-        .env("PYTHONIOENCODING", "utf-8");
-    if let Some(path) = std::env::var_os("EA_OFFICE_PYTHON").map(PathBuf::from)
-        && path.is_absolute() && path.is_file()
-    {
-        cmd.env("EA_OFFICE_PYTHON", path);
-    }
-
-    // Defense-in-depth env filter powered by `xai-grok-sandbox::command::env::EnvGlobs`:
-    // ensure no secret-shaped variables ever leak into child commands even if added later.
-    if let Ok(secret_globs) = xai_grok_sandbox::command::env::EnvGlobs::new(vec![
-        "*_API_KEY".to_string(),
-        "*_SECRET*".to_string(),
-        "EA_BROKER_HEADER_*".to_string(),
-    ]) {
-        for (k, _) in std::env::vars_os() {
-            if secret_globs.is_match(&k) {
-                cmd.env_remove(&k);
-            }
-        }
-    }
-
-    if let Some((_addr, proxy_url)) = proxy {
-        cmd.env("HTTP_PROXY", &proxy_url)
-            .env("HTTPS_PROXY", &proxy_url)
-            .env("ALL_PROXY", &proxy_url)
-            .env("http_proxy", &proxy_url)
-            .env("https_proxy", &proxy_url)
-            .env("NO_PROXY", "");
+        .env_clear();
+    for (k, v) in env {
+        cmd.env(k, v);
     }
 }
 
@@ -489,14 +676,14 @@ mod tests {
         std::fs::create_dir_all(ws.path().join(".git/hooks")).unwrap();
 
         // 1. Writing inside workspace succeeds
-        let ok_req = ShellExecRequest {
-            call_id: "t1".into(),
-            command: "echo hello > ok.txt && cat ok.txt".into(),
-            workspace_cwd: ws.path().to_path_buf(),
-            data_dir: data.path().to_path_buf(),
-            timeout: std::time::Duration::from_secs(10),
-            extra_read_dirs: Vec::new(),
-        };
+        let mut ok_req = ShellExecRequest::simple(
+            "t1",
+            "echo hello > ok.txt && cat ok.txt",
+            ws.path().to_path_buf(),
+            data.path().to_path_buf(),
+            std::time::Duration::from_secs(10),
+        );
+        ok_req.require_sandbox = true;
         let ok_res = run_sandboxed_shell(ok_req, None, None, CancellationToken::new())
             .await
             .unwrap();
@@ -504,14 +691,13 @@ mod tests {
         assert!(ws.path().join("ok.txt").exists());
 
         // 2. Writing to .git/hooks/pwn fails
-        let hook_req = ShellExecRequest {
-            call_id: "t2".into(),
-            command: "echo pwn > .git/hooks/pre-commit".into(),
-            workspace_cwd: ws.path().to_path_buf(),
-            data_dir: data.path().to_path_buf(),
-            timeout: std::time::Duration::from_secs(10),
-            extra_read_dirs: Vec::new(),
-        };
+        let hook_req = ShellExecRequest::simple(
+            "t2",
+            "echo pwn > .git/hooks/pre-commit",
+            ws.path().to_path_buf(),
+            data.path().to_path_buf(),
+            std::time::Duration::from_secs(10),
+        );
         let hook_res = run_sandboxed_shell(hook_req, None, None, CancellationToken::new())
             .await
             .unwrap();
@@ -520,33 +706,69 @@ mod tests {
 
         // 3. Writing outside workspace fails
         let out_target = outside.path().join("escape.txt");
-        let esc_req = ShellExecRequest {
-            call_id: "t3".into(),
-            command: format!("echo escape > '{}'", out_target.display()),
-            workspace_cwd: ws.path().to_path_buf(),
-            data_dir: data.path().to_path_buf(),
-            timeout: std::time::Duration::from_secs(10),
-            extra_read_dirs: Vec::new(),
-        };
+        let esc_req = ShellExecRequest::simple(
+            "t3",
+            format!("echo escape > '{}'", out_target.display()),
+            ws.path().to_path_buf(),
+            data.path().to_path_buf(),
+            std::time::Duration::from_secs(10),
+        );
         let esc_res = run_sandboxed_shell(esc_req, None, None, CancellationToken::new())
             .await
             .unwrap();
         assert_ne!(esc_res.exit_code, 0);
         assert!(!out_target.exists());
 
-        // 4. Child environment is scrubbed of sensitive keys
-        let env_req = ShellExecRequest {
-            call_id: "t4".into(),
-            command: "printenv DEEPSEEK_API_KEY || echo SCRUBBED".into(),
-            workspace_cwd: ws.path().to_path_buf(),
-            data_dir: data.path().to_path_buf(),
-            timeout: std::time::Duration::from_secs(10),
-            extra_read_dirs: Vec::new(),
-        };
+        // 4. Child environment is scrubbed of sensitive keys & host HOME
+        let env_req = ShellExecRequest::simple(
+            "t4",
+            "printenv DEEPSEEK_API_KEY || echo SCRUBBED; echo HOME_IS=$HOME; printenv GIT_CONFIG_GLOBAL",
+            ws.path().to_path_buf(),
+            data.path().to_path_buf(),
+            std::time::Duration::from_secs(10),
+        );
         let env_res = run_sandboxed_shell(env_req, None, None, CancellationToken::new())
             .await
             .unwrap();
         assert!(env_res.llm_output.contains("SCRUBBED"));
+        assert!(env_res.llm_output.contains("GIT_CONFIG_GLOBAL=/dev/null") || env_res.llm_output.contains("/dev/null"));
+        assert!(env_res.llm_output.contains("ea-sbx-"), "expected sandbox HOME: {}", env_res.llm_output);
+
+        // 5. Read-only mode blocks workspace file writes while allowing read-only inspection
+        let mut ro_req = ShellExecRequest::simple(
+            "t5_ro",
+            "cat ok.txt && echo mut > ro_blocked.txt",
+            ws.path().to_path_buf(),
+            data.path().to_path_buf(),
+            std::time::Duration::from_secs(10),
+        );
+        ro_req.require_sandbox = true;
+        ro_req.read_only = true;
+        let ro_res = run_sandboxed_shell(ro_req, None, None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_ne!(ro_res.exit_code, 0);
+        assert!(ro_res.llm_output.contains("hello"));
+        assert!(!ws.path().join("ro_blocked.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn mandatory_sandbox_fails_closed_when_sandbox_exec_missing() {
+        let ws = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut req = ShellExecRequest::simple(
+            "t_fail_closed",
+            "echo should_not_run",
+            ws.path().to_path_buf(),
+            data.path().to_path_buf(),
+            std::time::Duration::from_secs(5),
+        );
+        req.require_sandbox = true;
+        req.sandbox_exec_override = Some(PathBuf::from("/nonexistent/sandbox-exec-missing"));
+        let err = run_sandboxed_shell(req, None, None, CancellationToken::new())
+            .await
+            .expect_err("must fail closed when mandatory sandbox binary is unavailable");
+        assert!(matches!(err, SandboxError::Unavailable(_)));
     }
 
     #[tokio::test]
@@ -572,14 +794,13 @@ mod tests {
         ));
         let bridge = EgressProxyBridge::start(policy, false).await.unwrap();
 
-        let req = ShellExecRequest {
-            call_id: "t_proxy_tcp".into(),
-            command: "echo SANDBOX_PROXY_READY && python3 -c \"import os,socket,urllib.parse; p=urllib.parse.urlparse(os.environ['HTTP_PROXY']); s=socket.create_connection((p.hostname,p.port),2); s.close(); print('PROXY_TCP_OK')\"".into(),
-            workspace_cwd: ws.path().to_path_buf(),
-            data_dir: data.path().to_path_buf(),
-            timeout: std::time::Duration::from_secs(10),
-            extra_read_dirs: Vec::new(),
-        };
+        let req = ShellExecRequest::simple(
+            "t_proxy_tcp",
+            "echo SANDBOX_PROXY_READY && python3 -c \"import os,socket,urllib.parse; p=urllib.parse.urlparse(os.environ['HTTP_PROXY']); s=socket.create_connection((p.hostname,p.port),2); s.close(); print('PROXY_TCP_OK')\"",
+            ws.path().to_path_buf(),
+            data.path().to_path_buf(),
+            std::time::Duration::from_secs(10),
+        );
         let res = run_sandboxed_shell(req, Some(&bridge), None, CancellationToken::new())
             .await
             .unwrap();

@@ -76,9 +76,10 @@ export function createCoordinatorHandlers(deps: {
         title: typeof args.title === 'string' ? args.title : null,
         mode: args.mode as AgentMode | undefined,
         security: args.security as SecurityPreset | undefined,
-        provider: args.provider as ProviderConfig | undefined,
-        use_worktree: typeof args.useWorktree === 'boolean' ? args.useWorktree : undefined,
-      };
+      provider: args.provider as ProviderConfig | undefined,
+      use_worktree: typeof args.useWorktree === 'boolean' ? args.useWorktree : undefined,
+      ...(typeof args.projectId === 'string' && args.projectId ? { project_id: args.projectId } : {}),
+    };
       const meta = agentId
         ? await http.post<SessionMeta>(
             `/api/agents/${encodeURIComponent(agentId)}/sessions`,

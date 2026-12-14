@@ -47,6 +47,17 @@ import type {
   ToolEnvMigrationPreview,
   SaveDepartmentProfileResponse,
   SaveAgentToolBindingResponse,
+  WorkspaceKind,
+  BotWorkspaceConfig,
+  WorkspaceDiagnosticReport,
+  ProjectRootEntry,
+  DepartmentProjectView,
+  ProjectMemberView,
+  ProjectChangeSetPreview,
+  ProjectPublishResult,
+  LegacyWorkspaceMigrationPreview,
+  LegacyWorkspaceMigrationResult,
+  GitRemoteApprovalView,
 } from '../ea-types.js';
 import { rpcNumber } from '../ipc/schema.js';
 import {
@@ -183,6 +194,15 @@ export function createBotMethods() {
         expected_revision: rpcNumber(),
         job_code: nonBlankString,
         workspace_policy: rpcEnum('WorkspacePolicy', ['isolated', 'shared'] as const),
+        workspace_kind: rpcOptional(
+          rpcEnum('WorkspaceKind', [
+            'document_dir',
+            'managed_git_repo',
+            'authorized_project_copy',
+            'legacy_shared',
+          ] as const),
+        ),
+        default_project_id: rpcOptional(rpcNullable(rpcString())),
       }))),
       tool_binding: rpcOptional(rpcNullable(toolBindingArgField)),
     }),
@@ -313,6 +333,15 @@ export function createBotMethods() {
         expected_revision: rpcNumber(),
         job_code: nonBlankString,
         workspace_policy: rpcEnum('WorkspacePolicy', ['isolated', 'shared'] as const),
+        workspace_kind: rpcOptional(
+          rpcEnum('WorkspaceKind', [
+            'document_dir',
+            'managed_git_repo',
+            'authorized_project_copy',
+            'legacy_shared',
+          ] as const),
+        ),
+        default_project_id: rpcOptional(rpcNullable(rpcString())),
       }))),
       tool_binding: rpcOptional(rpcNullable(toolBindingArgField)),
     }),
@@ -355,6 +384,15 @@ export function createBotMethods() {
         expected_revision: rpcNumber(),
         job_code: nonBlankString,
         workspace_policy: rpcEnum('WorkspacePolicy', ['isolated', 'shared'] as const),
+        workspace_kind: rpcOptional(
+          rpcEnum('WorkspaceKind', [
+            'document_dir',
+            'managed_git_repo',
+            'authorized_project_copy',
+            'legacy_shared',
+          ] as const),
+        ),
+        default_project_id: rpcOptional(rpcNullable(rpcString())),
       }))),
     }),
     listAgentTasks: rpcMethod<AgentTaskView[]>().args({
@@ -532,6 +570,108 @@ export function createBotMethods() {
     applyToolEnvMigration: rpcMethod<ToolEnvMigrationPreview>().args({
       overwrite_conflicts: rpcBoolean(),
       change_reason: rpcString(),
+    }),
+    listProjectRoots: rpcMethod<ProjectRootEntry[]>().noArgs,
+    listDepartmentProjects: rpcMethod<DepartmentProjectView[]>().args({
+      departmentId: nonBlankString,
+    }),
+    createDepartmentProject: rpcMethod<{ project_id: string; name: string; write_policy: string }>().args({
+      departmentId: nonBlankString,
+      resource_id: nonBlankString,
+      name: rpcOptional(rpcString()),
+      write_policy: rpcOptional(rpcString()),
+      agents: rpcArray(nonBlankString),
+      members: rpcArray(rpcObject({ principal_id: nonBlankString, role: nonBlankString })),
+    }),
+    updateDepartmentProject: rpcMethod<{ project_id: string; name: string; write_policy: string }>().args({
+      projectId: nonBlankString,
+      name: rpcOptional(rpcString()),
+      write_policy: rpcOptional(rpcString()),
+      allowed_bots: rpcOptional(rpcArray(nonBlankString)),
+    }),
+    upsertProjectMember: rpcMethod<ProjectMemberView>().args({
+      projectId: nonBlankString,
+      principal_id: nonBlankString,
+      role: nonBlankString,
+    }),
+    removeProjectMember: rpcMethod<{ deleted: boolean }>().args({
+      projectId: nonBlankString,
+      memberId: nonBlankString,
+    }),
+    getBotWorkspaceConfig: rpcMethod<BotWorkspaceConfig>().args({
+      agentId: agentIdField,
+    }),
+    updateBotWorkspaceConfig: rpcMethod<BotWorkspaceConfig>().args({
+      agentId: agentIdField,
+      workspace_kind: rpcEnum('WorkspaceKind', [
+        'document_dir',
+        'managed_git_repo',
+        'authorized_project_copy',
+        'legacy_shared',
+      ] as const),
+      default_project_id: rpcOptional(rpcNullable(rpcString())),
+      pinned_baseline_ref: rpcOptional(rpcNullable(rpcString())),
+      author_name: rpcOptional(rpcString()),
+      author_email: rpcOptional(rpcString()),
+      allow_remote_git: rpcOptional(rpcBoolean()),
+    }),
+    diagnoseWorkspace: rpcMethod<WorkspaceDiagnosticReport>().args({
+      agentId: rpcOptional(agentIdField),
+      sessionId: rpcOptional(nonBlankString),
+      workspace_kind: rpcOptional(
+        rpcEnum('WorkspaceKind', [
+          'document_dir',
+          'managed_git_repo',
+          'authorized_project_copy',
+          'legacy_shared',
+        ] as const),
+      ),
+      job_code: rpcOptional(rpcString()),
+      mode: rpcOptional(agentModeField),
+      probe_write: rpcOptional(rpcBoolean()),
+    }),
+    getSessionProjectChanges: rpcMethod<ProjectChangeSetPreview>().args({
+      sessionId: nonBlankString,
+    }),
+    publishSessionProjectChanges: rpcMethod<ProjectPublishResult>().args({
+      sessionId: nonBlankString,
+      changes: rpcOptional(
+        rpcArray(
+          rpcObject({
+            relative_path: nonBlankString,
+            expected_root_digest: rpcOptional(rpcNullable(rpcString())),
+            expected_copy_digest: rpcOptional(rpcNullable(rpcString())),
+          }),
+        ),
+      ),
+      confirm_merge: rpcOptional(rpcBoolean()),
+    }),
+    getLegacyWorkspaceMigrationPreview: rpcMethod<LegacyWorkspaceMigrationPreview>().args({
+      agentId: agentIdField,
+    }),
+    migrateLegacyWorkspace: rpcMethod<LegacyWorkspaceMigrationResult>().args({
+      agentId: agentIdField,
+      target_kind: rpcOptional(
+        rpcEnum('WorkspaceKind', [
+          'document_dir',
+          'managed_git_repo',
+          'authorized_project_copy',
+          'legacy_shared',
+        ] as const),
+      ),
+      confirm_switch: rpcOptional(rpcBoolean()),
+      force_drain: rpcOptional(rpcBoolean()),
+      rollback: rpcOptional(rpcBoolean()),
+    }),
+    listGitRemoteApprovals: rpcMethod<GitRemoteApprovalView[]>().args({
+      sessionId: nonBlankString,
+    }),
+    decideGitRemoteApproval: rpcMethod<GitRemoteApprovalView>().args({
+      sessionId: nonBlankString,
+      approvalId: nonBlankString,
+      action: rpcEnum('GitRemoteAction', ['approve', 'reject', 'revoke'] as const),
+      reason: rpcOptional(rpcString()),
+      allow_protected_branch: rpcOptional(rpcBoolean()),
     }),
   };
 }

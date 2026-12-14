@@ -751,6 +751,9 @@ pub async fn ensure_group_worker_session(
             system_prompt_variant: None,
             tool_policy_revision: None,
             tool_authz_check: None,
+            git_push_authz: None,
+            require_sandbox: department.is_some()
+                && (cfg!(target_os = "macos") || cfg!(target_os = "windows")),
         },
         state.llm.clone(),
         Arc::new(|_| {}),

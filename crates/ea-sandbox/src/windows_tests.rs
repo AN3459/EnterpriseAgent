@@ -22,14 +22,14 @@ impl Workspace {
         fs::write(&attachment, "attachment body").unwrap();
         let secret = sibling.join("private.txt");
         fs::write(&secret, "other session").unwrap();
-        let req = ShellExecRequest {
-            call_id: "windows-test".into(),
-            command: String::new(),
-            workspace_cwd: workspace,
-            data_dir: data,
-            timeout: Duration::from_secs(15),
-            extra_read_dirs: vec![attachments, sibling],
-        };
+        let mut req = ShellExecRequest::simple(
+            "windows-test",
+            "",
+            workspace,
+            data,
+            Duration::from_secs(15),
+        );
+        req.extra_read_dirs = vec![attachments, sibling];
         Self {
             _root: root,
             req,

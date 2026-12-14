@@ -100,6 +100,14 @@ pub type ApprovalNotifyFn = Arc<dyn Fn(ApprovalNotice) + Send + Sync>;
 /// discovery, and subagent/routine step. Returns `Err(reason)` when blocked.
 pub type ToolAuthzFn = Arc<dyn Fn(&str, &Value) -> Result<(), String> + Send + Sync>;
 
+/// Live server-side remote Git push approval verifier evaluated by the host Git relay.
+/// Arguments: `(repo, target_ref, new_sha)`.
+/// - `Ok(true)`: valid SHA-bound approval ticket consumed; proceed immediately.
+/// - `Ok(false)`: no ticket present; caller may fall back to interactive approval when enabled.
+/// - `Err(reason)`: hard deny (protected branch, expired, revoked, or SHA mismatch).
+pub type GitPushAuthzFn =
+    Arc<dyn Fn(&str, Option<&str>, Option<&str>) -> Result<bool, String> + Send + Sync>;
+
 pub struct ToolExecEnv {
     pub session_id: String,
     pub turn_id: String,
@@ -145,6 +153,10 @@ pub struct ToolExecEnv {
     pub allowed_tool_names: Option<Arc<HashSet<String>>>,
     /// Live runtime authorization hook intersecting session, dept ceiling, bot binding & MCP target.
     pub tool_authz_check: Option<ToolAuthzFn>,
+    /// Live host-side remote Git push ticket validator for sandboxed `git push`.
+    pub git_push_authz: Option<GitPushAuthzFn>,
+    /// Refuse shell/PTY execution when mandatory OS sandboxing is unavailable.
+    pub require_sandbox: bool,
     pub emit: EmitFn,
     pub request_approval: ApprovalWaiterFn,
     pub pending_input_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -349,7 +361,14 @@ async fn execute_single_tool_with_images(
         speaker: env.default_speaker.clone(),
     });
 
-    if env.mode == AgentMode::Plan && mutating {
+    let allow_plan_readonly_git = env.mode == AgentMode::Plan
+        && call.name == "run_shell"
+        && args
+            .get("command")
+            .and_then(|v| v.as_str())
+            .is_some_and(shell_pty::is_read_only_git_query);
+
+    if env.mode == AgentMode::Plan && mutating && !allow_plan_readonly_git {
         let msg = format!(
             "BLOCKED: Session is in read-only Plan Mode (`{}` is disabled). Inspect files read-only or instruct the user to switch to Execute Mode.",
             call.name
@@ -583,6 +602,8 @@ pub(crate) mod tests {
             provider: ProviderConfig::mock_default(),
             allowed_tool_names: None,
             tool_authz_check: None,
+            git_push_authz: None,
+            require_sandbox: false,
             emit,
             request_approval: req_apr,
             pending_input_check: None,
@@ -1106,5 +1127,74 @@ rl.on('line', (line) => {
             assert!(!out.contains("other session secret"));
             assert!(!out.contains("bot-secret"));
         }
+    }
+
+    #[tokio::test]
+    async fn plan_mode_allows_readonly_git_query_and_blocks_mutating_shell_and_pty() {
+        assert!(shell_pty::is_read_only_git_query("git status --short"));
+        assert!(shell_pty::is_read_only_git_query("git log -n 5 --oneline"));
+        assert!(shell_pty::is_read_only_git_query("git diff HEAD~1"));
+        assert!(shell_pty::is_read_only_git_query("git branch --list"));
+        assert!(!shell_pty::is_read_only_git_query("git commit -m x"));
+        assert!(!shell_pty::is_read_only_git_query("git status && touch pwn"));
+        assert!(!shell_pty::is_read_only_git_query("git -c core.pager=sh log"));
+        assert!(!shell_pty::is_read_only_git_query("git branch rogue-branch"));
+
+        let data = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(ws.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "{init:?}");
+
+        let mut env = make_test_env(data.path(), ws.path(), None, McpInheritance::None);
+        env.mode = AgentMode::Plan;
+        if cfg!(target_os = "macos") {
+            env.require_sandbox = true;
+        }
+
+        let (ro_out, ro_mod) = execute_single_tool(
+            &env,
+            &ToolCallSpec {
+                id: "plan_git_status".into(),
+                name: "run_shell".into(),
+                arguments: json!({"command": "git status --short"}).to_string(),
+            },
+        )
+        .await;
+        assert!(!ro_mod);
+        assert!(
+            !ro_out.contains("BLOCKED:"),
+            "Plan mode should allow read-only git status: {ro_out}"
+        );
+
+        let (mut_out, mut_mod) = execute_single_tool(
+            &env,
+            &ToolCallSpec {
+                id: "plan_mut".into(),
+                name: "run_shell".into(),
+                arguments: json!({"command": "touch rogue.txt"}).to_string(),
+            },
+        )
+        .await;
+        assert!(!mut_mod);
+        assert!(mut_out.contains("BLOCKED:"));
+        assert!(!ws.path().join("rogue.txt").exists());
+
+        let (pty_out, pty_mod) = execute_single_tool(
+            &env,
+            &ToolCallSpec {
+                id: "plan_pty".into(),
+                name: "pty_exec_or_open".into(),
+                arguments: json!({"command": "pwd"}).to_string(),
+            },
+        )
+        .await;
+        assert!(!pty_mod);
+        assert!(pty_out.contains("BLOCKED:"));
     }
 }

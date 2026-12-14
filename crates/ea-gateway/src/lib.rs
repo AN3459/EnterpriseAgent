@@ -34,6 +34,7 @@ mod dispatch;
 pub mod workflow_host;
 mod workspace_resolver;
 mod project_workspace;
+pub mod workspace_provisioner;
 mod knowledge;
 mod artifacts;
 use workspace_resolver::WorkspaceResolver;
@@ -126,6 +127,8 @@ pub struct GatewayState {
     /// Per-agent Dream mutexes prevent concurrent summary rewrites.
     group_batches: DashMap<String, group_room::SummaryBatch>,
     pub dream_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// Per-workspace filesystem provisioning mutexes serialize repo/worktree setup.
+    pub workspace_locks: DashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>,
     pub self_weak: std::sync::Weak<GatewayState>,
     pub notifications: Arc<notifications::NotificationStore>,
     pub proactive: Arc<proactive::ProactiveDeliveryService>,
@@ -273,6 +276,7 @@ impl GatewayState {
             global_events_tx: tokio::sync::broadcast::channel(256).0,
             global_event_seq: std::sync::atomic::AtomicU64::new(1),
             dream_locks: DashMap::new(),
+            workspace_locks: DashMap::new(),
             group_batches: DashMap::new(),
             self_weak: weak.clone(),
             accepting_work: std::sync::atomic::AtomicBool::new(true),
@@ -536,12 +540,22 @@ impl GatewayState {
             (base_cwd.clone(), None)
         };
 
-        if let Some(project) = &project_id {
+        let mut effective_project_id = project_id;
+        if effective_project_id.is_none()
+            && department_id.is_some()
+            && let Some(agent) = agent_profile.as_ref()
+            && let Ok(ws_cfg) = self.resolve_bot_workspace_config(&agent.id)
+            && ws_cfg.workspace_kind == ea_protocol::WorkspaceKind::AuthorizedProjectCopy
+        {
+            effective_project_id = ws_cfg.default_project_id;
+        }
+        if let Some(project) = &effective_project_id {
             let dept = department_id.as_deref().ok_or_else(|| anyhow::anyhow!("Department required"))?;
             let agent = agent_id.as_deref().ok_or_else(|| anyhow::anyhow!("Team Bot required"))?;
             self.prepare_project(project,dept,agent,&caller.id,&session_id,&effective_cwd)
                 .map_err(|_|anyhow::anyhow!("Project unavailable"))?;
         }
+        let project_id = effective_project_id;
         let effective_mode = if viewer_role == Some(ea_protocol::BotAccessRole::Viewer) {
             AgentMode::Plan
         } else {
@@ -569,7 +583,7 @@ impl GatewayState {
             .map(|a| self.agent_store.build_egress_header_map(&a.id))
             .unwrap_or_default();
 
-        let meta = SessionMeta {
+        let mut meta = SessionMeta {
             session_id: session_id.clone(),
             title: title.filter(|t| !t.trim().is_empty()).unwrap_or(default_title),
             cwd: effective_cwd,
@@ -599,9 +613,16 @@ impl GatewayState {
             tool_schema_hash: None,
             tool_policy_revision: None,
             pinned_tool_ids: None,
+            workspace_kind: None,
+            baseline_sha: None,
+            task_branch: None,
+            git_initialized: None,
         };
 
         anyhow::ensure!(self.project_access(&meta,&caller.id,false),"Project access denied");
+        if meta.department_id.is_some() || meta.agent_kind == Some(AgentKind::TeamBot) {
+            self.provision_session_workspace(&mut meta).await?;
+        }
         self.session_store.upsert(&meta)?;
 
         let skill_job_code = department_id
@@ -627,6 +648,13 @@ impl GatewayState {
                 meta.caller_id.clone(),
             )
         });
+        let git_push_authz = (meta.department_id.is_some() || meta.agent_kind == Some(AgentKind::TeamBot))
+            .then(|| self.self_weak.upgrade().map(|gw| gw.build_git_push_authz_hook(meta.session_id.clone())))
+            .flatten();
+        let require_sandbox = (meta.department_id.is_some()
+            || meta.agent_kind == Some(AgentKind::TeamBot)
+            || cfg.enterprise.mode == ea_protocol::DeploymentMode::Enterprise)
+            && (cfg!(target_os = "macos") || cfg!(target_os = "windows"));
         let store_ref = self.session_store.clone();
         let handle = SessionHandle::spawn(
             meta.clone(),
@@ -677,6 +705,8 @@ impl GatewayState {
                 system_prompt_variant: resolved_tools.system_prompt_variant,
                 tool_policy_revision: Some(resolved_tools.policy_revision),
                 tool_authz_check,
+                git_push_authz,
+                require_sandbox,
             },
             self.llm.clone(),
             Arc::new(move |updated| {
@@ -886,6 +916,13 @@ impl GatewayState {
                 meta.caller_id.clone(),
             )
         });
+        let git_push_authz = (meta.department_id.is_some() || meta.agent_kind == Some(AgentKind::TeamBot))
+            .then(|| self.self_weak.upgrade().map(|gw| gw.build_git_push_authz_hook(meta.session_id.clone())))
+            .flatten();
+        let require_sandbox = (meta.department_id.is_some()
+            || meta.agent_kind == Some(AgentKind::TeamBot)
+            || cfg.enterprise.mode == ea_protocol::DeploymentMode::Enterprise)
+            && (cfg!(target_os = "macos") || cfg!(target_os = "windows"));
         let store_ref = self.session_store.clone();
         let handle = SessionHandle::spawn(
             meta,
@@ -936,6 +973,8 @@ impl GatewayState {
                 system_prompt_variant: resolved_tools.system_prompt_variant,
                 tool_policy_revision: Some(resolved_tools.policy_revision),
                 tool_authz_check,
+                git_push_authz,
+                require_sandbox,
             },
             self.llm.clone(),
             Arc::new(move |updated| {
@@ -2379,6 +2418,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .merge(proactive::routes())
         .merge(artifacts::routes())
         .merge(project_workspace::routes())
+        .merge(workspace_provisioner::routes())
         .merge(knowledge::routes())
         .merge(execution_service::routes())
         .merge(identities::routes())
@@ -5313,14 +5353,14 @@ mod tests {
 
         if cfg!(target_os = "macos") && std::path::Path::new("/usr/bin/sandbox-exec").exists() {
             let run = |command: String| {
-                let req = ea_sandbox::ShellExecRequest {
-                    call_id: "att_sandbox".into(),
+                let mut req = ea_sandbox::ShellExecRequest::simple(
+                    "att_sandbox",
                     command,
-                    workspace_cwd: ws.path().to_path_buf(),
-                    data_dir: data.path().to_path_buf(),
-                    extra_read_dirs: vec![attachments_dir.clone()],
-                    timeout: std::time::Duration::from_secs(10),
-                };
+                    ws.path().to_path_buf(),
+                    data.path().to_path_buf(),
+                    std::time::Duration::from_secs(10),
+                );
+                req.extra_read_dirs = vec![attachments_dir.clone()];
                 ea_sandbox::seatbelt::run_sandboxed_shell(
                     req,
                     None,

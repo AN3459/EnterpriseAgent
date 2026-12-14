@@ -77,6 +77,16 @@ import type {
   UserPushEvent,
   WorktreeApplyOutcome,
   WorktreeDiffPayload,
+  BotWorkspaceConfig,
+  WorkspaceDiagnosticReport,
+  ProjectRootEntry,
+  DepartmentProjectView,
+  ProjectMemberView,
+  ProjectChangeSetPreview,
+  ProjectPublishResult,
+  LegacyWorkspaceMigrationPreview,
+  LegacyWorkspaceMigrationResult,
+  GitRemoteApprovalView,
 } from '../../shared/ea-types.js';
 import { buildDefaultGroupName } from '../chat-composer-draft-flow/attachments.js';
 import type { AppRoute, BotConfigurationTab } from '../../shared/link-registry/index.js';
@@ -1375,6 +1385,7 @@ export class AppRuntime {
     mode?: AgentMode;
     security?: SecurityPreset;
     useWorktree?: boolean;
+    projectId?: string;
   }): Promise<SessionMeta> {
     const created = await this.requireCoordinator().createAgentSession({
       agentId: input.agentId,
@@ -1383,6 +1394,7 @@ export class AppRuntime {
       mode: input.mode,
       security: input.security,
       useWorktree: input.useWorktree,
+      projectId: input.projectId,
     });
     this.appStore.update((prev) => ({
       ...prev,
@@ -2309,6 +2321,108 @@ export class AppRuntime {
     });
     await this.refreshRosterAndSessions().catch(() => {});
     return res;
+  }
+
+  async listProjectRoots(): Promise<ProjectRootEntry[]> {
+    return this.mainRpc.listProjectRoots();
+  }
+
+  async listDepartmentProjects(departmentId: string): Promise<DepartmentProjectView[]> {
+    return this.mainRpc.listDepartmentProjects({ departmentId });
+  }
+
+  async createDepartmentProject(
+    departmentId: string,
+    payload: Omit<MainArguments<'createDepartmentProject'>, 'departmentId'>,
+  ): Promise<{ project_id: string; name: string; write_policy: string }> {
+    return this.mainRpc.createDepartmentProject({ departmentId, ...payload });
+  }
+
+  async updateDepartmentProject(
+    projectId: string,
+    payload: Omit<MainArguments<'updateDepartmentProject'>, 'projectId'>,
+  ): Promise<{ project_id: string; name: string; write_policy: string }> {
+    return this.mainRpc.updateDepartmentProject({ projectId, ...payload });
+  }
+
+  async upsertProjectMember(
+    projectId: string,
+    principalId: string,
+    role: string,
+  ): Promise<ProjectMemberView> {
+    return this.mainRpc.upsertProjectMember({
+      projectId,
+      principal_id: principalId,
+      role,
+    });
+  }
+
+  async removeProjectMember(projectId: string, memberId: string): Promise<{ deleted: boolean }> {
+    return this.mainRpc.removeProjectMember({ projectId, memberId });
+  }
+
+  async getBotWorkspaceConfig(agentId: string): Promise<BotWorkspaceConfig> {
+    return this.mainRpc.getBotWorkspaceConfig({ agentId });
+  }
+
+  async updateBotWorkspaceConfig(
+    agentId: string,
+    payload: Omit<MainArguments<'updateBotWorkspaceConfig'>, 'agentId'>,
+  ): Promise<BotWorkspaceConfig> {
+    const updated = await this.mainRpc.updateBotWorkspaceConfig({ agentId, ...payload });
+    this.handleAgentStateChanged(agentId, ['workspaceConfig']);
+    return updated;
+  }
+
+  async diagnoseWorkspace(
+    payload: MainArguments<'diagnoseWorkspace'>,
+  ): Promise<WorkspaceDiagnosticReport> {
+    return this.mainRpc.diagnoseWorkspace(payload);
+  }
+
+  async getSessionProjectChanges(sessionId: string): Promise<ProjectChangeSetPreview> {
+    return this.mainRpc.getSessionProjectChanges({ sessionId });
+  }
+
+  async publishSessionProjectChanges(
+    sessionId: string,
+    payload?: Omit<MainArguments<'publishSessionProjectChanges'>, 'sessionId'>,
+  ): Promise<ProjectPublishResult> {
+    return this.mainRpc.publishSessionProjectChanges({ sessionId, ...payload });
+  }
+
+  async getLegacyWorkspaceMigrationPreview(
+    agentId: string,
+  ): Promise<LegacyWorkspaceMigrationPreview> {
+    return this.mainRpc.getLegacyWorkspaceMigrationPreview({ agentId });
+  }
+
+  async migrateLegacyWorkspace(
+    agentId: string,
+    payload: Omit<MainArguments<'migrateLegacyWorkspace'>, 'agentId'>,
+  ): Promise<LegacyWorkspaceMigrationResult> {
+    const res = await this.mainRpc.migrateLegacyWorkspace({ agentId, ...payload });
+    await this.refreshDepartments().catch(() => []);
+    this.handleAgentStateChanged(agentId, ['workspaceConfig']);
+    return res;
+  }
+
+  async listGitRemoteApprovals(sessionId: string): Promise<GitRemoteApprovalView[]> {
+    return this.mainRpc.listGitRemoteApprovals({ sessionId });
+  }
+
+  async decideGitRemoteApproval(
+    sessionId: string,
+    approvalId: string,
+    action: 'approve' | 'reject' | 'revoke',
+    options?: { reason?: string; allow_protected_branch?: boolean },
+  ): Promise<GitRemoteApprovalView> {
+    return this.mainRpc.decideGitRemoteApproval({
+      sessionId,
+      approvalId,
+      action,
+      ...options,
+    });
   }
 
   private async refreshSkillsCatalog(): Promise<void> {

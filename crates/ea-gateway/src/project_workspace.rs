@@ -5,13 +5,18 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post, put},
 };
-use ea_protocol::{PrincipalRecord, SessionMeta, SystemRole};
-use rusqlite::params;
+use ea_protocol::{
+    DepartmentProjectView, PrincipalRecord, ProjectChangeSetPreview, ProjectFileChange,
+    ProjectMemberView, ProjectPublishResult, ProjectPublishSelection, SessionMeta, SystemRole,
+    now_ms,
+};
+use rusqlite::{TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Component, Path as FsPath, PathBuf},
     sync::Arc,
@@ -34,9 +39,13 @@ fn it(s: &GatewayState, h: &HeaderMap) -> Result<PrincipalRecord> {
 pub fn routes() -> Router<Arc<GatewayState>> {
     Router::new()
         .route("/api/project-roots", get(roots))
-        .route("/api/departments/{dept}/projects", post(create))
+        .route("/api/departments/{dept}/projects", get(list_dept_projects).post(create))
+        .route("/api/projects/{project}", patch(update_project))
+        .route("/api/projects/{project}/members", put(upsert_member))
         .route("/api/projects/{project}/members/{member}", delete(remove))
         .route("/api/sessions/{id}/project-file", get(preview).put(publish))
+        .route("/api/sessions/{id}/project-changes", get(preview_changes))
+        .route("/api/sessions/{id}/project-changes/publish", post(publish_changes))
 }
 
 fn configured(s: &GatewayState) -> Vec<(String, PathBuf)> {
@@ -65,6 +74,23 @@ async fn roots(State(s): State<Arc<GatewayState>>, h: HeaderMap) -> Result<Json<
             .collect::<Vec<_>>()
     )))
 }
+fn normalize_project_role(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "owner" => Some("owner"),
+        "editor" | "writer" => Some("editor"),
+        "viewer" | "reader" => Some("viewer"),
+        _ => None,
+    }
+}
+
+fn require_dept_or_system_admin(s: &GatewayState, h: &HeaderMap, dept: &str) -> Result<PrincipalRecord> {
+    let actor = signed(s, h)?;
+    if actor.system_role == SystemRole::SystemAdmin || s.departments.is_department_admin(dept, &actor) {
+        return Ok(actor);
+    }
+    Err(deny())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Member {
@@ -75,6 +101,10 @@ struct Member {
 #[serde(deny_unknown_fields)]
 struct Create {
     resource_id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    write_policy: Option<String>,
     agents: Vec<String>,
     members: Vec<Member>,
 }
@@ -85,27 +115,268 @@ async fn create(
     Json(req): Json<Create>,
 ) -> Result<Json<Value>> {
     it(&s, &h)?;
-    if !configured(&s).iter().any(|(id, _)| id == &req.resource_id)
-        || req.agents.is_empty()
-        || req.members.is_empty()
-    {
+    let Some((_, root_path)) = configured(&s).into_iter().find(|(id, _)| id == &req.resource_id)
+    else {
+        return Err(deny());
+    };
+    if req.agents.is_empty() || req.members.is_empty() {
         return Err(deny());
     }
+    let write_policy = match req.write_policy.as_deref() {
+        None => "publish_via_copy",
+        Some("read_only") => "read_only",
+        Some("publish_via_copy") => "publish_via_copy",
+        Some(_) => return Err(deny()),
+    };
+    let project_name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            root_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Project")
+                .to_string()
+        });
     let project = format!("project_{}", uuid::Uuid::new_v4().simple());
+    let now = now_ms();
     let mut c = s.departments.database();
     let tx = c
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| conflict())?;
     if tx.execute("INSERT INTO projects(id,department_id,owner_principal_id,repository_resource_id,status)
  SELECT ?1,id,owner_principal_id,?2,'active' FROM departments WHERE id=?3 AND status='active'",params![project,req.resource_id,dept]).map_err(|_|conflict())?!=1{return Err(deny())}
+    tx.execute(
+        "INSERT INTO project_metadata(project_id, name, write_policy, created_at_ms) VALUES(?1, ?2, ?3, ?4)",
+        params![project, project_name, write_policy, now],
+    )
+    .map_err(|_| conflict())?;
     for agent in req.agents {
         if tx.execute("INSERT INTO project_bots SELECT ?1,agent_id FROM department_bots WHERE department_id=?2 AND agent_id=?3 AND status='active' AND workspace_policy='isolated'",params![project,dept,agent]).map_err(|_|conflict())?!=1{return Err(deny())}
     }
     for m in req.members {
-        if !matches!(m.role.as_str(),"editor"|"viewer"|"owner") || tx.execute("INSERT INTO project_members SELECT ?1,principal_id,?2 FROM department_members WHERE department_id=?3 AND principal_id=?4 AND status='active'",params![project,m.role,dept,m.principal_id]).map_err(|_|conflict())?!=1{return Err(deny())}
+        let Some(role) = normalize_project_role(&m.role) else {
+            return Err(deny());
+        };
+        if tx.execute("INSERT INTO project_members SELECT ?1,principal_id,?2 FROM department_members WHERE department_id=?3 AND principal_id=?4 AND status='active'",params![project,role,dept,m.principal_id]).map_err(|_|conflict())?!=1{return Err(deny())}
     }
     tx.commit().map_err(|_| conflict())?;
-    Ok(Json(json!({"project_id":project})))
+    Ok(Json(json!({"project_id": project, "name": project_name, "write_policy": write_policy})))
+}
+
+async fn list_dept_projects(
+    State(s): State<Arc<GatewayState>>,
+    Path(dept): Path<String>,
+    h: HeaderMap,
+) -> Result<Json<Vec<DepartmentProjectView>>> {
+    let caller = signed(&s, &h)?;
+    let is_admin = caller.system_role == SystemRole::SystemAdmin
+        || s.departments.is_department_admin(&dept, &caller);
+    let roots_map: BTreeMap<String, PathBuf> = configured(&s).into_iter().collect();
+    let c = s.departments.database();
+    let mut stmt = c
+        .prepare(
+            "SELECT p.id, p.repository_resource_id, COALESCE(pm.name, p.id), COALESCE(pm.write_policy, 'publish_via_copy'), COALESCE(pm.created_at_ms, 0)
+             FROM projects p
+             LEFT JOIN project_metadata pm ON pm.project_id = p.id
+             WHERE p.department_id=?1 AND p.status='active'
+             ORDER BY COALESCE(pm.created_at_ms, 0) DESC, p.id",
+        )
+        .map_err(|_| deny())?;
+    let base_rows: Vec<(String, String, String, String, i64)> = stmt
+        .query_map([&dept], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .map_err(|_| deny())?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    let mut views = Vec::new();
+    for (pid, res_id, raw_name, write_policy, created_at_ms) in base_rows {
+        let allowed_bots: Vec<String> = c
+            .prepare("SELECT agent_id FROM project_bots WHERE project_id=?1 ORDER BY agent_id")
+            .map_err(|_| deny())?
+            .query_map([&pid], |r| r.get(0))
+            .map_err(|_| deny())?
+            .filter_map(|r| r.ok())
+            .collect();
+        let members: Vec<ProjectMemberView> = c
+            .prepare("SELECT principal_id, role FROM project_members WHERE project_id=?1 ORDER BY principal_id")
+            .map_err(|_| deny())?
+            .query_map([&pid], |r| {
+                Ok(ProjectMemberView {
+                    principal_id: r.get(0)?,
+                    role: r.get(1)?,
+                })
+            })
+            .map_err(|_| deny())?
+            .filter_map(|r| r.ok())
+            .collect();
+        if !is_admin && !members.iter().any(|m| m.principal_id == caller.id) {
+            continue;
+        }
+        let root_path_obj = roots_map.get(&res_id);
+        let name = if raw_name == pid {
+            root_path_obj
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(ToString::to_string)
+                .unwrap_or(raw_name)
+        } else {
+            raw_name
+        };
+        let root_label = if is_admin {
+            root_path_obj
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| res_id.clone())
+        } else {
+            root_path_obj
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or(&name)
+                .to_string()
+        };
+        views.push(DepartmentProjectView {
+            id: pid,
+            department_id: dept.clone(),
+            name,
+            root_path: root_label,
+            write_policy,
+            allowed_bots,
+            members,
+            created_at_ms,
+        });
+    }
+    Ok(Json(views))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateProjectReq {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    write_policy: Option<String>,
+    #[serde(default)]
+    allowed_bots: Option<Vec<String>>,
+}
+
+async fn update_project(
+    State(s): State<Arc<GatewayState>>,
+    Path(project): Path<String>,
+    h: HeaderMap,
+    Json(req): Json<UpdateProjectReq>,
+) -> Result<Json<Value>> {
+    let dept: String = s
+        .departments
+        .database()
+        .query_row(
+            "SELECT department_id FROM projects WHERE id=?1 AND status='active'",
+            [&project],
+            |r| r.get(0),
+        )
+        .map_err(|_| deny())?;
+    require_dept_or_system_admin(&s, &h, &dept)?;
+    if let Some(wp) = &req.write_policy
+        && !matches!(wp.as_str(), "read_only" | "publish_via_copy")
+    {
+        return Err(deny());
+    }
+
+    let mut c = s.departments.database();
+    let tx = c
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| conflict())?;
+    let current_name: String = tx
+        .query_row(
+            "SELECT COALESCE((SELECT name FROM project_metadata WHERE project_id=?1), ?1)",
+            [&project],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| project.clone());
+    let current_policy: String = tx
+        .query_row(
+            "SELECT COALESCE((SELECT write_policy FROM project_metadata WHERE project_id=?1), 'publish_via_copy')",
+            [&project],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "publish_via_copy".to_string());
+    let next_name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or(current_name);
+    let next_policy = req.write_policy.unwrap_or(current_policy);
+    tx.execute(
+        "INSERT INTO project_metadata(project_id, name, write_policy, created_at_ms) VALUES(?1, ?2, ?3, ?4)
+         ON CONFLICT(project_id) DO UPDATE SET name=excluded.name, write_policy=excluded.write_policy",
+        params![project, next_name, next_policy, now_ms()],
+    )
+    .map_err(|_| conflict())?;
+
+    if let Some(bots) = req.allowed_bots {
+        tx.execute("DELETE FROM project_bots WHERE project_id=?1", [&project])
+            .map_err(|_| conflict())?;
+        for agent in bots {
+            if tx
+                .execute(
+                    "INSERT INTO project_bots SELECT ?1, agent_id FROM department_bots WHERE department_id=?2 AND agent_id=?3 AND status='active' AND workspace_policy='isolated'",
+                    params![project, dept, agent],
+                )
+                .map_err(|_| conflict())?
+                != 1
+            {
+                return Err(deny());
+            }
+        }
+    }
+    tx.commit().map_err(|_| conflict())?;
+    Ok(Json(json!({"project_id": project, "name": next_name, "write_policy": next_policy})))
+}
+
+async fn upsert_member(
+    State(s): State<Arc<GatewayState>>,
+    Path(project): Path<String>,
+    h: HeaderMap,
+    Json(req): Json<Member>,
+) -> Result<Json<ProjectMemberView>> {
+    let dept: String = s
+        .departments
+        .database()
+        .query_row(
+            "SELECT department_id FROM projects WHERE id=?1 AND status='active'",
+            [&project],
+            |r| r.get(0),
+        )
+        .map_err(|_| deny())?;
+    require_dept_or_system_admin(&s, &h, &dept)?;
+    let Some(role) = normalize_project_role(&req.role) else {
+        return Err(deny());
+    };
+    let updated = s
+        .departments
+        .database()
+        .execute(
+            "INSERT INTO project_members(project_id, principal_id, role)
+             SELECT ?1, principal_id, ?2 FROM department_members
+             WHERE department_id=?3 AND principal_id=?4 AND status='active'
+             ON CONFLICT(project_id, principal_id) DO UPDATE SET role=excluded.role",
+            params![project, role, dept, req.principal_id],
+        )
+        .map_err(|_| conflict())?;
+    if updated != 1 {
+        return Err(deny());
+    }
+    s.notify_permissions_updated(&req.principal_id, "project_membership_changed");
+    Ok(Json(ProjectMemberView {
+        principal_id: req.principal_id,
+        role: role.to_string(),
+    }))
 }
 async fn remove(
     State(s): State<Arc<GatewayState>>,
@@ -218,8 +489,69 @@ impl GatewayState {
     }
 }
 
+fn is_safe_build_dotfile(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        ".gitignore"
+            | ".gitattributes"
+            | ".editorconfig"
+            | ".nvmrc"
+            | ".node-version"
+            | ".python-version"
+            | ".ruby-version"
+            | ".tool-versions"
+            | ".cargo"
+            | ".github"
+            | ".env.example"
+            | ".env.sample"
+            | ".env.template"
+            | ".npmrc.example"
+            | ".prettierrc"
+            | ".prettierrc.json"
+            | ".eslintrc"
+            | ".eslintrc.json"
+            | ".eslintrc.cjs"
+    )
+}
+
+fn is_forbidden_dot_component(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == ".git"
+        || lower.starts_with(".ea_")
+        || lower == ".env"
+        || (lower.starts_with(".env.") && !is_safe_build_dotfile(name))
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower.starts_with("id_rsa")
+        || lower.starts_with("id_ed25519")
+        || (lower == ".npmrc" && !is_safe_build_dotfile(name))
+        || lower == ".pypirc"
+        || lower == ".netrc"
+}
+
 fn valid(path: &FsPath) -> bool {
-    path.components().all(|p|matches!(p,Component::Normal(s) if s.to_str().is_some_and(|v|!v.starts_with('.') && !v.contains('\\'))))
+    let mut comps = path.components().peekable();
+    if comps.peek().is_none() {
+        return false;
+    }
+    for c in comps {
+        let Component::Normal(s) = c else {
+            return false;
+        };
+        let Some(v) = s.to_str() else {
+            return false;
+        };
+        if v.is_empty() || v.contains('\\') || is_forbidden_dot_component(v) {
+            return false;
+        }
+        if v.starts_with('.') && !is_safe_build_dotfile(v) {
+            return false;
+        }
+    }
+    true
 }
 fn copy_tree(
     root: &FsPath,
@@ -377,4 +709,375 @@ fn file_action(
     temp.persist(&source).map_err(|_| conflict())?;
     tx.commit().map_err(|_| conflict())?;
     Ok(Json(json!({"published":true,"digest":proposed})))
+}
+
+fn collect_tree_digests(
+    root: &FsPath,
+    dir: &FsPath,
+    out: &mut BTreeMap<String, String>,
+) -> anyhow::Result<()> {
+    let full = root.join(dir);
+    if !full.exists() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(full)? {
+        let e = entry?;
+        let rel = dir.join(e.file_name());
+        if !valid(&rel) {
+            continue;
+        }
+        let kind = e.file_type()?;
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            collect_tree_digests(root, &rel, out)?;
+        } else if kind.is_file() {
+            if let Some(rel_str) = rel.to_str() {
+                out.insert(rel_str.to_owned(), fingerprint(&e.path())?);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compute_session_project_changes(
+    s: &GatewayState,
+    meta: &SessionMeta,
+    caller: &PrincipalRecord,
+) -> Result<(PathBuf, ProjectChangeSetPreview)> {
+    let project_id = meta.project_id.clone().ok_or_else(deny)?;
+    let (resource, project_name, write_policy): (String, String, String) = s
+        .departments
+        .database()
+        .query_row(
+            "SELECT p.repository_resource_id, COALESCE(pm.name, p.id), COALESCE(pm.write_policy, 'publish_via_copy')
+             FROM projects p
+             LEFT JOIN project_metadata pm ON pm.project_id=p.id
+             WHERE p.id=?1 AND p.status='active'",
+            [&project_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|_| deny())?;
+    let (_, root) = configured(s)
+        .into_iter()
+        .find(|(key, _)| key == &resource)
+        .ok_or_else(deny)?;
+
+    let mut baselines = BTreeMap::<String, String>::new();
+    {
+        let conn = s.departments.database();
+        let mut stmt = conn
+            .prepare("SELECT relative_path, digest FROM project_baselines WHERE session_id=?1")
+            .map_err(|_| deny())?;
+        let rows = stmt
+            .query_map([&meta.session_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|_| deny())?;
+        for r in rows {
+            if let Ok((k, v)) = r {
+                baselines.insert(k, v);
+            }
+        }
+    }
+
+    let mut copy_map = BTreeMap::new();
+    let mut root_map = BTreeMap::new();
+    collect_tree_digests(&meta.cwd, FsPath::new(""), &mut copy_map).map_err(|_| deny())?;
+    collect_tree_digests(&root, FsPath::new(""), &mut root_map).map_err(|_| deny())?;
+
+    let all_paths: BTreeSet<String> = baselines
+        .keys()
+        .chain(copy_map.keys())
+        .chain(root_map.keys())
+        .cloned()
+        .collect();
+
+    let mut changes = Vec::new();
+    for path in all_paths {
+        let b = baselines.get(&path).cloned();
+        let c = copy_map.get(&path).cloned();
+        let r = root_map.get(&path).cloned();
+        let (kind, conflict_flag, conflict_reason) = match (&b, &c, &r) {
+            (None, Some(_), None) => ("added", false, None),
+            (None, Some(cd), Some(rd)) => {
+                if cd == rd {
+                    continue;
+                }
+                (
+                    "added",
+                    true,
+                    Some("File was also created in the project root".into()),
+                )
+            }
+            (Some(bd), Some(cd), Some(rd)) => {
+                if cd == bd {
+                    continue;
+                }
+                let is_conflict = rd != bd && cd != rd;
+                (
+                    "modified",
+                    is_conflict,
+                    is_conflict.then(|| "Project root changed since session baseline".into()),
+                )
+            }
+            (Some(bd), Some(cd), None) => {
+                let _ = (bd, cd);
+                (
+                    "modified",
+                    true,
+                    Some("Original file was deleted from project root".into()),
+                )
+            }
+            (Some(bd), None, Some(rd)) => {
+                let is_conflict = rd != bd;
+                (
+                    "deleted",
+                    is_conflict,
+                    is_conflict.then(|| "Project root changed since session baseline".into()),
+                )
+            }
+            (Some(_), None, None) => continue,
+            (None, None, _) => continue,
+        };
+        changes.push(ProjectFileChange {
+            relative_path: path,
+            kind: kind.into(),
+            baseline_digest: b,
+            copy_digest: c,
+            root_digest: r,
+            conflict: conflict_flag,
+            conflict_reason,
+        });
+    }
+
+    let agent_allows_write = meta
+        .agent_id
+        .as_deref()
+        .and_then(|aid| s.agent_store.get(aid).ok().flatten())
+        .is_some_and(|a| {
+            matches!(
+                a.effective_role_for(caller),
+                Some(role) if role != ea_protocol::BotAccessRole::Viewer
+            )
+        });
+    let can_publish = write_policy == "publish_via_copy"
+        && s.project_access(meta, &caller.id, true)
+        && agent_allows_write;
+    let has_conflicts = changes.iter().any(|ch| ch.conflict);
+
+    Ok((
+        root,
+        ProjectChangeSetPreview {
+            session_id: meta.session_id.clone(),
+            project_id,
+            project_name,
+            write_policy,
+            can_publish,
+            has_conflicts,
+            changes,
+        },
+    ))
+}
+
+async fn preview_changes(
+    State(s): State<Arc<GatewayState>>,
+    Path(id): Path<String>,
+    h: HeaderMap,
+) -> Result<Json<ProjectChangeSetPreview>> {
+    tokio::task::spawn_blocking(move || {
+        let caller = signed(&s, &h)?;
+        let meta = WorkspaceResolver(&s)
+            .readable(&caller, Some(&id), None)
+            .ok_or_else(deny)?;
+        if meta.project_id.is_none() || !s.project_access(&meta, &caller.id, false) {
+            return Err(deny());
+        }
+        let (_root, view) = compute_session_project_changes(&s, &meta, &caller)?;
+        Ok(Json(view))
+    })
+    .await
+    .map_err(|_| conflict())?
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishChangesReq {
+    #[serde(default)]
+    changes: Vec<ProjectPublishSelection>,
+    #[serde(default)]
+    confirm_merge: bool,
+}
+
+async fn publish_changes(
+    State(s): State<Arc<GatewayState>>,
+    Path(id): Path<String>,
+    h: HeaderMap,
+    Json(req): Json<PublishChangesReq>,
+) -> Result<Json<ProjectPublishResult>> {
+    tokio::task::spawn_blocking(move || {
+        let caller = signed(&s, &h)?;
+        let meta = WorkspaceResolver(&s)
+            .readable(&caller, Some(&id), None)
+            .ok_or_else(deny)?;
+        if meta.project_id.is_none() || !s.project_access(&meta, &caller.id, true) {
+            return Err(deny());
+        }
+        let (root, current_view) = compute_session_project_changes(&s, &meta, &caller)?;
+        if !current_view.can_publish {
+            return Err(deny());
+        }
+        let _lease = s
+            .repo_ledger
+            .publication_lease(&s.data_dir, &root)
+            .map_err(|_| conflict())?;
+
+        // Re-compute under the publication lease to prevent TOCTOU races.
+        let (_, view) = compute_session_project_changes(&s, &meta, &caller)?;
+        let live_by_path: BTreeMap<String, &ProjectFileChange> = view
+            .changes
+            .iter()
+            .map(|c| (c.relative_path.clone(), c))
+            .collect();
+
+        let targets: Vec<(&ProjectFileChange, Option<ProjectPublishSelection>)> = if req.changes.is_empty() {
+            view.changes.iter().map(|c| (c, None)).collect()
+        } else {
+            let mut list = Vec::new();
+            for sel in req.changes {
+                if !valid(FsPath::new(&sel.relative_path)) {
+                    return Err(deny());
+                }
+                let live = live_by_path
+                    .get(&sel.relative_path)
+                    .copied()
+                    .ok_or_else(conflict)?;
+                if let Some(exp_root) = &sel.expected_root_digest
+                    && live.root_digest.as_ref() != Some(exp_root)
+                {
+                    return Err(conflict());
+                }
+                if let Some(exp_copy) = &sel.expected_copy_digest
+                    && live.copy_digest.as_ref() != Some(exp_copy)
+                {
+                    return Err(conflict());
+                }
+                list.push((live, Some(sel)));
+            }
+            list
+        };
+
+        if targets.is_empty() {
+            return Ok(Json(ProjectPublishResult {
+                published_count: 0,
+                published_paths: Vec::new(),
+                skipped_paths: Vec::new(),
+                baseline_updated: false,
+            }));
+        }
+
+        // Strict pre-flight conflict check: if ANY selected file has a conflict without merge
+        // confirmation, reject with 409 BEFORE touching any file in project root.
+        if targets.iter().any(|(ch, _)| ch.conflict && !req.confirm_merge) {
+            return Err(conflict());
+        }
+
+        // Apply files transactionally with in-memory rollback buffer.
+        let mut backups: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+        let mut apply_err = false;
+        let mut published_paths = Vec::new();
+        for (ch, _) in &targets {
+            let rel = FsPath::new(&ch.relative_path);
+            let dst = root.join(rel);
+            let src = meta.cwd.join(rel);
+            let prev = if dst.exists() {
+                match std::fs::read(&dst) {
+                    Ok(bytes) => Some(bytes),
+                    Err(_) => {
+                        apply_err = true;
+                        break;
+                    }
+                }
+            } else {
+                None
+            };
+            backups.push((dst.clone(), prev));
+            if ch.kind == "deleted" {
+                if dst.exists() && std::fs::remove_file(&dst).is_err() {
+                    apply_err = true;
+                    break;
+                }
+            } else {
+                if let Some(parent) = dst.parent()
+                    && std::fs::create_dir_all(parent).is_err()
+                {
+                    apply_err = true;
+                    break;
+                }
+                let Ok(bytes) = std::fs::read(&src) else {
+                    apply_err = true;
+                    break;
+                };
+                if std::fs::write(&dst, &bytes).is_err() {
+                    apply_err = true;
+                    break;
+                }
+            }
+            published_paths.push(ch.relative_path.clone());
+        }
+
+        if apply_err {
+            for (dst, prev) in backups.into_iter().rev() {
+                match prev {
+                    Some(bytes) => {
+                        let _ = std::fs::write(&dst, &bytes);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(&dst);
+                    }
+                }
+            }
+            return Err(conflict());
+        }
+
+        let mut c = s.departments.database();
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| conflict())?;
+        for (ch, _) in &targets {
+            if ch.kind == "deleted" {
+                tx.execute(
+                    "DELETE FROM project_baselines WHERE session_id=?1 AND relative_path=?2",
+                    params![meta.session_id, ch.relative_path],
+                )
+                .map_err(|_| conflict())?;
+            } else if let Some(digest) = &ch.copy_digest {
+                tx.execute(
+                    "INSERT INTO project_baselines(session_id, relative_path, digest) VALUES(?1, ?2, ?3)
+                     ON CONFLICT(session_id, relative_path) DO UPDATE SET digest=excluded.digest",
+                    params![meta.session_id, ch.relative_path, digest],
+                )
+                .map_err(|_| conflict())?;
+            }
+        }
+        tx.commit().map_err(|_| conflict())?;
+        let _ = s.audit_store.record(
+            &meta.session_id,
+            &caller.id,
+            "project_publish_batch",
+            &view.project_id,
+            "published",
+            &published_paths.join(", "),
+        );
+
+        Ok(Json(ProjectPublishResult {
+            published_count: published_paths.len(),
+            published_paths,
+            skipped_paths: Vec::new(),
+            baseline_updated: true,
+        }))
+    })
+    .await
+    .map_err(|_| conflict())?
 }

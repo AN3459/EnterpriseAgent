@@ -341,6 +341,8 @@ export interface BotPlacementInput {
   expected_revision: number;
   job_code: string;
   workspace_policy: 'isolated' | 'shared';
+  workspace_kind?: WorkspaceKind;
+  default_project_id?: string | null;
 }
 
 export interface DepartmentServiceIdentity {
@@ -612,6 +614,10 @@ export interface SessionMeta {
   thread_purpose?: string | null;
   parent_session_id?: string | null;
   task_id?: string | null;
+  workspace_kind?: WorkspaceKind | null;
+  baseline_sha?: string | null;
+  task_branch?: string | null;
+  git_initialized?: boolean | null;
 }
 
 export interface AgentTaskView {
@@ -1787,4 +1793,141 @@ export interface SidebarSectionConfig {
   id: string;
   name: string;
   agentIds: string[];
+}
+
+export type WorkspaceKind =
+  | 'document_dir'
+  | 'managed_git_repo'
+  | 'authorized_project_copy'
+  | 'legacy_shared';
+
+export interface BotWorkspaceConfig {
+  agent_id: string;
+  workspace_kind: WorkspaceKind;
+  default_project_id?: string | null;
+  pinned_baseline_ref?: string | null;
+  author_name: string;
+  author_email: string;
+  allow_remote_git: boolean;
+  updated_at_ms: number;
+  updated_by: string;
+}
+
+export interface WorkspaceDiagnosticCheck {
+  id: string;
+  label: string;
+  status: 'pass' | 'warn' | 'fail';
+  detail: string;
+  remediation?: string | null;
+}
+
+export interface WorkspaceDiagnosticReport {
+  checked_at_ms: number;
+  workspace_kind: WorkspaceKind;
+  mode: string;
+  sandbox_enforced: boolean;
+  git_initialized: boolean;
+  branch?: string | null;
+  baseline_sha?: string | null;
+  author_name?: string | null;
+  author_email?: string | null;
+  overall_status: 'pass' | 'warn' | 'fail';
+  checks: WorkspaceDiagnosticCheck[];
+  copyable_report: string;
+}
+
+export interface ProjectRootEntry {
+  resource_id: string;
+  name?: string | null;
+}
+
+export interface ProjectMemberView {
+  principal_id: string;
+  role: string;
+}
+
+export interface DepartmentProjectView {
+  id: string;
+  department_id: string;
+  name: string;
+  root_path: string;
+  write_policy: 'read_only' | 'publish_via_copy' | string;
+  allowed_bots: string[];
+  members: ProjectMemberView[];
+  created_at_ms: number;
+}
+
+export interface ProjectFileChange {
+  relative_path: string;
+  kind: 'added' | 'modified' | 'deleted';
+  baseline_digest?: string | null;
+  copy_digest?: string | null;
+  root_digest?: string | null;
+  conflict: boolean;
+  conflict_reason?: string | null;
+}
+
+export interface ProjectChangeSetPreview {
+  session_id: string;
+  project_id: string;
+  project_name: string;
+  write_policy: string;
+  can_publish: boolean;
+  has_conflicts: boolean;
+  changes: ProjectFileChange[];
+}
+
+export interface ProjectPublishSelection {
+  relative_path: string;
+  expected_root_digest?: string | null;
+  expected_copy_digest?: string | null;
+}
+
+export interface ProjectPublishResult {
+  published_count: number;
+  published_paths: string[];
+  skipped_paths: string[];
+  baseline_updated: boolean;
+}
+
+export interface LegacyWorkspaceMigrationPreview {
+  agent_id: string;
+  legacy_path_label: string;
+  file_count: number;
+  total_bytes: number;
+  sample_files: string[];
+  has_git_dir: boolean;
+  active_session_count: number;
+  can_migrate: boolean;
+  blocked_reason?: string | null;
+}
+
+export interface LegacyWorkspaceMigrationResult {
+  agent_id: string;
+  target_workspace_kind: WorkspaceKind;
+  copied_files: number;
+  backup_id: string;
+  switched: boolean;
+  legacy_preserved: boolean;
+}
+
+export interface GitRemoteApprovalView {
+  id: string;
+  session_id: string;
+  agent_id: string;
+  department_id: string;
+  requester_id: string;
+  job_code: string;
+  repo: string;
+  target_ref: string;
+  baseline_sha: string;
+  commit_sha: string;
+  diff_summary: string;
+  status: string;
+  expires_at_ms: number;
+  decided_by?: string | null;
+  decided_at_ms?: number | null;
+  consumed_at_ms?: number | null;
+  reason?: string | null;
+  created_at_ms: number;
 }

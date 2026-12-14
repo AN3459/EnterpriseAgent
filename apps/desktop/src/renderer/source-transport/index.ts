@@ -94,6 +94,7 @@ export interface CoordinatorSource {
       security?: SecurityPreset;
       provider?: ProviderConfig;
       useWorktree?: boolean;
+      projectId?: string;
     },
     options?: CallOptions,
   ): Promise<SessionMeta>;
