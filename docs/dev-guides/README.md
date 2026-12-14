@@ -22,4 +22,8 @@
 18. [ENTERPRISE_OFFICE_EXCEL_AND_PPT_CAPABILITIES_DEV_GUIDE.md](ENTERPRISE_OFFICE_EXCEL_AND_PPT_CAPABILITIES_DEV_GUIDE.md) — 企业级 Excel 与 PPT 深度理解（结构地图与公式透视）、100% 样式保真修改、受控 Python 沙盒、企业 `.pptx` 母版库、无头 LibreOffice 多模态视觉自检与客户端在线交互预览开发指南
 19. [GROK_BUILD_CRATES_FULL_ADOPTION_REFACTOR_DEV_GUIDE.md](GROK_BUILD_CRATES_FULL_ADOPTION_REFACTOR_DEV_GUIDE.md) — `grok-build` 全量 107 个 Crates 解析、非 TUI 组件“应用尽用、去自研轮子”映射矩阵、Team Bot 忙碌态 `/btw` + `OperationSet` 重构与五阶段底座演进开发指南
 20. [DEPARTMENT_LEADER_TEAM_BOT_AND_INFERENCE_SCHEDULING_DEV_GUIDE.md](DEPARTMENT_LEADER_TEAM_BOT_AND_INFERENCE_SCHEDULING_DEV_GUIDE.md) — 部门 Leader 与专业 Team Bot、部门服务身份与岗位授权、个人 Agent 下线、全局推理调度、持久任务、Skill 与 Workflow、主动聊天及双机试点验收指南
-21. [BOT_CONVERSATIONS_SHARED_ARTIFACTS_AND_SANDBOXED_GIT_DEV_GUIDE.md](BOT_CONVERSATIONS_SHARED_ARTIFACTS_AND_SANDBOXED_GIT_DEV_GUIDE.md) — P0～P8 复核、桌面管理缺口、按岗位配置工具、运行中补充指令与排队转入、跨岗位收件箱、版本化共享目录和沙盒 Git
+21. [BOT_CONVERSATIONS_SHARED_ARTIFACTS_AND_SANDBOXED_GIT_DEV_GUIDE.md](BOT_CONVERSATIONS_SHARED_ARTIFACTS_AND_SANDBOXED_GIT_DEV_GUIDE.md) — P0～P8 复核、桌面管理缺口、按岗位配置工具、单一发送入口与会话自动续接、跨岗位收件箱、版本化共享目录和沙盒 Git
+
+## 开发指南交接
+
+每次新增或修订开发指南后，在交付回复中附一段可直接复制到新会话的提示词。写明指南路径、实施范围、关键行为、验收要求和提交约定。若只推进一个阶段，明确该阶段及依赖，避免接手会话误做其他阶段。
