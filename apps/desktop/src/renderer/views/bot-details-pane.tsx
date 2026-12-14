@@ -12,6 +12,7 @@ import type {
   AgentTaskView,
   AttachmentPreviewPayload,
   AttachmentRef,
+  EffectiveTools,
   GroupSharedArtifact,
   GroupSharedArtifactContent,
   PersistedRunApproval,
@@ -82,6 +83,7 @@ export const BotDetailsPane: React.FC = () => {
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
   const [runSteps, setRunSteps] = useState<PersistedRunStep[]>([]);
   const [runApprovals, setRunApprovals] = useState<PersistedRunApproval[]>([]);
+  const [effectiveTools, setEffectiveTools] = useState<EffectiveTools | null>(null);
 
   const loadAgentPanels = async () => {
     const agentId = state.selectedAgentId;
@@ -96,7 +98,7 @@ export const BotDetailsPane: React.FC = () => {
     const agent = state.agents.find((a) => a.id === agentId);
     const principal = state.authSession?.principal ?? null;
     const canReview = agent?.kind === 'team_bot' && canManageTeamBot(agent, principal);
-    const [tasks, reviews, artifacts, runs] = await Promise.all([
+    const [tasks, reviews, artifacts, runs, effTools] = await Promise.all([
       runtime.mainRpc.listAgentTasks?.({ agentId }).catch(() => []) ?? Promise.resolve([]),
       canReview
         ? runtime.mainRpc
@@ -109,11 +111,15 @@ export const BotDetailsPane: React.FC = () => {
       sessionId && agent?.kind === 'team_bot'
         ? runtime.mainRpc.listSessionRuns?.({ sessionId }).catch(() => []) ?? Promise.resolve([])
         : Promise.resolve([]),
+      sessionId && agent?.kind === 'team_bot'
+        ? runtime.getSessionEffectiveTools?.(sessionId).catch(() => null) ?? Promise.resolve(null)
+        : Promise.resolve(null),
     ]);
     setTaskThreads(tasks);
     setPendingReviews(reviews);
     setSharedArtifacts(artifacts);
     setSessionRuns(runs);
+    setEffectiveTools(effTools);
   };
 
   useEffect(() => {
@@ -1000,6 +1006,24 @@ export const BotDetailsPane: React.FC = () => {
           </div>
 
           <BotBrainDocsCards agent={activeAgent} refreshTrigger={brainRefreshTrigger} />
+          {effectiveTools && effectiveTools.revoked_since_session_start.length > 0 && (
+            <div className="sand-stale-policy-banner" data-testid="stale-tool-policy-banner" role="status">
+              <p>
+                {t('toolsPolicy.staleSessionBanner', {
+                  tools: effectiveTools.revoked_since_session_start.join(', '),
+                })}
+              </p>
+              <button
+                type="button"
+                className="sand-btn"
+                data-size="sm"
+                data-testid="open-new-session-for-tools-btn"
+                onClick={() => void runtime.createSession({ agentId: activeAgent.id })}
+              >
+                {t('toolsPolicy.openNewSessionBtn')}
+              </button>
+            </div>
+          )}
           {agentWork?.queue && (
             <TeamBotQueueDetails
               key={activeAgent.id}

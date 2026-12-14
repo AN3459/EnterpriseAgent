@@ -5,8 +5,23 @@ import { canManageSkills, canManageTeamBot } from '../../bot-config-navigation/i
 import { CardField, CardItem, CardItems, IconButton } from '../../components/index.js';
 import { useI18n, type MessageKey } from '../../i18n/index.js';
 
-const emptyDraft: SkillDocument = { name: '', title: '', description: '', instructions: '' };
+const emptyDraft: SkillDocument = {
+  name: '',
+  title: '',
+  description: '',
+  instructions: '',
+  version: '',
+  allowed_job_codes: [],
+  required_tools: [],
+};
 const maxUploadBytes = 256 * 1024;
+
+function parseCsvList(raw: string): string[] {
+  return raw
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
 
 export const SkillsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
   const runtime = useAppRuntime();
@@ -19,6 +34,8 @@ export const SkillsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
   const fileInput = useRef<HTMLInputElement>(null);
   const form = useRef<HTMLFormElement>(null);
   const [draft, setDraft] = useState(emptyDraft);
+  const [jobCodesInput, setJobCodesInput] = useState('');
+  const [requiredToolsInput, setRequiredToolsInput] = useState('');
   const [pendingDelete, setPendingDelete] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<MessageKey>();
@@ -68,11 +85,25 @@ export const SkillsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
     event.preventDefault();
     if (!manageCatalog || busy || !draft.name.trim() || !draft.instructions.trim()) return;
     await run(async () => {
-      const result = await runtime.saveSkill({ ...draft, name: draft.name.trim() });
+      const parsedJobs = parseCsvList(jobCodesInput);
+      const parsedTools = parseCsvList(requiredToolsInput);
+      const payload: SkillDocument = {
+        ...draft,
+        name: draft.name.trim(),
+      };
+      if (draft.version?.trim()) payload.version = draft.version.trim();
+      else delete payload.version;
+      if (parsedJobs.length > 0) payload.allowed_job_codes = parsedJobs;
+      else delete payload.allowed_job_codes;
+      if (parsedTools.length > 0) payload.required_tools = parsedTools;
+      else delete payload.required_tools;
+      const result = await runtime.saveSkill(payload);
       if (result === 'conflict') {
         setError('tabs.skills.duplicate');
       } else {
         setDraft(emptyDraft);
+        setJobCodesInput('');
+        setRequiredToolsInput('');
       }
     }, 'tabs.skills.saveError');
   }
@@ -169,16 +200,42 @@ export const SkillsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
                         onChange={() => void toggleSkill(skill.name)}
                       />
                       {manageCatalog && skill.scope === 'global' && (
-                        <IconButton
-                          icon="trash"
-                          label={t('tabs.skills.delete', { name: label })}
-                          size="sm"
-                          disabled={busy}
-                          onClick={() => {
-                            setError(undefined);
-                            setPendingDelete(skill.name);
-                          }}
-                        />
+                        <>
+                          <button
+                            type="button"
+                            className="sand-btn"
+                            data-size="sm"
+                            data-testid={
+                              skill.revoked
+                                ? `skill-restore-${skill.name}`
+                                : `skill-revoke-${skill.name}`
+                            }
+                            disabled={busy}
+                            onClick={() =>
+                              void run(
+                                () =>
+                                  skill.revoked
+                                    ? runtime.restoreSkill(skill.name)
+                                    : runtime.revokeSkill(skill.name),
+                                'tabs.skills.saveError',
+                              )
+                            }
+                          >
+                            {skill.revoked
+                              ? t('adminConsole.skillRestoreAction')
+                              : t('adminConsole.skillRevokeAction')}
+                          </button>
+                          <IconButton
+                            icon="trash"
+                            label={t('tabs.skills.delete', { name: label })}
+                            size="sm"
+                            disabled={busy}
+                            onClick={() => {
+                              setError(undefined);
+                              setPendingDelete(skill.name);
+                            }}
+                          />
+                        </>
                       )}
                     </span>
                   }
@@ -252,6 +309,32 @@ export const SkillsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
               onChange={(event) => updateDraft('description', event.target.value)}
             />
           </CardField>
+          <div className="sand-row-3">
+            <CardField label={t('tabs.skills.versionLabel')}>
+              <input
+                data-testid="skill-version-input"
+                placeholder="1.0.0"
+                value={draft.version ?? ''}
+                onChange={(event) => updateDraft('version', event.target.value)}
+              />
+            </CardField>
+            <CardField label={t('tabs.skills.jobCodesLabel')}>
+              <input
+                data-testid="skill-job-codes-input"
+                placeholder="dev, qa"
+                value={jobCodesInput}
+                onChange={(event) => setJobCodesInput(event.target.value)}
+              />
+            </CardField>
+            <CardField label={t('tabs.skills.requiredToolsLabel')}>
+              <input
+                data-testid="skill-required-tools-input"
+                placeholder="read_file, run_shell"
+                value={requiredToolsInput}
+                onChange={(event) => setRequiredToolsInput(event.target.value)}
+              />
+            </CardField>
+          </div>
           <CardField label={t('tabs.skills.instructions')} asTextarea>
             <textarea
               required

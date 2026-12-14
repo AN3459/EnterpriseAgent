@@ -10,9 +10,12 @@ import type {
   DepartmentDelegationRule,
   DepartmentMigrationPreview,
   DepartmentServiceIdentity,
+  DepartmentToolProfilesView,
   DepartmentView,
   PrincipalRecord,
   SystemRole,
+  ToolEnvMigrationPreview,
+  ToolProfileRevision,
 } from '../../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import { useI18n } from '../../i18n/index.js';
@@ -22,6 +25,7 @@ import {
   PasswordField,
   SearchField,
   SegmentedControl,
+  ToolPolicyEditor,
 } from '../../components/index.js';
 import { canConfigureSystem, canCreateTeamBot } from '../../bot-config-navigation/index.js';
 import { BulkUserImportDialog } from './bulk-user-import-dialog.js';
@@ -150,16 +154,21 @@ export const AdminConsolePanel: React.FC = () => {
   const [delegationGrantId, setDelegationGrantId] = React.useState('');
   const [delegationPrincipalId, setDelegationPrincipalId] = React.useState('');
   const [delegationTaskId, setDelegationTaskId] = React.useState('');
+  const [deptToolProfiles, setDeptToolProfiles] = React.useState<DepartmentToolProfilesView | null>(null);
+  const [deptToolJobCode, setDeptToolJobCode] = React.useState('dev');
+  const [envToolMigration, setEnvToolMigration] = React.useState<ToolEnvMigrationPreview | null>(null);
 
   const load = React.useCallback(async () => {
     try {
-      const [sysNext, deptsNext, previewNext] = await Promise.all([
+      const [sysNext, deptsNext, previewNext, envToolMigNext] = await Promise.all([
         systemAdmin ? runtime.mainRpc.getAdminSystemOverview?.() : Promise.resolve(null),
         runtime.mainRpc.listDepartments?.(),
         systemAdmin ? runtime.mainRpc.getDepartmentMigrationPreview?.().catch(() => null) : Promise.resolve(null),
+        systemAdmin ? runtime.getToolEnvMigrationPreview?.().catch(() => null) : Promise.resolve(null),
       ]);
       if (sysNext) setOverview(sysNext);
       if (previewNext) setMigrationPreview(previewNext);
+      if (envToolMigNext) setEnvToolMigration(envToolMigNext);
       const nextDepts = deptsNext ?? (state.departments ?? []);
       setDepartments(nextDepts);
       const deptAdmin = Boolean(
@@ -537,14 +546,16 @@ export const AdminConsolePanel: React.FC = () => {
   const loadDeptGovernance = async (deptId: string) => {
     setExpandedGovDeptId(deptId);
     try {
-      const [ids, conns, dels] = await Promise.all([
+      const [ids, conns, dels, profilesView] = await Promise.all([
         runtime.mainRpc.listDepartmentIdentities?.({ departmentId: deptId }).catch(() => []) ?? [],
         runtime.mainRpc.listDepartmentConnectors?.({ departmentId: deptId }).catch(() => []) ?? [],
         runtime.mainRpc.listDepartmentDelegations?.({ departmentId: deptId }).catch(() => []) ?? [],
+        runtime.listDepartmentToolProfiles?.(deptId).catch(() => null) ?? Promise.resolve(null),
       ]);
       setDeptIdentities(ids ?? []);
       setDeptConnectors(conns ?? []);
       setDeptDelegations(dels ?? []);
+      setDeptToolProfiles(profilesView);
       const grantsMap: Record<string, DepartmentConnectorGrant[]> = {};
       await Promise.all(
         (conns ?? []).map(async (c) => {
@@ -1195,6 +1206,47 @@ export const AdminConsolePanel: React.FC = () => {
             </div>
           )}
 
+          {systemAdmin && envToolMigration && envToolMigration.env_var_set && (
+            <div className="sand-admin-card" data-testid="admin-env-tool-migration-card">
+              <div className="sand-admin-card__head">
+                <div>
+                  <strong>{t('toolsPolicy.envMigrationTitle')}</strong>
+                  <small>
+                    {t('toolsPolicy.envMigrationSummary', {
+                      count: String(envToolMigration.entries.length),
+                      raw: envToolMigration.raw_value || '-',
+                    })}
+                  </small>
+                </div>
+                <button
+                  type="button"
+                  className="sand-btn"
+                  data-size="sm"
+                  data-testid="admin-env-tool-migrate-btn"
+                  disabled={saving}
+                  onClick={() => {
+                    setSaving(true);
+                    void runtime
+                      .applyToolEnvMigration?.(false, 'admin_console_env_migration')
+                      .then((res) => {
+                        if (res) setEnvToolMigration(res);
+                      })
+                      .finally(() => setSaving(false));
+                  }}
+                >
+                  {t('toolsPolicy.envMigrationApplyBtn')}
+                </button>
+              </div>
+              <div className="sand-admin-badges">
+                {envToolMigration.entries.map((entry) => (
+                  <span key={entry.agent_id}>
+                    {entry.agent_id}: {entry.status}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
           {departments.map((dept) => {
             const statusLabel =
               dept.status === 'active'
@@ -1699,6 +1751,119 @@ export const AdminConsolePanel: React.FC = () => {
                         </button>
                       </div>
                     )}
+
+                    <div className="sand-dept-tool-profiles" data-testid={`dept-tool-profiles-${dept.id}`}>
+                      <h4>{t('toolsPolicy.deptJobProfilesTitle')}</h4>
+                      {(() => {
+                        const savedForJob = (deptToolProfiles?.department_id === dept.id
+                          ? deptToolProfiles.profiles
+                          : []
+                        )
+                          .filter((p) => p.job_code === deptToolJobCode)
+                          .sort((a, b) => b.version - a.version);
+                        const latestSaved: ToolProfileRevision | undefined = savedForJob[0];
+                        const builtinTemplate = (deptToolProfiles?.department_id === dept.id
+                          ? deptToolProfiles.builtin_templates
+                          : []
+                        ).find((p) => p.job_code === deptToolJobCode);
+                        const activeProfile = latestSaved ?? builtinTemplate;
+                        const knownJobs = Array.from(
+                          new Set([
+                            'dev',
+                            'review',
+                            'qa',
+                            'docs',
+                            'ops',
+                            ...(deptToolProfiles?.profiles ?? []).map((p) => p.job_code),
+                          ]),
+                        );
+                        return (
+                          <>
+                            <div className="sand-admin-card__actions">
+                              <select
+                                aria-label={t('toolsPolicy.jobCodeLabel')}
+                                data-testid={`dept-tool-job-select-${dept.id}`}
+                                value={deptToolJobCode}
+                                onChange={(e) => setDeptToolJobCode(e.target.value)}
+                              >
+                                {knownJobs.map((jc) => (
+                                  <option key={jc} value={jc}>
+                                    {jc}
+                                  </option>
+                                ))}
+                              </select>
+                              {savedForJob.length > 0 && (
+                                <span className="sand-tool-pill" data-testid={`dept-tool-rev-${dept.id}`}>
+                                  v{latestSaved?.version ?? 0}
+                                </span>
+                              )}
+                            </div>
+                            {savedForJob.length > 1 && (
+                              <div className="sand-admin-badges" data-testid={`dept-tool-history-${dept.id}`}>
+                                {savedForJob.slice(1, 5).map((rev) => (
+                                  <span key={`${rev.profile_id}-${rev.version}`}>
+                                    v{rev.version} ({rev.change_reason})
+                                    <button
+                                      type="button"
+                                      className="sand-btn"
+                                      data-size="sm"
+                                      data-testid={`dept-tool-rollback-${dept.id}-${rev.version}`}
+                                      disabled={saving}
+                                      onClick={() => {
+                                        setSaving(true);
+                                        void runtime
+                                          .saveDepartmentToolProfile?.(dept.id, {
+                                            job_code: deptToolJobCode,
+                                            expected_revision: latestSaved?.version ?? 0,
+                                            rollback_to_version: rev.version,
+                                            selection_mode: 'explicit',
+                                            allowed_tools: [],
+                                            denied_tools: [],
+                                            change_reason: `rollback to v${rev.version}`,
+                                          })
+                                          .then(() => loadDeptGovernance(dept.id))
+                                          .finally(() => setSaving(false));
+                                      }}
+                                    >
+                                      {t('toolsPolicy.rollbackVersionBtn', { version: String(rev.version) })}
+                                    </button>
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            <ToolPolicyEditor
+                              departmentId={dept.id}
+                              jobCode={deptToolJobCode}
+                              allowInherit={false}
+                              initialSelectionMode={activeProfile?.selection_mode ?? 'explicit'}
+                              initialAllowedTools={activeProfile?.allowed_tools ?? []}
+                              initialDeniedTools={activeProfile?.denied_tools ?? []}
+                              initialRevision={latestSaved?.version ?? 0}
+                              sourceLabel={
+                                latestSaved
+                                  ? `dept:v${latestSaved.version}`
+                                  : builtinTemplate
+                                    ? 'builtin_template'
+                                    : 'default'
+                              }
+                              testIdPrefix={`dept-tool-policy-${dept.id}`}
+                              onSave={async (draft) => {
+                                await runtime.saveDepartmentToolProfile?.(dept.id, {
+                                  job_code: deptToolJobCode,
+                                  name: `${dept.name} ${deptToolJobCode}`,
+                                  expected_revision: latestSaved?.version ?? 0,
+                                  selection_mode: draft.selection_mode,
+                                  allowed_tools: draft.allowed_tools,
+                                  denied_tools: draft.denied_tools,
+                                  change_reason: draft.change_reason,
+                                });
+                                await loadDeptGovernance(dept.id);
+                              }}
+                            />
+                          </>
+                        );
+                      })()}
+                    </div>
                   </div>
                 )}
               </div>

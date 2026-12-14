@@ -39,6 +39,14 @@ import type {
   TeamContextSummaryView,
   SidebarSectionConfig,
   TeamReviewItem,
+  ToolCatalogEntry,
+  ToolProfileRevision,
+  ToolProfilePreviewResponse,
+  AgentToolBindingView,
+  EffectiveTools,
+  ToolEnvMigrationPreview,
+  SaveDepartmentProfileResponse,
+  SaveAgentToolBindingResponse,
 } from '../ea-types.js';
 import { rpcNumber } from '../ipc/schema.js';
 import {
@@ -52,6 +60,17 @@ import {
   securityPresetField,
   sidebarSectionField,
 } from './fields.js';
+
+const toolBindingArgField = rpcObject({
+  department_id: rpcOptional(rpcNullable(rpcString())),
+  job_code: rpcOptional(rpcNullable(rpcString())),
+  profile_id: rpcOptional(rpcNullable(rpcString())),
+  expected_revision: rpcOptional(rpcNumber()),
+  selection_mode: rpcEnum('ToolSelectionMode', ['inherit', 'explicit'] as const),
+  allowed_tools: rpcArray(nonBlankString),
+  denied_tools: rpcArray(nonBlankString),
+  change_reason: rpcString(),
+});
 
 const outlookAuthField = rpcUnion(
   rpcObject({
@@ -165,6 +184,7 @@ export function createBotMethods() {
         job_code: nonBlankString,
         workspace_policy: rpcEnum('WorkspacePolicy', ['isolated', 'shared'] as const),
       }))),
+      tool_binding: rpcOptional(rpcNullable(toolBindingArgField)),
     }),
     updateGrokBotAgent: rpcMethod<AgentProfile>().args({
       agentId: agentIdField,
@@ -294,6 +314,7 @@ export function createBotMethods() {
         job_code: nonBlankString,
         workspace_policy: rpcEnum('WorkspacePolicy', ['isolated', 'shared'] as const),
       }))),
+      tool_binding: rpcOptional(rpcNullable(toolBindingArgField)),
     }),
     getHostPinnedAgents: rpcMethod<string[]>().noArgs,
     setHostPinnedAgents: rpcMethod<string[]>().args({
@@ -461,6 +482,56 @@ export function createBotMethods() {
       runId: nonBlankString,
       expectedRevision: rpcNumber(),
       requestKey: nonBlankString,
+    }),
+    getToolCatalog: rpcMethod<ToolCatalogEntry[]>().noArgs,
+    listDepartmentToolProfiles: rpcMethod<{
+      department_id: string;
+      profiles: ToolProfileRevision[];
+      builtin_templates: ToolProfileRevision[];
+    }>().args({
+      departmentId: nonBlankString,
+    }),
+    saveDepartmentToolProfile: rpcMethod<SaveDepartmentProfileResponse>().args({
+      departmentId: nonBlankString,
+      job_code: nonBlankString,
+      name: rpcOptional(rpcString()),
+      expected_revision: rpcOptional(rpcNumber()),
+      rollback_to_version: rpcOptional(rpcNullable(rpcNumber())),
+      selection_mode: rpcEnum('ToolSelectionMode', ['inherit', 'explicit'] as const),
+      allowed_tools: rpcArray(nonBlankString),
+      denied_tools: rpcArray(nonBlankString),
+      change_reason: rpcString(),
+    }),
+    previewToolProfile: rpcMethod<ToolProfilePreviewResponse>().args({
+      agent_id: rpcOptional(rpcNullable(rpcString())),
+      department_id: rpcOptional(rpcNullable(rpcString())),
+      job_code: rpcOptional(rpcNullable(rpcString())),
+      selection_mode: rpcEnum('ToolSelectionMode', ['inherit', 'explicit'] as const),
+      allowed_tools: rpcArray(nonBlankString),
+      denied_tools: rpcArray(nonBlankString),
+      skill_names: rpcArray(rpcString()),
+    }),
+    getAgentToolBinding: rpcMethod<AgentToolBindingView>().args({
+      agentId: agentIdField,
+    }),
+    saveAgentToolBinding: rpcMethod<SaveAgentToolBindingResponse>().args({
+      agentId: agentIdField,
+      department_id: rpcOptional(rpcNullable(rpcString())),
+      job_code: rpcOptional(rpcNullable(rpcString())),
+      profile_id: rpcOptional(rpcNullable(rpcString())),
+      expected_revision: rpcOptional(rpcNumber()),
+      selection_mode: rpcEnum('ToolSelectionMode', ['inherit', 'explicit'] as const),
+      allowed_tools: rpcArray(nonBlankString),
+      denied_tools: rpcArray(nonBlankString),
+      change_reason: rpcString(),
+    }),
+    getSessionEffectiveTools: rpcMethod<EffectiveTools>().args({
+      sessionId: nonBlankString,
+    }),
+    getToolEnvMigrationPreview: rpcMethod<ToolEnvMigrationPreview>().noArgs,
+    applyToolEnvMigration: rpcMethod<ToolEnvMigrationPreview>().args({
+      overwrite_conflicts: rpcBoolean(),
+      change_reason: rpcString(),
     }),
   };
 }

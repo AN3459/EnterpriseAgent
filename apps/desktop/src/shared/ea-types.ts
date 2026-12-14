@@ -1560,6 +1560,195 @@ export interface SkillDocument {
   title: string;
   description: string;
   instructions: string;
+  version?: string | null;
+  allowed_job_codes?: string[];
+  required_tools?: string[];
+}
+
+export type ToolSelectionMode = 'inherit' | 'explicit';
+
+export type ToolRiskLevel =
+  | 'read_only'
+  | 'network'
+  | 'workspace_write'
+  | 'shell_exec'
+  | 'external_action'
+  | 'governance';
+
+export interface ToolCatalogEntry {
+  id: string;
+  group_id: string;
+  label_key: string;
+  description_key: string;
+  risk: ToolRiskLevel;
+  requires_approval_hint: string;
+  schema_bytes: number;
+  estimated_tokens: number;
+  paired_tools?: string[];
+  sub_tools?: string[];
+}
+
+export interface ToolProfileRevision {
+  profile_id: string;
+  department_id?: string | null;
+  job_code: string;
+  name: string;
+  version: number;
+  parent_revision?: number | null;
+  selection_mode: ToolSelectionMode;
+  allowed_tools: string[];
+  denied_tools: string[];
+  updated_by: string;
+  created_at_ms: number;
+  change_reason: string;
+}
+
+export interface ToolBinding {
+  agent_id: string;
+  department_id?: string | null;
+  job_code?: string | null;
+  profile_id?: string | null;
+  selection_mode: ToolSelectionMode;
+  allowed_tools: string[];
+  denied_tools: string[];
+  revision: number;
+  updated_by: string;
+  updated_at_ms: number;
+  change_reason: string;
+}
+
+export interface EffectiveToolItem {
+  tool_id: string;
+  exposed_to_model: boolean;
+  callable_now: boolean;
+  approval_owner?: string | null;
+  source: string;
+  blocked_reason?: string | null;
+}
+
+export interface ToolDependencyWarning {
+  code: string;
+  message_key: string;
+  missing_tools?: string[];
+  affected_skills?: string[];
+  suggested_add_tool?: string | null;
+}
+
+export interface EffectiveTools {
+  session_id: string;
+  agent_id?: string | null;
+  template_version: string;
+  schema_hash: string;
+  policy_revision: number;
+  live_policy_revision: number;
+  pinned_tools: string[];
+  live_allowed_tools: string[];
+  revoked_since_session_start: string[];
+  items: EffectiveToolItem[];
+}
+
+export interface ToolPromptBreakdown {
+  tool_definitions_tokens: number;
+  static_prompt_tokens: number;
+  skills_prompt_tokens: number;
+  history_tokens: number;
+  token_estimator: string;
+}
+
+export interface ToolProfilePreviewRequest {
+  agent_id?: string | null;
+  department_id?: string | null;
+  job_code?: string | null;
+  selection_mode: ToolSelectionMode;
+  allowed_tools: string[];
+  denied_tools: string[];
+  skill_names: string[];
+}
+
+export interface ToolProfilePreviewResponse {
+  model: string;
+  template_version: string;
+  schema_hash: string;
+  current_tool_count: number;
+  proposed_tool_count: number;
+  current_schema_bytes: number;
+  proposed_schema_bytes: number;
+  delta_schema_bytes: number;
+  current_estimated_tokens: number;
+  proposed_estimated_tokens: number;
+  delta_estimated_tokens: number;
+  breakdown: ToolPromptBreakdown;
+  resolved_allowed_tools: string[];
+  items: EffectiveToolItem[];
+  warnings: ToolDependencyWarning[];
+  affected_session_count: number;
+  effective_timing_note_key: string;
+}
+
+export interface ToolEnvMigrationEntry {
+  agent_id: string;
+  existing_binding_revision?: number | null;
+  status: string;
+}
+
+export interface ToolEnvMigrationPreview {
+  env_var_set: boolean;
+  raw_value: string;
+  entries: ToolEnvMigrationEntry[];
+  applied_at_ms?: number | null;
+}
+
+export interface SaveDepartmentProfileRequest {
+  job_code: string;
+  name?: string;
+  expected_revision?: number;
+  rollback_to_version?: number | null;
+  selection_mode: ToolSelectionMode;
+  allowed_tools: string[];
+  denied_tools: string[];
+  change_reason: string;
+}
+
+export interface SaveDepartmentProfileResponse {
+  profile: ToolProfileRevision;
+  previous_revision: number;
+  affected_session_count: number;
+}
+
+export interface SaveAgentToolBindingRequest {
+  department_id?: string | null;
+  job_code?: string | null;
+  profile_id?: string | null;
+  expected_revision?: number;
+  selection_mode: ToolSelectionMode;
+  allowed_tools: string[];
+  denied_tools: string[];
+  change_reason: string;
+}
+
+export interface SaveAgentToolBindingResponse {
+  binding: ToolBinding;
+  previous_revision: number;
+  affected_session_count: number;
+  effective_timing_note_key: string;
+}
+
+export interface DepartmentToolProfilesView {
+  department_id: string;
+  profiles: ToolProfileRevision[];
+  builtin_templates: ToolProfileRevision[];
+}
+
+export interface AgentToolBindingView {
+  agent_id: string;
+  department_id?: string | null;
+  job_code?: string | null;
+  binding?: ToolBinding | null;
+  policy_revision: number;
+  source: string;
+  ceiling_tools?: string[] | null;
+  resolved_allowed_tools: string[];
+  items: EffectiveToolItem[];
 }
 
 export interface HookRuleRecord {

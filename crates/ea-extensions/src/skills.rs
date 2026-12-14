@@ -97,11 +97,51 @@ impl SkillRegistry {
         instructions: &str,
         create_only: bool,
     ) -> anyhow::Result<SkillRecord> {
+        Self::write_skill_with_metadata(
+            data_dir,
+            name,
+            title,
+            description,
+            instructions,
+            None,
+            &[],
+            &[],
+            create_only,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_skill_with_metadata(
+        data_dir: &Path,
+        name: &str,
+        title: Option<&str>,
+        description: &str,
+        instructions: &str,
+        version: Option<&str>,
+        allowed_job_codes: &[String],
+        required_tools: &[String],
+        create_only: bool,
+    ) -> anyhow::Result<SkillRecord> {
         let slug = sanitize_skill_slug(name);
         let dir = managed_skill_dir(data_dir, Path::new(&slug), true)?;
         let skill_file = dir.join(SKILL_FILE);
         let title = title.map(str::trim).filter(|title| !title.is_empty());
         let clean_desc = description.replace(['\r', '\n'], " ").trim().to_owned();
+        let clean_version = version
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("1.0.0")
+            .to_string();
+        let clean_jobs: Vec<String> = allowed_job_codes
+            .iter()
+            .map(|j| j.trim().to_string())
+            .filter(|j| !j.is_empty())
+            .collect();
+        let clean_tools: Vec<String> = required_tools
+            .iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
         let mut file = tempfile::NamedTempFile::new_in(&dir)?;
         writeln!(file, "---")?;
         writeln!(file, "name: {}", serde_json::to_string(&slug)?)?;
@@ -109,6 +149,21 @@ impl SkillRegistry {
             writeln!(file, "title: {}", serde_json::to_string(title)?)?;
         }
         writeln!(file, "description: {}", serde_json::to_string(&clean_desc)?)?;
+        writeln!(file, "version: {}", serde_json::to_string(&clean_version)?)?;
+        if !clean_jobs.is_empty() {
+            writeln!(
+                file,
+                "allowed_job_codes: {}",
+                serde_json::to_string(&clean_jobs)?
+            )?;
+        }
+        if !clean_tools.is_empty() {
+            writeln!(
+                file,
+                "required_tools: {}",
+                serde_json::to_string(&clean_tools)?
+            )?;
+        }
         writeln!(file, "---\n\n{}", instructions.trim())?;
         if create_only {
             file.persist_noclobber(&skill_file)
@@ -119,6 +174,7 @@ impl SkillRegistry {
 
         let body = instructions.trim().to_string();
         let digest = blake3::hash(body.as_bytes()).to_hex().to_string();
+        let revoked = Self::is_revoked(data_dir, &slug);
         Ok(SkillRecord {
             name: slug,
             title: title.map(str::to_owned),
@@ -126,11 +182,11 @@ impl SkillRegistry {
             scope: "global".to_string(),
             path: skill_file.to_string_lossy().to_string(),
             instructions: body,
-            version: Some("1.0.0".to_string()),
+            version: Some(clean_version),
             content_digest: Some(digest),
-            allowed_job_codes: Vec::new(),
-            required_tools: Vec::new(),
-            revoked: false,
+            allowed_job_codes: clean_jobs,
+            required_tools: clean_tools,
+            revoked,
         })
     }
 
@@ -222,6 +278,17 @@ impl SkillRegistry {
             fs::write(&marker, b"revoked\n")?;
         }
         Ok(())
+    }
+
+    pub fn restore_skill(data_dir: &Path, name: &str) -> anyhow::Result<bool> {
+        let slug = sanitize_skill_slug(name);
+        let dir = managed_skill_dir(data_dir, Path::new(&slug), false)?;
+        let marker = dir.join(REVOKED_MARKER);
+        if marker.exists() {
+            fs::remove_file(&marker)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn is_revoked(data_dir: &Path, name: &str) -> bool {

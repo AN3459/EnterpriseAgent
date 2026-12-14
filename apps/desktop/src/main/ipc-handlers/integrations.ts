@@ -50,6 +50,12 @@ export function createIntegrationHandlers(host: MainHandlerHost) {
     deleteSkillDocument: async ({ name }: MainArguments<'deleteSkillDocument'>) =>
       http.delete<{ deleted: boolean }>(`/api/skills/${encodeURIComponent(name)}`),
 
+    revokeSkillDocument: async ({ name }: MainArguments<'revokeSkillDocument'>) =>
+      http.post<{ revoked: boolean; name: string }>(`/api/skills/${encodeURIComponent(name)}/revoke`, {}),
+
+    restoreSkillDocument: async ({ name }: MainArguments<'restoreSkillDocument'>) =>
+      http.post<{ restored: boolean; name: string }>(`/api/skills/${encodeURIComponent(name)}/restore`, {}),
+
     listLifecycleHooks: async () => http.get<HookRuleRecord[]>('/api/hooks'),
 
     createLifecycleHook: async (args: MainArguments<'createLifecycleHook'>) =>

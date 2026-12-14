@@ -117,6 +117,8 @@ pub fn builtin_templates() -> Vec<BotTemplateRecipe> {
 #[derive(Deserialize)]
 pub struct CreateFromTemplateRequest {
     pub(crate) placement:Option<crate::department_routes::Placement>,
+    #[serde(default)]
+    pub(crate) tool_binding: Option<crate::tool_profiles::SaveAgentToolBindingRequest>,
     pub template_id: String,
     #[serde(default)]
     pub target_kind: Option<AgentKind>,
@@ -190,6 +192,14 @@ pub async fn create_from_template(
         placement.check(&state,&headers,kind)?;
     }else if team && !caller.system_role.can_manage_team_bots() {
         return Err((StatusCode::FORBIDDEN, "Team Bot Admin or System Admin privileges required to create a Team Bot".into()));
+    }
+    if let Some(binding_req) = &req.tool_binding {
+        crate::tool_profiles::validate_create_agent_tool_binding(
+            &state,
+            req.placement.as_ref().map(|p| p.department_id.as_str()),
+            req.placement.as_ref().map(|p| p.job_code.as_str()),
+            binding_req,
+        )?;
     }
     let mut recipe = req
         .custom_recipe
@@ -340,6 +350,15 @@ pub async fn create_from_template(
             Some(profile.id.clone()),
             Some(caller.id.clone()),
         );
+    }
+    if let Some(binding_req) = &req.tool_binding {
+        state.tool_profiles.upsert_agent_binding(
+            &profile.id,
+            req.placement.as_ref().map(|p| p.department_id.as_str()),
+            req.placement.as_ref().map(|p| p.job_code.as_str()),
+            &caller.id,
+            binding_req,
+        )?;
     }
     state.notify_agent_state_changed(&profile.id, &["soulProfile", "memoryFacts"]);
     let _ = req.client_nonce;

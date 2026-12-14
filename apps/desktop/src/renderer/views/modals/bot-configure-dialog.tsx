@@ -12,6 +12,7 @@ import { AutomationsTab } from '../tabs/automations-tab.js';
 import { OverviewTab } from '../tabs/overview-tab.js';
 import { SecretsTab } from '../tabs/secrets-tab.js';
 import { SkillsTab } from '../tabs/skills-tab.js';
+import { ToolsTab } from '../tabs/tools-tab.js';
 
 const GROUP_TABS = [
   { id: 'automations', labelKey: 'botConfig.tabs.automations' },
@@ -89,6 +90,7 @@ export const BotConfigureDialog: React.FC<{
       onClose={() => runtime.openModal(null)}
     >
       {tab === 'overview' && <OverviewTab key={agent.id} agent={agent} />}
+      {tab === 'tools' && isTeamBot && <ToolsTab key={agent.id} agent={agent} />}
       {tab === 'automations' && <AutomationsTab agent={agent} />}
       {tab === 'skills' && <SkillsTab agent={agent} />}
       {tab === 'connectors' && <ConnectorsTab key={agent.id} agent={agent} />}

@@ -110,6 +110,7 @@ export function canCreateAgentRoutine(
 
 export const BOT_CONFIG_TABS: readonly { id: BotConfigurationTab; labelKey: MessageKey }[] = [
   { id: 'overview', labelKey: 'botConfig.tabs.teamRuntime' },
+  { id: 'tools', labelKey: 'botConfig.tabs.toolsAndPermissions' },
   { id: 'connectors', labelKey: 'botConfig.tabs.connectors' },
   { id: 'automations', labelKey: 'botConfig.tabs.automations' },
   { id: 'skills', labelKey: 'botConfig.tabs.skillsConfig' },

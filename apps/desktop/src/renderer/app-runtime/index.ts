@@ -62,6 +62,17 @@ import type {
   SkillDocument,
   SkillRecord,
   TeamContextSummaryView,
+  ToolCatalogEntry,
+  ToolProfilePreviewRequest,
+  ToolProfilePreviewResponse,
+  ToolEnvMigrationPreview,
+  AgentToolBindingView,
+  DepartmentToolProfilesView,
+  EffectiveTools,
+  SaveDepartmentProfileRequest,
+  SaveDepartmentProfileResponse,
+  SaveAgentToolBindingRequest,
+  SaveAgentToolBindingResponse,
   StagedAttachment,
   UserPushEvent,
   WorktreeApplyOutcome,
@@ -2234,6 +2245,72 @@ export class AppRuntime {
     await Promise.all([this.refreshSkillsCatalog(), this.refreshRosterAndSessions()]);
   }
 
+  async revokeSkill(name: string): Promise<void> {
+    await this.mainRpc.revokeSkillDocument({ name });
+    await Promise.all([this.refreshSkillsCatalog(), this.refreshRosterAndSessions()]);
+  }
+
+  async restoreSkill(name: string): Promise<void> {
+    await this.mainRpc.restoreSkillDocument({ name });
+    await Promise.all([this.refreshSkillsCatalog(), this.refreshRosterAndSessions()]);
+  }
+
+  async getToolCatalog(): Promise<ToolCatalogEntry[]> {
+    return this.mainRpc.getToolCatalog();
+  }
+
+  async listDepartmentToolProfiles(departmentId: string): Promise<DepartmentToolProfilesView> {
+    return this.mainRpc.listDepartmentToolProfiles({ departmentId });
+  }
+
+  async saveDepartmentToolProfile(
+    departmentId: string,
+    payload: SaveDepartmentProfileRequest,
+  ): Promise<SaveDepartmentProfileResponse> {
+    const res = await this.mainRpc.saveDepartmentToolProfile({ departmentId, ...payload });
+    await this.refreshDepartments().catch(() => []);
+    return res;
+  }
+
+  async previewToolProfile(
+    payload: ToolProfilePreviewRequest,
+  ): Promise<ToolProfilePreviewResponse> {
+    return this.mainRpc.previewToolProfile(payload);
+  }
+
+  async getAgentToolBinding(agentId: string): Promise<AgentToolBindingView> {
+    return this.mainRpc.getAgentToolBinding({ agentId });
+  }
+
+  async saveAgentToolBinding(
+    agentId: string,
+    payload: SaveAgentToolBindingRequest,
+  ): Promise<SaveAgentToolBindingResponse> {
+    const res = await this.mainRpc.saveAgentToolBinding({ agentId, ...payload });
+    this.handleAgentStateChanged(agentId, ['toolBinding', 'effectiveTools']);
+    return res;
+  }
+
+  async getSessionEffectiveTools(sessionId: string): Promise<EffectiveTools> {
+    return this.mainRpc.getSessionEffectiveTools({ sessionId });
+  }
+
+  async getToolEnvMigrationPreview(): Promise<ToolEnvMigrationPreview> {
+    return this.mainRpc.getToolEnvMigrationPreview();
+  }
+
+  async applyToolEnvMigration(
+    overwriteConflicts: boolean,
+    changeReason: string,
+  ): Promise<ToolEnvMigrationPreview> {
+    const res = await this.mainRpc.applyToolEnvMigration({
+      overwrite_conflicts: overwriteConflicts,
+      change_reason: changeReason,
+    });
+    await this.refreshRosterAndSessions().catch(() => {});
+    return res;
+  }
+
   private async refreshSkillsCatalog(): Promise<void> {
     const current = this.appStore.get();
     const skills = await this.mainRpc.listSkillsCatalog({
@@ -2717,6 +2794,7 @@ export class AppRuntime {
     creatorContext?: string;
     initiator?: string;
     placement?: BotPlacementInput | null;
+    tool_binding?: SaveAgentToolBindingRequest | null;
   }): Promise<AgentProfile> {
     const agent = await this.mainRpc.createBotFromTemplate(input);
     await this.refreshRosterAndSessions();

@@ -79,6 +79,11 @@ pub(crate) async fn execute_mcp_route(
     let Some(hub) = &env.mcp_hub else {
         return ("MCP Hub unavailable.".to_string(), false);
     };
+    if let Some(authz) = &env.tool_authz_check
+        && let Err(reason) = authz("use_tool", &json!({ "tool_name": tool_name, "arguments": &args }))
+    {
+        return (format!("BLOCKED: {reason}"), false);
+    }
     let scope = env.agent_id.as_deref();
     let Some(route) = hub.tool_policy_for_agent(tool_name, scope, &env.mcp_inheritance) else {
         let reason = if hub

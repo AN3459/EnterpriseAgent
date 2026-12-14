@@ -35,6 +35,14 @@ import type {
   PersistedRunSummary,
   SessionMeta,
   TeamReviewItem,
+  ToolCatalogEntry,
+  ToolProfilePreviewResponse,
+  AgentToolBindingView,
+  EffectiveTools,
+  ToolEnvMigrationPreview,
+  SaveDepartmentProfileResponse,
+  SaveAgentToolBindingResponse,
+  DepartmentToolProfilesView,
 } from '../../shared/ea-types.js';
 import type { MainHandlerHost } from './types.js';
 
@@ -246,6 +254,7 @@ export function createBotHandlers(host: MainHandlerHost) {
       creatorContext,
       initiator,
       placement,
+      tool_binding,
     }: MainArguments<'createBotFromTemplate'>) =>
       http.post<AgentProfile>('/api/agents/from-template', {
         template_id: templateId,
@@ -258,6 +267,7 @@ export function createBotHandlers(host: MainHandlerHost) {
         creator_context: creatorContext ?? null,
         initiator: initiator ?? 'template_import',
         placement: placement ?? null,
+        ...(tool_binding !== undefined ? { tool_binding } : {}),
       }),
 
     getHostPinnedAgents: async () => host.settings.get().pinnedAgentIds,
@@ -482,5 +492,45 @@ export function createBotHandlers(host: MainHandlerHost) {
         expected_revision: expectedRevision,
         request_key: requestKey,
       }),
+
+    getToolCatalog: async () => http.get<ToolCatalogEntry[]>('/api/tool-catalog'),
+
+    listDepartmentToolProfiles: async ({ departmentId }: MainArguments<'listDepartmentToolProfiles'>) =>
+      http.get<DepartmentToolProfilesView>(
+        `/api/departments/${encodeURIComponent(departmentId)}/tool-profiles`,
+      ),
+
+    saveDepartmentToolProfile: async ({
+      departmentId,
+      ...body
+    }: MainArguments<'saveDepartmentToolProfile'>) =>
+      http.post<SaveDepartmentProfileResponse>(
+        `/api/departments/${encodeURIComponent(departmentId)}/tool-profiles`,
+        body,
+      ),
+
+    previewToolProfile: async (body: MainArguments<'previewToolProfile'>) =>
+      http.post<ToolProfilePreviewResponse>('/api/tool-profiles/preview', body),
+
+    getAgentToolBinding: async ({ agentId }: MainArguments<'getAgentToolBinding'>) =>
+      http.get<AgentToolBindingView>(`/api/agents/${encodeURIComponent(agentId)}/tool-binding`),
+
+    saveAgentToolBinding: async ({
+      agentId,
+      ...body
+    }: MainArguments<'saveAgentToolBinding'>) =>
+      http.put<SaveAgentToolBindingResponse>(
+        `/api/agents/${encodeURIComponent(agentId)}/tool-binding`,
+        body,
+      ),
+
+    getSessionEffectiveTools: async ({ sessionId }: MainArguments<'getSessionEffectiveTools'>) =>
+      http.get<EffectiveTools>(`/api/sessions/${encodeURIComponent(sessionId)}/effective-tools`),
+
+    getToolEnvMigrationPreview: async () =>
+      http.get<ToolEnvMigrationPreview>('/api/tool-profiles/env-migration-preview'),
+
+    applyToolEnvMigration: async (body: MainArguments<'applyToolEnvMigration'>) =>
+      http.post<ToolEnvMigrationPreview>('/api/tool-profiles/env-migration-apply', body),
   };
 }

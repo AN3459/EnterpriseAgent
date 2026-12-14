@@ -58,6 +58,6 @@ test('Boro 3D scene config defines all 8 expressions, 5 camera angles, and dark/
 test('BOT_CONFIG_TABS lists the Team Bot configuration tabs', () => {
   assert.deepEqual(
     BOT_CONFIG_TABS.map((t) => t.id),
-    ['overview', 'connectors', 'automations', 'skills', 'secrets', 'access', 'channels'],
+    ['overview', 'tools', 'connectors', 'automations', 'skills', 'secrets', 'access', 'channels'],
   );
 });

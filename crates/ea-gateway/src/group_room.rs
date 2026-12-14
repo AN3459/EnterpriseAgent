@@ -746,6 +746,11 @@ pub async fn ensure_group_worker_session(
                 .as_ref()
                 .and_then(|_| (!is_group_boro).then(|| member.skill_names.clone())),
             input_feed: None,
+            pinned_tool_ids: None,
+            tool_template_version: None,
+            system_prompt_variant: None,
+            tool_policy_revision: None,
+            tool_authz_check: None,
         },
         state.llm.clone(),
         Arc::new(|_| {}),

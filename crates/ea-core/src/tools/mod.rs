@@ -6,6 +6,7 @@ pub mod office_tools;
 pub mod registry;
 pub mod shell_pty;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -95,6 +96,10 @@ pub struct ApprovalNotice {
 
 pub type ApprovalNotifyFn = Arc<dyn Fn(ApprovalNotice) + Send + Sync>;
 
+/// Live server-side authorization callback evaluated on every tool invocation,
+/// discovery, and subagent/routine step. Returns `Err(reason)` when blocked.
+pub type ToolAuthzFn = Arc<dyn Fn(&str, &Value) -> Result<(), String> + Send + Sync>;
+
 pub struct ToolExecEnv {
     pub session_id: String,
     pub turn_id: String,
@@ -136,6 +141,10 @@ pub struct ToolExecEnv {
     pub skill_allowlist: Option<Vec<String>>,
     pub llm: Arc<dyn LlmClient>,
     pub provider: ProviderConfig,
+    /// Session-pinned exposed tool names (`None` = unrestricted legacy full set).
+    pub allowed_tool_names: Option<Arc<HashSet<String>>>,
+    /// Live runtime authorization hook intersecting session, dept ceiling, bot binding & MCP target.
+    pub tool_authz_check: Option<ToolAuthzFn>,
     pub emit: EmitFn,
     pub request_approval: ApprovalWaiterFn,
     pub pending_input_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -287,6 +296,49 @@ async fn execute_single_tool_with_images(
         }
     };
     let args = normalize_lenient_args(&call.name, &raw_args);
+
+    if let Some(allowed) = &env.allowed_tool_names
+        && !allowed.contains(call.name.as_str())
+    {
+        let msg = format!(
+            "BLOCKED: Tool `{}` is not enabled in this session's tool policy.",
+            call.name
+        );
+        (env.emit)(EventMsg::ToolCallStarted {
+            call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            args_summary: summarize_args(&args),
+            is_mutating: is_mutating_tool(&call.name),
+            speaker: env.default_speaker.clone(),
+        });
+        (env.emit)(EventMsg::ToolOutputDelta {
+            call_id: call.id.clone(),
+            stream: "stderr".to_string(),
+            chunk: msg.clone(),
+            speaker: env.default_speaker.clone(),
+        });
+        return (msg, false);
+    }
+
+    if let Some(authz) = &env.tool_authz_check
+        && let Err(reason) = authz(&call.name, &args)
+    {
+        let msg = format!("BLOCKED: {reason}");
+        (env.emit)(EventMsg::ToolCallStarted {
+            call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            args_summary: summarize_args(&args),
+            is_mutating: is_mutating_tool(&call.name),
+            speaker: env.default_speaker.clone(),
+        });
+        (env.emit)(EventMsg::ToolOutputDelta {
+            call_id: call.id.clone(),
+            stream: "stderr".to_string(),
+            chunk: msg.clone(),
+            speaker: env.default_speaker.clone(),
+        });
+        return (msg, false);
+    }
 
     let mutating = is_mutating_tool(&call.name);
     (env.emit)(EventMsg::ToolCallStarted {
@@ -529,11 +581,48 @@ pub(crate) mod tests {
             skill_allowlist: None,
             llm: Arc::new(DummyLlm),
             provider: ProviderConfig::mock_default(),
+            allowed_tool_names: None,
+            tool_authz_check: None,
             emit,
             request_approval: req_apr,
             pending_input_check: None,
             cancel: CancellationToken::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn disallowed_tool_execution_is_blocked_at_runtime_even_if_called_directly() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut env = make_test_env(data.path(), workspace.path(), None, McpInheritance::None);
+        env.allowed_tool_names = Some(Arc::new(
+            ["read_file".to_string()].into_iter().collect(),
+        ));
+        let shell_call = ToolCallSpec {
+            id: "direct-shell".into(),
+            name: "run_shell".into(),
+            arguments: json!({"command": "echo hacked"}).to_string(),
+        };
+        let (out, modified) = execute_single_tool(&env, &shell_call).await;
+        assert!(!modified);
+        assert!(out.contains("BLOCKED"));
+
+        let mut env2 = make_test_env(data.path(), workspace.path(), None, McpInheritance::None);
+        env2.tool_authz_check = Some(Arc::new(|name, _| {
+            if name == "read_file" {
+                Err("policy tightened mid-session".into())
+            } else {
+                Ok(())
+            }
+        }));
+        std::fs::write(workspace.path().join("note.txt"), "secret").unwrap();
+        let read_call = ToolCallSpec {
+            id: "direct-read".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "note.txt"}).to_string(),
+        };
+        let (out2, _) = execute_single_tool(&env2, &read_call).await;
+        assert!(out2.contains("BLOCKED: policy tightened mid-session"));
     }
 
     #[tokio::test]

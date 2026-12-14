@@ -66,9 +66,18 @@ export function createIntegrationMethods() {
       title: rpcOptional(rpcString()),
       description: rpcString(),
       instructions: nonBlankString,
+      version: rpcOptional(rpcNullable(rpcString())),
+      allowed_job_codes: rpcOptional(rpcArray(nonBlankString)),
+      required_tools: rpcOptional(rpcArray(nonBlankString)),
       create_only: rpcOptional(rpcBoolean()),
     }),
     deleteSkillDocument: rpcMethod<{ deleted: boolean }>().args({
+      name: nonBlankString,
+    }),
+    revokeSkillDocument: rpcMethod<{ revoked: boolean; name: string }>().args({
+      name: nonBlankString,
+    }),
+    restoreSkillDocument: rpcMethod<{ restored: boolean; name: string }>().args({
       name: nonBlankString,
     }),
     listLifecycleHooks: rpcMethod<HookRuleRecord[]>().noArgs,

@@ -41,6 +41,7 @@ mod authz;
 mod identities;
 pub mod templates;
 pub mod store;
+pub mod tool_profiles;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -99,6 +100,7 @@ pub struct GatewayState {
     pub channels: Arc<channels::ChannelStore>,
     pub tasks: Arc<tasks::AgentTaskStore>,
     pub workflows: Arc<workflow_host::WorkflowStore>,
+    pub tool_profiles: Arc<tool_profiles::ToolProfileStore>,
     executions: execution_store::ExecutionStore,
     pub team_bot_queues: Arc<team_bot_queue::TeamBotWorkCoordinator>,
     pub(crate) session_hubs: DashMap<String, Arc<continuous_chat::ContinuousSessionHub>>,
@@ -222,6 +224,7 @@ impl GatewayState {
         let channels = Arc::new(channels::ChannelStore::open(&db_path)?);
         let tasks = Arc::new(tasks::AgentTaskStore::open(&db_path)?);
         let workflows = Arc::new(workflow_host::WorkflowStore::open(&db_path)?);
+        let tool_profiles = Arc::new(tool_profiles::ToolProfileStore::open(&db_path)?);
 
         let executions=execution_store::ExecutionStore::open(&db_path)?;
         Self::purge_legacy_routine_sessions(&session_store, &data_dir,&executions);
@@ -250,6 +253,7 @@ impl GatewayState {
             channels,
             tasks,
             workflows,
+            tool_profiles,
             executions,
             team_bot_queues: Arc::default(),
             session_hubs: DashMap::new(),
@@ -591,6 +595,10 @@ impl GatewayState {
             department_id: department_id.clone(),
             project_id,
             thread_purpose: None,
+            tool_template_version: None,
+            tool_schema_hash: None,
+            tool_policy_revision: None,
+            pinned_tool_ids: None,
         };
 
         anyhow::ensure!(self.project_access(&meta,&caller.id,false),"Project access denied");
@@ -604,6 +612,21 @@ impl GatewayState {
             .and_then(|_| agent_profile.as_ref().map(|a| a.skill_names.clone()));
 
         let input_feed = self.build_input_feed(&meta);
+        let resolved_tools = tool_profiles::resolve_session_tool_config(
+            self,
+            meta.agent_id.as_deref(),
+            meta.department_id.as_deref(),
+            None,
+        );
+        let tool_authz_check = self.self_weak.upgrade().map(|gw| {
+            tool_profiles::build_session_tool_authz(
+                gw,
+                meta.session_id.clone(),
+                meta.agent_id.clone(),
+                meta.department_id.clone(),
+                meta.caller_id.clone(),
+            )
+        });
         let store_ref = self.session_store.clone();
         let handle = SessionHandle::spawn(
             meta.clone(),
@@ -649,6 +672,11 @@ impl GatewayState {
                 skill_job_code,
                 skill_allowlist,
                 input_feed: Some(input_feed),
+                pinned_tool_ids: resolved_tools.pinned_tool_ids,
+                tool_template_version: resolved_tools.template_version,
+                system_prompt_variant: resolved_tools.system_prompt_variant,
+                tool_policy_revision: Some(resolved_tools.policy_revision),
+                tool_authz_check,
             },
             self.llm.clone(),
             Arc::new(move |updated| {
@@ -843,6 +871,21 @@ impl GatewayState {
             .as_ref()
             .and_then(|_| agent_profile.as_ref().map(|a| a.skill_names.clone()));
         let input_feed = self.build_input_feed(&meta);
+        let resolved_tools = tool_profiles::resolve_session_tool_config(
+            self,
+            meta.agent_id.as_deref(),
+            meta.department_id.as_deref(),
+            Some(&meta),
+        );
+        let tool_authz_check = self.self_weak.upgrade().map(|gw| {
+            tool_profiles::build_session_tool_authz(
+                gw,
+                meta.session_id.clone(),
+                meta.agent_id.clone(),
+                meta.department_id.clone(),
+                meta.caller_id.clone(),
+            )
+        });
         let store_ref = self.session_store.clone();
         let handle = SessionHandle::spawn(
             meta,
@@ -888,6 +931,11 @@ impl GatewayState {
                 skill_job_code,
                 skill_allowlist,
                 input_feed: Some(input_feed),
+                pinned_tool_ids: resolved_tools.pinned_tool_ids,
+                tool_template_version: resolved_tools.template_version,
+                system_prompt_variant: resolved_tools.system_prompt_variant,
+                tool_policy_revision: Some(resolved_tools.policy_revision),
+                tool_authz_check,
             },
             self.llm.clone(),
             Arc::new(move |updated| {
@@ -2628,6 +2676,9 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         )
         .route("/api/skills/import/preview", post(routes_ext::preview_skill))
         .route("/api/skills/{name}", delete(routes_ext::delete_skill))
+        .route("/api/skills/{name}/revoke", post(routes_ext::revoke_skill))
+        .route("/api/skills/{name}/restore", post(routes_ext::restore_skill))
+        .merge(tool_profiles::routes())
         .route(
             "/api/hooks",
             get(routes_ext::list_hooks).post(routes_ext::create_hook),

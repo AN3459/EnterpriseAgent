@@ -581,6 +581,8 @@ async fn mutating_tool_pauses_before_execution_when_new_user_input_is_pending() 
         skill_allowlist: None,
         llm: Arc::new(ControllableLlm::new(vec![])),
         provider: ProviderConfig::mock_default(),
+        allowed_tool_names: None,
+        tool_authz_check: None,
         emit: Arc::new(|_| {}),
         request_approval: Arc::new(|_, _, _, _, _| {
             let (tx, rx) = tokio::sync::oneshot::channel();

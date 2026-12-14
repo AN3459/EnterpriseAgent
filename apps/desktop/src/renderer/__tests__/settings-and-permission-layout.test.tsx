@@ -356,7 +356,7 @@ it('previews a Skill file, saves the extracted fields, and requires confirmation
   await act(async () => file.dispatchEvent(new Event('change', { bubbles: true })));
   expect(previewSkillDocument).toHaveBeenCalledWith({ filename: 'SKILL.md', content: markdown });
   expect([...container.querySelectorAll<HTMLInputElement>('.sand-skills-form input:not([type="file"])')]
-    .map((input) => input.value)).toEqual([importedSkill.title, importedSkill.name, importedSkill.description]);
+    .map((input) => input.value)).toEqual([importedSkill.title, importedSkill.name, importedSkill.description, '', '', '']);
   expect(get<HTMLTextAreaElement>('.sand-skills-form textarea').value).toBe(importedSkill.instructions);
   expect(save).not.toHaveBeenCalled();
   await act(async () => get<HTMLFormElement>('.sand-skills-form').dispatchEvent(

@@ -3,7 +3,10 @@ use std::path::Path;
 use ea_extensions::{MemoryStore, SkillRegistry};
 use ea_llm::{LlmClient, LlmMessage, ToolDefinition};
 use ea_mcp::McpHub;
-use ea_protocol::{AgentKind, AgentMode, AgentProfile, MemoryScope, MemoryTier, PrincipalRecord, ProviderConfig, now_ms};
+use ea_protocol::{
+    AgentKind, AgentMode, AgentProfile, MemoryScope, MemoryTier, PrincipalRecord, ProviderConfig,
+    ToolCatalogEntry, ToolProfileRevision, ToolRiskLevel, ToolSelectionMode, now_ms,
+};
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -491,6 +494,361 @@ pub(crate) fn fixed_schema(mut tools:Vec<ToolDefinition>,review:bool)->Vec<ToolD
     tools
 }
 
+fn tool_catalog_meta(name: &str) -> (&'static str, ToolRiskLevel, &'static str, &'static [&'static str], &'static [&'static str]) {
+    match name {
+        "read_file" | "list_dir" | "search_files" | "code_graph_search" => (
+            "workspace_read",
+            ToolRiskLevel::ReadOnly,
+            "none",
+            &[],
+            &[],
+        ),
+        "edit_file" | "apply_patch" => (
+            "workspace_write",
+            ToolRiskLevel::WorkspaceWrite,
+            "workspace_policy",
+            &[],
+            &[],
+        ),
+        "run_shell" => (
+            "execution",
+            ToolRiskLevel::ShellExec,
+            "sentinel_shell",
+            &[],
+            &[],
+        ),
+        "pty_exec_or_open" | "pty_send_input" | "pty_snapshot" | "pty_kill" => (
+            "pty",
+            ToolRiskLevel::ShellExec,
+            "sentinel_shell",
+            &["pty_exec_or_open", "pty_send_input", "pty_snapshot", "pty_kill"],
+            &["pty_exec_or_open", "pty_send_input", "pty_snapshot", "pty_kill"],
+        ),
+        "office_inspect" | "office_render_preview" => (
+            "office",
+            ToolRiskLevel::ReadOnly,
+            "none",
+            &[],
+            &[],
+        ),
+        "office_edit" | "render_mermaid" | "deliver_file" => (
+            "office",
+            ToolRiskLevel::WorkspaceWrite,
+            "workspace_policy",
+            &[],
+            &[],
+        ),
+        "web_fetch" | "scan_oss_vulnerabilities" => (
+            "network_security",
+            ToolRiskLevel::Network,
+            "egress_policy",
+            &[],
+            &[],
+        ),
+        "memory_search" => (
+            "memory_soul",
+            ToolRiskLevel::ReadOnly,
+            "none",
+            &[],
+            &[],
+        ),
+        "memory_save" | "memory_delete" | "update_bot_soul" => (
+            "memory_soul",
+            ToolRiskLevel::Governance,
+            "bot_manager",
+            &[],
+            &[],
+        ),
+        "activate_skill" | "save_skill" => (
+            "skills",
+            ToolRiskLevel::Governance,
+            "skill_admin",
+            &[],
+            &[],
+        ),
+        "notify_user" | "list_routines" => (
+            "automation_notify",
+            ToolRiskLevel::ReadOnly,
+            "none",
+            &[],
+            &[],
+        ),
+        "schedule_routine" | "manage_routine" => (
+            "automation_notify",
+            ToolRiskLevel::Governance,
+            "department_or_owner",
+            &[],
+            &[],
+        ),
+        "spawn_subagent" => (
+            "orchestration",
+            ToolRiskLevel::ShellExec,
+            "agent_policy",
+            &[],
+            &[],
+        ),
+        "search_tool" | "use_tool" => (
+            "mcp",
+            ToolRiskLevel::ExternalAction,
+            "connector_grant",
+            &["search_tool", "use_tool"],
+            &["search_tool", "use_tool"],
+        ),
+        "bot_list_agents" | "bot_search_agents" | "bot_await_turn"
+        | "bot_get_agent_transcript_tail" | "bot_transcript_offbox" => (
+            "bot_collab",
+            ToolRiskLevel::ReadOnly,
+            "none",
+            &[],
+            &[],
+        ),
+        "bot_send_prompt" => (
+            "bot_collab",
+            ToolRiskLevel::ExternalAction,
+            "collab_policy",
+            &["bot_await_turn"],
+            &[],
+        ),
+        _ => (
+            "other",
+            ToolRiskLevel::Governance,
+            "admin",
+            &[],
+            &[],
+        ),
+    }
+}
+
+/// Canonical single-source-of-truth catalog derived directly from `static_tool_definitions()`.
+pub fn tool_catalog() -> Vec<ToolCatalogEntry> {
+    static_tool_definitions()
+        .into_iter()
+        .map(|def| {
+            let schema_bytes = serde_json::to_vec(&def).map(|v| v.len()).unwrap_or(0);
+            let serialized = serde_json::to_string(&def).unwrap_or_default();
+            let estimated_tokens = estimate_tokens(&serialized).max(1) as u64;
+            let (group_id, risk, approval_hint, paired, sub_tools) = tool_catalog_meta(&def.name);
+            ToolCatalogEntry {
+                label_key: format!("toolsCatalog.tools.{}.label", def.name),
+                description_key: format!("toolsCatalog.tools.{}.desc", def.name),
+                id: def.name.clone(),
+                group_id: group_id.to_string(),
+                risk,
+                requires_approval_hint: approval_hint.to_string(),
+                schema_bytes,
+                estimated_tokens,
+                paired_tools: paired
+                    .iter()
+                    .filter(|p| **p != def.name)
+                    .map(|p| (*p).to_string())
+                    .collect(),
+                sub_tools: sub_tools.iter().map(|s| (*s).to_string()).collect(),
+            }
+        })
+        .collect()
+}
+
+/// Selects tool definitions from the canonical registry while preserving exact Block 0 order.
+/// When `allowed_ids` is `Some(&[])`, returns an empty `Vec` (explicit empty stays empty).
+pub fn select_tool_definitions(allowed_ids: Option<&[String]>) -> Vec<ToolDefinition> {
+    let all = static_tool_definitions();
+    let Some(ids) = allowed_ids else {
+        return all;
+    };
+    let allow: std::collections::HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+    all.into_iter()
+        .filter(|def| allow.contains(def.name.as_str()))
+        .collect()
+}
+
+/// Produces a capability-matched, cache-friendly Block 0 system prompt without mentioning
+/// removed tools, usernames, timestamps, or per-user ephemeral state.
+pub fn system_prompt_for_tools(exposed_tools: &[ToolDefinition], variant: &str) -> String {
+    if variant == "legacy_full" {
+        return STATIC_SYSTEM_PROMPT.to_string();
+    }
+    let names: std::collections::HashSet<&str> =
+        exposed_tools.iter().map(|t| t.name.as_str()).collect();
+    let mut lines = vec![
+        "You are an enterprise digital teammate inside EnterpriseAgent.".to_string(),
+        "Follow these operating rules in every conversation:".to_string(),
+        "1. Converse naturally and concisely without narrating internal JSON schemas or plumbing unless asked.".to_string(),
+        "2. Ground every factual claim strictly in files, tool outputs, and verified records you directly observed.".to_string(),
+    ];
+    if names.contains("read_file") {
+        lines.push("3. Read target files carefully with `read_file` before drawing conclusions or proposing changes.".to_string());
+    }
+    if names.contains("edit_file") || names.contains("apply_patch") {
+        lines.push("4. Prefer structured workspace edits (`apply_patch` or `edit_file`) over shell file rewrites when editing is permitted.".to_string());
+    } else {
+        lines.push("4. This session does not expose file-editing tools; report findings or request review instead of assuming file modification succeeded.".to_string());
+    }
+    if names.contains("search_tool") && names.contains("use_tool") {
+        lines.push("5. For approved external MCP capabilities, use `search_tool` first and then invoke via `use_tool`.".to_string());
+    }
+    if names.contains("bot_send_prompt") {
+        lines.push("6. Communicate across posts using `bot_send_prompt` / `bot_await_turn` according to your department collaboration policy.".to_string());
+    }
+    lines.push("7. If a `<system-reminder>` specifies `current_mode=plan`, do not attempt any mutating operations.".to_string());
+    lines.join("\n")
+}
+
+/// Computes a deterministic blake3 digest over model + template version + system prompt + serialized tool schemas.
+pub fn estimate_text_tokens(text: &str) -> u64 {
+    estimate_tokens(text) as u64
+}
+
+pub fn compute_tool_schema_hash(
+    model: &str,
+    template_version: &str,
+    tools: &[ToolDefinition],
+    system_prompt: &str,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(model.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(template_version.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(system_prompt.as_bytes());
+    hasher.update(b"\0");
+    let encoded = serde_json::to_vec(tools).unwrap_or_default();
+    hasher.update(&encoded);
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Built-in §5.1 starter job templates.
+pub fn builtin_tool_profile_templates() -> Vec<ToolProfileRevision> {
+    let all_ids: Vec<String> = static_tool_definitions().into_iter().map(|t| t.name).collect();
+    let mk = |id: &str, job: &str, name: &str, tools: Vec<String>| ToolProfileRevision {
+        profile_id: id.to_string(),
+        department_id: None,
+        job_code: job.to_string(),
+        name: name.to_string(),
+        version: 1,
+        parent_revision: None,
+        selection_mode: ToolSelectionMode::Explicit,
+        allowed_tools: tools,
+        denied_tools: Vec::new(),
+        updated_by: "system".to_string(),
+        change_reason: "Built-in default template".to_string(),
+        created_at_ms: 0,
+    };
+    vec![
+        mk("builtin_full", "full", "Full Legacy Set", all_ids),
+        mk(
+            "builtin_leader",
+            "leader",
+            "Department Leader",
+            [
+                "read_file",
+                "list_dir",
+                "search_files",
+                "memory_search",
+                "memory_save",
+                "notify_user",
+                "list_routines",
+                "bot_list_agents",
+                "bot_search_agents",
+                "bot_send_prompt",
+                "bot_await_turn",
+                "bot_get_agent_transcript_tail",
+                "bot_transcript_offbox",
+                "activate_skill",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        ),
+        mk(
+            "builtin_dev",
+            "dev",
+            "Software Developer",
+            [
+                "read_file",
+                "list_dir",
+                "search_files",
+                "code_graph_search",
+                "edit_file",
+                "apply_patch",
+                "run_shell",
+                "pty_exec_or_open",
+                "pty_send_input",
+                "pty_snapshot",
+                "pty_kill",
+                "memory_search",
+                "memory_save",
+                "activate_skill",
+                "deliver_file",
+                "bot_list_agents",
+                "bot_search_agents",
+                "bot_send_prompt",
+                "bot_await_turn",
+                "bot_get_agent_transcript_tail",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        ),
+        mk(
+            "builtin_review",
+            "review",
+            "Read-Only Reviewer",
+            ["read_file", "list_dir", "search_files"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        ),
+        mk(
+            "builtin_qa",
+            "qa",
+            "Independent QA Verifier",
+            [
+                "read_file",
+                "list_dir",
+                "search_files",
+                "code_graph_search",
+                "run_shell",
+                "deliver_file",
+                "memory_search",
+                "activate_skill",
+                "bot_list_agents",
+                "bot_search_agents",
+                "bot_send_prompt",
+                "bot_await_turn",
+                "bot_get_agent_transcript_tail",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        ),
+        mk(
+            "builtin_maintenance",
+            "maintenance",
+            "Dependency & Security Maintenance",
+            [
+                "read_file",
+                "list_dir",
+                "search_files",
+                "code_graph_search",
+                "scan_oss_vulnerabilities",
+                "edit_file",
+                "apply_patch",
+                "run_shell",
+                "list_routines",
+                "notify_user",
+                "activate_skill",
+                "bot_list_agents",
+                "bot_search_agents",
+                "bot_send_prompt",
+                "bot_await_turn",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        ),
+    ]
+}
+
 /// Captures block 1 (`AGENTS.md` + directory tree + `<active_memory>` + `<available_skills>`) once at session creation.
 pub fn capture_workspace_bootstrap_with_ext(
     workspace_cwd: &Path,
@@ -751,9 +1109,25 @@ pub fn assemble_messages_for_call_with_peers(
     mode: AgentMode,
     peer_reminder: Option<&str>,
 ) -> Vec<LlmMessage> {
+    assemble_messages_with_system_prompt(
+        STATIC_SYSTEM_PROMPT,
+        bootstrap_context,
+        history,
+        mode,
+        peer_reminder,
+    )
+}
+
+pub fn assemble_messages_with_system_prompt(
+    system_prompt: &str,
+    bootstrap_context: &str,
+    history: &[LlmMessage],
+    mode: AgentMode,
+    peer_reminder: Option<&str>,
+) -> Vec<LlmMessage> {
     let mut out = Vec::with_capacity(history.len() + 2);
     out.push(LlmMessage::System {
-        content: STATIC_SYSTEM_PROMPT.to_string(),
+        content: system_prompt.to_string(),
     });
     out.push(LlmMessage::user(bootstrap_context.to_string()));
     out.extend(history.iter().cloned());
@@ -1198,5 +1572,34 @@ mod tests {
         assert!(block1.contains("<current_user employee_id=\"E1003\" principal_id=\"usr_bob\" system_role=\"member\">"));
         assert!(block1.contains("Department: Backend Engineering"));
         assert!(block1.contains("Title: Senior Backend Engineer"));
+    }
+
+    #[test]
+    fn scoped_tool_selection_preserves_order_allows_empty_and_omits_removed_tools_from_prompt() {
+        let catalog = tool_catalog();
+        assert_eq!(catalog.len(), static_tool_definitions().len());
+        assert!(catalog.iter().all(|c| c.schema_bytes > 0 && c.estimated_tokens > 0));
+
+        // Explicit empty must remain empty (never fall back to full set).
+        assert!(select_tool_definitions(Some(&[])).is_empty());
+
+        let review_ids = vec![
+            "search_files".to_string(),
+            "read_file".to_string(),
+            "list_dir".to_string(),
+        ];
+        let selected = select_tool_definitions(Some(&review_ids));
+        let selected_names: Vec<&str> = selected.iter().map(|t| t.name.as_str()).collect();
+        // Order matches static_tool_definitions (`read_file`, `list_dir`, `search_files`).
+        assert_eq!(selected_names, vec!["read_file", "list_dir", "search_files"]);
+
+        let prompt = system_prompt_for_tools(&selected, "scoped_v1");
+        assert!(!prompt.contains("run_shell"));
+        assert!(!prompt.contains("apply_patch"));
+        assert!(!prompt.contains("edit_file"));
+
+        let h1 = compute_tool_schema_hash("qwen3.5", "v1", &selected, &prompt);
+        let h2 = compute_tool_schema_hash("qwen3.5", "v1", &selected, &prompt);
+        assert_eq!(h1, h2);
     }
 }

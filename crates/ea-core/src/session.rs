@@ -157,6 +157,16 @@ pub struct SessionRuntimeConfig {
     pub skill_allowlist: Option<Vec<String>>,
     /// Durable continuous-chat input feed & wakeup notifier backed by gateway storage.
     pub input_feed: Option<Arc<dyn SessionInputFeed>>,
+    /// Stage C: explicit pinned tool allowlist (`None` = legacy full set).
+    pub pinned_tool_ids: Option<Vec<String>>,
+    /// Stage C: template version label stored in `SessionMeta`.
+    pub tool_template_version: Option<String>,
+    /// Stage C: Block 0 prompt variant (`None` -> `"legacy_full"` or `"review_v1"` / `"scoped_v1"`).
+    pub system_prompt_variant: Option<String>,
+    /// Stage C: policy revision active at session start.
+    pub tool_policy_revision: Option<i64>,
+    /// Stage C: live authorization callback evaluated on every tool invocation.
+    pub tool_authz_check: Option<crate::tools::ToolAuthzFn>,
 }
 
 enum SessionCommand {
@@ -521,6 +531,11 @@ impl SessionHandle {
             runtime_cfg.skill_job_code,
             runtime_cfg.skill_allowlist,
             runtime_cfg.input_feed,
+            runtime_cfg.pinned_tool_ids,
+            runtime_cfg.tool_template_version,
+            runtime_cfg.system_prompt_variant,
+            runtime_cfg.tool_policy_revision,
+            runtime_cfg.tool_authz_check,
             runtime_cfg.notification_webhook_url,
             runtime_cfg.agent_profile,
             live_agent_profile,
@@ -980,6 +995,11 @@ async fn run_session_actor(
     skill_job_code: Option<String>,
     skill_allowlist: Option<Vec<String>>,
     input_feed: Option<Arc<dyn SessionInputFeed>>,
+    pinned_tool_ids: Option<Vec<String>>,
+    tool_template_version: Option<String>,
+    system_prompt_variant: Option<String>,
+    tool_policy_revision: Option<i64>,
+    tool_authz_check: Option<crate::tools::ToolAuthzFn>,
     notification_webhook_url: Option<String>,
     agent_profile: Option<AgentProfile>,
     live_agent_profile: Arc<RwLock<Option<AgentProfile>>>,
@@ -1017,11 +1037,98 @@ async fn run_session_actor(
     let connector_agent_id = meta.lock().agent_id.clone();
     let boot_templates = crate::office::templates::context_summary(&data_dir, connector_agent_id.as_deref());
     // Snapshot the opt-in list once. Execution still uses the live permission checks.
-    let review=std::env::var("EA_REVIEW_TOOL_AGENTS").ok().is_some_and(|ids|
-        ids.split(',').any(|id|Some(id.trim())==connector_agent_id.as_deref()));
-    let allowed_mcp=agent_profile.as_ref().map(|a|a.mcp_server_ids.as_slice()).filter(|ids|!ids.is_empty());
-    let tools_schema=crate::context::fixed_schema(tool_definitions_for_session_with_filter(mcp_hub.as_deref(),allowed_mcp),review);
-    let schema_hash=blake3::hash(&serde_json::to_vec(&tools_schema).expect("tool schema"));
+    let (pinned_ids, saved_tpl, saved_rev, model_id) = {
+        let m = meta.lock();
+        (
+            pinned_tool_ids.or_else(|| m.pinned_tool_ids.clone()),
+            tool_template_version.or_else(|| m.tool_template_version.clone()),
+            tool_policy_revision.or(m.tool_policy_revision),
+            m.provider.model.clone(),
+        )
+    };
+    let review = pinned_ids.is_none()
+        && std::env::var("EA_REVIEW_TOOL_AGENTS")
+            .ok()
+            .is_some_and(|ids| ids.split(',').any(|id| Some(id.trim()) == connector_agent_id.as_deref()));
+    let allowed_mcp = agent_profile
+        .as_ref()
+        .map(|a| a.mcp_server_ids.as_slice())
+        .filter(|ids| !ids.is_empty());
+    let (tools_schema, template_version, prompt_variant, system_prompt, allowed_tool_names_set): (
+        Vec<ea_llm::ToolDefinition>,
+        String,
+        String,
+        String,
+        Option<Arc<std::collections::HashSet<String>>>,
+    ) = if let Some(ref ids) = pinned_ids {
+        let tools = crate::context::select_tool_definitions(Some(ids));
+        let variant = system_prompt_variant
+            .clone()
+            .unwrap_or_else(|| "scoped_v1".to_string());
+        let prompt = crate::context::system_prompt_for_tools(&tools, &variant);
+        let tpl = saved_tpl.unwrap_or_else(|| variant.clone());
+        let allowed_set: std::collections::HashSet<String> =
+            tools.iter().map(|t| t.name.clone()).collect();
+        (tools, tpl, variant, prompt, Some(Arc::new(allowed_set)))
+    } else {
+        let tools = crate::context::fixed_schema(
+            tool_definitions_for_session_with_filter(mcp_hub.as_deref(), allowed_mcp),
+            review,
+        );
+        let tpl = if review {
+            "review-v1".to_string()
+        } else {
+            saved_tpl.unwrap_or_else(|| "full-v1".to_string())
+        };
+        let variant = if review {
+            "review_v1".to_string()
+        } else {
+            "full-v1".to_string()
+        };
+        let prompt = if review {
+            crate::context::system_prompt_for_tools(&tools, "review_v1")
+        } else {
+            crate::context::STATIC_SYSTEM_PROMPT.to_string()
+        };
+        let allowed_set = review.then(|| {
+            Arc::new(
+                tools
+                    .iter()
+                    .map(|t| t.name.clone())
+                    .collect::<std::collections::HashSet<String>>(),
+            )
+        });
+        (tools, tpl, variant, prompt, allowed_set)
+    };
+    let schema_hash_hex = crate::context::compute_tool_schema_hash(
+        &model_id,
+        &prompt_variant,
+        &tools_schema,
+        &system_prompt,
+    );
+    {
+        let mut m = meta.lock();
+        let mut changed = false;
+        if m.tool_template_version.as_deref() != Some(template_version.as_str()) {
+            m.tool_template_version = Some(template_version.clone());
+            changed = true;
+        }
+        if m.tool_schema_hash.as_deref() != Some(schema_hash_hex.as_str()) {
+            m.tool_schema_hash = Some(schema_hash_hex.clone());
+            changed = true;
+        }
+        if m.tool_policy_revision != saved_rev {
+            m.tool_policy_revision = saved_rev;
+            changed = true;
+        }
+        if m.pinned_tool_ids != pinned_ids {
+            m.pinned_tool_ids = pinned_ids.clone();
+            changed = true;
+        }
+        if changed {
+            on_meta_update(&m);
+        }
+    }
     let initial_profile_hash = profile_fingerprint(agent_profile.as_ref());
     let initial_memory_block = current_memory_block(
         memory_store.as_deref(),
@@ -1378,7 +1485,7 @@ async fn run_session_actor(
                 let mut context_pct = 0;
                 let mut workspace_touched = false;
                 let mut end_status = TurnEndStatus::Completed;
-                tracing::debug!(model=%provider.model,template_version=if review{"review-v1"}else{"full-v1"},schema_hash=%schema_hash,"session tool prefix");
+                tracing::debug!(model=%provider.model,template_version=%template_version,schema_hash=%schema_hash_hex,"session tool prefix");
 
                 let request_approval: ApprovalWaiterFn = {
                     let pending = pending_approvals.clone();
@@ -1585,7 +1692,8 @@ async fn run_session_actor(
                         .read()
                         .clone()
                         .or_else(|| agent_profile.clone());
-                    let mut assembled = assemble_messages_for_call_with_peers(
+                    let mut assembled = crate::context::assemble_messages_with_system_prompt(
+                        &system_prompt,
                         &bootstrap,
                         &history,
                         current_mode,
@@ -1851,6 +1959,8 @@ async fn run_session_actor(
                         skill_allowlist: skill_allowlist.clone(),
                         llm: llm.clone(),
                         provider: provider.clone(),
+                        allowed_tool_names: allowed_tool_names_set.clone(),
+                        tool_authz_check: tool_authz_check.clone(),
                         emit: emit.clone(),
                         request_approval: request_approval.clone(),
                         pending_input_check: input_feed.as_ref().map(|f| {

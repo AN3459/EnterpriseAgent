@@ -283,6 +283,18 @@ pub struct SessionMeta {
     /// Owning task-thread id when this session was spawned by a Task Thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    /// Tool template version pinned for this session's immutable Block 0 schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_template_version: Option<String>,
+    /// blake3 hash over `(model, template_version, tools_schema, system_prompt)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_schema_hash: Option<String>,
+    /// Gateway tool policy revision active when this session was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_policy_revision: Option<i64>,
+    /// Explicit tool IDs exposed in this session's immutable Block 0 schema (`None` = legacy full).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_tool_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1368,6 +1380,196 @@ pub struct HookRuleRecord {
     pub webhook_url: Option<String>,
     pub enabled: bool,
     pub created_at_ms: i64,
+}
+
+// ===========================================================================
+// Stage C: Tool Governance, Profile Revisions & Context Token Accounting
+// ===========================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSelectionMode {
+    #[default]
+    Inherit,
+    Explicit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolRiskLevel {
+    ReadOnly,
+    Network,
+    WorkspaceWrite,
+    ShellExec,
+    ExternalAction,
+    Governance,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCatalogEntry {
+    pub id: String,
+    pub group_id: String,
+    pub label_key: String,
+    pub description_key: String,
+    pub risk: ToolRiskLevel,
+    pub requires_approval_hint: String,
+    pub schema_bytes: usize,
+    pub estimated_tokens: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paired_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sub_tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolProfileRevision {
+    pub profile_id: String,
+    pub department_id: Option<String>,
+    pub job_code: String,
+    pub name: String,
+    pub version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_revision: Option<i64>,
+    pub selection_mode: ToolSelectionMode,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub denied_tools: Vec<String>,
+    pub updated_by: String,
+    #[serde(default)]
+    pub change_reason: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolBinding {
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub department_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    pub profile_version: i64,
+    pub selection_mode: ToolSelectionMode,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub denied_tools: Vec<String>,
+    pub revision: i64,
+    pub updated_by: String,
+    #[serde(default)]
+    pub change_reason: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveToolItem {
+    pub tool_id: String,
+    pub exposed_to_model: bool,
+    pub callable_now: bool,
+    pub approval_owner: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDependencyWarning {
+    pub code: String,
+    pub message_key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_add_tool: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveTools {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub template_version: String,
+    pub schema_hash: String,
+    pub policy_revision: i64,
+    pub live_policy_revision: i64,
+    #[serde(default)]
+    pub pinned_tools: Vec<String>,
+    #[serde(default)]
+    pub live_allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub revoked_since_session_start: Vec<String>,
+    #[serde(default)]
+    pub items: Vec<EffectiveToolItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolPromptBreakdown {
+    pub tool_definitions_tokens: u64,
+    pub static_prompt_tokens: u64,
+    pub skills_prompt_tokens: u64,
+    pub history_tokens: u64,
+    pub token_estimator: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolProfilePreviewRequest {
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub department_id: Option<String>,
+    #[serde(default)]
+    pub job_code: Option<String>,
+    #[serde(default)]
+    pub selection_mode: ToolSelectionMode,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub denied_tools: Vec<String>,
+    #[serde(default)]
+    pub skill_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolProfilePreviewResponse {
+    pub model: String,
+    pub template_version: String,
+    pub schema_hash: String,
+    pub current_tool_count: usize,
+    pub proposed_tool_count: usize,
+    pub current_schema_bytes: usize,
+    pub proposed_schema_bytes: usize,
+    pub delta_schema_bytes: i64,
+    pub current_estimated_tokens: u64,
+    pub proposed_estimated_tokens: u64,
+    pub delta_estimated_tokens: i64,
+    pub breakdown: ToolPromptBreakdown,
+    #[serde(default)]
+    pub resolved_allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub items: Vec<EffectiveToolItem>,
+    #[serde(default)]
+    pub warnings: Vec<ToolDependencyWarning>,
+    pub affected_session_count: usize,
+    #[serde(default)]
+    pub effective_timing_note_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolEnvMigrationEntry {
+    pub agent_id: String,
+    pub existing_binding_revision: Option<i64>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolEnvMigrationPreview {
+    pub env_var_set: bool,
+    pub raw_value: String,
+    pub entries: Vec<ToolEnvMigrationEntry>,
+    pub applied_at_ms: Option<i64>,
 }
 
 

@@ -1224,6 +1224,12 @@ pub struct SaveSkillRequest {
     pub description: String,
     pub instructions: String,
     #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub allowed_job_codes: Vec<String>,
+    #[serde(default)]
+    pub required_tools: Vec<String>,
+    #[serde(default)]
     pub create_only: bool,
 }
 
@@ -1286,8 +1292,19 @@ pub async fn save_skill(
         return Err((StatusCode::BAD_REQUEST, "A skill ID and instructions are required".into()));
     }
     let _guard = state.team_bot_profile_write.lock();
-    let rec = SkillRegistry::write_skill(
-        &state.data_dir, &req.name, req.title.as_deref(), &req.description, &req.instructions, req.create_only,
+    if !req.required_tools.is_empty() {
+        crate::tool_profiles::validate_tool_ids(&req.required_tools, &[])?;
+    }
+    let rec = SkillRegistry::write_skill_with_metadata(
+        &state.data_dir,
+        &req.name,
+        req.title.as_deref(),
+        &req.description,
+        &req.instructions,
+        req.version.as_deref(),
+        &req.allowed_job_codes,
+        &req.required_tools,
+        req.create_only,
     ).map_err(|err| {
         if err.downcast_ref::<std::io::Error>()
             .is_some_and(|err| err.kind() == std::io::ErrorKind::AlreadyExists)
@@ -1324,6 +1341,32 @@ pub async fn delete_skill(
         state.notify_agent_state_changed("*", &["skills", "soulProfile"]);
     }
     Ok(Json(json!({ "deleted": deleted })))
+}
+
+pub async fn revoke_skill(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    require_skill_admin(&state, &headers)?;
+    let _guard = state.team_bot_profile_write.lock();
+    SkillRegistry::revoke_skill(&state.data_dir, &name)
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+    state.notify_agent_state_changed("*", &["skills", "soulProfile"]);
+    Ok(Json(json!({ "revoked": true, "name": name })))
+}
+
+pub async fn restore_skill(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    require_skill_admin(&state, &headers)?;
+    let _guard = state.team_bot_profile_write.lock();
+    let restored = SkillRegistry::restore_skill(&state.data_dir, &name)
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+    state.notify_agent_state_changed("*", &["skills", "soulProfile"]);
+    Ok(Json(json!({ "restored": restored, "name": name })))
 }
 
 #[derive(Deserialize)]
@@ -1638,6 +1681,8 @@ pub async fn list_agents(
 pub struct CreateAgentRequest {
     pub(crate) placement: Option<crate::department_routes::Placement>,
     #[serde(default)]
+    pub(crate) tool_binding: Option<crate::tool_profiles::SaveAgentToolBindingRequest>,
+    #[serde(default)]
     pub initial_directives: Vec<String>,
     #[serde(default)]
     pub kind: AgentKind,
@@ -1757,6 +1802,14 @@ pub async fn create_agent(
             "Team Bot Admin or System Admin privileges required to create a Team Bot".to_string(),
         ));
     }
+    if let Some(binding_req) = &req.tool_binding {
+        crate::tool_profiles::validate_create_agent_tool_binding(
+            &state,
+            req.placement.as_ref().map(|p| p.department_id.as_str()),
+            req.placement.as_ref().map(|p| p.job_code.as_str()),
+            binding_req,
+        )?;
+    }
     if req.name.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "Agent name is required".into()));
     }
@@ -1872,6 +1925,15 @@ pub async fn create_agent(
         let _ = state.memory_store.reset_team_context_summary(
             &format!("group_boro:{}", profile.id), "", &state.config.read().provider.model,
         );
+    }
+    if let Some(binding_req) = &req.tool_binding {
+        state.tool_profiles.upsert_agent_binding(
+            &profile.id,
+            req.placement.as_ref().map(|p| p.department_id.as_str()),
+            req.placement.as_ref().map(|p| p.job_code.as_str()),
+            &caller.id,
+            binding_req,
+        )?;
     }
     Ok(Json(
         project_agent_for_viewer(&state, &caller, &profile).unwrap_or(profile),

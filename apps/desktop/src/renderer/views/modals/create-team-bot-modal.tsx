@@ -1,5 +1,5 @@
 import { pinyin } from 'pinyin-pro';
-import React, { useEffect, useId, useState } from 'react';
+import React, { useEffect, useId, useMemo, useState } from 'react';
 import type {
   AgentMode,
   BotTemplateRecipe,
@@ -9,7 +9,8 @@ import type {
 } from '../../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import { canCreateTeamBot } from '../../bot-config-navigation/index.js';
-import { CardDialog, CardField, Icon, SearchField } from '../../components/index.js';
+import { CardDialog, CardField, Icon, SearchField, ToolPolicyEditor } from '../../components/index.js';
+import type { ToolPolicyDraft } from '../../components/index.js';
 import { useI18n } from '../../i18n/index.js';
 
 const colors = [
@@ -61,6 +62,8 @@ export function teamBotHandle(name: string): string {
   return `team-bot-${(hash >>> 0).toString(36)}`;
 }
 
+const EMPTY_TOOLS: string[] = [];
+
 export function CreateTeamBotModal() {
   const runtime = useAppRuntime();
   const state = useAppState();
@@ -82,6 +85,12 @@ export function CreateTeamBotModal() {
   const [departmentId, setDepartmentId] = useState('');
   const [jobCode, setJobCode] = useState('general');
   const [workspacePolicy, setWorkspacePolicy] = useState<'isolated' | 'shared'>('isolated');
+  const [useJobDefaultTools, setUseJobDefaultTools] = useState(true);
+  const [customToolDraft, setCustomToolDraft] = useState<ToolPolicyDraft | null>(null);
+  const templateSkillNames = useMemo(
+    () => templates.find((entry) => entry.id === template)?.skill_names ?? EMPTY_TOOLS,
+    [templates, template],
+  );
   const [managers, setManagers] = useState<string[]>([]);
   const [query, setQuery] = useState('');
   const [saving, setSaving] = useState(false);
@@ -205,10 +214,22 @@ export function CreateTeamBotModal() {
               workspace_policy: workspacePolicy,
             }
           : null,
+        tool_binding:
+          !useJobDefaultTools && customToolDraft
+            ? {
+                department_id: selectedDepartment?.id ?? null,
+                job_code: selectedDepartment ? jobCode.trim() || 'general' : null,
+                selection_mode: customToolDraft.selection_mode,
+                allowed_tools: customToolDraft.allowed_tools,
+                denied_tools: customToolDraft.denied_tools,
+                change_reason: customToolDraft.change_reason || 'create_team_bot_custom',
+              }
+            : null,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (message.includes('already in use')) setServerConflict(true);
+      else if (message.includes('ceiling') || message.includes('exceeds')) setError(message);
       else
         setError(
           t(
@@ -484,6 +505,30 @@ export function CreateTeamBotModal() {
                 <option value="full_auto">{t('tabs.overview.fullAuto')}</option>
               </select>
             </CardField>
+          </div>
+          <div className="sand-team-create__tools" data-testid="create-bot-tools-section">
+            <label className="sand-checkbox-row">
+              <input
+                type="checkbox"
+                data-testid="create-bot-use-default-tools"
+                checked={useJobDefaultTools}
+                onChange={(e) => setUseJobDefaultTools(e.target.checked)}
+              />
+              <span>{t('teamBotCreation.useJobDefaultTools')}</span>
+            </label>
+            {!useJobDefaultTools && (
+              <ToolPolicyEditor
+                departmentId={selectedDepartment?.id ?? null}
+                jobCode={selectedDepartment ? jobCode.trim() || 'general' : null}
+                skillNames={templateSkillNames}
+                allowInherit
+                hideActionFooter
+                initialSelectionMode="explicit"
+                initialAllowedTools={EMPTY_TOOLS}
+                testIdPrefix="create-bot-tool-policy"
+                onDraftChange={setCustomToolDraft}
+              />
+            )}
           </div>
           <details className="sand-team-create__managers">
             <summary>{t('teamBotCreation.managers', { count: managers.length + 1 })}</summary>
