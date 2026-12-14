@@ -5,6 +5,15 @@ import type {
   AuthSessionInfo,
   BulkImportUsersResult,
   DaemonConfig,
+  DaemonDrainResult,
+  DaemonReadiness,
+  DepartmentConnectorBinding,
+  DepartmentConnectorGrant,
+  DepartmentConnectorTestResult,
+  DepartmentDelegationRule,
+  DepartmentMigrationPreview,
+  DepartmentServiceIdentity,
+  DepartmentView,
   PrincipalRecord,
   ServerCapabilities,
 } from '../../shared/ea-types.js';
@@ -191,6 +200,120 @@ export function createAccountHandlers(host: MainHandlerHost) {
         `/api/departments/${encodeURIComponent(departmentId)}/bots/${encodeURIComponent(agentId)}`,
         body,
       ),
+
+    getDepartment: async ({ departmentId }: MainArguments<'getDepartment'>) =>
+      http.get<DepartmentView>(`/api/departments/${encodeURIComponent(departmentId)}`),
+
+    getDepartmentMigrationPreview: async () =>
+      http.get<DepartmentMigrationPreview>('/api/departments/migration-preview'),
+
+    retireAgent: async ({ agentId, ...body }: MainArguments<'retireAgent'>) =>
+      http.post<DepartmentView>(`/api/agents/${encodeURIComponent(agentId)}/retire`, body),
+
+    listDepartmentIdentities: async ({ departmentId }: MainArguments<'listDepartmentIdentities'>) =>
+      http.get<DepartmentServiceIdentity[]>(
+        `/api/departments/${encodeURIComponent(departmentId)}/identities`,
+      ),
+
+    createDepartmentIdentity: async ({
+      departmentId,
+      ...body
+    }: MainArguments<'createDepartmentIdentity'>) =>
+      http.post<{ identity_id: string }>(
+        `/api/departments/${encodeURIComponent(departmentId)}/identities`,
+        body,
+      ),
+
+    disableDepartmentIdentity: async ({
+      departmentId,
+      identityId,
+    }: MainArguments<'disableDepartmentIdentity'>) => {
+      await http.delete<unknown>(
+        `/api/departments/${encodeURIComponent(departmentId)}/identities/${encodeURIComponent(identityId)}`,
+      );
+      return { disabled: true };
+    },
+
+    listDepartmentConnectors: async ({ departmentId }: MainArguments<'listDepartmentConnectors'>) =>
+      http.get<DepartmentConnectorBinding[]>(
+        `/api/departments/${encodeURIComponent(departmentId)}/connectors`,
+      ),
+
+    bindDepartmentConnector: async ({
+      departmentId,
+      ...body
+    }: MainArguments<'bindDepartmentConnector'>) =>
+      http.post<{ connector_id: string }>(
+        `/api/departments/${encodeURIComponent(departmentId)}/connectors`,
+        body,
+      ),
+
+    testDepartmentConnector: async ({
+      departmentId,
+      connectorId,
+    }: MainArguments<'testDepartmentConnector'>) =>
+      http.post<DepartmentConnectorTestResult>(
+        `/api/departments/${encodeURIComponent(departmentId)}/connectors/${encodeURIComponent(connectorId)}/test`,
+        {},
+      ),
+
+    listConnectorGrants: async ({
+      departmentId,
+      connectorId,
+    }: MainArguments<'listConnectorGrants'>) =>
+      http.get<DepartmentConnectorGrant[]>(
+        `/api/departments/${encodeURIComponent(departmentId)}/connectors/${encodeURIComponent(connectorId)}/grants`,
+      ),
+
+    createConnectorGrant: async ({
+      departmentId,
+      connectorId,
+      ...body
+    }: MainArguments<'createConnectorGrant'>) =>
+      http.post<{ grant_id: string }>(
+        `/api/departments/${encodeURIComponent(departmentId)}/connectors/${encodeURIComponent(connectorId)}/grants`,
+        body,
+      ),
+
+    revokeConnectorGrant: async ({
+      departmentId,
+      connectorId,
+      grantId,
+    }: MainArguments<'revokeConnectorGrant'>) => {
+      await http.delete<unknown>(
+        `/api/departments/${encodeURIComponent(departmentId)}/connectors/${encodeURIComponent(connectorId)}/grants/${encodeURIComponent(grantId)}`,
+      );
+      return { revoked: true };
+    },
+
+    listDepartmentDelegations: async ({ departmentId }: MainArguments<'listDepartmentDelegations'>) =>
+      http.get<DepartmentDelegationRule[]>(
+        `/api/departments/${encodeURIComponent(departmentId)}/delegations`,
+      ),
+
+    createDepartmentDelegation: async ({
+      departmentId,
+      ...body
+    }: MainArguments<'createDepartmentDelegation'>) =>
+      http.post<{ delegation_id: string }>(
+        `/api/departments/${encodeURIComponent(departmentId)}/delegations`,
+        body,
+      ),
+
+    revokeDepartmentDelegation: async ({
+      departmentId,
+      delegationId,
+    }: MainArguments<'revokeDepartmentDelegation'>) => {
+      await http.delete<unknown>(
+        `/api/departments/${encodeURIComponent(departmentId)}/delegations/${encodeURIComponent(delegationId)}`,
+      );
+      return { revoked: true };
+    },
+
+    getDaemonReadiness: async () => http.get<DaemonReadiness>('/api/readiness'),
+
+    setDaemonDrain: async ({ draining }: MainArguments<'setDaemonDrain'>) =>
+      http.post<DaemonDrainResult>('/api/admin/drain', { draining }),
 
     patchUserRoleAndProfile: async ({
       userId,

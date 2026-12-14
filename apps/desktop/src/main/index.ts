@@ -94,7 +94,7 @@ async function bootstrap(): Promise<void> {
   if (isSmokeTest) {
     await settings.update({
       daemonUrl: `http://127.0.0.1:${smokePort}`,
-      authToken: '',
+      authToken: process.env.EA_AUTH_TOKEN?.trim() || '',
       authSessionToken: '',
       activePrincipalId: 'usr_alice',
     });

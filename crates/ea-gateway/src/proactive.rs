@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::{Json, Router, routing::{get, post, put}};
+use axum::{Json, Router, routing::{get, post}};
 use ea_protocol::{
     AgentKind, MessageAuthor, NotificationPriority, Op, ProactiveMessageMeta, Submission,
     UserPushEvent, now_ms,
@@ -199,6 +199,16 @@ impl ProactiveDeliveryService {
         conn.pragma_update(None, "foreign_keys", true)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("proactive.sql"))?;
+        for alter in [
+            "ALTER TABLE proactive_channel_deliveries ADD COLUMN target_record_id TEXT",
+            "ALTER TABLE proactive_channel_deliveries ADD COLUMN updated_at_ms INTEGER NOT NULL DEFAULT 0",
+        ] {
+            if let Err(err) = tx.execute(alter, [])
+                && !err.to_string().contains("duplicate column")
+            {
+                return Err(err.into());
+            }
+        }
         tx.commit()?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -293,8 +303,20 @@ impl ProactiveDeliveryService {
         principal_id: &str,
         limit: usize,
     ) -> anyhow::Result<Vec<ProactiveMessageRecord>> {
+        self.list_for_recipient_filtered(principal_id, limit, None, None)
+    }
+
+    pub fn list_for_recipient_filtered(
+        &self,
+        principal_id: &str,
+        limit: usize,
+        reply_state: Option<&str>,
+        department_id: Option<&str>,
+    ) -> anyhow::Result<Vec<ProactiveMessageRecord>> {
         let conn = self.conn.lock();
         let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(50);
+        let reply_filter = reply_state.map(str::trim).filter(|s| !s.is_empty());
+        let dept_filter = department_id.map(str::trim).filter(|s| !s.is_empty());
         let mut stmt = conn.prepare(
             "SELECT message_id, event_key, run_id, step_key, department_id, origin_agent_id,
                     speaker_agent_id, recipient_id, target_session_id, expected_revision,
@@ -302,11 +324,13 @@ impl ProactiveDeliveryService {
                     expires_at_ms, created_at_ms, updated_at_ms
              FROM proactive_messages
              WHERE recipient_id=?1
+               AND (?2 IS NULL OR reply_state=?2)
+               AND (?3 IS NULL OR department_id=?3)
              ORDER BY created_at_ms DESC
-             LIMIT ?2",
+             LIMIT ?4",
         )?;
         let rows = stmt
-            .query_map(params![principal_id, limit], |r| {
+            .query_map(params![principal_id, reply_filter, dept_filter, limit], |r| {
                 Ok(ProactiveMessageRecord {
                     message_id: r.get(0)?,
                     event_key: r.get(1)?,
@@ -691,15 +715,14 @@ impl ProactiveDeliveryService {
             for ch in ["chat", "inbox"] {
                 tx.execute(
                     "INSERT INTO proactive_channel_deliveries(
-                        event_key, recipient_id, channel, message_id, state, attempts, last_error, delivered_at_ms
-                     ) VALUES(?1,?2,?3,?4,?5,1,NULL,?6)",
+                        event_key, recipient_id, channel, message_id, state, target_record_id, attempts, last_error, delivered_at_ms, updated_at_ms
+                     ) VALUES(?1,?2,?3,?4,'pending',NULL,1,NULL,NULL,?5)",
                     params![
                         req.event_key,
                         recipient_id,
                         ch,
                         message_id,
-                        if ch == "inbox" && suppress_push { "suppressed" } else { "delivered" },
-                        if ch == "inbox" && suppress_push { None::<i64> } else { Some(now) },
+                        now,
                     ],
                 )?;
             }
@@ -719,21 +742,38 @@ impl ProactiveDeliveryService {
             item_keys,
         };
 
+        let mut chat_delivered = false;
         if let Some(ref target_sid) = target_session_id
             && let Some(handle) = state.ensure_session_loaded(target_sid).await
         {
-            let _ = handle.deliver_proactive_assistant_message_with_meta(
-                &req.title,
-                &dm_body,
-                Some(MessageAuthor::Agent {
-                    agent_id: speaker_profile.id.clone(),
-                    handle: speaker_profile.handle.clone(),
-                    name: speaker_profile.name.clone(),
-                }),
-                None,
-                Some(proactive_meta),
-            );
+            chat_delivered = handle
+                .deliver_proactive_assistant_message_with_meta(
+                    &req.title,
+                    &dm_body,
+                    Some(MessageAuthor::Agent {
+                        agent_id: speaker_profile.id.clone(),
+                        handle: speaker_profile.handle.clone(),
+                        name: speaker_profile.name.clone(),
+                    }),
+                    None,
+                    Some(proactive_meta),
+                )
+                .is_ok();
         }
+        let delivered_at = now_ms();
+        let _ = self.conn.lock().execute(
+            "UPDATE proactive_channel_deliveries
+             SET state=?1, target_record_id=?2, delivered_at_ms=?3, updated_at_ms=?4
+             WHERE event_key=?5 AND recipient_id=?6 AND channel='chat'",
+            params![
+                if chat_delivered { "delivered" } else { "failed" },
+                target_session_id,
+                chat_delivered.then_some(delivered_at),
+                delivered_at,
+                req.event_key,
+                recipient_id,
+            ],
+        );
 
         // Persist durable notification; suppress live WS push / OS interrupt if inside quiet window or cooldown.
         let priority = if req.urgent {
@@ -744,7 +784,9 @@ impl ProactiveDeliveryService {
             NotificationPriority::Info
         };
         let summary_body = req.body.chars().take(240).collect::<String>();
-        if let Ok(rec) = state.notifications.insert_with_proactive(
+        let mut inbox_record_id: Option<String> = None;
+        let mut inbox_error: Option<String> = None;
+        match state.notifications.insert_with_proactive(
             &recipient_id,
             &req.action_kind,
             priority,
@@ -758,17 +800,45 @@ impl ProactiveDeliveryService {
             Some(&message_id),
             req.run_id.as_deref(),
         ) {
-            if !suppress_push {
-                let unread = state.notifications.count_unread(&recipient_id);
-                let _ = state.user_push_tx.send((
-                    recipient_id.clone(),
-                    UserPushEvent::NotificationCreated {
-                        notification: rec,
-                        unread_count: unread,
-                    },
-                ));
+            Ok(rec) => {
+                inbox_record_id = Some(rec.id.clone());
+                if !suppress_push {
+                    let unread = state.notifications.count_unread(&recipient_id);
+                    let _ = state.user_push_tx.send((
+                        recipient_id.clone(),
+                        UserPushEvent::NotificationCreated {
+                            notification: rec,
+                            unread_count: unread,
+                        },
+                    ));
+                }
+            }
+            Err(err) => {
+                inbox_error = Some(err.to_string());
             }
         }
+        let inbox_done_at = now_ms();
+        let inbox_state = if suppress_push {
+            "suppressed"
+        } else if inbox_record_id.is_some() {
+            "delivered"
+        } else {
+            "failed"
+        };
+        let _ = self.conn.lock().execute(
+            "UPDATE proactive_channel_deliveries
+             SET state=?1, target_record_id=?2, last_error=?3, delivered_at_ms=?4, updated_at_ms=?5
+             WHERE event_key=?6 AND recipient_id=?7 AND channel='inbox'",
+            params![
+                inbox_state,
+                inbox_record_id,
+                inbox_error,
+                (inbox_state == "delivered").then_some(inbox_done_at),
+                inbox_done_at,
+                req.event_key,
+                recipient_id,
+            ],
+        );
 
         state.notify_agent_state_changed(&speaker_profile.id, &["proactiveMessages", "sessions"]);
 
@@ -782,10 +852,10 @@ impl ProactiveDeliveryService {
         responder_id: &str,
         req: ProactiveResponseRequest,
     ) -> Result<Value, (StatusCode, String)> {
-        self.handle_response_sync(message_id, responder_id, req)
+        self.handle_response_async(message_id, responder_id, req).await
     }
 
-    pub fn handle_response_sync(
+    pub async fn handle_response_async(
         &self,
         message_id: &str,
         responder_id: &str,
@@ -794,6 +864,9 @@ impl ProactiveDeliveryService {
         let state = self
             .upgrade_state()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if state.is_draining() {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "daemon_draining".into()));
+        }
 
         let msg = self
             .get_message(message_id)
@@ -915,9 +988,19 @@ impl ProactiveDeliveryService {
             .unwrap_or_else(|| msg.speaker_agent_id.clone());
 
         let outcome = if msg.items.len() > 1 {
-            self.resolve_multi_item_actions(&state, &msg, responder_id, &active_leader, &req)?
+            self.resolve_multi_item_actions(&state, &msg, responder_id, &active_leader, &req)
+                .await?
         } else {
-            self.resolve_single_reply(&state, &msg, responder_id, &active_leader, &requested_action, &req)?
+            self.resolve_single_reply(
+                &state,
+                &msg,
+                responder_id,
+                &active_leader,
+                &requested_action,
+                &req,
+                &response_key,
+            )
+            .await?
         };
 
         let outcome_state = outcome["status"].as_str().unwrap_or("handled").to_string();
@@ -952,9 +1035,9 @@ impl ProactiveDeliveryService {
         Ok(outcome)
     }
 
-    fn resolve_multi_item_actions(
+    async fn resolve_multi_item_actions(
         &self,
-        state: &GatewayState,
+        state: &Arc<GatewayState>,
         msg: &ProactiveMessageRecord,
         responder_id: &str,
         active_leader: &str,
@@ -1024,28 +1107,80 @@ impl ProactiveDeliveryService {
                             "independent_qa_required: no distinct active QA job available".into(),
                         )
                     })?;
-                    let sub_session_id = msg
-                        .target_session_id
-                        .clone()
-                        .unwrap_or_else(|| format!("qa_{}", Uuid::new_v4().simple()));
+                    let qa_meta = state
+                        .create_session_for_agent_with_prefix(
+                            Some(format!("QA Verification · {}", item.project_id)),
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(qa_bot.id.clone()),
+                            Some(responder_id.to_string()),
+                            None,
+                            Some("qa_"),
+                            None,
+                        )
+                        .await
+                        .map_err(|e| (StatusCode::CONFLICT, format!("qa_session_failed: {e}")))?;
+                    let qa_handle = state
+                        .ensure_session_loaded(&qa_meta.session_id)
+                        .await
+                        .ok_or_else(|| (StatusCode::SERVICE_UNAVAILABLE, "qa_session_unavailable".into()))?;
+                    let principal = state.agent_store.resolve_principal(responder_id);
+                    let qa_prompt = format!(
+                        "Independent QA verification for item `{}` on project `{}` (source run: {}).",
+                        item.item_key,
+                        item.project_id,
+                        item.run_id.as_deref().unwrap_or(msg.run_id.as_deref().unwrap_or("none")),
+                    );
+                    let qa_client_turn_id = format!(
+                        "qa_{}_{}",
+                        msg.message_id,
+                        blake3::hash(item.item_key.as_bytes()).to_hex()
+                    );
+                    let qa_sub = Submission {
+                        id: format!("pr_qa_{}", Uuid::new_v4().simple()),
+                        session_id: qa_meta.session_id.clone(),
+                        op: Op::UserTurn {
+                            prompt: qa_prompt,
+                            author: Some(MessageAuthor::from_principal(&principal)),
+                            mentioned_agent_ids: Vec::new(),
+                            reply_to_seq: None,
+                            attachments: Vec::new(),
+                            client_turn_id: Some(qa_client_turn_id),
+                            display_text: None,
+                            initiator: Some("proactive_qa".into()),
+                            delivery_mode: None,
+                            in_reply_to_message_id: None,
+                            client_stream_id: None,
+                            client_seq: None,
+                            pending_attachments: Vec::new(),
+                        },
+                    };
+                    let (_qid, qa_run_id) = state
+                        .team_bot_queues
+                        .submit_with_run(state, &qa_bot, &qa_handle, &principal, qa_sub, None)
+                        .map_err(|e| (StatusCode::CONFLICT, format!("qa_enqueue_failed: {e}")))?;
                     let created_task = state.tasks.create(
                         &qa_bot.id,
                         responder_id,
                         msg.target_session_id.as_deref(),
-                        &sub_session_id,
+                        &qa_meta.session_id,
                         None,
                         Some(&format!("Proactive follow-up for {}", item.item_key)),
                         &format!("QA Verification · {}", item.project_id),
                     );
                     let _ = self.conn.lock().execute(
-                        "UPDATE proactive_message_items SET state='qa_dispatched' WHERE message_id=?1 AND item_key=?2",
-                        params![msg.message_id, item.item_key],
+                        "UPDATE proactive_message_items SET state='qa_dispatched', run_id=?3 WHERE message_id=?1 AND item_key=?2",
+                        params![msg.message_id, item.item_key, qa_run_id],
                     );
                     results.push(json!({
                         "item_key": item.item_key,
                         "project_id": item.project_id,
                         "action": "qa",
                         "qa_agent_id": qa_bot.id,
+                        "qa_session_id": qa_meta.session_id,
+                        "qa_run_id": qa_run_id,
                         "task_id": created_task.ok().map(|t| t.task_id),
                     }));
                 }
@@ -1095,7 +1230,8 @@ impl ProactiveDeliveryService {
         }))
     }
 
-    fn resolve_single_reply(
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_single_reply(
         &self,
         state: &Arc<GatewayState>,
         msg: &ProactiveMessageRecord,
@@ -1103,50 +1239,95 @@ impl ProactiveDeliveryService {
         active_leader: &str,
         action: &str,
         req: &ProactiveResponseRequest,
+        response_key: &str,
     ) -> Result<Value, (StatusCode, String)> {
-        let route_sid = if active_leader != msg.speaker_agent_id {
+        let leader_profile = state
+            .agent_store
+            .get(active_leader)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .ok_or_else(|| (StatusCode::CONFLICT, format!("leader agent `{active_leader}` unavailable")))?;
+        let principal = state.agent_store.resolve_principal(responder_id);
+        if !leader_profile.is_visible_to_principal(&principal) {
+            return Err((StatusCode::FORBIDDEN, "caller cannot access active department leader".into()));
+        }
+
+        let candidate_sid = if let Some(explicit_sid) = req.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            state
+                .session_store
+                .get(explicit_sid)
+                .ok()
+                .flatten()
+                .filter(|m| m.agent_id.as_deref() == Some(active_leader) && state.can_read_session(&principal, m))
+                .map(|m| m.session_id)
+        } else if active_leader != msg.speaker_agent_id {
             crate::resolve_main_chat_session(state, Some(active_leader), responder_id)
         } else {
-            msg.target_session_id.clone()
+            msg.target_session_id
+                .clone()
+                .or_else(|| crate::resolve_main_chat_session(state, Some(active_leader), responder_id))
         };
-        if let Some(ref target_sid) = route_sid
-            && let Some(handle) = state.sessions.get(target_sid).map(|h| h.clone())
-        {
-            let principal = state.agent_store.resolve_principal(responder_id);
-            let sub = Submission {
-                id: format!("pr_res_{}", Uuid::new_v4().simple()),
-                session_id: target_sid.to_string(),
-                op: Op::UserTurn {
-                    prompt: if req.reply_text.trim().is_empty() {
-                        format!("[proactive_response:{action}] {}", msg.title)
-                    } else {
-                        req.reply_text.clone()
-                    },
-                    author: Some(MessageAuthor::from_principal(&principal)),
-                    mentioned_agent_ids: Vec::new(),
-                    reply_to_seq: None,
-                    attachments: Vec::new(),
-                    client_turn_id: req.response_key.clone(),
-                    display_text: None,
-                    initiator: Some("proactive_reply".into()),
-                    delivery_mode: None,
-                    in_reply_to_message_id: None,
-                    client_stream_id: None,
-                    client_seq: None,
-                    pending_attachments: Vec::new(),
-                },
-            };
-            if let Some(agent) = state.agent_store.get(active_leader).ok().flatten() {
-                let _ = state.team_bot_queues.submit(
-                    state, &agent, &handle, &principal, sub, None,
-                );
+
+        let target_sid = match candidate_sid {
+            Some(sid) => sid,
+            None => {
+                let meta = state
+                    .create_session_for_agent_with_prefix(
+                        Some(format!("{} · {}", leader_profile.name, msg.title)),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(leader_profile.id.clone()),
+                        Some(responder_id.to_string()),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| (StatusCode::CONFLICT, format!("proactive_session_unavailable: {e}")))?;
+                meta.session_id
             }
-        }
+        };
+
+        let handle = state
+            .ensure_session_loaded(&target_sid)
+            .await
+            .ok_or_else(|| (StatusCode::SERVICE_UNAVAILABLE, "proactive_session_load_failed".into()))?;
+        let sub = Submission {
+            id: format!("pr_res_{}", Uuid::new_v4().simple()),
+            session_id: target_sid.clone(),
+            op: Op::UserTurn {
+                prompt: if req.reply_text.trim().is_empty() {
+                    format!("[proactive_response:{action}] {}", msg.title)
+                } else {
+                    req.reply_text.clone()
+                },
+                author: Some(MessageAuthor::from_principal(&principal)),
+                mentioned_agent_ids: Vec::new(),
+                reply_to_seq: None,
+                attachments: Vec::new(),
+                client_turn_id: Some(req.response_key.clone().unwrap_or_else(|| response_key.to_string())),
+                display_text: None,
+                initiator: Some("proactive_reply".into()),
+                delivery_mode: None,
+                in_reply_to_message_id: None,
+                client_stream_id: None,
+                client_seq: None,
+                pending_attachments: Vec::new(),
+            },
+        };
+        let (_queue_id, continuation_run_id) = state
+            .team_bot_queues
+            .submit_with_run(state, &leader_profile, &handle, &principal, sub, None)
+            .map_err(|e| (StatusCode::CONFLICT, format!("proactive_enqueue_failed: {e}")))?;
+
         Ok(json!({
             "status": "handled",
             "message_id": msg.message_id,
             "executed": true,
             "run_id": msg.run_id,
+            "continuation_run_id": continuation_run_id,
+            "target_session_id": target_sid,
             "step_key": msg.step_key,
             "historical_speaker_agent_id": msg.speaker_agent_id,
             "routed_leader_agent_id": active_leader,
@@ -1179,6 +1360,8 @@ fn load_items(conn: &Connection, message_id: &str) -> anyhow::Result<Vec<Proacti
 #[derive(Deserialize)]
 struct ListQuery {
     limit: Option<usize>,
+    reply_state: Option<String>,
+    department_id: Option<String>,
 }
 
 async fn list_proactive_handler(
@@ -1189,7 +1372,12 @@ async fn list_proactive_handler(
     let caller = signed(&state, &headers)?;
     state
         .proactive
-        .list_for_recipient(&caller.id, q.limit.unwrap_or(50))
+        .list_for_recipient_filtered(
+            &caller.id,
+            q.limit.unwrap_or(50),
+            q.reply_state.as_deref(),
+            q.department_id.as_deref(),
+        )
         .map(Json)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
@@ -1230,6 +1418,14 @@ async fn respond_proactive_handler(
     Ok(Json(out))
 }
 
+async fn get_proactive_prefs_handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+) -> Result<Json<ProactiveDeliveryPrefs>, (StatusCode, String)> {
+    let caller = signed(&state, &headers)?;
+    Ok(Json(state.proactive.get_preferences(&caller.id)))
+}
+
 async fn update_proactive_prefs_handler(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -1248,7 +1444,7 @@ pub fn routes() -> Router<Arc<GatewayState>> {
         .route("/api/proactive-messages", get(list_proactive_handler))
         .route(
             "/api/proactive-messages/preferences",
-            put(update_proactive_prefs_handler),
+            get(get_proactive_prefs_handler).put(update_proactive_prefs_handler),
         )
         .route(
             "/api/departments/{id}/proactive-messages",

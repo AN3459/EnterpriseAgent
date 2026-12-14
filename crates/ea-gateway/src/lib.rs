@@ -196,7 +196,9 @@ impl GatewayState {
             .and_then(|duration| i64::try_from(duration.as_millis()).ok());
         std::fs::create_dir_all(&data_dir)?;
         let config = load_or_init_config(&data_dir)?;
+        let shell_sandbox = ea_sandbox::shell_sandbox_status();
         validate_policy(&config)?;
+        validate_enterprise_runtime(&config, auth_token.as_deref(), shell_sandbox)?;
         let inference_scheduler = Arc::new(ea_llm::scheduler::ScheduledLlmClient::new(llm,config.inference.clone()));
         let db_path = data_dir.join("enterprise_agent.db");
         let session_store = Arc::new(SessionStore::open(&db_path)?);
@@ -283,6 +285,15 @@ impl GatewayState {
     pub fn start_background_services(self: &Arc<Self>) {
         let recovery=self.clone();
         tokio::spawn(async move { if recovery.recover_runs().await.is_err() {tracing::error!("Run recovery unavailable");} });
+        let outbox_recovery = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let _ = outbox_recovery.drain_delivery_outbox_once().await;
+            }
+        });
         let exec: Arc<dyn RoutineExecutor> = self.clone();
         self.scheduler.clone().start_loop(exec);
 
@@ -1004,6 +1015,76 @@ impl GatewayState {
         self.shell_sandbox
     }
 
+    /// Consumes pending `delivery_outbox` terminal run records, archiving child delegations
+    /// quietly and emitting a single deduplicated user notification for root terminal runs.
+    pub async fn drain_delivery_outbox_once(self: &Arc<Self>) -> usize {
+        let now = now_ms();
+        let Ok(rows) = self.executions.list_pending_outbox(now, 64) else {
+            return 0;
+        };
+        let mut processed = 0usize;
+        for (event_key, run_id, recipient_id, session_id, agent_id, department_id, source, run_state) in rows {
+            if matches!(source.as_str(), "delegation" | "callback")
+                || self.executions.is_child_delivery_run(&run_id)
+            {
+                if self.executions.mark_outbox_delivered(&event_key).is_ok() {
+                    processed += 1;
+                }
+                continue;
+            }
+            let meta_opt = self.session_store.get(&session_id).ok().flatten();
+            let member_ok = !department_id.is_empty()
+                && self.departments.active_member(&department_id, &agent_id, &recipient_id);
+            let session_ok = meta_opt.as_ref().is_some_and(|meta| {
+                let principal = self.agent_store.resolve_principal(&recipient_id);
+                self.can_read_session(&principal, meta) && WorkspaceResolver(self).check(meta)
+            });
+            if !member_ok || !session_ok {
+                let _ = self.executions.mark_outbox_delivered(&event_key);
+                processed += 1;
+                continue;
+            }
+            let st = run_state.as_deref().unwrap_or("completed");
+            let priority = match st {
+                "completed" => NotificationPriority::Info,
+                "needs_review" | "budget_exceeded" | "interrupted" => NotificationPriority::Warning,
+                _ => NotificationPriority::Urgent,
+            };
+            let agent_name = self
+                .agent_store
+                .get(&agent_id)
+                .ok()
+                .flatten()
+                .map(|a| a.name);
+            let title = format!("Run terminal status: {st}");
+            let body = format!("Task run {run_id} settled as {st}.");
+            let delivered = self
+                .notifications
+                .insert_with_proactive(
+                    &recipient_id,
+                    "task_terminal",
+                    priority,
+                    &title,
+                    &body,
+                    Some(&agent_id),
+                    agent_name.as_deref(),
+                    Some(&session_id),
+                    Some(&event_key),
+                    None,
+                    None,
+                    Some(&run_id),
+                )
+                .is_ok();
+            if delivered {
+                let _ = self.executions.mark_outbox_delivered(&event_key);
+                processed += 1;
+            } else {
+                let _ = self.executions.mark_outbox_retry(&event_key, now + 10_000);
+            }
+        }
+        processed
+    }
+
     /// Validates RBAC before delivering a `Submission` to a session, enforces Team Bot escalation
     /// and group-chat `AllowForSession` locks, and coordinates Composite Group Chat routing.
     pub fn submit_with_rbac(
@@ -1015,6 +1096,97 @@ impl GatewayState {
         self.submit_with_rbac_receipt(handle, caller_id, sub)
             .map(|_| ())
             .map_err(|rej| rej.message)
+    }
+
+    pub async fn submit_with_rbac_receipt_async(
+        self: &Arc<Self>,
+        handle: &SessionHandle,
+        caller_id: &str,
+        sub: Submission,
+    ) -> Result<continuous_chat::SubmissionReceipt, continuous_chat::SubmissionRejection> {
+        use continuous_chat::{SubmissionReceipt, SubmissionRejection};
+
+        if let Op::UserTurn {
+            ref prompt,
+            ref client_turn_id,
+            in_reply_to_message_id: Some(ref pmsg_id),
+            ..
+        } = sub.op
+        {
+            let client_id_hint = client_turn_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| (!sub.id.trim().is_empty()).then(|| sub.id.clone()));
+            let reject = |status: StatusCode, code: &str, msg: String| {
+                SubmissionRejection::new(status, code, msg)
+                    .with_client_turn_id(client_id_hint.clone())
+            };
+            let meta = handle.meta.lock().clone();
+            let is_group = meta.agent_kind == Some(AgentKind::Group) || handle.is_group_session();
+            let caller = self.agent_store.resolve_principal(caller_id);
+            if !self.department_access(&meta, caller_id) || !WorkspaceResolver(self).check(&meta) {
+                return Err(reject(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "Department session access denied".into(),
+                ));
+            }
+            if self.is_draining() {
+                return Err(reject(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "draining",
+                    "Daemon is draining for maintenance; new turns are temporarily paused."
+                        .to_string(),
+                ));
+            }
+            if is_group
+                || !(meta.caller_id.as_deref() == Some(caller.id.as_str())
+                    || (meta.agent_id.is_none() && meta.caller_id.is_none()))
+            {
+                return Err(reject(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "proactive reply requires matching private recipient session".into(),
+                ));
+            }
+            let req = proactive::ProactiveResponseRequest {
+                response_key: client_turn_id.clone(),
+                action: Some("reply".to_string()),
+                reply_text: prompt.clone(),
+                expected_revision: None,
+                selected_item_keys: Vec::new(),
+                item_actions: Vec::new(),
+                session_id: Some(meta.session_id.clone()),
+            };
+            let outcome = self
+                .proactive
+                .handle_response(pmsg_id, caller_id, req)
+                .await
+                .map_err(|(st, msg)| reject(st, "proactive_rejected", msg))?;
+            let status = outcome["status"].as_str().unwrap_or("handled");
+            if status != "handled" {
+                let note = outcome["reason"].as_str().unwrap_or(status);
+                let _ = handle.deliver_proactive_assistant_message(
+                    "Proactive Action Status",
+                    &format!("[{status}] {note}"),
+                    None,
+                    None,
+                );
+            }
+            return Ok(SubmissionReceipt {
+                accepted: true,
+                client_turn_id: client_id_hint,
+                session_id: meta.session_id,
+                server_seq: None,
+                state: Some(ea_protocol::SessionInputState::Completed),
+                run_id: None,
+                reason_code: None,
+                is_duplicate: false,
+                duplicate_event: None,
+            });
+        }
+
+        self.submit_with_rbac_receipt(handle, caller_id, sub)
     }
 
     /// Validates RBAC before delivering a `Submission` to a session, enforces Team Bot escalation
@@ -1069,59 +1241,18 @@ impl GatewayState {
             ));
         }
 
-        if let Op::UserTurn {
-            ref prompt,
-            ref client_turn_id,
-            in_reply_to_message_id: Some(ref pmsg_id),
-            ..
-        } = sub.op
-        {
-            if is_group
-                || !(meta.caller_id.as_deref() == Some(caller.id.as_str())
-                    || (meta.agent_id.is_none() && meta.caller_id.is_none()))
-            {
-                return Err(reject(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    "proactive reply requires matching private recipient session".into(),
-                ));
+        if matches!(
+            sub.op,
+            Op::UserTurn {
+                in_reply_to_message_id: Some(_),
+                ..
             }
-            let req = proactive::ProactiveResponseRequest {
-                response_key: client_turn_id.clone(),
-                action: Some("reply".to_string()),
-                reply_text: prompt.clone(),
-                expected_revision: None,
-                selected_item_keys: Vec::new(),
-                item_actions: Vec::new(),
-                session_id: Some(meta.session_id.clone()),
-            };
-            let outcome = self
-                .proactive
-                .handle_response_sync(pmsg_id, caller_id, req)
-                .map_err(|(st, msg)| reject(st, "proactive_rejected", msg))?;
-            let status = outcome["status"].as_str().unwrap_or("handled");
-            if status != "handled" {
-                let note = outcome["reason"]
-                    .as_str()
-                    .unwrap_or(status);
-                let _ = handle.deliver_proactive_assistant_message(
-                    "Proactive Action Status",
-                    &format!("[{status}] {note}"),
-                    None,
-                    None,
-                );
-            }
-            return Ok(SubmissionReceipt {
-                accepted: true,
-                client_turn_id: client_id_hint,
-                session_id: meta.session_id,
-                server_seq: None,
-                state: Some(ea_protocol::SessionInputState::Completed),
-                run_id: None,
-                reason_code: None,
-                is_duplicate: false,
-                duplicate_event: None,
-            });
+        ) {
+            return Err(reject(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "async_required",
+                "proactive reply requires async submit path".into(),
+            ));
         }
 
         // Zero-trust client author: every human turn or side question is stamped from the authenticated token.
@@ -1724,6 +1855,9 @@ impl RoutineExecutor for GatewayState {
         prompt_override: Option<String>,
         trigger_source: &str,
     ) -> anyhow::Result<String> {
+        if self.is_draining() {
+            anyhow::bail!("daemon_draining");
+        }
         if !self.config.read().enterprise.personal_routines_enabled && let Some(id)=&routine.agent_id {
             anyhow::ensure!(self.agent_store.get(id)?.is_some_and(|a|a.kind!=AgentKind::Personal),"personal_routine_disabled");
         }
@@ -2524,23 +2658,75 @@ fn inherit_endpoint_key(provider: &mut ProviderConfig, previous: &ProviderConfig
 }
 
 pub(crate) fn validate_policy(cfg: &DaemonConfig) -> anyhow::Result<()> {
-    let limits=&cfg.inference;
-    anyhow::ensure!(limits.max_in_flight>0 && limits.max_pending>0 && limits.max_heavy_tasks_per_user>0
-        && limits.task_context_tokens>limits.task_output_tokens && limits.task_output_tokens>0
-        && limits.interactive_context_tokens>limits.interactive_output_tokens && limits.interactive_output_tokens>0,
-        "Invalid inference pool or token limits");
-    // No production issuer, department authorization or approval isolation until P2/P3.
-    let e=&cfg.enterprise;
-    anyhow::ensure!(e.mode==ea_protocol::DeploymentMode::Legacy && !e.cloud_fallback_enabled && e.team_bot_enabled && e.group_chat_enabled && e.group_boro_enabled
-        && (e.personal_agent_enabled || (!e.personal_routines_enabled && !e.personal_connectors_enabled)),
-        "Enterprise policies require department isolation and production authorization. Upgrade daemon before enabling.");
+    let limits = &cfg.inference;
+    anyhow::ensure!(
+        limits.max_in_flight > 0
+            && limits.max_pending > 0
+            && limits.max_heavy_tasks_per_user > 0
+            && limits.task_context_tokens > limits.task_output_tokens
+            && limits.task_output_tokens > 0
+            && limits.interactive_context_tokens > limits.interactive_output_tokens
+            && limits.interactive_output_tokens > 0,
+        "Invalid inference pool or token limits"
+    );
+    let e = &cfg.enterprise;
+    anyhow::ensure!(
+        !e.cloud_fallback_enabled
+            && e.team_bot_enabled
+            && e.group_chat_enabled
+            && e.group_boro_enabled
+            && (e.personal_agent_enabled
+                || (!e.personal_routines_enabled && !e.personal_connectors_enabled)),
+        "Enterprise policies require department isolation and production authorization. Upgrade daemon before enabling."
+    );
+    if e.mode == ea_protocol::DeploymentMode::Enterprise {
+        anyhow::ensure!(
+            cfg.security == ea_protocol::SecurityPreset::StrictAsk,
+            "Enterprise mode requires security = \"strict_ask\"."
+        );
+        let url = cfg.provider.base_url.trim();
+        let is_loopback = url.starts_with("http://127.0.0.1")
+            || url.starts_with("http://localhost")
+            || url.starts_with("http://[::1]");
+        if cfg.provider.kind != ea_protocol::ProviderKind::Mock && !is_loopback {
+            anyhow::ensure!(
+                url.starts_with("https://") && !url.contains('@'),
+                "Enterprise mode requires credential-free HTTPS provider endpoints."
+            );
+        }
+    }
     if let Some(preset) = &cfg.inference.mac_studio_preset {
-        anyhow::ensure!(preset.kind == ea_protocol::ProviderKind::OpenAiCompat
-            && preset.api_key.is_none() && !preset.base_url.contains('@')
-            && !preset.base_url.contains('?') && !preset.model.trim().is_empty()
-            && preset.context_window >= 4096 && preset.max_output_tokens >= 256
-            && u64::from(preset.max_output_tokens) <= preset.context_window,
-            "Invalid Mac Studio preset. Use a credential-free compatible endpoint and explicit model limits.");
+        anyhow::ensure!(
+            preset.kind == ea_protocol::ProviderKind::OpenAiCompat
+                && preset.api_key.is_none()
+                && !preset.base_url.contains('@')
+                && !preset.base_url.contains('?')
+                && !preset.model.trim().is_empty()
+                && preset.context_window >= 4096
+                && preset.max_output_tokens >= 256
+                && u64::from(preset.max_output_tokens) <= preset.context_window,
+            "Invalid Mac Studio preset. Use a credential-free compatible endpoint and explicit model limits."
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_enterprise_runtime(
+    cfg: &DaemonConfig,
+    auth_token: Option<&str>,
+    shell_sandbox: &str,
+) -> anyhow::Result<()> {
+    if cfg.enterprise.mode == ea_protocol::DeploymentMode::Enterprise {
+        anyhow::ensure!(
+            auth_token.is_some_and(|t| !t.trim().is_empty()),
+            "Enterprise policies require department isolation and production authorization token before enabling."
+        );
+        anyhow::ensure!(
+            !shell_sandbox.is_empty()
+                && shell_sandbox != "none"
+                && shell_sandbox != "unrestricted",
+            "Enterprise mode requires active shell sandbox isolation (got `{shell_sandbox}`)."
+        );
     }
     Ok(())
 }
@@ -2976,7 +3162,7 @@ async fn handle_ws_connection(
             Message::Text(text) => {
                 if let Ok(sub) = serde_json::from_str::<Submission>(&text) {
                     let sid_copy = sub.session_id.clone();
-                    match state.submit_with_rbac_receipt(&handle, &caller_id, sub) {
+                    match state.submit_with_rbac_receipt_async(&handle, &caller_id, sub).await {
                         Ok(receipt) => {
                             if let Some(ev_msg) = receipt.duplicate_event {
                                 let seq = handle.meta.lock().last_seq;

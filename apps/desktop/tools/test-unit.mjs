@@ -18,6 +18,7 @@ const domSuites = [
   'busy-delivery-capsules.test.tsx',
   'continuous-chat.test.tsx',
   'p7-departments-ops-proactive.test.tsx',
+  'stage-a-admin-proactive.test.tsx',
 ];
 const testFiles = [
   ...readdirSync('tests')

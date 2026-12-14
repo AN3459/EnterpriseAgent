@@ -241,6 +241,12 @@ pub async fn inbound_channel_event(
     AxumPath((provider, agent_id)): AxumPath<(String, String)>,
     Json(event): Json<ChannelInboundEvent>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    if state.is_draining() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "daemon_draining".to_string(),
+        ));
+    }
     let provider = normalize_provider(&provider)?;
     if event.workspace_id.trim().is_empty()
         || event.external_user_id.trim().is_empty()

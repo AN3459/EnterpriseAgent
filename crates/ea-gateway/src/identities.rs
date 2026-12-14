@@ -65,12 +65,24 @@ pub fn routes() -> Router<Arc<GatewayState>> {
             get(connectors).post(bind),
         )
         .route(
+            "/api/departments/{id}/connectors/{cid}/test",
+            axum::routing::post(test_connector),
+        )
+        .route(
             "/api/departments/{id}/connectors/{cid}/grants",
             get(grants).post(grant),
         )
         .route(
             "/api/departments/{id}/connectors/{cid}/grants/{gid}",
             axum::routing::delete(revoke),
+        )
+        .route(
+            "/api/departments/{id}/delegations",
+            get(delegations).post(create_delegation),
+        )
+        .route(
+            "/api/departments/{id}/delegations/{did}",
+            axum::routing::delete(revoke_delegation),
         )
 }
 fn require_it(state: &GatewayState, h: &HeaderMap) -> Result<()> {
@@ -142,8 +154,16 @@ async fn identities(
     let actor = signed(&s, &h)?;
     let c = s.identities.0.lock();
     manager(&c, &actor, &id)?;
-    let mut stmt=c.prepare("SELECT identity_id,provider,display_label,status,revision FROM service_identities WHERE department_id=? ORDER BY identity_id").map_err(storage)?;
-    let rows=stmt.query_map([id],|r|Ok(json!({"identity_id":r.get::<_,String>(0)?,"provider":r.get::<_,String>(1)?,"display_label":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"revision":r.get::<_,i64>(4)?}))).map_err(storage)?;
+    let mut stmt=c.prepare("SELECT identity_id,provider,external_ref,display_label,default_mailbox,status,revision FROM service_identities WHERE department_id=? ORDER BY identity_id").map_err(storage)?;
+    let rows=stmt.query_map([id],|r|Ok(json!({
+        "identity_id":r.get::<_,String>(0)?,
+        "provider":r.get::<_,String>(1)?,
+        "external_ref":r.get::<_,String>(2)?,
+        "display_label":r.get::<_,String>(3)?,
+        "default_mailbox":r.get::<_,i64>(4)? != 0,
+        "status":r.get::<_,String>(5)?,
+        "revision":r.get::<_,i64>(6)?
+    }))).map_err(storage)?;
     Ok(Json(
         rows.collect::<rusqlite::Result<_>>().map_err(storage)?,
     ))
@@ -203,11 +223,82 @@ async fn connectors(
     let actor = signed(&s, &h)?;
     let c = s.identities.0.lock();
     manager(&c, &actor, &id)?;
-    let mut stmt=c.prepare("SELECT connector_id,identity_id,status,revision FROM department_connectors WHERE department_id=? ORDER BY connector_id").map_err(storage)?;
-    let rows=stmt.query_map([id],|r|Ok(json!({"connector_id":r.get::<_,String>(0)?,"identity_id":r.get::<_,String>(1)?,"status":r.get::<_,String>(2)?,"revision":r.get::<_,i64>(3)?}))).map_err(storage)?;
-    Ok(Json(
-        rows.collect::<rusqlite::Result<_>>().map_err(storage)?,
-    ))
+    let mut stmt=c.prepare("SELECT connector_id,identity_id,mcp_server_id,status,revision FROM department_connectors WHERE department_id=? ORDER BY connector_id").map_err(storage)?;
+    let base_rows: Vec<(String, String, String, String, i64)> = stmt
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .map_err(storage)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(storage)?;
+    drop(stmt);
+    let mut out = Vec::with_capacity(base_rows.len());
+    for (cid, iid, mcp_id, status, revision) in base_rows {
+        let mut cap_stmt = c
+            .prepare("SELECT action, resource_scope, may_write FROM connector_ceiling WHERE connector_id=? ORDER BY action, resource_scope")
+            .map_err(storage)?;
+        let ceilings: Vec<Value> = cap_stmt
+            .query_map([&cid], |r| {
+                Ok(json!({
+                    "action": r.get::<_, String>(0)?,
+                    "resource_scope": r.get::<_, String>(1)?,
+                    "may_write": r.get::<_, i64>(2)? != 0,
+                }))
+            })
+            .map_err(storage)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(storage)?;
+        let runtime_connected = s.identities.1.contains_key(&cid);
+        out.push(json!({
+            "connector_id": cid,
+            "identity_id": iid,
+            "mcp_server_id": mcp_id,
+            "status": status,
+            "revision": revision,
+            "runtime_connected": runtime_connected,
+            "ceilings": ceilings,
+        }));
+    }
+    Ok(Json(out))
+}
+
+async fn test_connector(
+    State(s): State<Arc<GatewayState>>,
+    h: HeaderMap,
+    Path((dept, cid)): Path<(String, String)>,
+) -> Result<Json<Value>> {
+    let actor = signed(&s, &h)?;
+    let (status, identity_id, mcp_server_id, ceiling_count) = {
+        let c = s.identities.0.lock();
+        manager(&c, &actor, &dept)?;
+        let (st, iid, mcp_id): (String, String, String) = c
+            .query_row(
+                "SELECT status, identity_id, mcp_server_id FROM department_connectors WHERE department_id=?1 AND connector_id=?2",
+                params![dept, cid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|_| denied())?;
+        let count: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM connector_ceiling WHERE connector_id=?1",
+                [&cid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        (st, iid, mcp_id, count)
+    };
+    let active_service = s.identities.1.get(&cid);
+    let runtime_connected = active_service.is_some();
+    let revision = active_service.map(|a| a.revision);
+    Ok(Json(json!({
+        "connector_id": cid,
+        "department_id": dept,
+        "identity_id": identity_id,
+        "mcp_server_id": mcp_server_id,
+        "status": status,
+        "runtime_connected": runtime_connected,
+        "active_revision": revision,
+        "ceiling_count": ceiling_count,
+        "ok": status == "active",
+    })))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -257,12 +348,12 @@ async fn grants(
     let actor = signed(&s, &h)?;
     let c = s.identities.0.lock();
     manager(&c, &actor, &dept)?;
-    let mut stmt=c.prepare("SELECT g.grant_id,g.agent_id,g.action,g.resource_scope,g.expires_at_ms,g.status,g.approval_policy,g.revision
+    let mut stmt=c.prepare("SELECT g.grant_id,g.agent_id,g.action,g.resource_scope,g.expires_at_ms,g.status,g.approval_policy,g.revision,g.leader_only
         FROM connector_grants g JOIN department_connectors k ON k.connector_id=g.connector_id
         WHERE k.department_id=? AND k.connector_id=? ORDER BY g.grant_id").map_err(storage)?;
     let rows=stmt.query_map(params![dept,cid],|r|Ok(json!({"grant_id":r.get::<_,String>(0)?,"agent_id":r.get::<_,String>(1)?,
         "action":r.get::<_,String>(2)?,"resource":r.get::<_,String>(3)?,"expires_at_ms":r.get::<_,i64>(4)?,"status":r.get::<_,String>(5)?,
-        "approval_policy":r.get::<_,String>(6)?,"revision":r.get::<_,i64>(7)?}))).map_err(storage)?;
+        "approval_policy":r.get::<_,String>(6)?,"revision":r.get::<_,i64>(7)?,"leader_only":r.get::<_,i64>(8)? != 0}))).map_err(storage)?;
     Ok(Json(
         rows.collect::<rusqlite::Result<_>>().map_err(storage)?,
     ))
@@ -280,6 +371,129 @@ async fn revoke(
     manager(&tx, &actor, &dept)?;
     if tx.execute("UPDATE connector_grants SET status='revoked',revision=revision+1 WHERE grant_id=?1 AND connector_id=?2 AND status='active'
         AND EXISTS(SELECT 1 FROM department_connectors WHERE connector_id=?2 AND department_id=?3)",params![gid,cid,dept]).map_err(storage)?!=1{return Err(denied())}
+    tx.commit().map_err(storage)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewDelegation {
+    grant_id: String,
+    principal_id: String,
+    task_id: String,
+    trigger_source: String,
+    expires_at_ms: i64,
+}
+
+async fn delegations(
+    State(s): State<Arc<GatewayState>>,
+    h: HeaderMap,
+    Path(dept): Path<String>,
+) -> Result<Json<Vec<Value>>> {
+    let actor = signed(&s, &h)?;
+    let c = s.identities.0.lock();
+    manager(&c, &actor, &dept)?;
+    let mut stmt = c
+        .prepare(
+            "SELECT x.delegation_id, x.grant_id, x.principal_id, x.approver_id, x.task_id, x.trigger_source, x.expires_at_ms, x.status, x.revision
+             FROM delegation_grants x
+             JOIN connector_grants g ON g.grant_id=x.grant_id
+             JOIN department_connectors k ON k.connector_id=g.connector_id
+             WHERE k.department_id=?1
+             ORDER BY x.delegation_id",
+        )
+        .map_err(storage)?;
+    let rows = stmt
+        .query_map([dept], |r| {
+            Ok(json!({
+                "delegation_id": r.get::<_, String>(0)?,
+                "grant_id": r.get::<_, String>(1)?,
+                "principal_id": r.get::<_, String>(2)?,
+                "approver_id": r.get::<_, String>(3)?,
+                "task_id": r.get::<_, String>(4)?,
+                "trigger_source": r.get::<_, String>(5)?,
+                "expires_at_ms": r.get::<_, i64>(6)?,
+                "status": r.get::<_, String>(7)?,
+                "revision": r.get::<_, i64>(8)?,
+            }))
+        })
+        .map_err(storage)?;
+    Ok(Json(rows.collect::<rusqlite::Result<_>>().map_err(storage)?))
+}
+
+async fn create_delegation(
+    State(s): State<Arc<GatewayState>>,
+    h: HeaderMap,
+    Path(dept): Path<String>,
+    Json(req): Json<NewDelegation>,
+) -> Result<Json<Value>> {
+    let actor = signed(&s, &h)?;
+    if req.expires_at_ms <= now_ms()
+        || !matches!(req.trigger_source.as_str(), "routine" | "delegation")
+        || req.task_id.trim().is_empty()
+        || req.principal_id == actor.id
+    {
+        return Err(denied());
+    }
+    let mut c = s.identities.0.lock();
+    let tx = c
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    manager(&tx, &actor, &dept)?;
+    let did = format!("delg_{}", Uuid::new_v4().simple());
+    let changed = tx
+        .execute(
+            "INSERT INTO delegation_grants(delegation_id, grant_id, principal_id, approver_id, task_id, trigger_source, expires_at_ms)
+             SELECT ?1, g.grant_id, m.principal_id, ?2, ?3, ?4, ?5
+             FROM connector_grants g
+             JOIN department_connectors k ON k.connector_id=g.connector_id
+             JOIN department_members m ON m.department_id=k.department_id AND m.principal_id=?6 AND m.status='active'
+             WHERE k.department_id=?7 AND g.grant_id=?8 AND g.status='active' AND g.expires_at_ms >= ?5",
+            params![
+                did,
+                actor.id,
+                req.task_id.trim(),
+                req.trigger_source,
+                req.expires_at_ms,
+                req.principal_id.trim(),
+                dept,
+                req.grant_id.trim(),
+            ],
+        )
+        .map_err(storage)?;
+    if changed != 1 {
+        return Err(denied());
+    }
+    tx.commit().map_err(storage)?;
+    Ok(Json(json!({ "delegation_id": did })))
+}
+
+async fn revoke_delegation(
+    State(s): State<Arc<GatewayState>>,
+    h: HeaderMap,
+    Path((dept, did)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    let actor = signed(&s, &h)?;
+    let mut c = s.identities.0.lock();
+    let tx = c
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    manager(&tx, &actor, &dept)?;
+    let changed = tx
+        .execute(
+            "UPDATE delegation_grants SET status='revoked', revision=revision+1
+             WHERE delegation_id=?1 AND status='active'
+               AND grant_id IN (
+                 SELECT g.grant_id FROM connector_grants g
+                 JOIN department_connectors k ON k.connector_id=g.connector_id
+                 WHERE k.department_id=?2
+               )",
+            params![did, dept],
+        )
+        .map_err(storage)?;
+    if changed != 1 {
+        return Err(denied());
+    }
     tx.commit().map_err(storage)?;
     Ok(StatusCode::NO_CONTENT)
 }

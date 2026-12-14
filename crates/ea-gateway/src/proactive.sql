@@ -41,10 +41,12 @@ CREATE TABLE IF NOT EXISTS proactive_channel_deliveries (
     recipient_id TEXT NOT NULL,
     channel TEXT NOT NULL,
     message_id TEXT NOT NULL REFERENCES proactive_messages(message_id) ON DELETE CASCADE,
-    state TEXT NOT NULL DEFAULT 'delivered',
+    state TEXT NOT NULL DEFAULT 'pending',
+    target_record_id TEXT,
     attempts INTEGER NOT NULL DEFAULT 1,
     last_error TEXT,
     delivered_at_ms INTEGER,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(event_key, recipient_id, channel)
 );
 

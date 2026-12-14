@@ -91,6 +91,19 @@ impl WorkflowStore {
         conn.pragma_update(None, "foreign_keys", true)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("workflow.sql"))?;
+        for alter in [
+            "ALTER TABLE workflow_step_ledger ADD COLUMN model_turn_status TEXT",
+            "ALTER TABLE workflow_step_ledger ADD COLUMN run_state TEXT",
+            "ALTER TABLE workflow_step_ledger ADD COLUMN verified INTEGER",
+            "ALTER TABLE workflow_step_ledger ADD COLUMN evidence_json TEXT",
+            "ALTER TABLE workflow_step_ledger ADD COLUMN external_receipt TEXT",
+        ] {
+            if let Err(err) = tx.execute(alter, [])
+                && !err.to_string().contains("duplicate column")
+            {
+                return Err(err.into());
+            }
+        }
         tx.commit()?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -611,6 +624,9 @@ impl WorkflowHost for GatewayWorkflowHost {
             .state
             .upgrade()
             .ok_or_else(|| HostError::Failed("gateway shut down".to_string()))?;
+        if state.is_draining() {
+            return Err(HostError::Failed("daemon_draining".to_string()));
+        }
 
         let job_code = opts
             .agent_type
@@ -853,9 +869,60 @@ impl WorkflowHost for GatewayWorkflowHost {
             extract_json_payload(&reply_text).unwrap_or_else(|| json!({ "text": reply_text }))
         };
 
+        let (run_state_opt, run_result_val): (Option<String>, Option<Value>) = if let Some(ref rid) = child_run_id {
+            state
+                .executions
+                .db
+                .lock()
+                .query_row(
+                    "SELECT state, result_json FROM task_runs WHERE run_id=?1",
+                    [rid],
+                    |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+                )
+                .ok()
+                .map(|(st, res)| {
+                    (
+                        st,
+                        res.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()),
+                    )
+                })
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+        let verified_opt = run_result_val
+            .as_ref()
+            .and_then(|v| v.get("verified").and_then(|b| b.as_bool()));
+        let failure_tag = run_result_val
+            .as_ref()
+            .and_then(|v| v.get("failure").and_then(|f| f.as_str()));
+        let evidence_str = run_result_val.as_ref().map(|v| v.to_string());
+        let external_receipt = parsed_output
+            .get("pr_url")
+            .or_else(|| parsed_output.get("pr_ref"))
+            .or_else(|| parsed_output.get("commit_sha"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let require_verified = parsed_output
+            .get("require_verified_evidence")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let evidence_failure = matches!(failure_tag, Some("tool_error" | "output_truncated"))
+            || (require_verified && verified_opt != Some(true));
+        let model_turn_status = match &end_status {
+            TurnEndStatus::Completed => "completed",
+            TurnEndStatus::Interrupted => "cancelled",
+            TurnEndStatus::Failed { .. } => "failed",
+        };
+        let step_needs_review = !cancelled && success && evidence_failure;
+        let step_success = success && !step_needs_review;
+
         let status_label = if cancelled {
             "cancelled"
-        } else if success {
+        } else if step_needs_review {
+            "needs_review"
+        } else if step_success {
             "completed"
         } else {
             "failed"
@@ -864,12 +931,18 @@ impl WorkflowHost for GatewayWorkflowHost {
         let _ = state.workflows.conn.lock().execute(
             "INSERT INTO workflow_step_ledger(
                 workflow_run_id, step_key, child_run_id, job_code, agent_id,
-                input_digest, output_json, status, tokens_used, duration_ms, recorded_at_ms
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+                input_digest, output_json, status, model_turn_status, run_state,
+                verified, evidence_json, external_receipt, tokens_used, duration_ms, recorded_at_ms
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
              ON CONFLICT(workflow_run_id, step_key) DO UPDATE SET
                 child_run_id=excluded.child_run_id,
                 output_json=excluded.output_json,
                 status=excluded.status,
+                model_turn_status=excluded.model_turn_status,
+                run_state=excluded.run_state,
+                verified=excluded.verified,
+                evidence_json=excluded.evidence_json,
+                external_receipt=excluded.external_receipt,
                 tokens_used=excluded.tokens_used,
                 duration_ms=excluded.duration_ms,
                 recorded_at_ms=excluded.recorded_at_ms",
@@ -882,6 +955,11 @@ impl WorkflowHost for GatewayWorkflowHost {
                 input_digest,
                 parsed_output.to_string(),
                 status_label,
+                model_turn_status,
+                run_state_opt,
+                verified_opt.map(|b| if b { 1i64 } else { 0i64 }),
+                evidence_str,
+                external_receipt,
                 tokens_used as i64,
                 duration_ms as i64,
                 now_ms(),
@@ -893,7 +971,7 @@ impl WorkflowHost for GatewayWorkflowHost {
         }
         Ok(AgentResult {
             agent_id: target_agent.id,
-            success,
+            success: step_success,
             output: parsed_output,
             cancelled: false,
             tokens_used,
@@ -912,6 +990,7 @@ pub async fn execute_published_workflow(
     args: Value,
     workflow_run_id_opt: Option<String>,
 ) -> anyhow::Result<Value> {
+    anyhow::ensure!(!state.is_draining(), "daemon_draining");
     let def = state
         .workflows
         .get_published_definition(department_id, definition_id, version)?;

@@ -15,7 +15,7 @@ const require = createRequire(import.meta.url);
 const electronBin = require('electron');
 const desktopRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-async function runProfile(personalOff) {
+async function runProfile(profileKind) {
   // Some CI shells export ELECTRON_RUN_AS_NODE=1; the smoke runner must still launch a real
   // Electron main process so BrowserWindow/Tray/Notification are available.
   const electronEnv = { ...process.env };
@@ -26,9 +26,18 @@ async function runProfile(personalOff) {
   await fs.mkdir(userDataDir, { recursive: true });
   await fs.mkdir(dataDir, { recursive: true });
 
-  if (personalOff) {
+  const envExtra = {};
+  if (profileKind === 'personal_off') {
     const example = await fs.readFile(path.resolve(desktopRoot, '../../deploy/enterprise.example.toml'), 'utf8');
     await fs.writeFile(path.join(dataDir, 'config.toml'), example.replace('mode = "enterprise"', 'mode = "legacy"'));
+    envExtra.EA_SMOKE_PORT = '19801';
+  } else if (profileKind === 'enterprise') {
+    const example = await fs.readFile(path.resolve(desktopRoot, '../../deploy/enterprise.example.toml'), 'utf8');
+    await fs.writeFile(path.join(dataDir, 'config.toml'), example);
+    envExtra.EA_SMOKE_PORT = '19802';
+    envExtra.EA_AUTH_TOKEN = 'stage-a-smoke-token';
+  } else {
+    envExtra.EA_SMOKE_PORT = '19800';
   }
   const child = spawn(
     electronBin,
@@ -38,7 +47,7 @@ async function runProfile(personalOff) {
       env: {
         ...electronEnv,
         EA_DATA_DIR: dataDir,
-        EA_SMOKE_PORT: personalOff ? '19801' : '19800',
+        ...envExtra,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     },
@@ -71,12 +80,15 @@ async function runProfile(personalOff) {
   await fs.rm(tempRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 });
 
   if (code !== 0 || !stdout.includes('ELECTRON_SMOKE_OK')) {
-    console.error(`[smoke] Failed (exit=${code})\n${stderr}`);
+    console.error(`[smoke] Failed (${profileKind}, exit=${code})\n${stderr}`);
     process.exit(code === 0 ? 1 : code);
   }
 }
 
-runProfile(false).then(() => runProfile(true)).catch((error) => {
-  console.error('[smoke] Error:', error);
-  process.exit(1);
-});
+runProfile('default')
+  .then(() => runProfile('personal_off'))
+  .then(() => runProfile('enterprise'))
+  .catch((error) => {
+    console.error('[smoke] Error:', error);
+    process.exit(1);
+  });

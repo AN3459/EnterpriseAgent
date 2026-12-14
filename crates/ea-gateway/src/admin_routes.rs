@@ -478,52 +478,100 @@ pub async fn get_admin_ops_overview(
         ));
     }
 
+    let is_sysadmin = caller.system_role.can_configure_system();
     let pool = state.inference_scheduler.snapshot();
     let cfg = state.config.read().clone();
     let now = now_ms();
     let conn = rusqlite::Connection::open(state.data_dir.join("enterprise_agent.db"))
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let count_state = |st: &str| -> i64 {
-        conn.query_row("SELECT COUNT(*) FROM task_runs WHERE state=?1", [st], |r| r.get(0))
-            .unwrap_or(0)
-    };
-    let max_queue_age_ms: i64 = conn
-        .query_row(
-            "SELECT COALESCE(MAX(?1 - created_at_ms), 0) FROM task_runs WHERE state IN ('accepted','queued')",
-            [now],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let pending_approvals: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM approval_requests WHERE status='pending'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let recent_failures: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM task_runs WHERE state IN ('failed','needs_review','budget_exceeded') AND updated_at_ms >= ?1",
-            [now - 24 * 3600 * 1000],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
+    let managed_ids: std::collections::HashSet<String> =
+        managed_depts.iter().map(|d| d.id.clone()).collect();
+    let dept_match = |dept_id: &str| is_sysadmin || managed_ids.contains(dept_id);
+
+    let mut total_queued = 0i64;
+    let mut total_running = 0i64;
+    let mut total_waiting_approval = 0i64;
+    let mut total_waiting_child = 0i64;
+    let mut total_pending_approvals = 0i64;
+    let mut total_recent_failures = 0i64;
+    let mut max_queue_age_ms = 0i64;
+    let recent_cutoff = now - 24 * 3600 * 1000;
+
+    if is_sysadmin {
+        let count_state = |st: &str| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM task_runs WHERE state=?1", [st], |r| r.get(0))
+                .unwrap_or(0)
+        };
+        total_queued = count_state("queued");
+        total_running = count_state("running");
+        total_waiting_approval = count_state("waiting_approval");
+        total_waiting_child = count_state("waiting_child");
+        max_queue_age_ms = conn
+            .query_row(
+                "SELECT COALESCE(MAX(?1 - created_at_ms), 0) FROM task_runs WHERE state IN ('accepted','queued')",
+                [now],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        total_pending_approvals = conn
+            .query_row(
+                "SELECT COUNT(*) FROM approval_requests WHERE status='pending'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        total_recent_failures = conn
+            .query_row(
+                "SELECT COUNT(*) FROM task_runs WHERE state IN ('failed','needs_review','budget_exceeded') AND updated_at_ms >= ?1",
+                [recent_cutoff],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+    }
 
     let mut dept_stats = Vec::new();
     for dept in &managed_depts {
-        let (total, completed, failed, active): (i64, i64, i64, i64) = conn
+        let (total, completed, failed, active, d_queued, d_waiting_apr, d_waiting_child, d_recent_fail, d_max_age): (i64, i64, i64, i64, i64, i64, i64, i64, i64) = conn
             .query_row(
                 "SELECT
                     COUNT(*),
                     COALESCE(SUM(CASE WHEN state='completed' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN state IN ('failed','needs_review','budget_exceeded') THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN state IN ('accepted','queued','running','waiting_approval','waiting_child','verifying') THEN 1 ELSE 0 END), 0)
+                    COALESCE(SUM(CASE WHEN state IN ('accepted','queued','running','waiting_approval','waiting_child','verifying') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN state='queued' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN state='waiting_approval' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN state='waiting_child' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN state IN ('failed','needs_review','budget_exceeded') AND updated_at_ms >= ?2 THEN 1 ELSE 0 END), 0),
+                    COALESCE(MAX(CASE WHEN state IN ('accepted','queued') THEN ?3 - created_at_ms ELSE 0 END), 0)
                  FROM task_runs WHERE department_id=?1",
-                [&dept.id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                rusqlite::params![&dept.id, recent_cutoff, now],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
             )
-            .unwrap_or((0, 0, 0, 0));
+            .unwrap_or((0, 0, 0, 0, 0, 0, 0, 0, 0));
+        let d_running: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM task_runs WHERE department_id=?1 AND state='running'",
+                [&dept.id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let d_pending_apr: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM approval_requests a JOIN task_runs r ON a.run_id=r.run_id WHERE r.department_id=?1 AND a.status='pending'",
+                [&dept.id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if !is_sysadmin && dept_match(&dept.id) {
+            total_queued += d_queued;
+            total_running += d_running;
+            total_waiting_approval += d_waiting_apr;
+            total_waiting_child += d_waiting_child;
+            total_pending_approvals += d_pending_apr;
+            total_recent_failures += d_recent_fail;
+            max_queue_age_ms = max_queue_age_ms.max(d_max_age);
+        }
         let settled = completed + failed;
         let success_rate_pct = if settled > 0 {
             ((completed as f64 / settled as f64) * 1000.0).round() / 10.0
@@ -538,17 +586,38 @@ pub async fn get_admin_ops_overview(
             "completed_runs": completed,
             "failed_runs": failed,
             "active_runs": active,
+            "queued_runs": d_queued,
+            "running_runs": d_running,
+            "waiting_approval_runs": d_waiting_apr,
+            "waiting_child_runs": d_waiting_child,
+            "pending_approvals": d_pending_apr,
+            "max_queue_age_ms": d_max_age.max(0),
+            "failed_runs_24h": d_recent_fail,
             "success_rate_pct": success_rate_pct,
         }));
     }
 
-    let db_bytes = std::fs::metadata(state.data_dir.join("enterprise_agent.db"))
-        .map(|m| m.len())
-        .unwrap_or(0);
-    let latest_backup_at_ms = latest_backup_timestamp(&state.data_dir);
+    let storage = if is_sysadmin {
+        let db_bytes = std::fs::metadata(state.data_dir.join("enterprise_agent.db"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let latest_backup_at_ms = latest_backup_timestamp(&state.data_dir);
+        serde_json::json!({
+            "db_bytes": db_bytes,
+            "latest_backup_at_ms": latest_backup_at_ms,
+            "backup_status": if latest_backup_at_ms.is_some() { "present" } else { "none" },
+        })
+    } else {
+        serde_json::json!({
+            "db_bytes": 0,
+            "restricted": true,
+            "backup_status": "restricted",
+        })
+    };
 
     Ok(Json(serde_json::json!({
         "generated_at_ms": now,
+        "draining": state.is_draining(),
         "inference_pool": {
             "running": pool.running,
             "pending": pool.pending,
@@ -557,20 +626,16 @@ pub async fn get_admin_ops_overview(
             "background_wait_ms": pool.background_wait.map(|d| d.as_millis() as u64).unwrap_or(0),
         },
         "queue_summary": {
-            "queued_runs": count_state("queued"),
-            "running_runs": count_state("running"),
-            "waiting_approval_runs": count_state("waiting_approval"),
-            "waiting_child_runs": count_state("waiting_child"),
+            "queued_runs": total_queued,
+            "running_runs": total_running,
+            "waiting_approval_runs": total_waiting_approval,
+            "waiting_child_runs": total_waiting_child,
             "max_queue_age_ms": max_queue_age_ms.max(0),
-            "pending_approvals": pending_approvals,
-            "recent_failures_24h": recent_failures,
+            "pending_approvals": total_pending_approvals,
+            "recent_failures_24h": total_recent_failures,
         },
         "departments": dept_stats,
-        "storage": {
-            "db_bytes": db_bytes,
-            "latest_backup_at_ms": latest_backup_at_ms,
-            "backup_status": if latest_backup_at_ms.is_some() { "present" } else { "none" },
-        }
+        "storage": storage,
     })))
 }
 
@@ -625,6 +690,11 @@ pub fn run_preflight_checks(data_dir: &std::path::Path) -> anyhow::Result<Daemon
         (ea_protocol::DaemonConfig::default(), "default".to_string())
     };
     crate::validate_policy(&config)?;
+    crate::validate_enterprise_runtime(
+        &config,
+        std::env::var("EA_AUTH_TOKEN").ok().as_deref(),
+        ea_sandbox::shell_sandbox_status(),
+    )?;
 
     let db_path = data_dir.join("enterprise_agent.db");
     let sqlite_integrity = if db_path.exists() {
@@ -718,6 +788,12 @@ pub async fn get_readiness(
         Json(serde_json::json!({
             "ready": !draining,
             "draining": draining,
+            "deployment_mode": cfg.enterprise.mode,
+            "enterprise_prerequisites_ok": crate::validate_enterprise_runtime(
+                &cfg,
+                state.auth_token.as_deref(),
+                state.shell_sandbox(),
+            ).is_ok(),
             "business": {
                 "status": if draining { "draining" } else { "ready" },
                 "active_sessions": state.sessions.len(),

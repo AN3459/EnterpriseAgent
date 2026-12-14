@@ -331,6 +331,9 @@ impl BotRouter for GatewayBotRouter {
         req: BotSendPromptRequest,
     ) -> Result<BotSendPromptResult, BotRouterError> {
         let state = self.upgrade_state()?;
+        if state.is_draining() {
+            return Err(BotRouterError::TargetBusy("daemon_draining".into()));
+        }
         let target = self.resolve_target_agent(&state, &req.caller_principal_id, &req.target_agent)?;
         let sender_meta=state.sessions.get(&req.sender_session_id).map(|h|h.meta.lock().clone());
         let scoped=sender_meta.as_ref().is_some_and(|m|m.department_id.is_some());

@@ -4,6 +4,12 @@ import type {
   AdminSystemOverview,
   AdminUserSummary,
   AgentProfile,
+  DepartmentConnectorBinding,
+  DepartmentConnectorGrant,
+  DepartmentConnectorTestResult,
+  DepartmentDelegationRule,
+  DepartmentMigrationPreview,
+  DepartmentServiceIdentity,
   DepartmentView,
   PrincipalRecord,
   SystemRole,
@@ -124,17 +130,36 @@ export const AdminConsolePanel: React.FC = () => {
   const [newDeptName, setNewDeptName] = React.useState('');
   const [newDeptOwnerId, setNewDeptOwnerId] = React.useState('');
   const [deptLeaderPick, setDeptLeaderPick] = React.useState<Record<string, string>>({});
+  const [deptLeaderReason, setDeptLeaderReason] = React.useState<Record<string, string>>({});
+  const [deptLeaderFilterOnly, setDeptLeaderFilterOnly] = React.useState<Record<string, boolean>>({});
+  const [deptRenameDraft, setDeptRenameDraft] = React.useState<Record<string, string>>({});
   const [deptMemberPick, setDeptMemberPick] = React.useState<Record<string, string>>({});
   const [deptBotPick, setDeptBotPick] = React.useState<Record<string, string>>({});
   const [deptJobCode, setDeptJobCode] = React.useState<Record<string, string>>({});
+  const [retireReasonDraft, setRetireReasonDraft] = React.useState<Record<string, string>>({});
+  const [migrationPreview, setMigrationPreview] = React.useState<DepartmentMigrationPreview | null>(null);
+  const [expandedGovDeptId, setExpandedGovDeptId] = React.useState<string | null>(null);
+  const [deptIdentities, setDeptIdentities] = React.useState<DepartmentServiceIdentity[]>([]);
+  const [deptConnectors, setDeptConnectors] = React.useState<DepartmentConnectorBinding[]>([]);
+  const [deptGrants, setDeptGrants] = React.useState<Record<string, DepartmentConnectorGrant[]>>({});
+  const [deptDelegations, setDeptDelegations] = React.useState<DepartmentDelegationRule[]>([]);
+  const [connectorTests, setConnectorTests] = React.useState<Record<string, DepartmentConnectorTestResult>>({});
+  const [identityProvider, setIdentityProvider] = React.useState('github');
+  const [identityExternalRef, setIdentityExternalRef] = React.useState('');
+  const [identityLabel, setIdentityLabel] = React.useState('');
+  const [delegationGrantId, setDelegationGrantId] = React.useState('');
+  const [delegationPrincipalId, setDelegationPrincipalId] = React.useState('');
+  const [delegationTaskId, setDelegationTaskId] = React.useState('');
 
   const load = React.useCallback(async () => {
     try {
-      const [sysNext, deptsNext] = await Promise.all([
+      const [sysNext, deptsNext, previewNext] = await Promise.all([
         systemAdmin ? runtime.mainRpc.getAdminSystemOverview?.() : Promise.resolve(null),
         runtime.mainRpc.listDepartments?.(),
+        systemAdmin ? runtime.mainRpc.getDepartmentMigrationPreview?.().catch(() => null) : Promise.resolve(null),
       ]);
       if (sysNext) setOverview(sysNext);
+      if (previewNext) setMigrationPreview(previewNext);
       const nextDepts = deptsNext ?? (state.departments ?? []);
       setDepartments(nextDepts);
       const deptAdmin = Boolean(
@@ -409,15 +434,129 @@ export const AdminConsolePanel: React.FC = () => {
       await runtime.mainRpc.setDepartmentLeader?.({
         departmentId: dept.id,
         agent_id: leaderId,
-        reason: 'admin_console_rotate',
+        reason: deptLeaderReason[dept.id]?.trim() || 'admin_console_rotate',
         expected_revision: dept.revision,
       });
+      setDeptLeaderReason((prev) => ({ ...prev, [dept.id]: '' }));
       await load();
       await runtime.refreshAuthAndCatalog();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const renameDepartment = async (dept: DepartmentView) => {
+    const nextName = (deptRenameDraft[dept.id] ?? '').trim();
+    if (!nextName || saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await runtime.mainRpc.patchDepartment?.({
+        departmentId: dept.id,
+        name: nextName,
+        expected_revision: dept.revision,
+      });
+      setDeptRenameDraft((prev) => ({ ...prev, [dept.id]: '' }));
+      await load();
+      await runtime.refreshDepartments?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const setDepartmentStatus = async (dept: DepartmentView, status: 'active' | 'disabled') => {
+    if (saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await runtime.mainRpc.patchDepartment?.({
+        departmentId: dept.id,
+        status,
+        expected_revision: dept.revision,
+      });
+      await load();
+      await runtime.refreshDepartments?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const updateDepartmentMember = async (
+    dept: DepartmentView,
+    principalId: string,
+    role: string,
+    active: boolean,
+    isPrimary: boolean,
+  ) => {
+    if (saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await runtime.mainRpc.putDepartmentMember?.({
+        departmentId: dept.id,
+        principalId,
+        role,
+        active,
+        is_primary: isPrimary,
+        expected_revision: dept.revision,
+      });
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const retireBot = async (dept: DepartmentView, agentId: string) => {
+    if (saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await runtime.mainRpc.retireAgent?.({
+        agentId,
+        department_id: dept.id,
+        expected_revision: dept.revision,
+        reason: retireReasonDraft[agentId]?.trim() || 'admin_console_retire',
+      });
+      await load();
+      await runtime.refreshRosterAndSessions();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const loadDeptGovernance = async (deptId: string) => {
+    setExpandedGovDeptId(deptId);
+    try {
+      const [ids, conns, dels] = await Promise.all([
+        runtime.mainRpc.listDepartmentIdentities?.({ departmentId: deptId }).catch(() => []) ?? [],
+        runtime.mainRpc.listDepartmentConnectors?.({ departmentId: deptId }).catch(() => []) ?? [],
+        runtime.mainRpc.listDepartmentDelegations?.({ departmentId: deptId }).catch(() => []) ?? [],
+      ]);
+      setDeptIdentities(ids ?? []);
+      setDeptConnectors(conns ?? []);
+      setDeptDelegations(dels ?? []);
+      const grantsMap: Record<string, DepartmentConnectorGrant[]> = {};
+      await Promise.all(
+        (conns ?? []).map(async (c) => {
+          const rows = await runtime.mainRpc
+            .listConnectorGrants?.({ departmentId: deptId, connectorId: c.connector_id })
+            .catch(() => []);
+          grantsMap[c.connector_id] = rows ?? [];
+        }),
+      );
+      setDeptGrants(grantsMap);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -880,7 +1019,11 @@ export const AdminConsolePanel: React.FC = () => {
           {(systemAdmin ? overview?.virtual_employees ?? [] : state.agents.filter((agent) => agent.kind === 'team_bot'))
             .filter((bot) => [bot.name, bot.handle, bot.owner_display_name].some((value) =>
               value.toLowerCase().includes(botQuery.trim().toLowerCase().replace(/^@/, ''))))
-            .map((bot) => (
+            .map((bot) => {
+              const boundDept = departments.find(
+                (d) => d.can_manage && d.bots.some((b) => b.agent_id === bot.id && b.status === 'active'),
+              );
+              return (
             <div className="sand-admin-card" key={bot.id}>
               <div className="sand-admin-card__head">
                 <div>
@@ -913,9 +1056,22 @@ export const AdminConsolePanel: React.FC = () => {
                 >
                   {t('adminConsole.adminChat')}
                 </button>
+                {boundDept && (
+                  <button
+                    type="button"
+                    className="sand-btn"
+                    data-size="sm"
+                    data-testid={`admin-retire-bot-${bot.id}`}
+                    disabled={saving}
+                    onClick={() => void retireBot(boundDept, bot.id)}
+                  >
+                    {t('adminConsole.deptRetireBotBtn')}
+                  </button>
+                )}
               </div>
             </div>
-          ))}
+              );
+            })}
         </div>
       )}
 
@@ -1021,6 +1177,24 @@ export const AdminConsolePanel: React.FC = () => {
             </form>
           )}
 
+          {systemAdmin && migrationPreview && (
+            <div className="sand-admin-card" data-testid="dept-migration-preview">
+              <div className="sand-admin-card__head">
+                <div>
+                  <strong>{t('adminConsole.migrationPreviewTitle')}</strong>
+                  <small>
+                    {t('adminConsole.migrationPreviewSummary', {
+                      employees: String(migrationPreview.employees.length),
+                      bots: String(migrationPreview.unassigned_bots.length),
+                      grants: String(migrationPreview.ambiguous_grants.length),
+                      groups: String(migrationPreview.groups_to_review.length),
+                    })}
+                  </small>
+                </div>
+              </div>
+            </div>
+          )}
+
           {departments.map((dept) => {
             const statusLabel =
               dept.status === 'active'
@@ -1030,6 +1204,11 @@ export const AdminConsolePanel: React.FC = () => {
                   : t('adminConsole.deptStatusDraft');
             const leaderBot = teamBotsList.find((b) => b.id === dept.leader_agent_id);
             const deptUsers = overview?.users.map((u) => u.principal) ?? state.principals;
+            const deptBotIds = new Set(dept.bots.map((b) => b.agent_id));
+            const leaderCandidateBots = deptLeaderFilterOnly[dept.id]
+              ? teamBotsList.filter((b) => deptBotIds.has(b.id))
+              : teamBotsList;
+            const govOpen = expandedGovDeptId === dept.id;
             return (
               <div className="sand-admin-card" key={dept.id} data-testid={`dept-card-${dept.id}`}>
                 <div className="sand-admin-card__head">
@@ -1065,6 +1244,79 @@ export const AdminConsolePanel: React.FC = () => {
                   })}
                 </div>
 
+                {dept.members.length > 0 && (
+                  <div className="sand-admin-badges" data-testid={`dept-members-${dept.id}`}>
+                    {dept.members.map((member) => {
+                      const p = principalsById.get(member.principal_id);
+                      return (
+                        <span key={member.principal_id} style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                          {p?.display_name ?? member.principal_id} ({member.role})
+                          {member.is_primary ? ` · ${t('adminConsole.primaryBadge')}` : ''}
+                          {dept.can_manage && (
+                            <>
+                              <button
+                                type="button"
+                                className="sand-btn"
+                                data-size="sm"
+                                disabled={saving}
+                                onClick={() =>
+                                  void updateDepartmentMember(
+                                    dept,
+                                    member.principal_id,
+                                    member.role === 'admin' ? 'member' : 'admin',
+                                    true,
+                                    member.is_primary,
+                                  )
+                                }
+                              >
+                                {t('adminConsole.deptMemberAdminToggle')}
+                              </button>
+                              {!member.is_primary && (
+                                <button
+                                  type="button"
+                                  className="sand-btn"
+                                  data-size="sm"
+                                  disabled={saving}
+                                  onClick={() =>
+                                    void updateDepartmentMember(
+                                      dept,
+                                      member.principal_id,
+                                      member.role,
+                                      true,
+                                      true,
+                                    )
+                                  }
+                                >
+                                  {t('adminConsole.deptMemberPrimaryBtn')}
+                                </button>
+                              )}
+                              {member.principal_id !== dept.owner_principal_id && (
+                                <button
+                                  type="button"
+                                  className="sand-btn"
+                                  data-size="sm"
+                                  disabled={saving}
+                                  onClick={() =>
+                                    void updateDepartmentMember(
+                                      dept,
+                                      member.principal_id,
+                                      member.role,
+                                      false,
+                                      false,
+                                    )
+                                  }
+                                >
+                                  {t('adminConsole.deptMemberRemoveBtn')}
+                                </button>
+                              )}
+                            </>
+                          )}
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+
                 <div className="sand-admin-card__actions">
                   {dept.status === 'draft' && (
                     <button
@@ -1079,6 +1331,64 @@ export const AdminConsolePanel: React.FC = () => {
                       {t('adminConsole.deptActivateBtn')}
                     </button>
                   )}
+                  {dept.status === 'active' && systemAdmin && (
+                    <button
+                      type="button"
+                      className="sand-btn"
+                      data-size="sm"
+                      data-testid={`dept-disable-${dept.id}`}
+                      disabled={saving}
+                      onClick={() => void setDepartmentStatus(dept, 'disabled')}
+                    >
+                      {t('adminConsole.deptDisableBtn')}
+                    </button>
+                  )}
+                  {dept.status === 'disabled' && systemAdmin && (
+                    <button
+                      type="button"
+                      className="sand-btn"
+                      data-size="sm"
+                      data-testid={`dept-reactivate-${dept.id}`}
+                      disabled={saving}
+                      onClick={() => void setDepartmentStatus(dept, 'active')}
+                    >
+                      {t('adminConsole.deptReactivateBtn')}
+                    </button>
+                  )}
+
+                  {dept.can_manage && (
+                    <>
+                      <input
+                        placeholder={t('adminConsole.deptNamePlaceholder')}
+                        value={deptRenameDraft[dept.id] ?? ''}
+                        onChange={(e) =>
+                          setDeptRenameDraft((prev) => ({ ...prev, [dept.id]: e.target.value }))
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="sand-btn"
+                        data-size="sm"
+                        disabled={saving || !(deptRenameDraft[dept.id] ?? '').trim()}
+                        onClick={() => void renameDepartment(dept)}
+                      >
+                        {t('adminConsole.deptRenameBtn')}
+                      </button>
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    className="sand-btn"
+                    data-size="sm"
+                    onClick={() =>
+                      setDeptLeaderFilterOnly((prev) => ({ ...prev, [dept.id]: !prev[dept.id] }))
+                    }
+                  >
+                    {deptLeaderFilterOnly[dept.id]
+                      ? t('adminConsole.deptShowDeptBotsOnly')
+                      : t('adminConsole.deptShowAllBots')}
+                  </button>
 
                   <select
                     value={deptLeaderPick[dept.id] ?? ''}
@@ -1088,12 +1398,19 @@ export const AdminConsolePanel: React.FC = () => {
                     aria-label={t('adminConsole.deptLeaderLabel')}
                   >
                     <option value="">{t('adminConsole.deptLeaderLabel')}</option>
-                    {teamBotsList.map((bot) => (
+                    {leaderCandidateBots.map((bot) => (
                       <option key={bot.id} value={bot.id}>
                         {bot.name} (@{bot.handle})
                       </option>
                     ))}
                   </select>
+                  <input
+                    placeholder={t('adminConsole.deptLeaderReasonPlaceholder')}
+                    value={deptLeaderReason[dept.id] ?? ''}
+                    onChange={(e) =>
+                      setDeptLeaderReason((prev) => ({ ...prev, [dept.id]: e.target.value }))
+                    }
+                  />
                   <button
                     type="button"
                     className="sand-btn"
@@ -1163,7 +1480,227 @@ export const AdminConsolePanel: React.FC = () => {
                   >
                     {t('adminConsole.adminAddMember')}
                   </button>
+
+                  {dept.can_manage && (
+                    <button
+                      type="button"
+                      className="sand-btn"
+                      data-size="sm"
+                      data-testid={`dept-gov-toggle-${dept.id}`}
+                      onClick={() =>
+                        govOpen ? setExpandedGovDeptId(null) : void loadDeptGovernance(dept.id)
+                      }
+                    >
+                      {t('adminConsole.deptGovernanceBtn')}
+                    </button>
+                  )}
                 </div>
+
+                {govOpen && (
+                  <div className="sand-admin-assignments" data-testid={`dept-gov-panel-${dept.id}`}>
+                    <h4>{t('adminConsole.deptIdentitiesTitle')}</h4>
+                    <div className="sand-admin-badges">
+                      {deptIdentities.map((idRow) => (
+                        <span key={idRow.identity_id}>
+                          {idRow.display_label} ({idRow.provider}:{idRow.external_ref}) · {idRow.status}
+                          {systemAdmin && idRow.status === 'active' && (
+                            <button
+                              type="button"
+                              className="sand-btn"
+                              data-size="sm"
+                              onClick={() =>
+                                void runtime.mainRpc
+                                  .disableDepartmentIdentity?.({
+                                    departmentId: dept.id,
+                                    identityId: idRow.identity_id,
+                                  })
+                                  .then(() => loadDeptGovernance(dept.id))
+                              }
+                            >
+                              {t('adminConsole.deptDisableIdentityBtn')}
+                            </button>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                    {systemAdmin && (
+                      <div className="sand-admin-card__actions">
+                        <input
+                          placeholder={t('adminConsole.deptIdentityProviderPlaceholder')}
+                          value={identityProvider}
+                          onChange={(e) => setIdentityProvider(e.target.value)}
+                        />
+                        <input
+                          placeholder={t('adminConsole.deptIdentityExternalPlaceholder')}
+                          value={identityExternalRef}
+                          onChange={(e) => setIdentityExternalRef(e.target.value)}
+                        />
+                        <input
+                          placeholder={t('adminConsole.deptIdentityLabelPlaceholder')}
+                          value={identityLabel}
+                          onChange={(e) => setIdentityLabel(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="sand-btn"
+                          data-size="sm"
+                          disabled={!identityExternalRef.trim() || !identityLabel.trim()}
+                          onClick={() =>
+                            void runtime.mainRpc
+                              .createDepartmentIdentity?.({
+                                departmentId: dept.id,
+                                provider: identityProvider.trim(),
+                                external_ref: identityExternalRef.trim(),
+                                display_label: identityLabel.trim(),
+                                default_mailbox: false,
+                              })
+                              .then(() => {
+                                setIdentityExternalRef('');
+                                setIdentityLabel('');
+                                return loadDeptGovernance(dept.id);
+                              })
+                          }
+                        >
+                          {t('adminConsole.deptCreateIdentityBtn')}
+                        </button>
+                      </div>
+                    )}
+
+                    <h4>{t('adminConsole.deptConnectorsTitle')}</h4>
+                    <div className="sand-admin-badges">
+                      {deptConnectors.map((conn) => {
+                        const probe = connectorTests[conn.connector_id];
+                        return (
+                          <span key={conn.connector_id}>
+                            {conn.mcp_server_id} ·{' '}
+                            {t('adminConsole.deptConnectorOk', {
+                              count: String(conn.ceilings.length),
+                              runtime: conn.runtime_connected
+                                ? t('adminConsole.deptRuntimeOnline')
+                                : t('adminConsole.deptRuntimeOffline'),
+                            })}
+                            {probe ? ` (${probe.ok ? 'OK' : probe.status})` : ''}
+                            <button
+                              type="button"
+                              className="sand-btn"
+                              data-size="sm"
+                              data-testid={`dept-test-conn-${conn.connector_id}`}
+                              onClick={() =>
+                                void runtime.mainRpc
+                                  .testDepartmentConnector?.({
+                                    departmentId: dept.id,
+                                    connectorId: conn.connector_id,
+                                  })
+                                  .then((res) => {
+                                    if (res) {
+                                      setConnectorTests((prev) => ({
+                                        ...prev,
+                                        [conn.connector_id]: res,
+                                      }));
+                                    }
+                                  })
+                              }
+                            >
+                              {t('adminConsole.deptTestConnectorBtn')}
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </div>
+
+                    <h4>{t('adminConsole.deptGrantsTitle')}</h4>
+                    <div className="sand-admin-badges">
+                      {Object.values(deptGrants)
+                        .flat()
+                        .map((grantRow) => (
+                          <span key={grantRow.grant_id}>
+                            {grantRow.agent_id} · {grantRow.action} ({grantRow.status})
+                          </span>
+                        ))}
+                      {deptDelegations.map((delg) => (
+                        <span key={delg.delegation_id}>
+                          {delg.principal_id} → {delg.task_id} ({delg.status})
+                          {delg.status === 'active' && (
+                            <button
+                              type="button"
+                              className="sand-btn"
+                              data-size="sm"
+                              onClick={() =>
+                                void runtime.mainRpc
+                                  .revokeDepartmentDelegation?.({
+                                    departmentId: dept.id,
+                                    delegationId: delg.delegation_id,
+                                  })
+                                  .then(() => loadDeptGovernance(dept.id))
+                              }
+                            >
+                              {t('adminConsole.deptDelegationRevokeBtn')}
+                            </button>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                    {Object.values(deptGrants).flat().length > 0 && (
+                      <div className="sand-admin-card__actions">
+                        <select
+                          value={delegationGrantId}
+                          onChange={(e) => setDelegationGrantId(e.target.value)}
+                        >
+                          <option value="">{t('adminConsole.deptGrantsTitle')}</option>
+                          {Object.values(deptGrants)
+                            .flat()
+                            .filter((g) => g.status === 'active')
+                            .map((g) => (
+                              <option key={g.grant_id} value={g.grant_id}>
+                                {g.agent_id} · {g.action}
+                              </option>
+                            ))}
+                        </select>
+                        <select
+                          value={delegationPrincipalId}
+                          onChange={(e) => setDelegationPrincipalId(e.target.value)}
+                        >
+                          <option value="">{t('adminConsole.adminSelectUser')}</option>
+                          {dept.members
+                            .filter((m) => m.principal_id !== principal?.id)
+                            .map((m) => (
+                              <option key={m.principal_id} value={m.principal_id}>
+                                {principalsById.get(m.principal_id)?.display_name ?? m.principal_id}
+                              </option>
+                            ))}
+                        </select>
+                        <input
+                          placeholder="task_id"
+                          value={delegationTaskId}
+                          onChange={(e) => setDelegationTaskId(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="sand-btn"
+                          data-size="sm"
+                          disabled={!delegationGrantId || !delegationPrincipalId || !delegationTaskId.trim()}
+                          onClick={() =>
+                            void runtime.mainRpc
+                              .createDepartmentDelegation?.({
+                                departmentId: dept.id,
+                                grant_id: delegationGrantId,
+                                principal_id: delegationPrincipalId,
+                                task_id: delegationTaskId.trim(),
+                                trigger_source: 'routine',
+                                expires_at_ms: Date.now() + 86_400_000,
+                              })
+                              .then(() => {
+                                setDelegationTaskId('');
+                                return loadDeptGovernance(dept.id);
+                              })
+                          }
+                        >
+                          {t('adminConsole.deptDelegationAddBtn')}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             );
           })}
@@ -1179,6 +1716,33 @@ export const AdminConsolePanel: React.FC = () => {
             <div className="sand-admin-empty">{t('adminConsole.adminNoResults')}</div>
           ) : (
             <>
+              <div className="sand-admin-toolbar">
+                <span>
+                  {opsOverview.draining
+                    ? t('adminConsole.opsDrainActive')
+                    : t('adminConsole.opsDrainInactive')}
+                </span>
+                {systemAdmin && (
+                  <button
+                    type="button"
+                    className="sand-btn"
+                    data-size="sm"
+                    data-testid="ops-drain-toggle-btn"
+                    disabled={saving}
+                    onClick={() => {
+                      setSaving(true);
+                      void runtime
+                        .setDaemonDrain(!Boolean(opsOverview.draining))
+                        .then(() => load())
+                        .finally(() => setSaving(false));
+                    }}
+                  >
+                    {opsOverview.draining
+                      ? t('adminConsole.opsDrainDisableBtn')
+                      : t('adminConsole.opsDrainEnableBtn')}
+                  </button>
+                )}
+              </div>
               <div className="sand-admin-stats">
                 <div className="sand-admin-stat" data-testid="ops-pool-card">
                   <strong>{opsOverview.inference_pool.running}</strong>
@@ -1235,13 +1799,18 @@ export const AdminConsolePanel: React.FC = () => {
                           completed: String(deptStat.completed_runs),
                           total: String(deptStat.total_runs),
                         })}
+                        {' · '}
+                        {t('adminConsole.opsPendingApprovals', {
+                          approvals: String(deptStat.pending_approvals ?? 0),
+                          active: String(deptStat.running_runs ?? deptStat.active_runs),
+                        })}
                       </span>
                       <small>
                         {t('adminConsole.opsQueueStats', {
-                          queued: String(opsOverview.queue_summary.queued_runs),
-                          waitingApproval: String(opsOverview.queue_summary.waiting_approval_runs),
-                          waitingChild: String(deptStat.active_runs),
-                          failures: String(deptStat.failed_runs),
+                          queued: String(deptStat.queued_runs ?? 0),
+                          waitingApproval: String(deptStat.waiting_approval_runs ?? 0),
+                          waitingChild: String(deptStat.waiting_child_runs ?? 0),
+                          failures: String(deptStat.failed_runs_24h ?? deptStat.failed_runs),
                         })}
                       </small>
                     </div>

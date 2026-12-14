@@ -300,6 +300,17 @@ export interface ProactiveMessageRecord {
   items: ProactiveMessageItemRecord[];
 }
 
+export interface ProactiveItemResult {
+  item_key: string;
+  project_id: string;
+  action: string;
+  qa_agent_id?: string | null;
+  qa_session_id?: string | null;
+  qa_run_id?: string | null;
+  task_id?: string | null;
+  deferred_until_ms?: number | null;
+}
+
 export interface ProactiveResponseResult {
   status: string;
   message_id: string;
@@ -307,6 +318,147 @@ export interface ProactiveResponseResult {
   reason?: string;
   routed_leader_agent_id?: string;
   historical_speaker_agent_id?: string;
+  target_session_id?: string;
+  run_id?: string;
+  item_results?: ProactiveItemResult[];
+}
+
+export interface ProactivePreferences {
+  timezone: string;
+  quiet_start_hour?: number | null;
+  quiet_end_hour?: number | null;
+  cooldown_secs: number;
+}
+
+export interface ProactiveItemActionInput {
+  item_key: string;
+  action: 'qa' | 'defer';
+  deferred_until_ms?: number | null;
+}
+
+export interface BotPlacementInput {
+  department_id: string;
+  expected_revision: number;
+  job_code: string;
+  workspace_policy: 'isolated' | 'shared';
+}
+
+export interface DepartmentServiceIdentity {
+  identity_id: string;
+  provider: string;
+  external_ref: string;
+  display_label: string;
+  default_mailbox: boolean;
+  status: string;
+  revision: number;
+}
+
+export interface DepartmentConnectorCeiling {
+  action: string;
+  resource_scope: string;
+  may_write: boolean;
+}
+
+export interface DepartmentConnectorBinding {
+  connector_id: string;
+  identity_id: string;
+  mcp_server_id: string;
+  status: string;
+  revision: number;
+  runtime_connected: boolean;
+  ceilings: DepartmentConnectorCeiling[];
+}
+
+export interface DepartmentConnectorTestResult {
+  connector_id: string;
+  department_id: string;
+  identity_id: string;
+  mcp_server_id: string;
+  status: string;
+  runtime_connected: boolean;
+  active_revision?: number | null;
+  ceiling_count: number;
+  ok: boolean;
+}
+
+export interface DepartmentConnectorGrant {
+  grant_id: string;
+  agent_id: string;
+  action: string;
+  resource: string;
+  expires_at_ms: number;
+  status: string;
+  approval_policy: string;
+  revision: number;
+  leader_only: boolean;
+}
+
+export interface DepartmentDelegationRule {
+  delegation_id: string;
+  grant_id: string;
+  principal_id: string;
+  approver_id: string;
+  task_id: string;
+  trigger_source: string;
+  expires_at_ms: number;
+  status: string;
+  revision: number;
+}
+
+export interface DepartmentMigrationEmployeeRow {
+  principal_id: string;
+  legacy_label: string;
+  candidates: string[];
+  selected?: string | null;
+  decision: string;
+}
+
+export interface DepartmentMigrationPreview {
+  employees: DepartmentMigrationEmployeeRow[];
+  unassigned_bots: string[];
+  ambiguous_grants: string[];
+  groups_to_review: string[];
+}
+
+export interface DaemonReadiness {
+  ready: boolean;
+  draining: boolean;
+  deployment_mode?: 'legacy' | 'enterprise';
+  enterprise_prerequisites_ok?: boolean;
+  business?: {
+    status: string;
+    active_sessions: number;
+    queued_runs: number;
+    running_runs: number;
+    waiting_approval_runs: number;
+    waiting_child_runs: number;
+  };
+  inference?: {
+    provider_kind: ProviderKind;
+    model: string;
+    base_url_configured: boolean;
+    pool_running: number;
+    pool_pending: number;
+    max_in_flight: number;
+    max_pending: number;
+    cloud_fallback_enabled: boolean;
+  };
+  tools?: {
+    shell_sandbox: string;
+    office_python_configured: boolean;
+    db_bytes: number;
+    latest_backup_at_ms?: number | null;
+  };
+}
+
+export interface DaemonDrainResult {
+  draining: boolean;
+  active_sessions: number;
+  queued_runs: number;
+  running_runs: number;
+  waiting_approval_runs: number;
+  waiting_child_runs: number;
+  sqlite_integrity: string;
 }
 
 export interface AdminOpsDepartmentStat {
@@ -317,11 +469,19 @@ export interface AdminOpsDepartmentStat {
   completed_runs: number;
   failed_runs: number;
   active_runs: number;
+  queued_runs?: number;
+  running_runs?: number;
+  waiting_approval_runs?: number;
+  waiting_child_runs?: number;
+  pending_approvals?: number;
+  max_queue_age_ms?: number;
+  failed_runs_24h?: number;
   success_rate_pct: number;
 }
 
 export interface AdminOpsOverview {
   generated_at_ms: number;
+  draining?: boolean;
   inference_pool: {
     running: number;
     pending: number;

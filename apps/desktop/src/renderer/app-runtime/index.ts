@@ -25,7 +25,10 @@ import type {
   BotTemplateRecipe,
   BotVisibility,
   BatchPromoteMemoriesResponse,
+  BotPlacementInput,
   DaemonConfig,
+  DaemonDrainResult,
+  DaemonReadiness,
   DecisionKind,
   DeliveryMode,
   DepartmentView,
@@ -46,7 +49,9 @@ import type {
   PeerTaskSummary,
   PendingAttachmentSpec,
   PrincipalRecord,
+  ProactiveItemActionInput,
   ProactiveMessageRecord,
+  ProactivePreferences,
   ProactiveResponseResult,
   ProviderConfig,
   RoutineRecord,
@@ -752,8 +757,14 @@ export class AppRuntime {
     await coord.deleteSession(attSess.session_id);
 
     // Verify 3-tier RBAC across Member (E1003), TeamBotAdmin (E1002), and SystemAdmin (E1001)
-    if (cfg.enterprise?.mode !== 'legacy' || !cfg.inference) {
-      throw new Error('Smoke daemon did not expose the current legacy configuration');
+    if ((cfg.enterprise?.mode !== 'legacy' && cfg.enterprise?.mode !== 'enterprise') || !cfg.inference) {
+      throw new Error('Smoke daemon did not expose a valid enterprise/legacy configuration');
+    }
+    if (cfg.enterprise.mode === 'enterprise') {
+      const readiness = await this.mainRpc.getDaemonReadiness();
+      if (!readiness.ready || readiness.deployment_mode !== 'enterprise' || !readiness.enterprise_prerequisites_ok) {
+        throw new Error('Smoke daemon enterprise readiness check failed');
+      }
     }
     const bobSession = await this.mainRpc.loginWithEmployeeId({
       employee_id: 'E1003',
@@ -1071,10 +1082,20 @@ export class AppRuntime {
   }
 
   async refreshProactiveMessages(input?: {
+    reply_state?: string;
     status?: string;
     department_id?: string;
+    limit?: number;
   }): Promise<ProactiveMessageRecord[]> {
-    const list = await this.mainRpc.listProactiveMessages?.(input ?? {}).catch(() => null);
+    const replyState = input?.reply_state ?? input?.status;
+    const list =
+      (await this.mainRpc
+        .listProactiveMessages?.({
+          ...(input?.limit !== undefined ? { limit: input.limit } : {}),
+          ...(replyState ? { reply_state: replyState } : {}),
+          ...(input?.department_id ? { department_id: input.department_id } : {}),
+        })
+        .catch(() => null)) ?? null;
     if (!list) return [];
     this.appStore.update((prev) => ({ ...prev, proactiveMessages: list }));
     return list;
@@ -1085,6 +1106,24 @@ export class AppRuntime {
     if (!overview) return null;
     this.appStore.update((prev) => ({ ...prev, adminOpsOverview: overview }));
     return overview;
+  }
+
+  async getDaemonReadiness(): Promise<DaemonReadiness | null> {
+    return (await this.mainRpc.getDaemonReadiness?.().catch(() => null)) ?? null;
+  }
+
+  async setDaemonDrain(draining: boolean): Promise<DaemonDrainResult> {
+    const res = await this.mainRpc.setDaemonDrain({ draining });
+    await this.refreshAdminOpsOverview().catch(() => null);
+    return res;
+  }
+
+  async getProactivePreferences(): Promise<ProactivePreferences | null> {
+    return (await this.mainRpc.getProactivePreferences?.().catch(() => null)) ?? null;
+  }
+
+  async updateProactivePreferences(prefs: ProactivePreferences): Promise<ProactivePreferences> {
+    return this.mainRpc.updateProactivePreferences(prefs);
   }
 
   setReplyToProactiveMessage(target: ReplyToProactiveTarget | null): void {
@@ -1099,6 +1138,8 @@ export class AppRuntime {
       action?: string;
       expected_revision?: number;
       selected_item_keys?: string[];
+      item_actions?: ProactiveItemActionInput[];
+      session_id?: string;
     },
   ): Promise<ProactiveResponseResult | null> {
     const result = (await this.mainRpc.respondProactiveMessage?.({ messageId, ...body })) ?? null;
@@ -2058,6 +2099,9 @@ export class AppRuntime {
       modal: null,
     }));
     this.sidebarStore.update((prev) => ({ ...prev, infoPaneOpen: true }));
+    if (input.placement) {
+      await this.refreshDepartments().catch(() => []);
+    }
     await this.selectAgent(created.id).catch(() => {});
     return created;
   }
@@ -2137,8 +2181,11 @@ export class AppRuntime {
     return cloned;
   }
 
-  async duplicateAgent(agentId: string): Promise<AgentProfile> {
-    const result = await this.mainRpc.duplicateGrokBotAgent({ agentId });
+  async duplicateAgent(
+    agentId: string,
+    options?: { name?: string; handle?: string; as_personal?: boolean; placement?: BotPlacementInput | null },
+  ): Promise<AgentProfile> {
+    const result = await this.mainRpc.duplicateGrokBotAgent({ agentId, ...options });
     const cloned = result.agent;
     this.appStore.update((prev) => ({
       ...prev,
@@ -2148,6 +2195,9 @@ export class AppRuntime {
         ? { selectedAgentId: cloned.id, selectedSessionId: null }
         : {}),
     }));
+    if (options?.placement) {
+      await this.refreshDepartments().catch(() => []);
+    }
     if (this.appStore.get().selectedAgentId === cloned.id) {
       await this.refreshAgentInspectorData(cloned.id);
     }
@@ -2666,9 +2716,13 @@ export class AppRuntime {
     tools?: string[];
     creatorContext?: string;
     initiator?: string;
+    placement?: BotPlacementInput | null;
   }): Promise<AgentProfile> {
     const agent = await this.mainRpc.createBotFromTemplate(input);
     await this.refreshRosterAndSessions();
+    if (input.placement) {
+      await this.refreshDepartments().catch(() => []);
+    }
     return agent;
   }
 

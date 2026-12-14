@@ -1038,4 +1038,58 @@ impl ExecutionStore {
         }
         Ok(out)
     }
+
+    pub fn list_pending_outbox(&self, now: i64, limit: usize) -> anyhow::Result<Vec<(String, String, String, String, String, String, String, Option<String>)>> {
+        let db = self.db.lock();
+        let mut stmt = db.prepare(
+            "SELECT o.event_key, o.run_id, o.recipient_id, r.session_id, r.agent_id, r.department_id, r.source, r.state
+             FROM delivery_outbox o
+             JOIN task_runs r ON r.run_id=o.run_id
+             WHERE o.state='pending' AND o.next_attempt_ms <= ?1
+             ORDER BY o.next_attempt_ms ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![now, limit.clamp(1, 200) as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn is_child_delivery_run(&self, run_id: &str) -> bool {
+        self.db
+            .lock()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM run_deliveries WHERE child_run_id=?1 OR callback_run_id=?1)",
+                [run_id],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+    }
+
+    pub fn mark_outbox_delivered(&self, event_key: &str) -> anyhow::Result<()> {
+        self.db.lock().execute(
+            "UPDATE delivery_outbox SET state='delivered', attempts=attempts+1 WHERE event_key=?1",
+            [event_key],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_outbox_retry(&self, event_key: &str, next_attempt_ms: i64) -> anyhow::Result<()> {
+        self.db.lock().execute(
+            "UPDATE delivery_outbox SET attempts=attempts+1, next_attempt_ms=?2 WHERE event_key=?1",
+            params![event_key, next_attempt_ms],
+        )?;
+        Ok(())
+    }
 }

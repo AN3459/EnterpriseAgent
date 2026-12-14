@@ -79,6 +79,9 @@ export function CreateTeamBotModal() {
   const [visibility, setVisibility] = useState<BotVisibility>('organization');
   const [mode, setMode] = useState<AgentMode>('execute');
   const [security, setSecurity] = useState<SecurityPreset>('auto_safe');
+  const [departmentId, setDepartmentId] = useState('');
+  const [jobCode, setJobCode] = useState('general');
+  const [workspacePolicy, setWorkspacePolicy] = useState<'isolated' | 'shared'>('isolated');
   const [managers, setManagers] = useState<string[]>([]);
   const [query, setQuery] = useState('');
   const [saving, setSaving] = useState(false);
@@ -111,6 +114,10 @@ export function CreateTeamBotModal() {
   if (!canCreateTeamBot(principal) || !principal) return null;
   const handle = draft.handle.trim().toLowerCase();
   const validHandle = /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(handle);
+  const manageableDepartments = (state.departments ?? []).filter(
+    (dept) => dept.can_manage && dept.status !== 'disabled',
+  );
+  const selectedDepartment = manageableDepartments.find((dept) => dept.id === departmentId) ?? null;
   const handleTaken =
     handle === 'boro' ||
     state.agents.some(
@@ -183,13 +190,21 @@ export function CreateTeamBotModal() {
         avatar_color: color,
         avatar_shape: 'circle',
         visibility,
-        default_workspace_cwd: workspace || null,
+        default_workspace_cwd: selectedDepartment ? null : workspace || null,
         default_mode: mode,
         default_security: security,
         managers: [principal.id, ...managers],
         setup_completed: true,
         published: true,
         skill_names: recipe?.skill_names,
+        placement: selectedDepartment
+          ? {
+              department_id: selectedDepartment.id,
+              expected_revision: selectedDepartment.revision,
+              job_code: jobCode.trim() || 'general',
+              workspace_policy: workspacePolicy,
+            }
+          : null,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -391,9 +406,19 @@ export function CreateTeamBotModal() {
             </CardField>
             <CardField
               label={t('teamBotQueue.workspace')}
-              hint={workspaceError ? t('teamBotQueue.workspaceListError') : undefined}
+              hint={
+                selectedDepartment
+                  ? t('teamBotCreation.departmentManagedWorkspaceHint')
+                  : workspaceError
+                    ? t('teamBotQueue.workspaceListError')
+                    : undefined
+              }
             >
-              <select value={workspace} onChange={(e) => setWorkspace(e.target.value)}>
+              <select
+                value={selectedDepartment ? '' : workspace}
+                disabled={Boolean(selectedDepartment)}
+                onChange={(e) => setWorkspace(e.target.value)}
+              >
                 <option value="">{t('teamBotCreation.managedWorkspace')}</option>
                 {workspaces.map((entry) => (
                   <option key={entry.path} value={entry.path}>
@@ -402,6 +427,47 @@ export function CreateTeamBotModal() {
                 ))}
               </select>
             </CardField>
+            {manageableDepartments.length > 0 && (
+              <>
+                <CardField label={t('teamBotCreation.departmentSelect')}>
+                  <select
+                    data-testid="create-bot-department-select"
+                    value={departmentId}
+                    onChange={(e) => setDepartmentId(e.target.value)}
+                  >
+                    <option value="">{t('teamBotCreation.departmentNone')}</option>
+                    {manageableDepartments.map((dept) => (
+                      <option key={dept.id} value={dept.id}>
+                        {dept.name}
+                      </option>
+                    ))}
+                  </select>
+                </CardField>
+                {selectedDepartment && (
+                  <>
+                    <CardField label={t('teamBotCreation.jobCode')}>
+                      <input
+                        data-testid="create-bot-job-code"
+                        value={jobCode}
+                        onChange={(e) => setJobCode(e.target.value)}
+                      />
+                    </CardField>
+                    <CardField label={t('teamBotCreation.workspacePolicy')}>
+                      <select
+                        data-testid="create-bot-workspace-policy"
+                        value={workspacePolicy}
+                        onChange={(e) =>
+                          setWorkspacePolicy(e.target.value as 'isolated' | 'shared')
+                        }
+                      >
+                        <option value="isolated">{t('teamBotCreation.workspaceIsolated')}</option>
+                        <option value="shared">{t('teamBotCreation.workspaceShared')}</option>
+                      </select>
+                    </CardField>
+                  </>
+                )}
+              </>
+            )}
             <CardField label={t('tabs.overview.defaultMode')}>
               <select value={mode} onChange={(e) => setMode(e.target.value as AgentMode)}>
                 <option value="execute">{t('tabs.overview.execute')}</option>

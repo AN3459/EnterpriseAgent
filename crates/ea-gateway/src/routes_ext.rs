@@ -3304,7 +3304,8 @@ pub async fn submit_session_op(
     }
     let key=crate::execution_store::request_key(&sub);
     let mut receipt = state
-        .submit_with_rbac_receipt(&handle, &caller.id, sub)
+        .submit_with_rbac_receipt_async(&handle, &caller.id, sub)
+        .await
         .map_err(|rej| (rej.status, rej.message))?;
     if receipt.run_id.is_none()
         && meta.department_id.is_some()

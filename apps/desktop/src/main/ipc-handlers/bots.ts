@@ -28,6 +28,7 @@ import type {
   NotificationInbox,
   NotificationRecord,
   ProactiveMessageRecord,
+  ProactivePreferences,
   ProactiveResponseResult,
   PersistedRunApproval,
   PersistedRunStep,
@@ -244,6 +245,7 @@ export function createBotHandlers(host: MainHandlerHost) {
       tools,
       creatorContext,
       initiator,
+      placement,
     }: MainArguments<'createBotFromTemplate'>) =>
       http.post<AgentProfile>('/api/agents/from-template', {
         template_id: templateId,
@@ -255,6 +257,7 @@ export function createBotHandlers(host: MainHandlerHost) {
         tools: tools ?? [],
         creator_context: creatorContext ?? null,
         initiator: initiator ?? 'template_import',
+        placement: placement ?? null,
       }),
 
     getHostPinnedAgents: async () => host.settings.get().pinnedAgentIds,
@@ -425,10 +428,20 @@ export function createBotHandlers(host: MainHandlerHost) {
         { reason },
       ),
 
-    listProactiveMessages: async ({ limit }: MainArguments<'listProactiveMessages'>) =>
-      http.get<ProactiveMessageRecord[]>(
-        limit ? `/api/proactive-messages?limit=${encodeURIComponent(String(limit))}` : '/api/proactive-messages',
-      ),
+    listProactiveMessages: async ({
+      limit,
+      reply_state,
+      department_id,
+    }: MainArguments<'listProactiveMessages'>) => {
+      const qs = new URLSearchParams();
+      if (limit !== undefined) qs.set('limit', String(limit));
+      if (reply_state) qs.set('reply_state', reply_state);
+      if (department_id) qs.set('department_id', department_id);
+      const q = qs.toString();
+      return http.get<ProactiveMessageRecord[]>(
+        q ? `/api/proactive-messages?${q}` : '/api/proactive-messages',
+      );
+    },
 
     respondProactiveMessage: async ({
       messageId,
@@ -438,6 +451,12 @@ export function createBotHandlers(host: MainHandlerHost) {
         `/api/proactive-messages/${encodeURIComponent(messageId)}/responses`,
         body,
       ),
+
+    getProactivePreferences: async () =>
+      http.get<ProactivePreferences>('/api/proactive-messages/preferences'),
+
+    updateProactivePreferences: async (body: MainArguments<'updateProactivePreferences'>) =>
+      http.put<ProactivePreferences>('/api/proactive-messages/preferences', body),
 
     listSessionRuns: async ({ sessionId, before }: MainArguments<'listSessionRuns'>) =>
       http.get<PersistedRunSummary[]>(

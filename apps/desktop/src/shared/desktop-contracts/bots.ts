@@ -1,7 +1,7 @@
 /** Bot governance, secrets vault, memories & sidebar pin RPC contracts modeled on `bots.ts`. */
 import { rpcMethod } from '../ipc/declaration.js';
 import { externalMcpSpecField } from './integrations.js';
-import { rpcLiteral, rpcUnion, rpcArray, rpcBoolean, rpcNullable, rpcObject, rpcOptional, rpcString } from '../ipc/schema.js';
+import { rpcArray, rpcBoolean, rpcEnum, rpcLiteral, rpcNullable, rpcObject, rpcOptional, rpcString, rpcUnion } from '../ipc/schema.js';
 import type {
   AgentProfile,
   AgentConnectorsResult,
@@ -30,6 +30,7 @@ import type {
   NotificationInbox,
   NotificationRecord,
   ProactiveMessageRecord,
+  ProactivePreferences,
   ProactiveResponseResult,
   PersistedRunApproval,
   PersistedRunStep,
@@ -158,6 +159,12 @@ export function createBotMethods() {
       visibility: rpcOptional(rpcString()),
       access_grants: rpcOptional(rpcArray(rpcObject({ subject_kind: rpcString(), subject_id: rpcString(), role: rpcString() }))),
       allow_member_add_bot: rpcOptional(rpcBoolean()),
+      placement: rpcOptional(rpcNullable(rpcObject({
+        department_id: nonBlankString,
+        expected_revision: rpcNumber(),
+        job_code: nonBlankString,
+        workspace_policy: rpcEnum('WorkspacePolicy', ['isolated', 'shared'] as const),
+      }))),
     }),
     updateGrokBotAgent: rpcMethod<AgentProfile>().args({
       agentId: agentIdField,
@@ -281,6 +288,12 @@ export function createBotMethods() {
       tools: rpcOptional(rpcArray(rpcString())),
       creatorContext: rpcOptional(rpcString()),
       initiator: rpcOptional(rpcString()),
+      placement: rpcOptional(rpcNullable(rpcObject({
+        department_id: nonBlankString,
+        expected_revision: rpcNumber(),
+        job_code: nonBlankString,
+        workspace_policy: rpcEnum('WorkspacePolicy', ['isolated', 'shared'] as const),
+      }))),
     }),
     getHostPinnedAgents: rpcMethod<string[]>().noArgs,
     setHostPinnedAgents: rpcMethod<string[]>().args({
@@ -316,6 +329,12 @@ export function createBotMethods() {
       name: rpcOptional(rpcString()),
       handle: rpcOptional(rpcString()),
       as_personal: rpcOptional(rpcBoolean()),
+      placement: rpcOptional(rpcNullable(rpcObject({
+        department_id: nonBlankString,
+        expected_revision: rpcNumber(),
+        job_code: nonBlankString,
+        workspace_policy: rpcEnum('WorkspacePolicy', ['isolated', 'shared'] as const),
+      }))),
     }),
     listAgentTasks: rpcMethod<AgentTaskView[]>().args({
       agentId: agentIdField,
@@ -351,6 +370,8 @@ export function createBotMethods() {
     }),
     listProactiveMessages: rpcMethod<ProactiveMessageRecord[]>().args({
       limit: rpcOptional(rpcNumber()),
+      reply_state: rpcOptional(rpcString()),
+      department_id: rpcOptional(rpcString()),
     }),
     respondProactiveMessage: rpcMethod<ProactiveResponseResult>().args({
       messageId: nonBlankString,
@@ -359,6 +380,19 @@ export function createBotMethods() {
       reply_text: rpcString(),
       expected_revision: rpcOptional(rpcNumber()),
       selected_item_keys: rpcOptional(rpcArray(rpcString())),
+      item_actions: rpcOptional(rpcArray(rpcObject({
+        item_key: nonBlankString,
+        action: rpcEnum('ProactiveItemActionKind', ['qa', 'defer'] as const),
+        deferred_until_ms: rpcOptional(rpcNullable(rpcNumber())),
+      }))),
+      session_id: rpcOptional(rpcString()),
+    }),
+    getProactivePreferences: rpcMethod<ProactivePreferences>().noArgs,
+    updateProactivePreferences: rpcMethod<ProactivePreferences>().args({
+      timezone: nonBlankString,
+      quiet_start_hour: rpcOptional(rpcNullable(rpcNumber())),
+      quiet_end_hour: rpcOptional(rpcNullable(rpcNumber())),
+      cooldown_secs: rpcNumber(),
     }),
     listAgentChannels: rpcMethod<ChannelInstallation[]>().args({ agentId: agentIdField }),
     connectAgentChannel: rpcMethod<ChannelInstallation>().args({

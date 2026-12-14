@@ -5,6 +5,8 @@
  */
 import React, { useEffect, useId, useState } from 'react';
 import type {
+  DaemonReadiness,
+  ProactivePreferences,
   ProviderKind,
   SecurityPreset,
 } from '../../../shared/ea-types.js';
@@ -112,6 +114,29 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
   const [allowedHosts, setAllowedHosts] = useState((cfg?.allowed_egress_hosts ?? []).join(', '));
   const [allowPrivateIps, setAllowPrivateIps] = useState(cfg?.allow_private_egress_ips ?? false);
   const [webhookUrl, setWebhookUrl] = useState(cfg?.notification_webhook_url ?? '');
+  const [deploymentMode, setDeploymentMode] = useState<'legacy' | 'enterprise'>(
+    cfg?.enterprise?.mode ?? 'legacy',
+  );
+  const [allowPersonalAgent, setAllowPersonalAgent] = useState(
+    cfg?.enterprise?.personal_agent_enabled ?? true,
+  );
+  const [allowTeamBots, setAllowTeamBots] = useState(cfg?.enterprise?.team_bot_enabled ?? true);
+  const [allowCloudFallback, setAllowCloudFallback] = useState(
+    cfg?.enterprise?.cloud_fallback_enabled ?? true,
+  );
+  const [maxInFlight, setMaxInFlight] = useState(String(cfg?.inference?.max_in_flight ?? 2));
+  const [maxPending, setMaxPending] = useState(String(cfg?.inference?.max_pending ?? 16));
+  const [backgroundIdleOnly, setBackgroundIdleOnly] = useState(
+    cfg?.inference?.background_idle_only ?? true,
+  );
+  const [readiness, setReadiness] = useState<DaemonReadiness | null>(null);
+  const [proactivePrefs, setProactivePrefs] = useState<ProactivePreferences>({
+    timezone: 'UTC',
+    quiet_start_hour: null,
+    quiet_end_hour: null,
+    cooldown_secs: 60,
+  });
+  const [proactiveSaved, setProactiveSaved] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notificationTestFeedback, setNotificationTestFeedback] = useState<string | null>(null);
 
@@ -132,7 +157,17 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
     if (section === 'security') {
       void runtime.refreshSentinelAudits(state.selectedSessionId ?? undefined);
     }
-  }, [section, runtime, state.selectedSessionId]);
+    if (section === 'daemon' && isSysAdmin) {
+      void runtime.getDaemonReadiness().then((next) => {
+        if (next) setReadiness(next);
+      });
+    }
+    if (section === 'notifications') {
+      void runtime.getProactivePreferences().then((next) => {
+        if (next) setProactivePrefs(next);
+      });
+    }
+  }, [isSysAdmin, section, runtime, state.selectedSessionId]);
 
   const applyPreset = (preset: 'deepseek' | 'macstudio' | 'openai' | 'mock') => {
     setApiKey('');
@@ -173,6 +208,29 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
       });
       if (serverChanged) return;
       await runtime.mainRpc.updateDaemonConfig({
+        enterprise: {
+          mode: deploymentMode,
+          personal_agent_enabled: allowPersonalAgent,
+          personal_routines_enabled: cfg?.enterprise?.personal_routines_enabled ?? allowPersonalAgent,
+          personal_connectors_enabled:
+            cfg?.enterprise?.personal_connectors_enabled ?? allowPersonalAgent,
+          team_bot_enabled: allowTeamBots,
+          group_chat_enabled: cfg?.enterprise?.group_chat_enabled ?? true,
+          group_boro_enabled: cfg?.enterprise?.group_boro_enabled ?? allowPersonalAgent,
+          cloud_fallback_enabled: allowCloudFallback,
+        },
+        inference: {
+          max_in_flight: Math.max(1, Number(maxInFlight) || 2),
+          max_heavy_tasks_per_user: cfg?.inference?.max_heavy_tasks_per_user ?? 2,
+          max_subagents_per_task: cfg?.inference?.max_subagents_per_task ?? 2,
+          interactive_context_tokens: cfg?.inference?.interactive_context_tokens ?? 16384,
+          task_context_tokens: cfg?.inference?.task_context_tokens ?? 12288,
+          interactive_output_tokens: cfg?.inference?.interactive_output_tokens ?? 2048,
+          task_output_tokens: cfg?.inference?.task_output_tokens ?? 2048,
+          max_pending: Math.max(1, Number(maxPending) || 16),
+          background_idle_only: backgroundIdleOnly,
+          ...(studio ? { mac_studio_preset: studio } : {}),
+        },
         provider: {
           kind: providerKind,
           base_url: baseUrl.trim(),
@@ -493,6 +551,40 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                       </button>
                     }
                   />
+                  {readiness && (
+                    <CardItem
+                      title={t('settings.daemon.readinessTitle')}
+                      description={t('settings.daemon.readinessState', {
+                        mode: readiness.deployment_mode ?? deploymentMode,
+                        checks: readiness.enterprise_prerequisites_ok
+                          ? t('settings.daemon.checksPass')
+                          : t('settings.daemon.checksFail'),
+                        status: readiness.draining
+                          ? t('adminConsole.opsDrainActive')
+                          : t('adminConsole.opsDrainInactive'),
+                      })}
+                      trailing={
+                        <button
+                          type="button"
+                          className="sand-btn"
+                          data-size="sm"
+                          data-testid="settings-daemon-drain-btn"
+                          onClick={() =>
+                            void runtime
+                              .setDaemonDrain(!readiness.draining)
+                              .then(() => runtime.getDaemonReadiness())
+                              .then((next) => {
+                                if (next) setReadiness(next);
+                              })
+                          }
+                        >
+                          {readiness.draining
+                            ? t('adminConsole.opsDrainDisableBtn')
+                            : t('adminConsole.opsDrainEnableBtn')}
+                        </button>
+                      }
+                    />
+                  )}
                 </CardItems>
 
                 <div className="sand-row-2">
@@ -691,6 +783,75 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                   <span>{t('settings.security.allowPrivate')}</span>
                 </label>
 
+                <CardItems title={t('settings.security.enterpriseSectionTitle')}>
+                  <div className="sand-row-2">
+                    <CardField label={t('settings.security.deploymentMode')}>
+                      <select
+                        data-testid="settings-deployment-mode"
+                        value={deploymentMode}
+                        onChange={(e) =>
+                          setDeploymentMode(e.target.value as 'legacy' | 'enterprise')
+                        }
+                      >
+                        <option value="legacy">{t('settings.security.modeLegacy')}</option>
+                        <option value="enterprise">{t('settings.security.modeEnterprise')}</option>
+                      </select>
+                    </CardField>
+                    <CardField label={t('settings.security.maxInFlight')}>
+                      <input
+                        type="number"
+                        min={1}
+                        value={maxInFlight}
+                        onChange={(e) => setMaxInFlight(e.target.value)}
+                      />
+                    </CardField>
+                  </div>
+                  <div className="sand-row-2">
+                    <CardField label={t('settings.security.maxPending')}>
+                      <input
+                        type="number"
+                        min={1}
+                        value={maxPending}
+                        onChange={(e) => setMaxPending(e.target.value)}
+                      />
+                    </CardField>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', justifyContent: 'center' }}>
+                      <label className="sand-checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={allowPersonalAgent}
+                          onChange={(e) => setAllowPersonalAgent(e.target.checked)}
+                        />
+                        <span>{t('settings.security.allowPersonalAgent')}</span>
+                      </label>
+                      <label className="sand-checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={allowTeamBots}
+                          onChange={(e) => setAllowTeamBots(e.target.checked)}
+                        />
+                        <span>{t('settings.security.allowTeamBots')}</span>
+                      </label>
+                      <label className="sand-checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={allowCloudFallback}
+                          onChange={(e) => setAllowCloudFallback(e.target.checked)}
+                        />
+                        <span>{t('settings.security.allowCloudFallback')}</span>
+                      </label>
+                      <label className="sand-checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={backgroundIdleOnly}
+                          onChange={(e) => setBackgroundIdleOnly(e.target.checked)}
+                        />
+                        <span>{t('settings.security.backgroundIdleOnly')}</span>
+                      </label>
+                    </div>
+                  </div>
+                </CardItems>
+
                 <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                   <button
                     type="button"
@@ -855,10 +1016,100 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                     </span>
                   )}
                 </div>
+
+                <CardItems title={t('settings.notifications.proactiveTitle')}>
+                  <div className="sand-row-2">
+                    <CardField label={t('settings.notifications.proactiveTimezone')}>
+                      <input
+                        value={proactivePrefs.timezone}
+                        onChange={(e) => {
+                          setProactiveSaved(false);
+                          setProactivePrefs((prev) => ({ ...prev, timezone: e.target.value }));
+                        }}
+                      />
+                    </CardField>
+                    <CardField label={t('settings.notifications.proactiveCooldown')}>
+                      <input
+                        type="number"
+                        min={0}
+                        value={String(proactivePrefs.cooldown_secs)}
+                        onChange={(e) => {
+                          setProactiveSaved(false);
+                          setProactivePrefs((prev) => ({
+                            ...prev,
+                            cooldown_secs: Math.max(0, Number(e.target.value) || 0),
+                          }));
+                        }}
+                      />
+                    </CardField>
+                  </div>
+                  <div className="sand-row-2">
+                    <CardField label={t('settings.notifications.proactiveQuietStart')}>
+                      <input
+                        type="number"
+                        min={0}
+                        max={23}
+                        value={proactivePrefs.quiet_start_hour ?? ''}
+                        onChange={(e) => {
+                          setProactiveSaved(false);
+                          setProactivePrefs((prev) => ({
+                            ...prev,
+                            quiet_start_hour:
+                              e.target.value === '' ? null : Math.min(23, Math.max(0, Number(e.target.value))),
+                          }));
+                        }}
+                      />
+                    </CardField>
+                    <CardField label={t('settings.notifications.proactiveQuietEnd')}>
+                      <input
+                        type="number"
+                        min={0}
+                        max={23}
+                        value={proactivePrefs.quiet_end_hour ?? ''}
+                        onChange={(e) => {
+                          setProactiveSaved(false);
+                          setProactivePrefs((prev) => ({
+                            ...prev,
+                            quiet_end_hour:
+                              e.target.value === '' ? null : Math.min(23, Math.max(0, Number(e.target.value))),
+                          }));
+                        }}
+                      />
+                    </CardField>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', justifyContent: 'flex-end' }}>
+                    {proactiveSaved && (
+                      <span className="sand-notification-delivery-feedback">
+                        {t('settings.notifications.proactiveSaved')}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="sand-btn"
+                      data-size="sm"
+                      data-testid="settings-proactive-save"
+                      onClick={() => {
+                        void runtime
+                          .updateProactivePreferences({
+                            timezone: proactivePrefs.timezone.trim() || 'UTC',
+                            quiet_start_hour: proactivePrefs.quiet_start_hour ?? null,
+                            quiet_end_hour: proactivePrefs.quiet_end_hour ?? null,
+                            cooldown_secs: proactivePrefs.cooldown_secs,
+                          })
+                          .then((next) => {
+                            setProactivePrefs(next);
+                            setProactiveSaved(true);
+                          });
+                      }}
+                    >
+                      {t('settings.notifications.proactiveSave')}
+                    </button>
+                  </div>
+                </CardItems>
               </div>
             )}
             {section === 'office' && canCreate && <OfficeTemplatesPanel />}
-            {section === 'principals' && canCreate && <AdminConsolePanel />}
+            {section === 'principals' && (canCreate || isDeptAdmin) && <AdminConsolePanel />}
           </div>
         </section>
       </div>
