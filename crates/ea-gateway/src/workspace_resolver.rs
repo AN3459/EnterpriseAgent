@@ -16,8 +16,11 @@ impl WorkspaceResolver<'_> {
         create: bool,
     ) -> anyhow::Result<(PathBuf, bool)> {
         let state = self.0;
+        let is_bot_collab_worker = session.starts_with("bcw_");
         anyhow::ensure!(
-            state.departments.active_member(dept, agent, principal),
+            state.departments.active_member(dept, agent, principal)
+                || (is_bot_collab_worker
+                    && state.departments.active_service_actor(dept, agent, principal)),
             "Department access denied"
         );
         let policy = state.departments.workspace_policy(dept, agent)?;

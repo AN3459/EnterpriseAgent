@@ -22,6 +22,10 @@ import type {
   ProjectChangeSetPreview,
   TeamReviewItem,
   WorkspaceDiagnosticReport,
+  BotConversationView,
+  BotConversationDetailView,
+  SharedEntryView,
+  SharedReadResponse,
 } from '../../shared/ea-types.js';
 import { BoroCompanion3D, resolveBoroMoodFromActivity } from '../boro-3d/index.js';
 import {
@@ -98,6 +102,14 @@ export const BotDetailsPane: React.FC = () => {
   const [publishError, setPublishError] = useState<string | null>(null);
   const [authorizedProjects, setAuthorizedProjects] = useState<DepartmentProjectView[]>(EMPTY_PROJECTS);
   const [selectedProjectForNewSession, setSelectedProjectForNewSession] = useState('');
+  const [collabThreads, setCollabThreads] = useState<BotConversationView[]>([]);
+  const [selectedCollabId, setSelectedCollabId] = useState<string | null>(null);
+  const [selectedCollabDetail, setSelectedCollabDetail] = useState<BotConversationDetailView | null>(
+    null,
+  );
+  const [sharedDeliverables, setSharedDeliverables] = useState<SharedEntryView[]>([]);
+  const [sharedPreview, setSharedPreview] = useState<SharedReadResponse | null>(null);
+  const [collabBusy, setCollabBusy] = useState(false);
 
   const loadAgentPanels = async () => {
     const agentId = state.selectedAgentId;
@@ -109,6 +121,11 @@ export const BotDetailsPane: React.FC = () => {
       setSessionRuns([]);
       setProjectChanges(null);
       setAuthorizedProjects(EMPTY_PROJECTS);
+      setCollabThreads([]);
+      setSelectedCollabId(null);
+      setSelectedCollabDetail(null);
+      setSharedDeliverables([]);
+      setSharedPreview(null);
       return;
     }
     const agent = state.agents.find((a) => a.id === agentId);
@@ -119,7 +136,7 @@ export const BotDetailsPane: React.FC = () => {
       null;
     const principal = state.authSession?.principal ?? null;
     const canReview = agent?.kind === 'team_bot' && canManageTeamBot(agent, principal);
-    const [tasks, reviews, artifacts, runs, effTools, projChanges, deptProjs] = await Promise.all([
+    const [tasks, reviews, artifacts, runs, effTools, projChanges, deptProjs, convs, sharedList] = await Promise.all([
       runtime.mainRpc.listAgentTasks?.({ agentId }).catch(() => []) ?? Promise.resolve([]),
       canReview
         ? runtime.mainRpc
@@ -142,6 +159,12 @@ export const BotDetailsPane: React.FC = () => {
         ? runtime.listDepartmentProjects?.(deptId).catch(() => EMPTY_PROJECTS) ??
           Promise.resolve(EMPTY_PROJECTS)
         : Promise.resolve(EMPTY_PROJECTS),
+      agent?.kind === 'team_bot'
+        ? runtime.listBotConversations?.({ agentId }).catch(() => []) ?? Promise.resolve([])
+        : Promise.resolve([]),
+      agent?.kind === 'team_bot'
+        ? runtime.listSharedArtifacts?.().catch(() => []) ?? Promise.resolve([])
+        : Promise.resolve([]),
     ]);
     setTaskThreads(tasks);
     setPendingReviews(reviews);
@@ -149,6 +172,12 @@ export const BotDetailsPane: React.FC = () => {
     setSessionRuns(runs);
     setEffectiveTools(effTools);
     setProjectChanges(projChanges);
+    setCollabThreads(convs ?? []);
+    setSharedDeliverables(sharedList ?? []);
+    if (selectedCollabId) {
+      const detail = await runtime.getBotConversation?.(selectedCollabId).catch(() => null);
+      if (detail) setSelectedCollabDetail(detail);
+    }
     const matchingProjects = (deptProjs ?? EMPTY_PROJECTS).filter(
       (p) => p.allowed_bots.length === 0 || p.allowed_bots.includes(agentId),
     );
@@ -1522,6 +1551,298 @@ export const BotDetailsPane: React.FC = () => {
           {renderBackgroundWorkSection()}
           {renderReviewsSection()}
           {renderArtifactsSection()}
+
+          <div className="sand-collab-card" data-testid="bot-collab-threads-card">
+            <div className="sand-workspace-meta-row">
+              <strong>{t('botCollab.threadsTitle')}</strong>
+              <button
+                type="button"
+                className="sand-btn"
+                data-size="sm"
+                data-testid="bot-collab-refresh-btn"
+                disabled={collabBusy}
+                onClick={() => void loadAgentPanels()}
+              >
+                {t('botCollab.refreshCollabBtn')}
+              </button>
+            </div>
+            {collabThreads.length === 0 ? (
+              <span className="sand-hint">{t('botCollab.threadsEmpty')}</span>
+            ) : (
+              <div className="sand-collab-list">
+                {collabThreads.map((conv) => (
+                  <div
+                    key={conv.conversation_id}
+                    role="button"
+                    tabIndex={0}
+                    className="sand-collab-thread-row"
+                    data-active={selectedCollabId === conv.conversation_id ? 'true' : 'false'}
+                    data-testid={`bot-collab-thread-${conv.conversation_id}`}
+                    onClick={() => {
+                      setSelectedCollabId(conv.conversation_id);
+                      setCollabBusy(true);
+                      void runtime
+                        .getBotConversation?.(conv.conversation_id)
+                        .then((d) => setSelectedCollabDetail(d ?? null))
+                        .finally(() => setCollabBusy(false));
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        e.currentTarget.click();
+                      }
+                    }}
+                  >
+                    <div>
+                      <strong>{conv.title}</strong>
+                      <small>
+                        {t('botCollab.budgetBadge', {
+                          used: String(conv.budget_used),
+                          limit: String(conv.budget_limit),
+                        })}
+                      </small>
+                    </div>
+                    <span className="sand-tool-pill">
+                      {conv.status === 'closed'
+                        ? t('botCollab.statusClosed')
+                        : conv.status === 'escalated'
+                          ? t('botCollab.statusEscalated')
+                          : t('botCollab.statusOpen')}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {selectedCollabDetail && (
+              <div
+                className="sand-collab-timeline"
+                data-testid={`bot-collab-detail-${selectedCollabDetail.conversation.conversation_id}`}
+              >
+                <div className="sand-workspace-meta-row">
+                  <strong>{t('botCollab.messagesHeading')}</strong>
+                  {selectedCollabDetail.conversation.status === 'open' && (
+                    <>
+                      <button
+                        type="button"
+                        className="sand-btn"
+                        data-size="sm"
+                        data-testid="bot-collab-escalate-btn"
+                        disabled={collabBusy}
+                        onClick={() => {
+                          setCollabBusy(true);
+                          void runtime
+                            .escalateBotConversation?.(
+                              selectedCollabDetail.conversation.conversation_id,
+                            )
+                            .then(() => loadAgentPanels())
+                            .finally(() => setCollabBusy(false));
+                        }}
+                      >
+                        {t('botCollab.escalateThreadBtn')}
+                      </button>
+                      <button
+                        type="button"
+                        className="sand-btn"
+                        data-size="sm"
+                        data-testid="bot-collab-close-btn"
+                        disabled={collabBusy}
+                        onClick={() => {
+                          setCollabBusy(true);
+                          void runtime
+                            .closeBotConversation?.(
+                              selectedCollabDetail.conversation.conversation_id,
+                            )
+                            .then(() => loadAgentPanels())
+                            .finally(() => setCollabBusy(false));
+                        }}
+                      >
+                        {t('botCollab.closeThreadBtn')}
+                      </button>
+                    </>
+                  )}
+                </div>
+                {selectedCollabDetail.messages.map((m) => (
+                  <div key={m.message_id} className="sand-collab-msg">
+                    <div>
+                      <strong>
+                        #{m.seq} {m.sender_job_code}
+                      </strong>{' '}
+                      <span>({m.kind})</span>
+                    </div>
+                    <div>{m.body}</div>
+                    {m.artifacts.length > 0 && (
+                      <div className="sand-workspace-meta-row">
+                        {m.artifacts.map((a) => (
+                          <button
+                            key={`${a.entry_id}@${a.version}`}
+                            type="button"
+                            className="sand-tool-pill"
+                            onClick={() => {
+                              void runtime
+                                .readSharedArtifactVersion?.(
+                                  a.entry_id,
+                                  a.version,
+                                  selectedCollabDetail.conversation.conversation_id,
+                                )
+                                .then((res) => setSharedPreview(res ?? null));
+                            }}
+                          >
+                            {a.path} (
+                            {t('botCollab.versionBadge', { version: String(a.version) })})
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+                {selectedCollabDetail.deliveries.length > 0 && (
+                  <>
+                    <strong>{t('botCollab.deliveriesHeading')}</strong>
+                    {selectedCollabDetail.deliveries.map((d) => (
+                      <div
+                        key={d.delivery_id}
+                        className="sand-collab-receipt"
+                        data-testid={`bot-collab-delivery-${d.delivery_id}`}
+                      >
+                        <span>
+                          {d.target_job_code} ·{' '}
+                          {t('botCollab.deliveryStatusLabel', { status: d.status })} ·{' '}
+                          {t('botCollab.attemptsLabel', {
+                            attempts: String(d.attempts),
+                            max: String(d.max_attempts),
+                          })}
+                        </span>
+                        {(d.status === 'failed' ||
+                          d.status === 'dead_letter' ||
+                          d.status === 'needs_human_review' ||
+                          d.status === 'expired') && (
+                          <button
+                            type="button"
+                            className="sand-btn"
+                            data-size="sm"
+                            data-testid={`bot-collab-retry-${d.delivery_id}`}
+                            disabled={collabBusy}
+                            onClick={() => {
+                              setCollabBusy(true);
+                              void runtime
+                                .retryBotDelivery?.(d.delivery_id)
+                                .then(() => loadAgentPanels())
+                                .finally(() => setCollabBusy(false));
+                            }}
+                          >
+                            {t('botCollab.retryDeliveryBtn')}
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="sand-collab-card" data-testid="bot-shared-deliverables-card">
+            <div className="sand-workspace-meta-row">
+              <strong>{t('botCollab.deliverablesTitle')}</strong>
+            </div>
+            {sharedDeliverables.length === 0 ? (
+              <span className="sand-hint">{t('botCollab.deliverablesEmpty')}</span>
+            ) : (
+              <div className="sand-collab-list">
+                {sharedDeliverables.map((entry) => (
+                  <div
+                    key={entry.entry_id}
+                    className="sand-collab-thread-row"
+                    data-testid={`shared-entry-${entry.entry_id}`}
+                  >
+                    <div>
+                      <strong>{entry.logical_path}</strong>
+                      <small>
+                        {t('botCollab.versionBadge', {
+                          version: String(entry.latest_version),
+                        })}{' '}
+                        · {entry.publisher_id}
+                      </small>
+                    </div>
+                    <div className="sand-workspace-meta-row">
+                      <button
+                        type="button"
+                        className="sand-btn"
+                        data-size="sm"
+                        data-testid={`shared-preview-btn-${entry.entry_id}`}
+                        disabled={collabBusy}
+                        onClick={() => {
+                          setCollabBusy(true);
+                          void runtime
+                            .readSharedArtifactVersion?.(entry.entry_id, entry.latest_version)
+                            .then((res) => setSharedPreview(res ?? null))
+                            .finally(() => setCollabBusy(false));
+                        }}
+                      >
+                        {t('botCollab.previewVersionBtn', {
+                          version: String(entry.latest_version),
+                        })}
+                      </button>
+                      {canTuneTeamBot && (
+                        <button
+                          type="button"
+                          className="sand-btn"
+                          data-size="sm"
+                          data-testid={`shared-revoke-btn-${entry.entry_id}`}
+                          disabled={collabBusy}
+                          onClick={() => {
+                            setCollabBusy(true);
+                            void runtime
+                              .revokeSharedArtifact?.(entry.entry_id, { reason: 'revoked in UI' })
+                              .then(() => {
+                                if (sharedPreview?.entry_id === entry.entry_id) {
+                                  setSharedPreview(null);
+                                }
+                                return loadAgentPanels();
+                              })
+                              .finally(() => setCollabBusy(false));
+                          }}
+                        >
+                          {t('botCollab.revokeArtifactBtn')}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {sharedPreview && (
+              <div
+                className="sand-collab-timeline"
+                data-testid={`shared-preview-panel-${sharedPreview.entry_id}`}
+              >
+                <div className="sand-workspace-meta-row">
+                  <strong>
+                    {sharedPreview.logical_path} (v{sharedPreview.version})
+                  </strong>
+                  <button
+                    type="button"
+                    className="sand-btn"
+                    data-size="sm"
+                    data-testid="shared-close-preview-btn"
+                    onClick={() => setSharedPreview(null)}
+                  >
+                    {t('botCollab.closePreviewBtn')}
+                  </button>
+                </div>
+                <small>
+                  {t('botCollab.digestLabel', {
+                    digest: sharedPreview.digest.slice(0, 12),
+                  })}
+                </small>
+                <pre className="sand-mono-box" style={{ maxHeight: '200px', overflow: 'auto' }}>
+                  {sharedPreview.content}
+                </pre>
+              </div>
+            )}
+          </div>
 
           {activeSession && state.worktreeDiff?.isolated && (
             <CardItems title={t('details.workspaceApply')}>

@@ -422,6 +422,122 @@ pub fn static_tool_definitions() -> Vec<ToolDefinition> {
         bot_await_turn_def(),
         bot_tool_def("bot_get_agent_transcript_tail"),
         bot_tool_def("bot_transcript_offbox"),
+        ToolDefinition {
+            name: "bot_message_send".to_string(),
+            description: "Send a durable, tracked message (notice, question, delegation, or result) to another authorized department Bot with optional shared artifact references.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Target Bot ID, handle, or department job code (e.g. 'qa', 'dev')." },
+                    "kind": { "type": "string", "enum": ["notice", "question", "delegation", "result"], "description": "Message intent." },
+                    "body": { "type": "string", "description": "Concise message body referencing any shared/ artifacts." },
+                    "conversation_id": { "type": "string", "description": "Existing Bot conversation ID if continuing a thread." },
+                    "reply_to_message_id": { "type": "string", "description": "Optional prior message ID this message answers." },
+                    "request_key": { "type": "string", "description": "Optional idempotency key." },
+                    "artifacts": {
+                        "type": "array",
+                        "description": "Shared artifact references published via shared_publish.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "entry_id": { "type": "string" },
+                                "path": { "type": "string" },
+                                "version": { "type": "integer" },
+                                "digest": { "type": "string" },
+                                "byte_size": { "type": "integer" }
+                            }
+                        }
+                    }
+                },
+                "required": ["target", "kind", "body"]
+            }),
+        },
+        ToolDefinition {
+            name: "bot_message_reply".to_string(),
+            description: "Reply to a specific message inside an active cross-Bot conversation thread without creating a blocking reverse delegation.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "conversation_id": { "type": "string" },
+                    "reply_to_message_id": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["reply", "question", "result", "notice"] },
+                    "body": { "type": "string" },
+                    "request_key": { "type": "string" },
+                    "artifacts": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "entry_id": { "type": "string" },
+                                "path": { "type": "string" },
+                                "version": { "type": "integer" },
+                                "digest": { "type": "string" },
+                                "byte_size": { "type": "integer" }
+                            }
+                        }
+                    }
+                },
+                "required": ["conversation_id", "reply_to_message_id", "body"]
+            }),
+        },
+        ToolDefinition {
+            name: "bot_thread_read".to_string(),
+            description: "Read incremental messages and delivery receipts from an authorized cross-Bot conversation thread.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "conversation_id": { "type": "string" },
+                    "after_seq": { "type": "integer" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["conversation_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "shared_publish".to_string(),
+            description: "Atomically publish a versioned deliverable under shared/<task>/<path> for authorized teammates or collaborating Bots.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Logical path starting with 'shared/', e.g. 'shared/EA-142/spec/acceptance.md'." },
+                    "source_path": { "type": "string", "description": "Optional workspace-relative file path to publish." },
+                    "content": { "type": "string", "description": "Inline UTF-8 content when source_path is omitted." },
+                    "expected_version": { "type": "integer", "description": "Optimistic lock expected prior version (omit for v1)." },
+                    "conversation_id": { "type": "string" },
+                    "task_id": { "type": "string" },
+                    "recipient_agent_ids": { "type": "array", "items": { "type": "string" } },
+                    "commit_sha": { "type": "string" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDefinition {
+            name: "shared_list".to_string(),
+            description: "List authorized shared deliverables under shared/ matching an optional prefix or thread.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "prefix": { "type": "string" },
+                    "conversation_id": { "type": "string" },
+                    "task_id": { "type": "string" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "shared_read".to_string(),
+            description: "Read content from an authorized shared/<path> artifact at an exact version or thread-bound version.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "version": { "type": "integer" },
+                    "conversation_id": { "type": "string" },
+                    "start_line": { "type": "integer" },
+                    "end_line": { "type": "integer" }
+                },
+                "required": ["path"]
+            }),
+        },
     ]
 }
 
@@ -609,6 +725,27 @@ fn tool_catalog_meta(name: &str) -> (&'static str, ToolRiskLevel, &'static str, 
             &["bot_await_turn"],
             &[],
         ),
+        "bot_message_send" | "bot_message_reply" => (
+            "bot_collab",
+            ToolRiskLevel::ExternalAction,
+            "collab_policy",
+            &["bot_thread_read"],
+            &[],
+        ),
+        "bot_thread_read" | "shared_list" | "shared_read" => (
+            "bot_collab",
+            ToolRiskLevel::ReadOnly,
+            "collab_policy",
+            &[],
+            &[],
+        ),
+        "shared_publish" => (
+            "bot_collab",
+            ToolRiskLevel::WorkspaceWrite,
+            "collab_policy",
+            &["shared_list"],
+            &[],
+        ),
         _ => (
             "other",
             ToolRiskLevel::Governance,
@@ -686,8 +823,8 @@ pub fn system_prompt_for_tools(exposed_tools: &[ToolDefinition], variant: &str) 
     if names.contains("search_tool") && names.contains("use_tool") {
         lines.push("5. For approved external MCP capabilities, use `search_tool` first and then invoke via `use_tool`.".to_string());
     }
-    if names.contains("bot_send_prompt") {
-        lines.push("6. Communicate across posts using `bot_send_prompt` / `bot_await_turn` according to your department collaboration policy.".to_string());
+    if names.contains("bot_message_send") || names.contains("bot_send_prompt") {
+        lines.push("6. Communicate across posts using `bot_message_send` / `bot_message_reply` / `shared_publish` / `read_file` according to your department collaboration policy.".to_string());
     }
     lines.push("7. If a `<system-reminder>` specifies `current_mode=plan`, do not attempt any mutating operations.".to_string());
     lines.join("\n")
@@ -753,6 +890,12 @@ pub fn builtin_tool_profile_templates() -> Vec<ToolProfileRevision> {
                 "bot_await_turn",
                 "bot_get_agent_transcript_tail",
                 "bot_transcript_offbox",
+                "bot_message_send",
+                "bot_message_reply",
+                "bot_thread_read",
+                "shared_publish",
+                "shared_list",
+                "shared_read",
                 "activate_skill",
             ]
             .into_iter()
@@ -784,6 +927,12 @@ pub fn builtin_tool_profile_templates() -> Vec<ToolProfileRevision> {
                 "bot_send_prompt",
                 "bot_await_turn",
                 "bot_get_agent_transcript_tail",
+                "bot_message_send",
+                "bot_message_reply",
+                "bot_thread_read",
+                "shared_publish",
+                "shared_list",
+                "shared_read",
             ]
             .into_iter()
             .map(str::to_string)
@@ -816,6 +965,12 @@ pub fn builtin_tool_profile_templates() -> Vec<ToolProfileRevision> {
                 "bot_send_prompt",
                 "bot_await_turn",
                 "bot_get_agent_transcript_tail",
+                "bot_message_send",
+                "bot_message_reply",
+                "bot_thread_read",
+                "shared_publish",
+                "shared_list",
+                "shared_read",
             ]
             .into_iter()
             .map(str::to_string)
@@ -841,6 +996,12 @@ pub fn builtin_tool_profile_templates() -> Vec<ToolProfileRevision> {
                 "bot_search_agents",
                 "bot_send_prompt",
                 "bot_await_turn",
+                "bot_message_send",
+                "bot_message_reply",
+                "bot_thread_read",
+                "shared_publish",
+                "shared_list",
+                "shared_read",
             ]
             .into_iter()
             .map(str::to_string)

@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use ea_protocol::{BotMessageKind, SharedArtifactRef};
 use tokio::sync::watch;
 
 /// Maximum concurrent in-flight deliveries between a single `(sender, target)` bot pair.
@@ -72,6 +73,119 @@ pub struct BotSendPromptRequest {
     pub audience_scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_job_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotMessageSendRequest {
+    pub sender_session_id: String,
+    pub sender_agent_id: Option<String>,
+    pub sender_attempt_id: String,
+    pub caller_principal_id: String,
+    pub target: String,
+    pub kind: BotMessageKind,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<String>,
+    #[serde(default)]
+    pub artifacts: Vec<SharedArtifactRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotMessageSendResult {
+    pub conversation_id: String,
+    pub message_id: String,
+    pub seq: i64,
+    pub delivery_id: String,
+    pub target_agent_id: String,
+    pub target_job_code: String,
+    pub status: String,
+    pub deduplicated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotMessageReplyRequest {
+    pub sender_session_id: String,
+    pub sender_agent_id: Option<String>,
+    pub sender_attempt_id: String,
+    pub caller_principal_id: String,
+    pub conversation_id: String,
+    pub reply_to_message_id: String,
+    pub kind: BotMessageKind,
+    pub body: String,
+    #[serde(default)]
+    pub artifacts: Vec<SharedArtifactRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotThreadReadRequest {
+    pub caller_principal_id: String,
+    pub caller_agent_id: Option<String>,
+    pub conversation_id: String,
+    #[serde(default)]
+    pub after_seq: Option<i64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedPublishRequest {
+    pub session_id: String,
+    pub agent_id: Option<String>,
+    pub caller_principal_id: String,
+    pub root_run_id: Option<String>,
+    pub logical_path: String,
+    pub content: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub recipient_agent_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedListRequest {
+    pub session_id: String,
+    pub agent_id: Option<String>,
+    pub caller_principal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedReadRequest {
+    pub session_id: String,
+    pub agent_id: Option<String>,
+    pub caller_principal_id: String,
+    pub logical_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -366,4 +480,46 @@ pub trait BotRouter: Send + Sync {
         query: Option<String>,
         limit: usize,
     ) -> Result<Vec<BotTranscriptEntry>, BotRouterError>;
+
+    async fn send_bot_message(
+        &self,
+        _req: BotMessageSendRequest,
+    ) -> Result<BotMessageSendResult, BotRouterError> {
+        Err(BotRouterError::Internal("bot_message_send not supported".into()))
+    }
+
+    async fn reply_bot_message(
+        &self,
+        _req: BotMessageReplyRequest,
+    ) -> Result<BotMessageSendResult, BotRouterError> {
+        Err(BotRouterError::Internal("bot_message_reply not supported".into()))
+    }
+
+    async fn read_bot_thread(
+        &self,
+        _req: BotThreadReadRequest,
+    ) -> Result<ea_protocol::BotConversationDetailView, BotRouterError> {
+        Err(BotRouterError::Internal("bot_thread_read not supported".into()))
+    }
+
+    async fn shared_publish(
+        &self,
+        _req: SharedPublishRequest,
+    ) -> Result<SharedArtifactRef, BotRouterError> {
+        Err(BotRouterError::Internal("shared_publish not supported".into()))
+    }
+
+    async fn shared_list(
+        &self,
+        _req: SharedListRequest,
+    ) -> Result<Vec<ea_protocol::SharedEntryView>, BotRouterError> {
+        Err(BotRouterError::Internal("shared_list not supported".into()))
+    }
+
+    async fn shared_read(
+        &self,
+        _req: SharedReadRequest,
+    ) -> Result<ea_protocol::SharedReadResponse, BotRouterError> {
+        Err(BotRouterError::Internal("shared_read not supported".into()))
+    }
 }

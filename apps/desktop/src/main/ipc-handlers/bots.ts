@@ -53,6 +53,11 @@ import type {
   LegacyWorkspaceMigrationPreview,
   LegacyWorkspaceMigrationResult,
   GitRemoteApprovalView,
+  BotConversationView,
+  BotConversationDetailView,
+  BotCollabPolicyView,
+  SharedEntryView,
+  SharedReadResponse,
 } from '../../shared/ea-types.js';
 import type { MainHandlerHost } from './types.js';
 
@@ -654,6 +659,89 @@ export function createBotHandlers(host: MainHandlerHost) {
     }: MainArguments<'decideGitRemoteApproval'>) =>
       http.post<GitRemoteApprovalView>(
         `/api/sessions/${encodeURIComponent(sessionId)}/git-remote-approvals/${encodeURIComponent(approvalId)}/decision`,
+        body,
+      ),
+
+    listBotConversations: async ({
+      departmentId,
+      agentId,
+    }: MainArguments<'listBotConversations'>) => {
+      const qs = new URLSearchParams();
+      if (departmentId) qs.set('department_id', departmentId);
+      if (agentId) qs.set('agent_id', agentId);
+      const q = qs.toString();
+      return http.get<BotConversationView[]>(`/api/bot-conversations${q ? `?${q}` : ''}`);
+    },
+
+    getBotConversation: async ({ conversationId }: MainArguments<'getBotConversation'>) =>
+      http.get<BotConversationDetailView>(
+        `/api/bot-conversations/${encodeURIComponent(conversationId)}`,
+      ),
+
+    closeBotConversation: async ({ conversationId }: MainArguments<'closeBotConversation'>) =>
+      http.post<{ conversation_id: string; status: string }>(
+        `/api/bot-conversations/${encodeURIComponent(conversationId)}/close`,
+        {},
+      ),
+
+    escalateBotConversation: async ({
+      conversationId,
+    }: MainArguments<'escalateBotConversation'>) =>
+      http.post<{ conversation_id: string; status: string }>(
+        `/api/bot-conversations/${encodeURIComponent(conversationId)}/escalate`,
+        {},
+      ),
+
+    retryBotDelivery: async ({ deliveryId }: MainArguments<'retryBotDelivery'>) =>
+      http.post<{ delivery_id: string; status: string }>(
+        `/api/bot-deliveries/${encodeURIComponent(deliveryId)}/retry`,
+        {},
+      ),
+
+    listCollabPolicies: async ({ departmentId }: MainArguments<'listCollabPolicies'>) =>
+      http.get<BotCollabPolicyView[]>(
+        `/api/departments/${encodeURIComponent(departmentId)}/collab-policies`,
+      ),
+
+    updateCollabPolicies: async ({
+      departmentId,
+      policies,
+    }: MainArguments<'updateCollabPolicies'>) =>
+      http.put<BotCollabPolicyView[]>(
+        `/api/departments/${encodeURIComponent(departmentId)}/collab-policies`,
+        { policies },
+      ),
+
+    listSharedArtifacts: async ({
+      prefix,
+      conversationId,
+      taskId,
+    }: MainArguments<'listSharedArtifacts'>) => {
+      const qs = new URLSearchParams();
+      if (prefix) qs.set('prefix', prefix);
+      if (conversationId) qs.set('conversation_id', conversationId);
+      if (taskId) qs.set('task_id', taskId);
+      const q = qs.toString();
+      return http.get<SharedEntryView[]>(`/api/shared-artifacts${q ? `?${q}` : ''}`);
+    },
+
+    readSharedArtifactVersion: async ({
+      entryId,
+      version,
+      conversationId,
+    }: MainArguments<'readSharedArtifactVersion'>) => {
+      const qs = conversationId ? `?conversation_id=${encodeURIComponent(conversationId)}` : '';
+      return http.get<SharedReadResponse>(
+        `/api/shared-artifacts/${encodeURIComponent(entryId)}/versions/${encodeURIComponent(String(version))}${qs}`,
+      );
+    },
+
+    revokeSharedArtifact: async ({
+      entryId,
+      ...body
+    }: MainArguments<'revokeSharedArtifact'>) =>
+      http.post<{ entry_id: string; version?: number | null; revoked: boolean }>(
+        `/api/shared-artifacts/${encodeURIComponent(entryId)}/revoke`,
         body,
       ),
   };

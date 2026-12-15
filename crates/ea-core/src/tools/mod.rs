@@ -180,6 +180,7 @@ pub fn is_mutating_tool(name: &str) -> bool {
             | "schedule_routine"
             | "manage_routine"
             | "memory_delete"
+            | "shared_publish"
     )
 }
 
@@ -464,7 +465,7 @@ pub(crate) async fn execute_tool_dispatch(
             Err(e) => (format!("Office edit failed: {e}"), false),
         },
         "deliver_file" => fs::execute_deliver_file(env, args).await,
-        "read_file" => fs::execute_read_file(env, args),
+        "read_file" => fs::execute_read_file(env, args).await,
         "list_dir" => fs::execute_list_dir(env, call, args),
         "search_files" => fs::execute_search_files(env, args),
         "code_graph_search" => fs::execute_code_graph_search(env, args),
@@ -510,7 +511,13 @@ pub(crate) async fn execute_tool_dispatch(
         | "bot_send_prompt"
         | "bot_await_turn"
         | "bot_get_agent_transcript_tail"
-        | "bot_transcript_offbox" => bot_collab::execute_bot_tool(env, call, args).await,
+        | "bot_transcript_offbox"
+        | "bot_message_send"
+        | "bot_message_reply"
+        | "bot_thread_read"
+        | "shared_publish"
+        | "shared_list"
+        | "shared_read" => bot_collab::execute_bot_tool(env, call, args).await,
         mcp_name if mcp_name.starts_with("mcp__") => {
             mcp_tools::execute_mcp_route(env, call, mcp_name, args.clone()).await
         }

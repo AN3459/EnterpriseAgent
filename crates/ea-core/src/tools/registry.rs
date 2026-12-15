@@ -45,10 +45,10 @@ pub fn normalize_lenient_args(tool_name: &str, args: &Value) -> Value {
     let mut normalized = obj.clone();
 
     let u64_keys: &[&str] = match tool_name {
-        "read_file" => &["start_line", "end_line"],
+        "read_file" | "shared_read" => &["start_line", "end_line"],
         "web_fetch" => &["max_chars"],
         "schedule_routine" => &["interval_seconds", "delay_seconds"],
-        "search_tool" | "bot_get_agent_transcript_tail" => &["limit"],
+        "search_tool" | "bot_get_agent_transcript_tail" | "bot_thread_read" => &["limit"],
         "pty_exec_or_open" => &["cols", "rows"],
         "pty_snapshot" => &["max_lines"],
         "bot_send_prompt" | "bot_await_turn" => &["timeout_ms"],
@@ -66,6 +66,9 @@ pub fn normalize_lenient_args(tool_name: &str, args: &Value) -> Value {
 
     let i64_keys: &[&str] = match tool_name {
         "memory_save" => &["learned_at_ms"],
+        "shared_publish" => &["expected_version"],
+        "shared_read" => &["version"],
+        "bot_thread_read" => &["after_seq"],
         _ => &[],
     };
     for &key in i64_keys {

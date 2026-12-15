@@ -1931,3 +1931,120 @@ export interface GitRemoteApprovalView {
   reason?: string | null;
   created_at_ms: number;
 }
+
+export type BotMessageKind = 'notice' | 'question' | 'reply' | 'delegation' | 'result';
+
+export interface SharedArtifactRef {
+  entry_id: string;
+  path: string;
+  version: number;
+  digest: string;
+  byte_size: number;
+  commit_sha?: string | null;
+}
+
+export interface BotConversationMemberView {
+  agent_id: string;
+  job_code: string;
+  role: string;
+  joined_at_ms: number;
+  left_at_ms?: number | null;
+  visible_from_seq: number;
+}
+
+export interface BotConversationMessageView {
+  message_id: string;
+  conversation_id: string;
+  seq: number;
+  sender_type: string;
+  sender_id: string;
+  sender_job_code: string;
+  reply_to_message_id?: string | null;
+  kind: BotMessageKind;
+  body: string;
+  artifacts: SharedArtifactRef[];
+  request_key?: string | null;
+  status: string;
+  created_at_ms: number;
+  expires_at_ms?: number | null;
+}
+
+export interface BotDeliveryReceiptView {
+  delivery_id: string;
+  message_id: string;
+  conversation_id: string;
+  target_agent_id: string;
+  target_job_code: string;
+  status: string;
+  attempts: number;
+  max_attempts: number;
+  lease_epoch: number;
+  run_id?: string | null;
+  last_error?: string | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface BotConversationView {
+  conversation_id: string;
+  department_id: string;
+  project_id?: string | null;
+  root_task_id?: string | null;
+  root_run_id?: string | null;
+  title: string;
+  status: 'open' | 'closed' | 'escalated' | string;
+  next_seq: number;
+  members: BotConversationMemberView[];
+  message_count: number;
+  budget_used: number;
+  budget_limit: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface BotConversationDetailView {
+  conversation: BotConversationView;
+  messages: BotConversationMessageView[];
+  deliveries: BotDeliveryReceiptView[];
+}
+
+export interface BotCollabPolicyView {
+  department_id: string;
+  source_job_code: string;
+  target_job_code: string;
+  allowed: boolean;
+  allow_service_trigger: boolean;
+  max_turns_per_task: number;
+  max_depth: number;
+  max_fanout: number;
+  max_tokens_per_task: number;
+  updated_at_ms: number;
+  updated_by: string;
+}
+
+export interface SharedEntryView {
+  entry_id: string;
+  department_id: string;
+  project_id?: string | null;
+  task_id?: string | null;
+  logical_path: string;
+  latest_version: number;
+  latest_digest: string;
+  byte_size: number;
+  commit_sha?: string | null;
+  publisher_id: string;
+  revoked: boolean;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface SharedReadResponse {
+  entry_id: string;
+  logical_path: string;
+  version: number;
+  digest: string;
+  byte_size: number;
+  commit_sha?: string | null;
+  content: string;
+  truncated: boolean;
+}

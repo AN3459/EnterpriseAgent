@@ -8,14 +8,18 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use dashmap::DashMap;
+use ea_core::bot_router::{
+    BotMessageReplyRequest, BotMessageSendRequest, BotMessageSendResult, BotThreadReadRequest,
+    SharedListRequest, SharedPublishRequest, SharedReadRequest,
+};
 use ea_core::{
     BotBusyPolicy, BotDirectoryEntry, BotPromptMode, BotQuotaTracker, BotRouter, BotRouterError,
     BotSendPromptRequest, BotSendPromptResult, BotTranscriptEntry, BotTurnResult, SessionHandle,
-    SessionRuntimeConfig, TrackedDelivery, read_rollout_events_after,
-    validate_and_copy_attachments,
+    SessionRuntimeConfig, TrackedDelivery, read_rollout_events_after, validate_and_copy_attachments,
 };
 use ea_protocol::{
-    AgentKind, AgentProfile, AsyncBotTaskView, EventMsg, GroupMemberActivity, Op, Submission,
+    AgentKind, AgentProfile, AsyncBotTaskView, BotConversationDetailView, EventMsg,
+    GroupMemberActivity, Op, SharedArtifactRef, SharedEntryView, SharedReadResponse, Submission,
     TurnEndStatus, now_ms,
 };
 use uuid::Uuid;
@@ -924,5 +928,53 @@ impl BotRouter for GatewayBotRouter {
         let keep = limit.clamp(1, 200);
         let start = entries.len().saturating_sub(keep);
         Ok(entries[start..].to_vec())
+    }
+
+    async fn send_bot_message(
+        &self,
+        req: BotMessageSendRequest,
+    ) -> Result<BotMessageSendResult, BotRouterError> {
+        let state = self.upgrade_state()?;
+        crate::bot_conversations::send_bot_message(&state, req).await
+    }
+
+    async fn reply_bot_message(
+        &self,
+        req: BotMessageReplyRequest,
+    ) -> Result<BotMessageSendResult, BotRouterError> {
+        let state = self.upgrade_state()?;
+        crate::bot_conversations::reply_bot_message(&state, req).await
+    }
+
+    async fn read_bot_thread(
+        &self,
+        req: BotThreadReadRequest,
+    ) -> Result<BotConversationDetailView, BotRouterError> {
+        let state = self.upgrade_state()?;
+        crate::bot_conversations::read_bot_thread(&state, req).await
+    }
+
+    async fn shared_publish(
+        &self,
+        req: SharedPublishRequest,
+    ) -> Result<SharedArtifactRef, BotRouterError> {
+        let state = self.upgrade_state()?;
+        crate::bot_conversations::publish_shared_artifact(&state, req).await
+    }
+
+    async fn shared_list(
+        &self,
+        req: SharedListRequest,
+    ) -> Result<Vec<SharedEntryView>, BotRouterError> {
+        let state = self.upgrade_state()?;
+        crate::bot_conversations::list_shared_artifacts(&state, req).await
+    }
+
+    async fn shared_read(
+        &self,
+        req: SharedReadRequest,
+    ) -> Result<SharedReadResponse, BotRouterError> {
+        let state = self.upgrade_state()?;
+        crate::bot_conversations::read_shared_artifact(&state, req).await
     }
 }

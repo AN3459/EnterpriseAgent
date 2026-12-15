@@ -58,6 +58,11 @@ import type {
   LegacyWorkspaceMigrationPreview,
   LegacyWorkspaceMigrationResult,
   GitRemoteApprovalView,
+  BotConversationView,
+  BotConversationDetailView,
+  BotCollabPolicyView,
+  SharedEntryView,
+  SharedReadResponse,
 } from '../ea-types.js';
 import { rpcNumber } from '../ipc/schema.js';
 import {
@@ -672,6 +677,55 @@ export function createBotMethods() {
       action: rpcEnum('GitRemoteAction', ['approve', 'reject', 'revoke'] as const),
       reason: rpcOptional(rpcString()),
       allow_protected_branch: rpcOptional(rpcBoolean()),
+    }),
+    listBotConversations: rpcMethod<BotConversationView[]>().args({
+      departmentId: rpcOptional(nonBlankString),
+      agentId: rpcOptional(agentIdField),
+    }),
+    getBotConversation: rpcMethod<BotConversationDetailView>().args({
+      conversationId: nonBlankString,
+    }),
+    closeBotConversation: rpcMethod<{ conversation_id: string; status: string }>().args({
+      conversationId: nonBlankString,
+    }),
+    escalateBotConversation: rpcMethod<{ conversation_id: string; status: string }>().args({
+      conversationId: nonBlankString,
+    }),
+    retryBotDelivery: rpcMethod<{ delivery_id: string; status: string }>().args({
+      deliveryId: nonBlankString,
+    }),
+    listCollabPolicies: rpcMethod<BotCollabPolicyView[]>().args({
+      departmentId: nonBlankString,
+    }),
+    updateCollabPolicies: rpcMethod<BotCollabPolicyView[]>().args({
+      departmentId: nonBlankString,
+      policies: rpcArray(
+        rpcObject({
+          source_job_code: nonBlankString,
+          target_job_code: nonBlankString,
+          allowed: rpcBoolean(),
+          allow_service_trigger: rpcBoolean(),
+          max_turns_per_task: rpcNumber(),
+          max_depth: rpcNumber(),
+          max_fanout: rpcNumber(),
+          max_tokens_per_task: rpcNumber(),
+        }),
+      ),
+    }),
+    listSharedArtifacts: rpcMethod<SharedEntryView[]>().args({
+      prefix: rpcOptional(rpcString()),
+      conversationId: rpcOptional(nonBlankString),
+      taskId: rpcOptional(nonBlankString),
+    }),
+    readSharedArtifactVersion: rpcMethod<SharedReadResponse>().args({
+      entryId: nonBlankString,
+      version: rpcNumber(),
+      conversationId: rpcOptional(nonBlankString),
+    }),
+    revokeSharedArtifact: rpcMethod<{ entry_id: string; version?: number | null; revoked: boolean }>().args({
+      entryId: nonBlankString,
+      version: rpcOptional(rpcNumber()),
+      reason: rpcOptional(rpcString()),
     }),
   };
 }

@@ -2779,3 +2779,199 @@ pub struct GitRemoteApprovalView {
     pub reason: Option<String>,
     pub created_at_ms: i64,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BotMessageKind {
+    Notice,
+    Question,
+    Reply,
+    #[default]
+    Delegation,
+    Result,
+}
+
+impl BotMessageKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Notice => "notice",
+            Self::Question => "question",
+            Self::Reply => "reply",
+            Self::Delegation => "delegation",
+            Self::Result => "result",
+        }
+    }
+
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "notice" => Some(Self::Notice),
+            "question" => Some(Self::Question),
+            "reply" => Some(Self::Reply),
+            "delegation" => Some(Self::Delegation),
+            "result" => Some(Self::Result),
+            _ => None,
+        }
+    }
+
+    pub fn triggers_turn(&self) -> bool {
+        matches!(self, Self::Question | Self::Reply | Self::Delegation | Self::Result)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedArtifactRef {
+    pub entry_id: String,
+    pub path: String,
+    pub version: i64,
+    pub digest: String,
+    pub byte_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotConversationMemberView {
+    pub agent_id: String,
+    pub job_code: String,
+    pub role: String,
+    pub joined_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_at_ms: Option<i64>,
+    pub visible_from_seq: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotConversationMessageView {
+    pub message_id: String,
+    pub conversation_id: String,
+    pub seq: i64,
+    pub sender_type: String,
+    pub sender_id: String,
+    pub sender_job_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<String>,
+    pub kind: BotMessageKind,
+    pub body: String,
+    #[serde(default)]
+    pub artifacts: Vec<SharedArtifactRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_key: Option<String>,
+    pub status: String,
+    pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotDeliveryReceiptView {
+    pub delivery_id: String,
+    pub message_id: String,
+    pub conversation_id: String,
+    pub target_agent_id: String,
+    pub target_job_code: String,
+    pub status: String,
+    pub attempts: i64,
+    pub max_attempts: i64,
+    pub lease_epoch: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotConversationView {
+    pub conversation_id: String,
+    pub department_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_run_id: Option<String>,
+    pub title: String,
+    pub status: String,
+    pub next_seq: i64,
+    #[serde(default)]
+    pub members: Vec<BotConversationMemberView>,
+    pub message_count: i64,
+    pub budget_used: i64,
+    pub budget_limit: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotConversationDetailView {
+    pub conversation: BotConversationView,
+    pub messages: Vec<BotConversationMessageView>,
+    pub deliveries: Vec<BotDeliveryReceiptView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotCollabPolicyView {
+    pub department_id: String,
+    pub source_job_code: String,
+    pub target_job_code: String,
+    pub allowed: bool,
+    pub allow_service_trigger: bool,
+    pub max_turns_per_task: i64,
+    pub max_depth: i64,
+    pub max_fanout: i64,
+    pub max_tokens_per_task: i64,
+    pub updated_at_ms: i64,
+    pub updated_by: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedEntryView {
+    pub entry_id: String,
+    pub department_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    pub logical_path: String,
+    pub latest_version: i64,
+    pub latest_digest: String,
+    pub byte_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    pub publisher_id: String,
+    pub revoked: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedVersionView {
+    pub entry_id: String,
+    pub version: i64,
+    pub logical_path: String,
+    pub digest: String,
+    pub byte_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_run_id: Option<String>,
+    pub publisher_id: String,
+    pub revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedReadResponse {
+    pub entry_id: String,
+    pub logical_path: String,
+    pub version: i64,
+    pub digest: String,
+    pub byte_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    pub content: String,
+    pub truncated: bool,
+}

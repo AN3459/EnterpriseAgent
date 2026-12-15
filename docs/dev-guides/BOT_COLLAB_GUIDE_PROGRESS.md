@@ -13,7 +13,7 @@
 | **A** | 企业基础能力与上一轮 P0～P8 遗留问题（§2 + §4 相关缺口） | **已完成并验收** | [STAGE_A_ENTERPRISE_FOUNDATION_VALIDATION.md](STAGE_A_ENTERPRISE_FOUNDATION_VALIDATION.md) | 企业模式启动前置校验/Readiness、`workflow_host` 真实证据状态、主动响应异步闭环/QA/Outbox 消费/Draining、Ops 部门作用域指标、管理台/设置/通知中心/创建向导 UI 全补全 + 三端测试与 Enterprise Smoke 通过 |
 | **C** | 工具配置、Skill 治理与上下文优化（§5） | **已完成并验收** | [STAGE_C_TOOL_SKILL_GOVERNANCE_VALIDATION.md](STAGE_C_TOOL_SKILL_GOVERNANCE_VALIDATION.md) | `ToolCatalogEntry`/`ToolProfileRevision`/`ToolBinding`/`EffectiveTools`、OpenAI wire schema 与 `cl100k_estimate` Token 精确预览、Capability Block 0 前缀 + `blake3` `schema_hash`、向导/部门/Bot 共用 `ToolPolicyEditor`、运行时/MCP 实时交集拦截、会话期间收紧横幅、`Skill` 版本/岗位作用域/依赖检查/吊销与恢复、三语三端测试与视觉验证 |
 | **D** | 受管工作区、Git 与沙盒开发环境（§8） | **已完成并验收** | [STAGE_D_MANAGED_GIT_WORKSPACE_VALIDATION.md](STAGE_D_MANAGED_GIT_WORKSPACE_VALIDATION.md) | `WorkspaceKind` 四分类与按岗位默认、`workspace_provisioner.rs/.sql` 宿主受控 `git init`、macOS Seatbelt Fail-Closed 与只读 Plan Git 查询、安全构建 dotfile 与多文件事务冲突/发布、`legacy_shared` 显式迁移/回退、SHA 绑定远端 Git Push 审批、`GitRelay` pkt-line 校验、桌面端管理/诊断/发布 UI 与三端视觉验收 |
-| **E** | 跨岗位 Bot 会话与共享交付目录（§7） | **待开始（下一阶段）** | — | `bot_conversations.rs/.sql` 持久收件箱与多轮线程、`bot_message_send/reply/read`、`shared_entries/versions/grants/message_artifacts` 与 `shared/` 逻辑路径映射、协作矩阵与防死锁防刷预算 |
+| **E** | 跨岗位 Bot 会话与共享交付目录（§7） | **已完成并验收** | [STAGE_E_BOT_COLLAB_SHARED_ARTIFACTS_VALIDATION.md](STAGE_E_BOT_COLLAB_SHARED_ARTIFACTS_VALIDATION.md) | `bot_conversations.rs/.sql` 持久收件箱与多轮线程、`bot_message_send/reply/read`、`shared_entries/versions/grants/message_artifacts` 与 `shared/` 逻辑路径映射、协作矩阵与防死锁防刷预算、桌面端协作线程与交付物面板 |
 | **F** | 完整工作流、企业可用性与最终验收（§9） | **待开始** | — | Leader 分诊 + 开发/QA 独立验收证据闭环 + Workflow 宿主强约束 + 运维健康/备份/排空监控台 + 全工作区回归 & 12 组合全状态视觉验收 |
 
 ---
@@ -43,7 +43,12 @@
 2. [x] 研发岗位默认本地 Git 环境、文件读写/构建/测试/分支提交与差异检查；收紧 macOS Seatbelt 隔离（Fail-Closed、独立沙盒 `$HOME`、屏蔽宿主机 `.ssh`/`.gitconfig`/数据库/兄弟会话）与 Plan/Viewer 只读 `git` 查询白名单。
 3. [x] 多文件基线冲突检测、事务式发布/回滚、`GitRelay` pkt-line 解析与 SHA 绑定远端 Push/受保护分支审批门控；桌面端工作区诊断（含复制脱敏报告）、项目管理与多文件发布 UI 全闭环。
 
-### 阶段 E：跨岗位 Bot 会话与共享交付目录（下一阶段聚焦）
-1. `bot_conversations.rs/.sql` 持久收件箱与多轮线程、`bot_message_send`/`reply`/`read` 工具及免在线例程/事件触发。
-2. `shared_entries`/`versions`/`grants`/`message_artifacts` 与 `shared/` 统一逻辑路径映射、版本更新与撤权机制。
-3. 协作矩阵、循环委派检测与预算治理，以及协作记录与交付物前端面板。
+### 阶段 E：跨岗位 Bot 会话与共享交付目录（已完成并验收）
+1. [x] `bot_conversations.rs/.sql` 持久收件箱与多轮线程、`bot_message_send`/`reply`/`read` 工具及免在线例程/事件触发（移除 `usr_alice` 默认回退）。
+2. [x] `shared_entries`/`versions`/`grants`/`message_artifacts` 与 `shared/` 统一逻辑路径映射（`read_file` 透明拦截）、SHA-256 完整性、密钥扫描、乐观锁与撤权机制。
+3. [x] 协作矩阵、循环委派深度检测与预算治理，以及桌面端管理台策略矩阵、协作记录与 `shared/` 交付物预览/撤权面板。
+
+### 阶段 F：完整工作流、企业可用性与最终验收（下一阶段聚焦）
+1. Leader 分诊与跨岗位 Bot 协作/Workflow/例程全打通。
+2. 交付判据强制绑定实际成果证据与运维健康/预算/排空监控台完善。
+3. 全工作区测试回归、多组合视觉检查与最终逐条核对交付。

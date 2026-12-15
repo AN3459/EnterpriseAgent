@@ -26,7 +26,8 @@ pub fn session_read_allowed(
     caller: &PrincipalRecord,
     meta: &SessionMeta,
 ) -> bool {
-    state.is_open_legacy_request(headers) || state.can_read_session(caller, meta)
+    !meta.session_id.starts_with("bcw_")
+        && (state.is_open_legacy_request(headers) || state.can_read_session(caller, meta))
 }
 
 pub(crate) fn actor_is_viewer(agent: &AgentProfile, caller: &PrincipalRecord) -> bool {
@@ -65,7 +66,11 @@ pub fn resolve_caller_principal(
     if headers.contains_key("x-ea-session-token") || state.mcp_hub.has_private_history() {
         return Err((StatusCode::UNAUTHORIZED, "Employee sign-in is required".into()));
     }
-    Ok(state.agent_store.resolve_principal(&extract_caller_id(headers)))
+    let caller_id = extract_caller_id(headers);
+    if caller_id.starts_with("service:") {
+        return Err((StatusCode::UNAUTHORIZED, "Service principals are internal only".into()));
+    }
+    Ok(state.agent_store.resolve_principal(&caller_id))
 }
 
 // ===========================================================================

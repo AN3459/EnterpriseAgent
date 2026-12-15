@@ -87,6 +87,11 @@ import type {
   LegacyWorkspaceMigrationPreview,
   LegacyWorkspaceMigrationResult,
   GitRemoteApprovalView,
+  BotConversationView,
+  BotConversationDetailView,
+  BotCollabPolicyView,
+  SharedEntryView,
+  SharedReadResponse,
 } from '../../shared/ea-types.js';
 import { buildDefaultGroupName } from '../chat-composer-draft-flow/attachments.js';
 import type { AppRoute, BotConfigurationTab } from '../../shared/link-registry/index.js';
@@ -2423,6 +2428,73 @@ export class AppRuntime {
       action,
       ...options,
     });
+  }
+
+  async listBotConversations(payload?: {
+    departmentId?: string;
+    agentId?: string;
+  }): Promise<BotConversationView[]> {
+    return this.mainRpc.listBotConversations(payload ?? {});
+  }
+
+  async getBotConversation(conversationId: string): Promise<BotConversationDetailView> {
+    return this.mainRpc.getBotConversation({ conversationId });
+  }
+
+  async closeBotConversation(conversationId: string): Promise<{ conversation_id: string; status: string }> {
+    const res = await this.mainRpc.closeBotConversation({ conversationId });
+    this.handleAgentStateChanged('*', ['bot_conversations']);
+    return res;
+  }
+
+  async escalateBotConversation(conversationId: string): Promise<{ conversation_id: string; status: string }> {
+    const res = await this.mainRpc.escalateBotConversation({ conversationId });
+    this.handleAgentStateChanged('*', ['bot_conversations']);
+    return res;
+  }
+
+  async retryBotDelivery(deliveryId: string): Promise<{ delivery_id: string; status: string }> {
+    const res = await this.mainRpc.retryBotDelivery({ deliveryId });
+    this.handleAgentStateChanged('*', ['bot_conversations']);
+    return res;
+  }
+
+  async listCollabPolicies(departmentId: string): Promise<BotCollabPolicyView[]> {
+    return this.mainRpc.listCollabPolicies({ departmentId });
+  }
+
+  async updateCollabPolicies(
+    departmentId: string,
+    policies: MainArguments<'updateCollabPolicies'>['policies'],
+  ): Promise<BotCollabPolicyView[]> {
+    const res = await this.mainRpc.updateCollabPolicies({ departmentId, policies });
+    this.handleAgentStateChanged('*', ['bot_conversations']);
+    return res;
+  }
+
+  async listSharedArtifacts(payload?: {
+    prefix?: string;
+    conversationId?: string;
+    taskId?: string;
+  }): Promise<SharedEntryView[]> {
+    return this.mainRpc.listSharedArtifacts(payload ?? {});
+  }
+
+  async readSharedArtifactVersion(
+    entryId: string,
+    version: number,
+    conversationId?: string,
+  ): Promise<SharedReadResponse> {
+    return this.mainRpc.readSharedArtifactVersion({ entryId, version, conversationId });
+  }
+
+  async revokeSharedArtifact(
+    entryId: string,
+    options?: { version?: number; reason?: string },
+  ): Promise<{ entry_id: string; version?: number | null; revoked: boolean }> {
+    const res = await this.mainRpc.revokeSharedArtifact({ entryId, ...options });
+    this.handleAgentStateChanged('*', ['shared_artifacts', 'bot_conversations']);
+    return res;
   }
 
   private async refreshSkillsCatalog(): Promise<void> {

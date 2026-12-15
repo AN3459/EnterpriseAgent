@@ -41,6 +41,7 @@ impl Departments {
         tx.execute_batch(include_str!("project_workspace.sql"))?;
         tx.execute_batch(include_str!("knowledge.sql"))?;
         tx.execute_batch(include_str!("workspace_provisioner.sql"))?;
+        tx.execute_batch(include_str!("bot_conversations.sql"))?;
         tx.commit()?;
         Ok(Self(Mutex::new(conn)))
     }
@@ -83,6 +84,30 @@ impl Departments {
              JOIN department_bots b ON b.department_id=d.id AND b.status='active'
              WHERE d.status='active' AND d.id=? AND b.agent_id=? AND m.principal_id=?)",
                 params![department, agent, principal],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
+    }
+
+    /// Validates an internal headless department service actor `service:<dept>:<source_agent>`.
+    pub fn active_service_actor(&self, department: &str, target_agent: &str, principal: &str) -> bool {
+        let Some(rest) = principal.strip_prefix("service:") else {
+            return false;
+        };
+        let Some((dept_part, source_agent)) = rest.split_once(':') else {
+            return false;
+        };
+        if dept_part != department || source_agent.trim().is_empty() {
+            return false;
+        }
+        self.0
+            .lock()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM departments d
+                 JOIN department_bots t ON t.department_id=d.id AND t.agent_id=?2 AND t.status='active'
+                 JOIN department_bots s ON s.department_id=d.id AND s.agent_id=?3 AND s.status='active'
+                 WHERE d.status='active' AND d.id=?1)",
+                params![department, target_agent, source_agent],
                 |r| r.get(0),
             )
             .unwrap_or(false)

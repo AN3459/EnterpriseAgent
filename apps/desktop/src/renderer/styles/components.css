@@ -6324,3 +6324,107 @@ code,
   padding-top: 10px;
   border-top: 1px solid var(--sand-border-tertiary-translucent);
 }
+
+.sand-collab-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--sand-radius-md);
+  background: var(--sand-bg-secondary);
+  border: 1px solid var(--sand-border-secondary-translucent);
+}
+
+.sand-collab-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sand-collab-thread-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--sand-radius-md);
+  background: var(--sand-bg-quaternary);
+  border: 1px solid var(--sand-border-tertiary-translucent);
+  cursor: pointer;
+}
+
+.sand-collab-thread-row[data-active='true'] {
+  border-color: var(--sand-accent-bright);
+}
+
+.sand-collab-thread-row > :first-child {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 140px;
+}
+
+.sand-collab-thread-row > :first-child strong {
+  overflow-wrap: anywhere;
+}
+
+.sand-collab-thread-row .sand-workspace-meta-row {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  gap: 6px;
+}
+
+.sand-collab-card .sand-btn {
+  white-space: nowrap;
+}
+
+.sand-collab-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border-radius: var(--sand-radius-md);
+  background: var(--sand-bg-quaternary);
+  border: 1px solid var(--sand-border-tertiary-translucent);
+}
+
+.sand-collab-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: var(--sand-radius-sm, 6px);
+  background: var(--sand-bg-secondary);
+  border: 1px solid var(--sand-border-tertiary-translucent);
+  font-size: 12px;
+}
+
+.sand-collab-receipt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  padding: 6px 8px;
+  border-radius: var(--sand-radius-md);
+  background: var(--sand-bg-quaternary);
+  border: 1px solid var(--sand-border-tertiary-translucent);
+}
+
+.sand-collab-matrix-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 8px;
+}
+
+.sand-collab-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--sand-text-secondary);
+}

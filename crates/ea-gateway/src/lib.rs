@@ -37,6 +37,7 @@ mod project_workspace;
 pub mod workspace_provisioner;
 mod knowledge;
 mod artifacts;
+pub mod bot_conversations;
 use workspace_resolver::WorkspaceResolver;
 mod authz;
 mod identities;
@@ -293,6 +294,7 @@ impl GatewayState {
     pub fn start_background_services(self: &Arc<Self>) {
         let recovery=self.clone();
         tokio::spawn(async move { if recovery.recover_runs().await.is_err() {tracing::error!("Run recovery unavailable");} });
+        let _ = crate::bot_conversations::recover_bot_deliveries_on_startup(self);
         let outbox_recovery = self.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -300,6 +302,15 @@ impl GatewayState {
             loop {
                 interval.tick().await;
                 let _ = outbox_recovery.drain_delivery_outbox_once().await;
+            }
+        });
+        let bot_inbox = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let _ = crate::bot_conversations::drain_bot_deliveries_once(&bot_inbox).await;
             }
         });
         let exec: Arc<dyn RoutineExecutor> = self.clone();
@@ -433,11 +444,15 @@ impl GatewayState {
             None => None,
         };
 
+        let is_bot_collab_worker = session_id_prefix == Some("bcw_");
         let department_id = agent_id.as_deref().map(|id| self.departments.department_of(id)).transpose()?.flatten();
         if let Some(dept) = &department_id {
             let actor = caller_id.as_deref().ok_or_else(|| anyhow::anyhow!("Employee required"))?;
-            anyhow::ensure!(self.departments.active_member(dept, agent_id.as_deref().unwrap_or_default(), actor),
-                "Department membership required");
+            let target_id = agent_id.as_deref().unwrap_or_default();
+            let allowed_actor = self.departments.active_member(dept, target_id, actor)
+                || (is_bot_collab_worker
+                    && self.departments.active_service_actor(dept, target_id, actor));
+            anyhow::ensure!(allowed_actor, "Department membership required");
             anyhow::ensure!(cwd.is_none() && provider_override.is_none() && security_override.is_none()
                 && mode_override.is_none_or(|m| m == AgentMode::Plan) && use_worktree_override.is_none(),
                 "Department session settings are managed by the server");
@@ -445,13 +460,18 @@ impl GatewayState {
         anyhow::ensure!(project_id.is_none() || department_id.is_some(),"Department required");
         let caller_str = caller_id.unwrap_or_else(|| "usr_alice".to_string());
         let caller = self.agent_store.resolve_principal(&caller_str);
-        let viewer_role = agent_profile
-            .as_ref()
-            .and_then(|agent| agent.effective_role_for(&caller));
-        let caller_can_manage_agent = matches!(
-            viewer_role,
-            Some(ea_protocol::BotAccessRole::Owner | ea_protocol::BotAccessRole::Manager)
-        );
+        let viewer_role = if is_bot_collab_worker && department_id.is_some() {
+            Some(ea_protocol::BotAccessRole::Collaborator)
+        } else {
+            agent_profile
+                .as_ref()
+                .and_then(|agent| agent.effective_role_for(&caller))
+        };
+        let caller_can_manage_agent = !is_bot_collab_worker
+            && matches!(
+                viewer_role,
+                Some(ea_protocol::BotAccessRole::Owner | ea_protocol::BotAccessRole::Manager)
+            );
         if agent_profile.is_some() && viewer_role.is_none() {
             anyhow::bail!(
                 "principal `{}` is not permitted to invoke private agent `{}`",
@@ -542,6 +562,7 @@ impl GatewayState {
 
         let mut effective_project_id = project_id;
         if effective_project_id.is_none()
+            && !caller.id.starts_with("service:")
             && department_id.is_some()
             && let Some(agent) = agent_profile.as_ref()
             && let Ok(ws_cfg) = self.resolve_bot_workspace_config(&agent.id)
@@ -741,6 +762,8 @@ impl GatewayState {
             (None, Ok(None)) => true,
             (Some(expected), Ok(Some(actual))) if expected == &actual => {
                 self.departments.active_member(expected, agent, principal)
+                    || (meta.session_id.starts_with("bcw_")
+                        && self.departments.active_service_actor(expected, agent, principal))
             }
             _ => false,
         }
@@ -753,6 +776,9 @@ impl GatewayState {
         if !self.department_access(meta, &caller.id) { return false; }
         if meta.session_id.starts_with("gw_") {
             return false;
+        }
+        if meta.session_id.starts_with("bcw_") {
+            return meta.caller_id.as_deref() == Some(caller.id.as_str());
         }
         if meta.session_id.starts_with("rtw_") {
             return meta.caller_id.as_deref() == Some(caller.id.as_str())
@@ -2417,6 +2443,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .merge(workflow_host::routes())
         .merge(proactive::routes())
         .merge(artifacts::routes())
+        .merge(bot_conversations::routes())
         .merge(project_workspace::routes())
         .merge(workspace_provisioner::routes())
         .merge(knowledge::routes())
@@ -2977,7 +3004,9 @@ async fn list_sessions_handler(
         list.retain(|meta| state.can_read_session(&caller, meta));
     }
     list.retain(|meta| {
-        !meta.session_id.starts_with("rtw_") && !meta.title.starts_with("[Routine]")
+        !meta.session_id.starts_with("rtw_")
+            && !meta.session_id.starts_with("bcw_")
+            && !meta.title.starts_with("[Routine]")
     });
     if let Some(aid) = q.agent_id.as_deref().filter(|s| !s.is_empty()) {
         list.retain(|s| s.agent_id.as_deref() == Some(aid));

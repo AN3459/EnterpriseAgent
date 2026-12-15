@@ -1,7 +1,12 @@
 use ea_llm::ToolCallSpec;
+use ea_protocol::{BotMessageKind, SharedArtifactRef};
 use serde_json::Value;
 
-use crate::bot_router::{BotBusyPolicy, BotPromptMode, BotSendPromptRequest};
+use crate::bot_router::{
+    BotBusyPolicy, BotMessageReplyRequest, BotMessageSendRequest, BotPromptMode, BotRouterError,
+    BotSendPromptRequest, BotThreadReadRequest, SharedListRequest, SharedPublishRequest,
+    SharedReadRequest,
+};
 
 use super::ToolExecEnv;
 
@@ -16,7 +21,15 @@ pub(crate) async fn execute_bot_tool(
             false,
         );
     };
-    let caller_principal = env.caller_id.as_deref().unwrap_or("usr_alice");
+    let Some(caller_principal) = env.caller_id.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return (
+            BotRouterError::Unauthorized(
+                "Missing authorized caller principal for cross-bot tool".to_string(),
+            )
+            .to_tool_error_json(),
+            false,
+        );
+    };
     match call.name.as_str() {
         "bot_list_agents" => match router.list_agents(caller_principal).await {
             Ok(list) => (
@@ -177,6 +190,289 @@ pub(crate) async fn execute_bot_tool(
             {
                 Ok(entries) => (
                     serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".to_string()),
+                    false,
+                ),
+                Err(e) => (e.to_tool_error_json(), false),
+            }
+        }
+        "bot_message_send" => {
+            let target = args
+                .get("target")
+                .or_else(|| args.get("agent_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let kind = args
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .and_then(BotMessageKind::from_wire)
+                .unwrap_or(BotMessageKind::Delegation);
+            let body = args
+                .get("body")
+                .or_else(|| args.get("prompt"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let artifacts: Vec<SharedArtifactRef> = args
+                .get("artifacts")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let req = BotMessageSendRequest {
+                sender_session_id: env.session_id.clone(),
+                sender_agent_id: env.agent_id.clone(),
+                sender_attempt_id: env.turn_id.clone(),
+                caller_principal_id: caller_principal.to_string(),
+                target,
+                kind,
+                body,
+                conversation_id: args
+                    .get("conversation_id")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                reply_to_message_id: args
+                    .get("reply_to_message_id")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                artifacts,
+                request_key: args
+                    .get("request_key")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                root_run_id: ea_llm::Run::current().map(|r| r.context.root_run_id.to_string()),
+                task_id: args
+                    .get("task_id")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+            };
+            match router.send_bot_message(req).await {
+                Ok(res) => (
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string()),
+                    false,
+                ),
+                Err(e) => (e.to_tool_error_json(), false),
+            }
+        }
+        "bot_message_reply" => {
+            let conversation_id = args
+                .get("conversation_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let reply_to_message_id = args
+                .get("reply_to_message_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let kind = args
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .and_then(BotMessageKind::from_wire)
+                .unwrap_or(BotMessageKind::Reply);
+            let body = args
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let artifacts: Vec<SharedArtifactRef> = args
+                .get("artifacts")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let req = BotMessageReplyRequest {
+                sender_session_id: env.session_id.clone(),
+                sender_agent_id: env.agent_id.clone(),
+                sender_attempt_id: env.turn_id.clone(),
+                caller_principal_id: caller_principal.to_string(),
+                conversation_id,
+                reply_to_message_id,
+                kind,
+                body,
+                artifacts,
+                request_key: args
+                    .get("request_key")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                root_run_id: ea_llm::Run::current().map(|r| r.context.root_run_id.to_string()),
+            };
+            match router.reply_bot_message(req).await {
+                Ok(res) => (
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string()),
+                    false,
+                ),
+                Err(e) => (e.to_tool_error_json(), false),
+            }
+        }
+        "bot_thread_read" => {
+            let req = BotThreadReadRequest {
+                caller_principal_id: caller_principal.to_string(),
+                caller_agent_id: env.agent_id.clone(),
+                conversation_id: args
+                    .get("conversation_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                after_seq: args.get("after_seq").and_then(|v| v.as_i64()),
+                limit: args.get("limit").and_then(|v| v.as_u64()).map(|n| n as usize),
+            };
+            match router.read_bot_thread(req).await {
+                Ok(res) => (
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string()),
+                    false,
+                ),
+                Err(e) => (e.to_tool_error_json(), false),
+            }
+        }
+        "shared_publish" => {
+            let logical_path = args
+                .get("path")
+                .or_else(|| args.get("logical_path"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let content = if let Some(src_path) = args
+                .get("source_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                match ea_workspace::resolve_readable_path(
+                    &env.workspace_cwd,
+                    &env.extra_read_roots,
+                    src_path,
+                ) {
+                    Ok(full) => match std::fs::read(&full) {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            return (
+                                BotRouterError::AttachmentError(format!(
+                                    "Could not read source file `{src_path}`: {e}"
+                                ))
+                                .to_tool_error_json(),
+                                false,
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        return (
+                            BotRouterError::AttachmentError(format!(
+                                "Source file `{src_path}` outside allowed workspace: {e}"
+                            ))
+                            .to_tool_error_json(),
+                            false,
+                        );
+                    }
+                }
+            } else if let Some(raw_text) = args.get("content").and_then(|v| v.as_str()) {
+                raw_text.as_bytes().to_vec()
+            } else {
+                return (
+                    BotRouterError::AttachmentError(
+                        "shared_publish requires `source_path` or `content`".into(),
+                    )
+                    .to_tool_error_json(),
+                    false,
+                );
+            };
+            let recipient_agent_ids = args
+                .get("recipient_agent_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let req = SharedPublishRequest {
+                session_id: env.session_id.clone(),
+                agent_id: env.agent_id.clone(),
+                caller_principal_id: caller_principal.to_string(),
+                root_run_id: ea_llm::Run::current().map(|r| r.context.root_run_id.to_string()),
+                logical_path,
+                content,
+                expected_version: args.get("expected_version").and_then(|v| v.as_i64()),
+                conversation_id: args
+                    .get("conversation_id")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                task_id: args
+                    .get("task_id")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                recipient_agent_ids,
+                commit_sha: args
+                    .get("commit_sha")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+            };
+            match router.shared_publish(req).await {
+                Ok(res) => (
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string()),
+                    false,
+                ),
+                Err(e) => (e.to_tool_error_json(), false),
+            }
+        }
+        "shared_list" => {
+            let req = SharedListRequest {
+                session_id: env.session_id.clone(),
+                agent_id: env.agent_id.clone(),
+                caller_principal_id: caller_principal.to_string(),
+                prefix: args
+                    .get("prefix")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                conversation_id: args
+                    .get("conversation_id")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                task_id: args
+                    .get("task_id")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+            };
+            match router.shared_list(req).await {
+                Ok(entries) => (
+                    serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".to_string()),
+                    false,
+                ),
+                Err(e) => (e.to_tool_error_json(), false),
+            }
+        }
+        "shared_read" => {
+            let req = SharedReadRequest {
+                session_id: env.session_id.clone(),
+                agent_id: env.agent_id.clone(),
+                caller_principal_id: caller_principal.to_string(),
+                logical_path: args
+                    .get("path")
+                    .or_else(|| args.get("logical_path"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                version: args.get("version").and_then(|v| v.as_i64()),
+                conversation_id: args
+                    .get("conversation_id")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                start_line: args
+                    .get("start_line")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize),
+                end_line: args
+                    .get("end_line")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize),
+            };
+            match router.shared_read(req).await {
+                Ok(resp) => (
+                    serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_string()),
                     false,
                 ),
                 Err(e) => (e.to_tool_error_json(), false),

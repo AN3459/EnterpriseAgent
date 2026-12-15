@@ -54,7 +54,7 @@ pub(crate) async fn execute_deliver_file(env: &ToolExecEnv, args: &Value) -> (St
     )
 }
 
-pub(crate) fn execute_read_file(env: &ToolExecEnv, args: &Value) -> (String, bool) {
+pub(crate) async fn execute_read_file(env: &ToolExecEnv, args: &Value) -> (String, bool) {
     let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let start = args
         .get("start_line")
@@ -64,6 +64,39 @@ pub(crate) fn execute_read_file(env: &ToolExecEnv, args: &Value) -> (String, boo
         .get("end_line")
         .and_then(|v| v.as_u64())
         .map(|n| n as usize);
+    let trimmed_rel = path.trim().trim_start_matches("./");
+    if trimmed_rel.starts_with("shared/")
+        && let Some(router) = &env.bot_router
+        && (env.is_team_bot || env.agent_id.is_some() || !env.workspace_cwd.join(trimmed_rel).exists())
+    {
+        let Some(caller_principal) = env.caller_id.as_deref().filter(|s| !s.trim().is_empty())
+        else {
+            return (
+                "read_file error: missing caller identity for shared/ artifact".to_string(),
+                false,
+            );
+        };
+        let req = crate::bot_router::SharedReadRequest {
+            session_id: env.session_id.clone(),
+            agent_id: env.agent_id.clone(),
+            caller_principal_id: caller_principal.to_string(),
+            logical_path: trimmed_rel.to_string(),
+            version: args.get("version").and_then(|v| v.as_i64()),
+            conversation_id: args
+                .get("conversation_id")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
+            start_line: start,
+            end_line: end,
+        };
+        return match router.shared_read(req).await {
+            Ok(resp) => (
+                serde_json::to_string_pretty(&resp).unwrap_or(resp.content),
+                false,
+            ),
+            Err(e) => (format!("read_file error: {e}"), false),
+        };
+    }
     match ea_workspace::fs_tools::read_file_lines_with_roots(
         &env.workspace_cwd,
         &env.extra_read_roots,
