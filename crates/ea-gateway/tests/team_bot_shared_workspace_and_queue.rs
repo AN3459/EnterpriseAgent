@@ -744,3 +744,373 @@ async fn approval_keeps_the_shared_slot_and_exposes_its_live_status() {
     assert!(bob.cwd.join("oss-repo/patched.txt").is_file());
     assert_eq!(*server.llm.calls.lock().await, ["seed workspace file", "inspect workspace file"]);
 }
+
+struct NotifyQueueLlm {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    hold_once: std::sync::atomic::AtomicBool,
+    calls: Arc<tokio::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl ea_llm::LlmClient for NotifyQueueLlm {
+    async fn complete_streaming(
+        &self,
+        _provider: &ProviderConfig,
+        messages: &[LlmMessage],
+        _tools: &[ea_llm::ToolDefinition],
+        tx: mpsc::UnboundedSender<StreamChunk>,
+        cancel: CancellationToken,
+    ) -> Result<LlmResponse, LlmError> {
+        let prompt = messages
+            .iter()
+            .filter_map(|m| match m {
+                LlmMessage::User { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let last_user = messages
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                LlmMessage::User { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .unwrap_or("");
+        if let Some(sys) = messages.iter().find_map(|m| match m {
+            LlmMessage::System { content } => Some(content.as_str()),
+            _ => None,
+        }) && (sys.contains("duplicate") || last_user.contains("tbq_"))
+        {
+            if last_user.contains("fast-xml-parser")
+                && let Some(id_line) = last_user.lines().find(|l| l.contains("tbq_"))
+                && let Some(start) = id_line.find("tbq_")
+            {
+                let qid: String = id_line[start..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                let body = json!({
+                    "duplicate": true,
+                    "duplicate_of": qid,
+                    "reason": "same CVE target"
+                })
+                .to_string();
+                let _ = tx.send(StreamChunk::Text(body.clone()));
+                return Ok(response(body, vec![]));
+            }
+            let body = r#"{"duplicate":false}"#.to_string();
+            let _ = tx.send(StreamChunk::Text(body.clone()));
+            return Ok(response(body, vec![]));
+        }
+        let is_hold = prompt.contains("NOTIFY_HOLD")
+            && self.hold_once.swap(false, std::sync::atomic::Ordering::SeqCst);
+        self.calls.lock().await.push(prompt);
+        if is_hold {
+            self.entered.notify_one();
+            tokio::select! {
+                _ = self.release.notified() => {}
+                _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+            }
+        }
+        let text = "notify-ok".to_string();
+        let _ = tx.send(StreamChunk::Text(text.clone()));
+        Ok(response(text, vec![]))
+    }
+}
+
+async fn start_notify_server() -> (tempfile::TempDir, Arc<GatewayState>, Arc<NotifyQueueLlm>, Client, String) {
+    let data = tempfile::tempdir().unwrap();
+    let llm = Arc::new(NotifyQueueLlm {
+        entered: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+        hold_once: std::sync::atomic::AtomicBool::new(true),
+        calls: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+    });
+    let state = GatewayState::initialize_with_llm(data.path().to_path_buf(), None, llm.clone()).unwrap();
+    state.config.write().provider = ProviderConfig::mock_default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = build_router(state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (data, state, llm, Client::new(), format!("http://{address}"))
+}
+
+#[tokio::test]
+async fn notify_contract_same_employee_continuous_followup() {
+    let (data, _state, llm, client, base) = start_notify_server().await;
+    let alice: SessionMeta = client
+        .post(format!("{base}/api/agents/{BOT}/sessions"))
+        .header("X-EA-Principal", ALICE)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    client
+        .post(format!("{base}/api/sessions/{}/submit", alice.session_id))
+        .header("X-EA-Principal", ALICE)
+        .json(&json!({
+            "id": "nc_1",
+            "session_id": alice.session_id,
+            "op": {
+                "type": "user_turn",
+                "prompt": "NOTIFY_HOLD initial check",
+                "delivery_mode": "auto",
+                "client_turn_id": "nc_1",
+                "client_stream_id": "nc_stream",
+                "client_seq": 1
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    llm.entered.notified().await;
+
+    let follow_resp: Value = client
+        .post(format!("{base}/api/sessions/{}/submit", alice.session_id))
+        .header("X-EA-Principal", ALICE)
+        .json(&json!({
+            "id": "nc_2",
+            "session_id": alice.session_id,
+            "op": {
+                "type": "user_turn",
+                "prompt": "follow up without queue",
+                "delivery_mode": "auto",
+                "client_turn_id": "nc_2",
+                "client_stream_id": "nc_stream",
+                "client_seq": 2
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(follow_resp["accepted"], true);
+    assert_eq!(follow_resp["state"], "attached");
+    llm.release.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let evs = ea_core::read_rollout_events_after(
+                &data.path().join("sessions").join(&alice.session_id).join("rollout.jsonl"),
+                0,
+            );
+            if evs.iter().any(|e| matches!(&e.msg, EventMsg::TurnCompleted { .. }))
+                && llm.calls.lock().await.iter().any(|c| c.contains("follow up without queue"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("continuous follow-up did not reach LLM");
+}
+
+#[tokio::test]
+async fn notify_contract_colleague_duplicate_subscribes_privately() {
+    let (data, _state, llm, client, base) = start_notify_server().await;
+    let create = |p: &'static str| {
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            client
+                .post(format!("{base}/api/agents/{BOT}/sessions"))
+                .header("X-EA-Principal", p)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<SessionMeta>()
+                .await
+                .unwrap()
+        }
+    };
+    let (alice, bob) = tokio::join!(create(ALICE), create(BOB));
+
+    client
+        .post(format!("{base}/api/sessions/{}/submit", alice.session_id))
+        .header("X-EA-Principal", ALICE)
+        .json(&json!({
+            "id": "dup_1",
+            "session_id": alice.session_id,
+            "op": { "type": "user_turn", "prompt": "NOTIFY_HOLD patch fast-xml-parser CVE-2024-41818" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    llm.entered.notified().await;
+
+    client
+        .post(format!("{base}/api/sessions/{}/submit", bob.session_id))
+        .header("X-EA-Principal", BOB)
+        .json(&json!({
+            "id": "dup_2",
+            "session_id": bob.session_id,
+            "op": { "type": "user_turn", "prompt": "fix fast-xml-parser CVE-2024-41818 now" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let bob_evs = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let evs = ea_core::read_rollout_events_after(
+                &data.path().join("sessions").join(&bob.session_id).join("rollout.jsonl"),
+                0,
+            );
+            if evs.iter().any(|e| matches!(&e.msg, EventMsg::TurnCompleted { .. })) {
+                break evs;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("bob duplicate response missing");
+    assert!(bob_evs.iter().any(|e| matches!(
+        &e.msg,
+        EventMsg::TurnStarted { duplicate_task: Some(t), .. } if t.subscribed
+    )));
+    llm.release.notify_one();
+
+    let notifs: Value = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let body: Value = client
+                .get(format!("{base}/api/notifications"))
+                .header("X-EA-Principal", BOB)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if body["notifications"].as_array().is_some_and(|a| !a.is_empty()) {
+                break body;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("watcher notification missing");
+    assert!(!notifs["notifications"].as_array().unwrap().is_empty());
+    let alice_evs = ea_core::read_rollout_events_after(
+        &data.path().join("sessions").join(&alice.session_id).join("rollout.jsonl"),
+        0,
+    );
+    assert!(!alice_evs.iter().any(|e| format!("{:?}", e.msg).contains("fix fast-xml-parser")));
+}
+
+#[tokio::test]
+async fn notify_contract_colleague_unrelated_queues_fifo() {
+    let (data, _state, llm, client, base) = start_notify_server().await;
+    let create = |p: &'static str| {
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            client
+                .post(format!("{base}/api/agents/{BOT}/sessions"))
+                .header("X-EA-Principal", p)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<SessionMeta>()
+                .await
+                .unwrap()
+        }
+    };
+    let (alice, bob) = tokio::join!(create(ALICE), create(BOB));
+
+    client
+        .post(format!("{base}/api/sessions/{}/submit", alice.session_id))
+        .header("X-EA-Principal", ALICE)
+        .json(&json!({
+            "id": "fifo_a",
+            "session_id": alice.session_id,
+            "op": { "type": "user_turn", "prompt": "NOTIFY_HOLD alpha job" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    llm.entered.notified().await;
+
+    client
+        .post(format!("{base}/api/sessions/{}/submit", bob.session_id))
+        .header("X-EA-Principal", BOB)
+        .json(&json!({
+            "id": "fifo_b",
+            "session_id": bob.session_id,
+            "op": { "type": "user_turn", "prompt": "unrelated beta job" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let work: AgentWorkSnapshot = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let snap: AgentWorkSnapshot = client
+                .get(format!("{base}/api/agents/{BOT}/work"))
+                .header("X-EA-Principal", BOB)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if snap.queue.as_ref().is_some_and(|q| q.queued.len() == 1 && q.active.is_some()) {
+                break snap;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("bob unrelated task did not queue");
+    assert_eq!(work.queue.unwrap().queued[0].caller_id, BOB);
+    llm.release.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let evs = ea_core::read_rollout_events_after(
+                &data.path().join("sessions").join(&bob.session_id).join("rollout.jsonl"),
+                0,
+            );
+            if evs.iter().any(|e| matches!(&e.msg, EventMsg::TurnCompleted { .. })) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("bob queued turn did not finish");
+    let calls = llm.calls.lock().await;
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].contains("alpha job") && !calls[0].contains("beta job"));
+    assert!(calls[1].contains("beta job"));
+}

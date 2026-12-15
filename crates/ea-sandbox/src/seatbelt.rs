@@ -399,7 +399,24 @@ pub fn build_seatbelt_sbpl_with_options(
         ));
     }
 
-    let mut read_exemptions = format!("         (allow file-read* (subpath \"{ws}\"))\n");
+    let mut read_exemptions = format!(
+        "         (allow file-read* (subpath \"{tmp}\"))\n         (allow file-read* (subpath \"{ws}\"))\n"
+    );
+    for toolchain_rel in [".cargo", ".rustup"] {
+        let toolchain_dir = home_canon.join(toolchain_rel);
+        if toolchain_dir.exists() {
+            let escaped = sbpl_escape(&canon_or_self(&toolchain_dir).to_string_lossy());
+            read_exemptions.push_str(&format!(
+                "         (allow file-read* (subpath \"{escaped}\"))\n"
+            ));
+        }
+    }
+    let home_deny_rule = if home_canon != Path::new("/") {
+        let home_esc = sbpl_escape(&home_canon.to_string_lossy());
+        format!("         (deny file-read* (subpath \"{home_esc}\") (subpath \"{data}\"))\n")
+    } else {
+        format!("         (deny file-read* (subpath \"{data}\"))\n")
+    };
     let mut seen_exemptions = std::collections::HashSet::new();
     seen_exemptions.insert(workspace_canon.to_path_buf());
     let sessions_root = data_dir_canon.join("sessions");
@@ -455,10 +472,11 @@ pub fn build_seatbelt_sbpl_with_options(
          (deny default)\n\
          (allow process* signal sysctl-read mach-lookup ipc-posix-shm* pseudo-tty)\n\
          (allow file-read*)\n\
-         (deny file-read* (subpath \"{ssh}\") (subpath \"{aws}\") (subpath \"{gnupg}\") (literal \"{host_gitconfig}\") (subpath \"{host_git_config_dir}\") (literal \"{host_netrc}\") (subpath \"{host_keychains}\") (subpath \"{data}\"))\n\
+{home_deny_rule}\
 {read_exemptions}\
 {write_allow_rule}\n\
          (deny file-write* (subpath \"{git_hooks}\") (literal \"{git_config}\") (subpath \"{vscode}\"){extra_write_denies})\n\
+         (deny file-read* (subpath \"{ssh}\") (subpath \"{aws}\") (subpath \"{gnupg}\") (literal \"{host_gitconfig}\") (subpath \"{host_git_config_dir}\") (literal \"{host_netrc}\") (subpath \"{host_keychains}\"))\n\
          (deny file-read* file-write* (literal \"{db}\") (literal \"{db}-wal\") (literal \"{db}-shm\") (literal \"{mcp_credentials}\") (subpath \"{runtime}\"))\n\
          {net_rule}\n"
     )

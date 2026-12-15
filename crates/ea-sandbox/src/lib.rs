@@ -13,6 +13,41 @@ pub use xai_grok_sandbox as grok_sandbox;
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// Normalized sandbox enforcement capability across supported platforms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxCapability {
+    MacOsSeatbelt,
+    WindowsRestricted,
+    Unavailable,
+}
+
+impl SandboxCapability {
+    pub fn from_status(status: &str) -> Self {
+        match status.trim() {
+            "macos-seatbelt" => Self::MacOsSeatbelt,
+            "windows-mxc-processcontainer" | "windows-restricted" => Self::WindowsRestricted,
+            _ => Self::Unavailable,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MacOsSeatbelt => "macos-seatbelt",
+            Self::WindowsRestricted => "windows-mxc-processcontainer",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    pub fn is_enforced(self) -> bool {
+        matches!(self, Self::MacOsSeatbelt | Self::WindowsRestricted)
+    }
+}
+
+/// Report the host's shell sandbox capability without launching a process.
+pub fn shell_sandbox_capability() -> SandboxCapability {
+    SandboxCapability::from_status(shell_sandbox_status())
+}
+
 /// Report the host's shell sandbox capability without launching a process.
 pub fn shell_sandbox_status() -> &'static str {
     #[cfg(windows)]

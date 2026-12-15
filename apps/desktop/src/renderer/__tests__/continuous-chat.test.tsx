@@ -564,4 +564,221 @@ describe('Continuous conversation reducer, transport, runtime outbox & persisted
     await act(async () => root.unmount());
     container.remove();
   });
+
+  it('persists unacknowledged outbound payloads across reload and isolates principals/logout', async () => {
+    window.localStorage.clear();
+    const makeTestRuntime = (opts: {
+      principalId: 'usr_alice' | 'usr_bob';
+      sendImpl: (sid: string, prompt: string, opt: { clientMessageId?: string; clientStreamId?: string; clientSeq?: number }) => Promise<unknown>;
+    }) => {
+      const mockRpc = {
+        subscribe: vi.fn().mockReturnValue(() => {}),
+        logoutAuthSession: vi.fn().mockResolvedValue({ ok: true }),
+        setUnreadBadgeCount: vi.fn().mockResolvedValue(undefined),
+        setActivePrincipal: vi.fn().mockResolvedValue({ ok: true }),
+        listGrokBotMemories: vi.fn().mockResolvedValue({ memories: [] }),
+        listGrokBotSecrets: vi.fn().mockResolvedValue([]),
+        listAgentRuns: vi.fn().mockResolvedValue([]),
+        getAgentWork: vi.fn().mockResolvedValue(null),
+      };
+      (window as unknown as { grokDesktop?: unknown }).grokDesktop = {
+        mainRpc: mockRpc,
+        connectCoordinator: vi.fn(),
+        isSmokeTest: true,
+      };
+      const rt = new AppRuntime();
+      const fakeCoord = {
+        openAgentTail: vi.fn().mockResolvedValue({ subscribed: true }),
+        closeAgentTail: vi.fn().mockResolvedValue({ closed: true }),
+        getSessionCheckpoints: vi.fn().mockResolvedValue([]),
+        getSessionWorktreeDiff: vi.fn().mockResolvedValue(null),
+        listSessionAttachments: vi.fn().mockResolvedValue([]),
+        getRepoActiveClaims: vi.fn().mockResolvedValue([]),
+        getAgentAutomations: vi.fn().mockResolvedValue([]),
+        getServerAgentRoster: vi.fn().mockResolvedValue({
+          agents: [
+            {
+              id: 'agt_boro',
+              kind: 'personal',
+              name: 'Boro',
+              handle: 'boro',
+              description: '',
+              avatar_shape: 'circle',
+              avatar_color: '#000',
+              owner_id: opts.principalId,
+              owner_display_name: opts.principalId,
+              visibility: 'private',
+              access_grants: [],
+              approver_ids: [],
+              allow_member_add_bot: false,
+              managers: [],
+              published: true,
+              allow_collaborator_routines: false,
+              default_mode: 'execute',
+              default_security: 'auto_safe',
+              instructions: '',
+              suggested_prompts: [],
+              skill_names: [],
+              mcp_server_ids: [],
+              mcp_inheritance: { mode: 'all' },
+              isolate_worktree: false,
+              created_at_ms: 1,
+              updated_at_ms: 1,
+            },
+          ],
+          sessions: [
+            {
+              session_id: 'sess_reload',
+              title: 'Reload Test',
+              cwd: '/tmp/ws',
+              mode: 'execute',
+              security: 'auto_safe',
+              provider: { kind: 'mock', base_url: 'http://localhost', model: 'mock', context_window: 32000, max_output_tokens: 1024 },
+              created_at_ms: 1,
+              updated_at_ms: 2,
+              last_seq: 0,
+              agent_id: 'agt_boro',
+                agent_kind: 'personal',
+              caller_id: opts.principalId,
+            },
+          ],
+        }),
+        sendPrompt: vi.fn().mockImplementation(opts.sendImpl),
+      };
+      (rt as unknown as { coordinator: unknown }).coordinator = fakeCoord;
+      rt.appStore.update((prev) => ({
+        ...prev,
+        activePrincipalId: opts.principalId,
+        selectedAgentId: 'agt_boro',
+        selectedSessionId: 'sess_reload',
+        sessions: [
+          {
+            session_id: 'sess_reload',
+            title: 'Reload Test',
+            cwd: '/tmp/ws',
+            mode: 'execute',
+            security: 'auto_safe',
+            provider: { kind: 'mock', base_url: 'http://localhost', model: 'mock', context_window: 32000, max_output_tokens: 1024 },
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            last_seq: 0,
+            agent_id: 'agt_boro',
+              agent_kind: 'personal',
+            caller_id: opts.principalId,
+          },
+        ],
+        authSession: {
+          session_token: `tok_${opts.principalId}`,
+          principal: {
+            id: opts.principalId,
+            display_name: opts.principalId,
+            email: `${opts.principalId}@example.com`,
+            role_title: 'Engineer',
+          },
+          capabilities: {
+            can_configure_system: false,
+            can_manage_team_bots: false,
+            can_manage_skills: false,
+            managed_team_bot_ids: [],
+          },
+          server: {
+            protocol_version: 2,
+            minimum_client_version: 2,
+            negotiated_version: 2,
+            continuous_chat_v1: true,
+            protocol_features: ['continuous_chat_v1'],
+            features: {
+              mode: 'enterprise',
+              personal_agent_enabled: true,
+              personal_routines_enabled: true,
+              personal_connectors_enabled: true,
+              team_bot_enabled: true,
+              group_chat_enabled: true,
+              group_boro_enabled: true,
+              cloud_fallback_enabled: false,
+            },
+            capabilities: {
+              can_configure_system: false,
+              can_manage_team_bots: false,
+              can_manage_skills: false,
+              managed_team_bot_ids: [],
+            },
+            visible_departments: [],
+            default_entry: 'personal',
+          },
+          remember_me: false,
+          issued_at_ms: 1,
+          expires_at_ms: 9999999,
+          source: 'test',
+        },
+      }));
+      return { rt, fakeCoord };
+    };
+
+    // 1. Alice sends a message while network fails -> persists under usr_alice key
+    const alice1 = makeTestRuntime({
+      principalId: 'usr_alice',
+      sendImpl: async () => {
+        throw new Error('offline during send');
+      },
+    });
+    await alice1.rt.sendOrCreateAndSend('Survives reload!', { preferredSessionId: 'sess_reload' });
+    const aliceStorageRaw = window.localStorage.getItem('ea:pending-outbound:v1:usr_alice');
+    expect(aliceStorageRaw).toContain('Survives reload!');
+
+    // 2. Simulate full reload under usr_bob first -> Bob never sees Alice's outbox
+    const bob = makeTestRuntime({
+      principalId: 'usr_bob',
+      sendImpl: async () => ({ accepted: true, session_id: 'sess_reload', server_seq: 1, state: 'received' }),
+    });
+    await bob.rt.selectSession('sess_reload');
+    expect(bob.rt.transcripts.getOrCreate('sess_reload').get().items).toHaveLength(0);
+    expect(window.localStorage.getItem('ea:pending-outbound:v1:usr_alice')).toContain('Survives reload!');
+
+    // 3. Reload back as Alice -> failed message is restored cleanly and retried with identical IDs
+    const retriedPayloads: Array<{ prompt: string; clientMessageId?: string; clientStreamId?: string; clientSeq?: number }> = [];
+    const aliceReloaded = makeTestRuntime({
+      principalId: 'usr_alice',
+      sendImpl: async (_sid, prompt, opt) => {
+        retriedPayloads.push({
+          prompt,
+          clientMessageId: opt?.clientMessageId,
+          clientStreamId: opt?.clientStreamId,
+          clientSeq: opt?.clientSeq,
+        });
+        return {
+          accepted: true,
+          client_turn_id: opt?.clientMessageId,
+          session_id: 'sess_reload',
+          server_seq: 9,
+          state: 'received',
+        };
+      },
+    });
+    await aliceReloaded.rt.selectSession('sess_reload');
+    const restoredItem = aliceReloaded.rt.transcripts
+      .getOrCreate('sess_reload')
+      .get()
+      .items.find((i) => i.kind === 'user' && i.prompt === 'Survives reload!');
+    expect(restoredItem && restoredItem.kind === 'user' ? restoredItem.deliveryState : null).toBe('failed');
+    const cid = restoredItem && restoredItem.kind === 'user' ? restoredItem.clientMessageId! : '';
+    expect(cid).not.toBe('');
+
+    await aliceReloaded.rt.retryContinuousMessage('sess_reload', cid);
+    expect(retriedPayloads).toHaveLength(1);
+    expect(retriedPayloads[0]).toMatchObject({ prompt: 'Survives reload!', clientMessageId: cid });
+    expect(window.localStorage.getItem('ea:pending-outbound:v1:usr_alice')).toBeNull();
+
+    // 4. Unacked entry on Alice followed by logout() wipes usr_alice persisted storage
+    const aliceBeforeLogout = makeTestRuntime({
+      principalId: 'usr_alice',
+      sendImpl: async () => {
+        throw new Error('fail before logout');
+      },
+    });
+    await aliceBeforeLogout.rt.sendOrCreateAndSend('Wiped on logout', { preferredSessionId: 'sess_reload' });
+    expect(window.localStorage.getItem('ea:pending-outbound:v1:usr_alice')).toContain('Wiped on logout');
+    await aliceBeforeLogout.rt.logout();
+    expect(window.localStorage.getItem('ea:pending-outbound:v1:usr_alice')).toBeNull();
+  });
 });

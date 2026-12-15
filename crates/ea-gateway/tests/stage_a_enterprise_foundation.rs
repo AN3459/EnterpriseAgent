@@ -726,3 +726,37 @@ async fn connector_test_and_delegations_enforce_rbac_and_lifecycle() {
         .unwrap();
     assert_eq!(list_after[0]["status"], "revoked");
 }
+
+#[test]
+fn validate_enterprise_runtime_enforces_sandbox_capability_fail_closed() {
+    for rejected in [
+        "unavailable",
+        "windows-mxc-unavailable",
+        "windows-powershell-unavailable",
+        "none",
+        "unrestricted",
+        "",
+    ] {
+        assert!(
+            !ea_sandbox::SandboxCapability::from_status(rejected).is_enforced(),
+            "expected `{rejected}` to be rejected"
+        );
+    }
+    assert!(ea_sandbox::SandboxCapability::from_status("macos-seatbelt").is_enforced());
+    assert!(ea_sandbox::SandboxCapability::from_status("windows-mxc-processcontainer").is_enforced());
+    assert!(ea_sandbox::SandboxCapability::from_status("windows-restricted").is_enforced());
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut ent_cfg = ea_protocol::DaemonConfig::default();
+    ent_cfg.enterprise.mode = ea_protocol::DeploymentMode::Enterprise;
+    std::fs::write(
+        dir.path().join("config.toml"),
+        toml::to_string_pretty(&ent_cfg).unwrap(),
+    )
+    .unwrap();
+    let err = GatewayState::initialize(dir.path().to_path_buf(), None).err();
+    assert!(
+        err.is_some(),
+        "enterprise initialization without auth token must fail closed"
+    );
+}

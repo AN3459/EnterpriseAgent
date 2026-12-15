@@ -280,6 +280,7 @@ export class AppRuntime {
       author?: MessageAuthor;
       replyToSeq?: number;
       inReplyToMessageId?: string;
+      timestampMs?: number;
     }
   >();
   private readonly userStream = new UserNotificationStream(
@@ -495,6 +496,7 @@ export class AppRuntime {
 
   /** Signs out the current employee session and returns cleanly to `<LoginPage />`. */
   async logout(): Promise<void> {
+    this.clearPersistedOutboxForPrincipal(this.currentPrincipalIdForOutbox());
     await this.resetWorkspaceForIdentitySwitch();
     await this.mainRpc.logoutAuthSession();
     this.appStore.update((prev) => ({
@@ -505,6 +507,188 @@ export class AppRuntime {
       modal: null,
       errorBanner: null,
     }));
+  }
+
+  private currentPrincipalIdForOutbox(): string | null {
+    const state = this.appStore.get();
+    const id = state.authSession?.principal.id || state.activePrincipalId;
+    return id && id.trim().length > 0 ? id.trim() : null;
+  }
+
+  private pendingOutboxStorageKey(principalId?: string | null): string | null {
+    const id = (principalId ?? this.currentPrincipalIdForOutbox())?.trim();
+    return id ? `ea:pending-outbound:v1:${id}` : null;
+  }
+
+  private getBrowserStorage(): Storage | null {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) return window.localStorage;
+      if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
+        return (globalThis as { localStorage?: Storage }).localStorage ?? null;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  private persistOutboxForCurrentPrincipal(): void {
+    const storage = this.getBrowserStorage();
+    const key = this.pendingOutboxStorageKey();
+    if (!storage || !key) return;
+    const entries = Array.from(this.failedOutboxPayloads.values());
+    if (entries.length === 0) {
+      try {
+        storage.removeItem(key);
+      } catch {
+        // ignore storage quota / privacy errors
+      }
+      return;
+    }
+    try {
+      storage.setItem(key, JSON.stringify(entries));
+    } catch {
+      try {
+        // Fallback when base64 payloads exceed localStorage quota: preserve retryable text/metadata.
+        const compact = entries.map((entry) => ({
+          ...entry,
+          stagedAttachments: entry.stagedAttachments.map((att) => ({ ...att, bytesBase64: '' })),
+        }));
+        storage.setItem(key, JSON.stringify(compact));
+      } catch {
+        // ignore storage failures
+      }
+    }
+  }
+
+  private clearPersistedOutboxForPrincipal(principalId?: string | null): void {
+    const storage = this.getBrowserStorage();
+    const key = this.pendingOutboxStorageKey(principalId);
+    if (!storage || !key) return;
+    try {
+      storage.removeItem(key);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  private restorePersistedOutbox(filterSessionId?: string): void {
+    const storage = this.getBrowserStorage();
+    const key = this.pendingOutboxStorageKey();
+    if (!storage || !key) return;
+    let raw: string | null = null;
+    try {
+      raw = storage.getItem(key);
+    } catch {
+      return;
+    }
+    if (!raw) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (!Array.isArray(parsed)) return;
+
+    const sessions = this.appStore.get().sessions;
+    let mutated = false;
+    for (const candidate of parsed) {
+      if (!candidate || typeof candidate !== 'object') continue;
+      const entry = candidate as {
+        sessionId?: unknown;
+        clientMessageId?: unknown;
+        clientStreamId?: unknown;
+        clientSeq?: unknown;
+        prompt?: unknown;
+        stagedAttachments?: unknown;
+        pendingAttachments?: unknown;
+        uploadedAttachments?: unknown;
+        mentionedAgentIds?: unknown;
+        author?: MessageAuthor;
+        replyToSeq?: number;
+        inReplyToMessageId?: string;
+        timestampMs?: number;
+      };
+      if (
+        typeof entry.sessionId !== 'string' ||
+        typeof entry.clientMessageId !== 'string' ||
+        typeof entry.clientStreamId !== 'string' ||
+        typeof entry.clientSeq !== 'number' ||
+        typeof entry.prompt !== 'string'
+      ) {
+        continue;
+      }
+      if (filterSessionId && entry.sessionId !== filterSessionId) continue;
+      const targetSession = sessions.find((s) => s.session_id === entry.sessionId);
+      const transcriptItems = this.transcripts.getOrCreate(entry.sessionId).get().items;
+      const retryKey = `${entry.sessionId}::${entry.clientMessageId}`;
+      const alreadyOnServer = transcriptItems.some(
+        (item) =>
+          item.kind === 'user' &&
+          item.clientMessageId === entry.clientMessageId &&
+          item.deliveryState !== 'failed' &&
+          item.deliveryState !== 'sending',
+      );
+      if (alreadyOnServer) {
+        if (this.failedOutboxPayloads.delete(retryKey)) mutated = true;
+        continue;
+      }
+      const normalized = {
+        sessionId: entry.sessionId,
+        clientMessageId: entry.clientMessageId,
+        clientStreamId: entry.clientStreamId,
+        clientSeq: entry.clientSeq,
+        prompt: entry.prompt,
+        stagedAttachments: Array.isArray(entry.stagedAttachments)
+          ? (entry.stagedAttachments as StagedAttachment[])
+          : [],
+        pendingAttachments: Array.isArray(entry.pendingAttachments)
+          ? (entry.pendingAttachments as PendingAttachmentSpec[])
+          : [],
+        uploadedAttachments: Array.isArray(entry.uploadedAttachments)
+          ? (entry.uploadedAttachments as AttachmentRef[])
+          : [],
+        mentionedAgentIds: Array.isArray(entry.mentionedAgentIds)
+          ? (entry.mentionedAgentIds as string[])
+          : undefined,
+        author: entry.author,
+        replyToSeq: entry.replyToSeq,
+        inReplyToMessageId: entry.inReplyToMessageId,
+        timestampMs: typeof entry.timestampMs === 'number' ? entry.timestampMs : Date.now(),
+      };
+      this.clientSeqCounter = Math.max(this.clientSeqCounter, normalized.clientSeq);
+      this.failedOutboxPayloads.set(retryKey, normalized);
+      this.transcripts.addOptimisticUserMessage(entry.sessionId, {
+        id: `u-in-${normalized.clientMessageId}`,
+        kind: 'user',
+        prompt: normalized.prompt,
+        mode: targetSession?.mode ?? 'execute',
+        author: normalized.author,
+        mentionedAgentIds: normalized.mentionedAgentIds,
+        clientMessageId: normalized.clientMessageId,
+        deliveryState: 'failed',
+        deliveryError: translate(getActiveLocale(), 'chat.msgFailed'),
+        ...(normalized.uploadedAttachments.length > 0
+          ? { attachments: normalized.uploadedAttachments }
+          : {}),
+        ...(normalized.pendingAttachments.length > 0
+          ? {
+              pendingAttachments: normalized.pendingAttachments.map((p) => ({
+                attachmentId: p.attachment_id,
+                filename: p.filename,
+                mimeType: p.mime_type,
+                byteSize: p.byte_size,
+                state: 'uploading' as InputAttachmentState,
+              })),
+            }
+          : {}),
+        timestampMs: normalized.timestampMs ?? Date.now(),
+      });
+    }
+    if (mutated) {
+      this.persistOutboxForCurrentPrincipal();
+    }
   }
 
   /** Clears every account-scoped memory/UI surface before loading another employee. */
@@ -1076,6 +1260,7 @@ export class AppRuntime {
       nextSessionId = created.session_id;
     }
 
+    this.restorePersistedOutbox();
     if (nextAgentId) {
       await this.refreshAgentInspectorData(nextAgentId);
     }
@@ -1218,6 +1403,7 @@ export class AppRuntime {
     this.activeTailSessionId = sessionId;
     const store = this.transcripts.getOrCreate(sessionId);
     await coord.openAgentTail(sessionId, store.get().maxSeq);
+    this.restorePersistedOutbox(sessionId);
     await this.refreshSelectedSessionArtifacts(sessionId);
   }
 
@@ -1381,6 +1567,11 @@ export class AppRuntime {
       notificationToasts: [],
     }));
     void this.mainRpc.setUnreadBadgeCount({ count: 0 }).catch(() => {});
+    this.outboxGeneration += 1;
+    this.clientSeqCounter = 0;
+    this.sessionSendQueues.clear();
+    this.failedOutboxPayloads.clear();
+    this.transcripts.clear();
     await this.mainRpc.setActivePrincipal({ principalId });
     this.appStore.update((prev) => ({ ...prev, activePrincipalId: principalId }));
     await this.refreshRosterAndSessions();
@@ -1703,7 +1894,9 @@ export class AppRuntime {
       author,
       replyToSeq: options?.replyToSeq,
       inReplyToMessageId,
+      timestampMs: Date.now(),
     });
+    this.persistOutboxForCurrentPrincipal();
 
     if (isLegacyBusyServer) {
       const msg = translate(getActiveLocale(), 'chat.msgServerUpgradeRequired');
@@ -1771,6 +1964,7 @@ export class AppRuntime {
         }
 
         this.failedOutboxPayloads.delete(retryKey);
+        this.persistOutboxForCurrentPrincipal();
         const cur = this.transcripts
           .getOrCreate(sessionId)
           .get()
@@ -1876,6 +2070,7 @@ export class AppRuntime {
           );
         }
         this.failedOutboxPayloads.delete(retryKey);
+        this.persistOutboxForCurrentPrincipal();
         this.transcripts.updateOptimisticUserMessage(sessionId, clientMessageId, {
           ...(receipt?.server_seq ? { serverSeq: receipt.server_seq } : {}),
           deliveryState: receipt?.reason_code ? 'waiting' : 'accepted',

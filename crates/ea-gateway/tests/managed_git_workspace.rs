@@ -675,6 +675,29 @@ async fn sandbox_sentinel_denials_and_fail_closed() {
     let hook_write = run_probe("echo pwn > .git/hooks/post-checkout".into()).await.unwrap();
     assert_ne!(hook_write.exit_code, 0);
     assert!(!ws.path().join(".git/hooks/post-checkout").exists());
+
+    // 3. $HOME files outside the workspace cannot be read, while workspace read/write & git work
+    struct SentinelCleanup(PathBuf);
+    impl Drop for SentinelCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && home.is_dir()
+    {
+        let sentinel = home.join(format!(".ea_sbx_read_sentinel_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&sentinel, "HOME_READ_SENTINEL_SECRET").unwrap();
+        let _guard = SentinelCleanup(sentinel.clone());
+        let home_read = run_probe(format!("cat '{}'", sentinel.display())).await.unwrap();
+        assert_ne!(home_read.exit_code, 0);
+        assert!(!home_read.llm_output.contains("HOME_READ_SENTINEL_SECRET"));
+    }
+    let ws_ok = run_probe("echo ws_ok > ws_probe.txt && cat ws_probe.txt && git --version".into())
+        .await
+        .unwrap();
+    assert_eq!(ws_ok.exit_code, 0, "workspace & git should succeed: {}", ws_ok.llm_output);
+    assert!(ws_ok.llm_output.contains("ws_ok"));
 }
 
 #[tokio::test]

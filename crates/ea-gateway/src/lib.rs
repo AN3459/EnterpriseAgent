@@ -672,10 +672,9 @@ impl GatewayState {
         let git_push_authz = (meta.department_id.is_some() || meta.agent_kind == Some(AgentKind::TeamBot))
             .then(|| self.self_weak.upgrade().map(|gw| gw.build_git_push_authz_hook(meta.session_id.clone())))
             .flatten();
-        let require_sandbox = (meta.department_id.is_some()
+        let require_sandbox = meta.department_id.is_some()
             || meta.agent_kind == Some(AgentKind::TeamBot)
-            || cfg.enterprise.mode == ea_protocol::DeploymentMode::Enterprise)
-            && (cfg!(target_os = "macos") || cfg!(target_os = "windows"));
+            || cfg.enterprise.mode == ea_protocol::DeploymentMode::Enterprise;
         let store_ref = self.session_store.clone();
         let handle = SessionHandle::spawn(
             meta.clone(),
@@ -945,10 +944,9 @@ impl GatewayState {
         let git_push_authz = (meta.department_id.is_some() || meta.agent_kind == Some(AgentKind::TeamBot))
             .then(|| self.self_weak.upgrade().map(|gw| gw.build_git_push_authz_hook(meta.session_id.clone())))
             .flatten();
-        let require_sandbox = (meta.department_id.is_some()
+        let require_sandbox = meta.department_id.is_some()
             || meta.agent_kind == Some(AgentKind::TeamBot)
-            || cfg.enterprise.mode == ea_protocol::DeploymentMode::Enterprise)
-            && (cfg!(target_os = "macos") || cfg!(target_os = "windows"));
+            || cfg.enterprise.mode == ea_protocol::DeploymentMode::Enterprise;
         let store_ref = self.session_store.clone();
         let handle = SessionHandle::spawn(
             meta,
@@ -1744,30 +1742,38 @@ impl GatewayState {
         }
 
         // Continuous chat path for 1:1 non-group UserTurn submissions.
-        // Department TeamBot lanes preserve legacy P5 durable-queue semantics for bare payloads
-        // that carry neither continuous-chat metadata nor explicit DeliveryMode::Auto.
-        let is_dept_team_bot_lane = meta.department_id.is_some()
-            && bound_agent
-                .as_ref()
-                .is_some_and(|a| a.kind == AgentKind::TeamBot && meta.source_repo_cwd.is_none());
+        // Shared TeamBot lanes preserve legacy P5 durable/duplicate-queue semantics for bare
+        // payloads that omit continuous-chat metadata (`DeliveryMode::Auto`, `client_stream_id`,
+        // `client_seq`, `pending_attachments`, or non-department `client_turn_id`). Explicit
+        // non-Auto delivery modes (Steer / Queue / InterruptAndSend) never route as continuous.
+        let is_team_bot_lane = bound_agent
+            .as_ref()
+            .is_some_and(|a| a.kind == AgentKind::TeamBot && meta.source_repo_cwd.is_none());
         let continuous_eligible = if !is_group
             && let Op::UserTurn {
                 delivery_mode,
                 in_reply_to_message_id: None,
+                ref client_turn_id,
                 ref client_stream_id,
                 client_seq,
                 ref pending_attachments,
                 ..
             } = sub.op
+            && matches!(delivery_mode, None | Some(DeliveryMode::Auto))
         {
             let has_continuous_meta = delivery_mode == Some(DeliveryMode::Auto)
                 || client_stream_id.as_deref().is_some_and(|s| !s.trim().is_empty())
                 || client_seq.is_some()
                 || !pending_attachments.is_empty();
-            if is_dept_team_bot_lane {
-                has_continuous_meta
+            if is_team_bot_lane {
+                if meta.department_id.is_some() {
+                    has_continuous_meta
+                } else {
+                    has_continuous_meta
+                        || client_turn_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+                }
             } else {
-                matches!(delivery_mode, None | Some(DeliveryMode::Auto))
+                true
             }
         } else {
             false
@@ -2839,10 +2845,9 @@ pub(crate) fn validate_enterprise_runtime(
             auth_token.is_some_and(|t| !t.trim().is_empty()),
             "Enterprise policies require department isolation and production authorization token before enabling."
         );
+        let capability = ea_sandbox::SandboxCapability::from_status(shell_sandbox);
         anyhow::ensure!(
-            !shell_sandbox.is_empty()
-                && shell_sandbox != "none"
-                && shell_sandbox != "unrestricted",
+            capability.is_enforced(),
             "Enterprise mode requires active shell sandbox isolation (got `{shell_sandbox}`)."
         );
     }
@@ -6319,6 +6324,35 @@ mod tests {
             std::fs::read_to_string(canon_repo.join("file_a.txt")).unwrap(),
             "line1\nalice_patched_line2\nline3\n",
             "Source repository must remain untouched on conflicting worktree-apply"
+        );
+    }
+
+    #[test]
+    fn validate_enterprise_runtime_checks_sandbox_capability_strictly() {
+        let mut cfg = DaemonConfig::default();
+        cfg.enterprise.mode = ea_protocol::DeploymentMode::Enterprise;
+        for rejected in [
+            "unavailable",
+            "windows-mxc-unavailable",
+            "windows-powershell-unavailable",
+            "none",
+            "unrestricted",
+            "",
+        ] {
+            assert!(
+                super::validate_enterprise_runtime(&cfg, Some("prod_tok"), rejected).is_err(),
+                "expected `{rejected}` to fail validate_enterprise_runtime"
+            );
+        }
+        for allowed in ["macos-seatbelt", "windows-mxc-processcontainer", "windows-restricted"] {
+            assert!(
+                super::validate_enterprise_runtime(&cfg, Some("prod_tok"), allowed).is_ok(),
+                "expected `{allowed}` to pass validate_enterprise_runtime"
+            );
+        }
+        assert!(
+            super::validate_enterprise_runtime(&cfg, None, "macos-seatbelt").is_err(),
+            "missing auth token must fail enterprise runtime validation"
         );
     }
 }
