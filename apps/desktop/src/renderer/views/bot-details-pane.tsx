@@ -26,6 +26,8 @@ import type {
   BotConversationDetailView,
   SharedEntryView,
   SharedReadResponse,
+  DepartmentDispatchPreview,
+  KnowledgeEntryView,
 } from '../../shared/ea-types.js';
 import { BoroCompanion3D, resolveBoroMoodFromActivity } from '../boro-3d/index.js';
 import {
@@ -110,6 +112,17 @@ export const BotDetailsPane: React.FC = () => {
   const [sharedDeliverables, setSharedDeliverables] = useState<SharedEntryView[]>([]);
   const [sharedPreview, setSharedPreview] = useState<SharedReadResponse | null>(null);
   const [collabBusy, setCollabBusy] = useState(false);
+  const [knowledgeSearch, setKnowledgeSearch] = useState('');
+  const [knowledgeEntries, setKnowledgeEntries] = useState<KnowledgeEntryView[]>([]);
+  const [knowledgeReviews, setKnowledgeReviews] = useState<KnowledgeEntryView[]>([]);
+  const [knowledgeTopic, setKnowledgeTopic] = useState('');
+  const [knowledgeContent, setKnowledgeContent] = useState('');
+  const [knowledgeSourceRef, setKnowledgeSourceRef] = useState('');
+  const [knowledgeNotice, setKnowledgeNotice] = useState<string | null>(null);
+  const [knowledgeBusy, setKnowledgeBusy] = useState(false);
+  const [dispatchPrompt, setDispatchPrompt] = useState('');
+  const [dispatchPreview, setDispatchPreview] = useState<DepartmentDispatchPreview | null>(null);
+  const [dispatchBusy, setDispatchBusy] = useState(false);
 
   const loadAgentPanels = async () => {
     const agentId = state.selectedAgentId;
@@ -126,6 +139,8 @@ export const BotDetailsPane: React.FC = () => {
       setSelectedCollabDetail(null);
       setSharedDeliverables([]);
       setSharedPreview(null);
+      setKnowledgeEntries([]);
+      setKnowledgeReviews([]);
       return;
     }
     const agent = state.agents.find((a) => a.id === agentId);
@@ -136,7 +151,19 @@ export const BotDetailsPane: React.FC = () => {
       null;
     const principal = state.authSession?.principal ?? null;
     const canReview = agent?.kind === 'team_bot' && canManageTeamBot(agent, principal);
-    const [tasks, reviews, artifacts, runs, effTools, projChanges, deptProjs, convs, sharedList] = await Promise.all([
+    const [
+      tasks,
+      reviews,
+      artifacts,
+      runs,
+      effTools,
+      projChanges,
+      deptProjs,
+      convs,
+      sharedList,
+      foundKnowledge,
+      pendingKnowledge,
+    ] = await Promise.all([
       runtime.mainRpc.listAgentTasks?.({ agentId }).catch(() => []) ?? Promise.resolve([]),
       canReview
         ? runtime.mainRpc
@@ -165,6 +192,13 @@ export const BotDetailsPane: React.FC = () => {
       agent?.kind === 'team_bot'
         ? runtime.listSharedArtifacts?.().catch(() => []) ?? Promise.resolve([])
         : Promise.resolve([]),
+      sessionId && agent?.kind === 'team_bot'
+        ? runtime.searchSessionKnowledge?.(sessionId, knowledgeSearch).catch(() => []) ??
+          Promise.resolve([])
+        : Promise.resolve([]),
+      sessionId && agent?.kind === 'team_bot' && canReview
+        ? runtime.listSessionKnowledgeReviews?.(sessionId).catch(() => []) ?? Promise.resolve([])
+        : Promise.resolve([]),
     ]);
     setTaskThreads(tasks);
     setPendingReviews(reviews);
@@ -174,6 +208,8 @@ export const BotDetailsPane: React.FC = () => {
     setProjectChanges(projChanges);
     setCollabThreads(convs ?? []);
     setSharedDeliverables(sharedList ?? []);
+    setKnowledgeEntries(foundKnowledge ?? []);
+    setKnowledgeReviews(pendingKnowledge ?? []);
     if (selectedCollabId) {
       const detail = await runtime.getBotConversation?.(selectedCollabId).catch(() => null);
       if (detail) setSelectedCollabDetail(detail);
@@ -253,6 +289,19 @@ export const BotDetailsPane: React.FC = () => {
   const isGroupRoom = activeAgent?.kind === 'group';
   const isTeamBot = activeAgent?.kind === 'team_bot';
   const canTuneTeamBot = canManageTeamBot(activeAgent, currentPrincipal);
+  const activeBotDepartment =
+    activeAgent && isTeamBot
+      ? state.departments.find(
+          (d) =>
+            (activeSession?.department_id && d.id === activeSession.department_id) ||
+            d.bots.some((b) => b.agent_id === activeAgent.id),
+        ) ?? null
+      : null;
+  const isDepartmentLeader = Boolean(
+    activeAgent &&
+      activeBotDepartment &&
+      activeBotDepartment.leader_agent_id === activeAgent.id,
+  );
   const groupMemberIds = activeAgent?.member_agent_ids ?? [];
   const groupMembers = groupMemberIds
     .map((id) => {
@@ -1843,6 +1892,266 @@ export const BotDetailsPane: React.FC = () => {
               </div>
             )}
           </div>
+
+          {activeBotDepartment && isDepartmentLeader && (
+            <div className="sand-collab-card" data-testid="bot-dispatch-preview-card">
+              <div className="sand-workspace-meta-row">
+                <strong>{t('stageF.dispatchPreviewTitle')}</strong>
+              </div>
+              <div className="sand-stagef-input-row">
+                <input
+                  className="sand-input"
+                  data-testid="dispatch-preview-input"
+                  placeholder={t('stageF.dispatchPromptPlaceholder')}
+                  value={dispatchPrompt}
+                  onChange={(e) => setDispatchPrompt(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="sand-btn"
+                  data-size="sm"
+                  data-testid="dispatch-preview-btn"
+                  disabled={dispatchBusy || !dispatchPrompt.trim()}
+                  onClick={() => {
+                    setDispatchBusy(true);
+                    void runtime
+                      .dispatchDepartmentPreview?.(activeBotDepartment.id, dispatchPrompt.trim())
+                      .then((res) => setDispatchPreview(res ?? null))
+                      .catch((err) =>
+                        runtime.setError(err instanceof Error ? err.message : String(err)),
+                      )
+                      .finally(() => setDispatchBusy(false));
+                  }}
+                >
+                  {t('stageF.dispatchPreviewBtn')}
+                </button>
+              </div>
+              {dispatchPreview && (
+                <div className="sand-tool-status" data-testid="dispatch-preview-result">
+                  {t('stageF.dispatchPreviewResult', {
+                    route: dispatchPreview.route,
+                    calls: String(dispatchPreview.leader_calls),
+                    agent: dispatchPreview.leader_agent_id,
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeSession && (
+            <div className="sand-collab-card" data-testid="bot-knowledge-card">
+              <div className="sand-workspace-meta-row">
+                <strong>{t('stageF.knowledgeTitle')}</strong>
+              </div>
+              <div className="sand-stagef-input-row">
+                <input
+                  className="sand-input"
+                  data-testid="knowledge-search-input"
+                  placeholder={t('stageF.knowledgeSearchPlaceholder')}
+                  value={knowledgeSearch}
+                  onChange={(e) => {
+                    const nextQ = e.target.value;
+                    setKnowledgeSearch(nextQ);
+                    void runtime
+                      .searchSessionKnowledge?.(activeSession.session_id, nextQ)
+                      .then((rows) => setKnowledgeEntries(rows ?? []))
+                      .catch(() => {});
+                  }}
+                />
+              </div>
+              {knowledgeEntries.length === 0 ? (
+                <span className="sand-hint">{t('stageF.knowledgeEmpty')}</span>
+              ) : (
+                <div className="sand-collab-list">
+                  {knowledgeEntries.map((entry) => (
+                    <div
+                      key={entry.entry_id}
+                      className="sand-stagef-row"
+                      data-testid={`knowledge-entry-${entry.entry_id}`}
+                    >
+                      <div>
+                        <strong>
+                          {entry.topic} (v{entry.version})
+                        </strong>
+                        <small>{entry.content}</small>
+                      </div>
+                      {canTuneTeamBot && (
+                        <button
+                          type="button"
+                          className="sand-btn"
+                          data-size="sm"
+                          data-testid={`knowledge-revoke-btn-${entry.entry_id}`}
+                          disabled={knowledgeBusy}
+                          onClick={() => {
+                            setKnowledgeBusy(true);
+                            void runtime
+                              .decideSessionKnowledge?.({
+                                sessionId: activeSession.session_id,
+                                entryId: entry.entry_id,
+                                action: 'revoke',
+                                digest: entry.digest,
+                              })
+                              .then(() => loadAgentPanels())
+                              .finally(() => setKnowledgeBusy(false));
+                          }}
+                        >
+                          {t('stageF.knowledgeRevokeBtn')}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="sand-stagef-section">
+                <input
+                  className="sand-input"
+                  data-testid="knowledge-topic-input"
+                  placeholder={t('stageF.knowledgeTopicPlaceholder')}
+                  value={knowledgeTopic}
+                  onChange={(e) => setKnowledgeTopic(e.target.value)}
+                />
+                <input
+                  className="sand-input"
+                  data-testid="knowledge-source-input"
+                  placeholder={t('stageF.knowledgeSourcePlaceholder')}
+                  value={knowledgeSourceRef}
+                  onChange={(e) => setKnowledgeSourceRef(e.target.value)}
+                />
+                <textarea
+                  className="sand-stagef-textarea"
+                  data-testid="knowledge-content-input"
+                  placeholder={t('stageF.knowledgeContentPlaceholder')}
+                  value={knowledgeContent}
+                  onChange={(e) => setKnowledgeContent(e.target.value)}
+                />
+                <div className="sand-workspace-meta-row">
+                  <button
+                    type="button"
+                    className="sand-btn"
+                    data-variant="primary"
+                    data-size="sm"
+                    data-testid="knowledge-propose-btn"
+                    disabled={
+                      knowledgeBusy ||
+                      !knowledgeTopic.trim() ||
+                      !knowledgeContent.trim()
+                    }
+                    onClick={() => {
+                      const safeRef = (knowledgeSourceRef.trim() || 'desktop_ui_proposal').replace(
+                        /[^A-Za-z0-9_.:-]/g,
+                        '_',
+                      );
+                      setKnowledgeBusy(true);
+                      setKnowledgeNotice(null);
+                      void runtime
+                        .proposeSessionKnowledge?.({
+                          sessionId: activeSession.session_id,
+                          topic: knowledgeTopic.trim(),
+                          content: knowledgeContent.trim(),
+                          source_ref: safeRef,
+                          valid_until: Date.now() + 30 * 86_400_000,
+                        })
+                        .then(() => {
+                          setKnowledgeTopic('');
+                          setKnowledgeContent('');
+                          setKnowledgeSourceRef('');
+                          setKnowledgeNotice(t('stageF.knowledgeProposed'));
+                          return loadAgentPanels();
+                        })
+                        .catch((err) =>
+                          runtime.setError(err instanceof Error ? err.message : String(err)),
+                        )
+                        .finally(() => setKnowledgeBusy(false));
+                    }}
+                  >
+                    {knowledgeBusy
+                      ? t('stageF.proposingKnowledge')
+                      : t('stageF.proposeKnowledgeBtn')}
+                  </button>
+                  {knowledgeNotice && (
+                    <span className="sand-tool-status" data-testid="knowledge-proposed-notice">
+                      {knowledgeNotice}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {canTuneTeamBot && knowledgeReviews.length > 0 && (
+                <div className="sand-stagef-section" data-testid="knowledge-reviews-list">
+                  <strong>{t('stageF.knowledgeReviewsTitle')}</strong>
+                  {knowledgeReviews.map((item) => {
+                    const selfAuthored =
+                      Boolean(currentPrincipal?.id) && item.proposer_id === currentPrincipal?.id;
+                    return (
+                      <div
+                        key={item.entry_id}
+                        className="sand-stagef-row"
+                        data-testid={`knowledge-review-${item.entry_id}`}
+                      >
+                        <div>
+                          <strong>
+                            {item.topic} (v{item.version}) · {item.state}
+                          </strong>
+                          <small>{item.content}</small>
+                        </div>
+                        <div className="sand-workspace-meta-row">
+                          {item.state === 'pending' && (
+                            <button
+                              type="button"
+                              className="sand-btn"
+                              data-variant="primary"
+                              data-size="sm"
+                              data-testid={`knowledge-approve-btn-${item.entry_id}`}
+                              disabled={knowledgeBusy || selfAuthored}
+                              title={selfAuthored ? t('stageF.knowledgeSelfReviewHint') : undefined}
+                              onClick={() => {
+                                setKnowledgeBusy(true);
+                                void runtime
+                                  .decideSessionKnowledge?.({
+                                    sessionId: activeSession.session_id,
+                                    entryId: item.entry_id,
+                                    action: 'publish',
+                                    digest: item.digest,
+                                  })
+                                  .then(() => loadAgentPanels())
+                                  .finally(() => setKnowledgeBusy(false));
+                              }}
+                            >
+                              {t('stageF.knowledgeApproveBtn')}
+                            </button>
+                          )}
+                          {(item.state === 'pending' || item.state === 'published') && (
+                            <button
+                              type="button"
+                              className="sand-btn"
+                              data-size="sm"
+                              data-testid={`knowledge-review-revoke-btn-${item.entry_id}`}
+                              disabled={knowledgeBusy}
+                              onClick={() => {
+                                setKnowledgeBusy(true);
+                                void runtime
+                                  .decideSessionKnowledge?.({
+                                    sessionId: activeSession.session_id,
+                                    entryId: item.entry_id,
+                                    action: 'revoke',
+                                    digest: item.digest,
+                                  })
+                                  .then(() => loadAgentPanels())
+                                  .finally(() => setKnowledgeBusy(false));
+                              }}
+                            >
+                              {t('stageF.knowledgeRevokeBtn')}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           {activeSession && state.worktreeDiff?.isolated && (
             <CardItems title={t('details.workspaceApply')}>

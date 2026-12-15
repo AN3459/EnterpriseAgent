@@ -21,6 +21,9 @@ import type {
   ToolEnvMigrationPreview,
   ToolProfileRevision,
   BotCollabPolicyView,
+  WorkflowDefinitionRecord,
+  WorkflowRunRecord,
+  MaintenanceItemRecord,
 } from '../../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import { useI18n } from '../../i18n/index.js';
@@ -187,6 +190,15 @@ export const AdminConsolePanel: React.FC = () => {
   const collabMaxFanout = 4;
   const collabMaxTokens = 200000;
   const [collabSavedDept, setCollabSavedDept] = React.useState<string | null>(null);
+  const [deptWorkflows, setDeptWorkflows] = React.useState<WorkflowDefinitionRecord[]>([]);
+  const [deptWorkflowRuns, setDeptWorkflowRuns] = React.useState<WorkflowRunRecord[]>([]);
+  const [deptMaintenanceItems, setDeptMaintenanceItems] = React.useState<MaintenanceItemRecord[]>([]);
+  const [wfIdDraft, setWfIdDraft] = React.useState('');
+  const [wfNameDraft, setWfNameDraft] = React.useState('');
+  const [wfScriptDraft, setWfScriptDraft] = React.useState(
+    'let meta = #{ name: "dept-flow", description: "Published department workflow" };\ncomplete(#{ status: "ok" });',
+  );
+  const [wfSavedDept, setWfSavedDept] = React.useState<string | null>(null);
 
   const load = React.useCallback(async () => {
     try {
@@ -576,15 +588,19 @@ export const AdminConsolePanel: React.FC = () => {
   const loadDeptGovernance = async (deptId: string) => {
     setExpandedGovDeptId(deptId);
     try {
-      const [ids, conns, dels, profilesView, rootsView, projectsView, collabView] = await Promise.all([
-        runtime.mainRpc.listDepartmentIdentities?.({ departmentId: deptId }).catch(() => []) ?? [],
-        runtime.mainRpc.listDepartmentConnectors?.({ departmentId: deptId }).catch(() => []) ?? [],
-        runtime.mainRpc.listDepartmentDelegations?.({ departmentId: deptId }).catch(() => []) ?? [],
-        runtime.listDepartmentToolProfiles?.(deptId).catch(() => null) ?? Promise.resolve(null),
-        systemAdmin ? runtime.listProjectRoots?.().catch(() => []) ?? [] : Promise.resolve([]),
-        runtime.listDepartmentProjects?.(deptId).catch(() => []) ?? [],
-        runtime.listCollabPolicies?.(deptId).catch(() => []) ?? [],
-      ]);
+      const [ids, conns, dels, profilesView, rootsView, projectsView, collabView, wfView, runsView, maintView] =
+        await Promise.all([
+          runtime.mainRpc.listDepartmentIdentities?.({ departmentId: deptId }).catch(() => []) ?? [],
+          runtime.mainRpc.listDepartmentConnectors?.({ departmentId: deptId }).catch(() => []) ?? [],
+          runtime.mainRpc.listDepartmentDelegations?.({ departmentId: deptId }).catch(() => []) ?? [],
+          runtime.listDepartmentToolProfiles?.(deptId).catch(() => null) ?? Promise.resolve(null),
+          systemAdmin ? runtime.listProjectRoots?.().catch(() => []) ?? [] : Promise.resolve([]),
+          runtime.listDepartmentProjects?.(deptId).catch(() => []) ?? [],
+          runtime.listCollabPolicies?.(deptId).catch(() => []) ?? [],
+          runtime.listDepartmentWorkflows?.(deptId).catch(() => []) ?? [],
+          runtime.listDepartmentWorkflowRuns?.(deptId).catch(() => []) ?? [],
+          runtime.listDepartmentMaintenanceItems?.(deptId).catch(() => []) ?? [],
+        ]);
       setDeptIdentities(ids ?? []);
       setDeptConnectors(conns ?? []);
       setDeptDelegations(dels ?? []);
@@ -596,6 +612,9 @@ export const AdminConsolePanel: React.FC = () => {
       }
       setDeptProjects(projectsView ?? []);
       setDeptCollabPolicies(collabView ?? []);
+      setDeptWorkflows(wfView ?? []);
+      setDeptWorkflowRuns(runsView ?? []);
+      setDeptMaintenanceItems(maintView ?? []);
       const grantsMap: Record<string, DepartmentConnectorGrant[]> = {};
       await Promise.all(
         (conns ?? []).map(async (c) => {
@@ -2409,6 +2428,203 @@ export const AdminConsolePanel: React.FC = () => {
                         </div>
                       )}
                     </div>
+
+                    <div className="sand-admin-subpanel" data-testid={`dept-workflows-${dept.id}`}>
+                      <div className="sand-admin-subpanel__head">
+                        <strong>{t('stageF.workflowsTitle')}</strong>
+                      </div>
+                      <div className="sand-stagef-section">
+                        {deptWorkflows.length === 0 ? (
+                          <div className="sand-admin-empty">{t('stageF.workflowsEmpty')}</div>
+                        ) : (
+                          deptWorkflows.map((wf) => (
+                            <div
+                              key={`${wf.definition_id}@${wf.version}`}
+                              className="sand-stagef-row"
+                              data-testid={`dept-wf-item-${wf.definition_id}`}
+                            >
+                              <div>
+                                <strong>
+                                  {wf.name} ({wf.definition_id} v{wf.version})
+                                </strong>
+                                <small>{wf.status}</small>
+                              </div>
+                              {wf.status === 'published' && (
+                                <button
+                                  type="button"
+                                  className="sand-btn"
+                                  data-size="sm"
+                                  data-testid={`run-wf-btn-${wf.definition_id}`}
+                                  disabled={saving}
+                                  onClick={() => {
+                                    setSaving(true);
+                                    setError(null);
+                                    void runtime
+                                      .startDepartmentWorkflowRun?.({
+                                        departmentId: dept.id,
+                                        definitionId: wf.definition_id,
+                                        version: wf.version,
+                                      })
+                                      .then(() => loadDeptGovernance(dept.id))
+                                      .catch((err) =>
+                                        setError(err instanceof Error ? err.message : String(err)),
+                                      )
+                                      .finally(() => setSaving(false));
+                                  }}
+                                >
+                                  {t('stageF.runWorkflowBtn')}
+                                </button>
+                              )}
+                            </div>
+                          ))
+                        )}
+
+                        {(dept.can_manage || systemAdmin) && (
+                          <div className="sand-stagef-section">
+                            <div className="sand-stagef-input-row">
+                              <input
+                                className="sand-input"
+                                data-testid={`wf-id-input-${dept.id}`}
+                                placeholder={t('stageF.workflowIdPlaceholder')}
+                                value={wfIdDraft}
+                                onChange={(e) => setWfIdDraft(e.target.value)}
+                              />
+                              <input
+                                className="sand-input"
+                                data-testid={`wf-name-input-${dept.id}`}
+                                placeholder={t('stageF.workflowNamePlaceholder')}
+                                value={wfNameDraft}
+                                onChange={(e) => setWfNameDraft(e.target.value)}
+                              />
+                            </div>
+                            <textarea
+                              className="sand-stagef-textarea"
+                              data-testid={`wf-script-input-${dept.id}`}
+                              placeholder={t('stageF.workflowScriptPlaceholder')}
+                              value={wfScriptDraft}
+                              onChange={(e) => setWfScriptDraft(e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="sand-btn"
+                              data-variant="primary"
+                              data-size="sm"
+                              data-testid={`publish-wf-btn-${dept.id}`}
+                              disabled={saving || !wfIdDraft.trim() || !wfNameDraft.trim()}
+                              onClick={() => {
+                                setSaving(true);
+                                setError(null);
+                                void runtime
+                                  .registerDepartmentWorkflow?.({
+                                    departmentId: dept.id,
+                                    definition_id: wfIdDraft.trim(),
+                                    name: wfNameDraft.trim(),
+                                    script_body: wfScriptDraft.trim(),
+                                    status: 'published',
+                                  })
+                                  .then(() => {
+                                    setWfIdDraft('');
+                                    setWfNameDraft('');
+                                    setWfSavedDept(dept.id);
+                                    return loadDeptGovernance(dept.id);
+                                  })
+                                  .catch((err) =>
+                                    setError(err instanceof Error ? err.message : String(err)),
+                                  )
+                                  .finally(() => setSaving(false));
+                              }}
+                            >
+                              {saving ? t('stageF.savingWorkflow') : t('stageF.registerWorkflowBtn')}
+                            </button>
+                            {wfSavedDept === dept.id && (
+                              <span className="sand-tool-status">{t('stageF.workflowSaved')}</span>
+                            )}
+                          </div>
+                        )}
+
+                        <strong>{t('stageF.workflowRunsTitle')}</strong>
+                        {deptWorkflowRuns.length === 0 ? (
+                          <div className="sand-admin-empty">{t('stageF.workflowRunsEmpty')}</div>
+                        ) : (
+                          deptWorkflowRuns.slice(0, 6).map((run) => (
+                            <div
+                              key={run.workflow_run_id}
+                              className="sand-stagef-row"
+                              data-testid={`dept-wf-run-${run.workflow_run_id}`}
+                            >
+                              <div>
+                                <strong>{run.definition_id}</strong>
+                                <small>
+                                  {t('stageF.workflowRunMeta', {
+                                    version: String(run.definition_version),
+                                    tokens: String(run.tokens_used),
+                                    state: run.state,
+                                  })}
+                                </small>
+                              </div>
+                              <div className="sand-workspace-meta-row">
+                                {['queued', 'running', 'waiting_approval'].includes(run.state) && (
+                                  <button
+                                    type="button"
+                                    className="sand-btn"
+                                    data-size="sm"
+                                    data-testid={`cancel-wf-run-${run.workflow_run_id}`}
+                                    disabled={saving}
+                                    onClick={() => {
+                                      setSaving(true);
+                                      void runtime
+                                        .cancelWorkflowRun?.(run.workflow_run_id)
+                                        .then(() => loadDeptGovernance(dept.id))
+                                        .finally(() => setSaving(false));
+                                    }}
+                                  >
+                                    {t('stageF.cancelRunBtn')}
+                                  </button>
+                                )}
+                                {['cancelled', 'failed', 'needs_review'].includes(run.state) && (
+                                  <button
+                                    type="button"
+                                    className="sand-btn"
+                                    data-size="sm"
+                                    data-testid={`resume-wf-run-${run.workflow_run_id}`}
+                                    disabled={saving}
+                                    onClick={() => {
+                                      setSaving(true);
+                                      void runtime
+                                        .resumeWorkflowRun?.(run.workflow_run_id)
+                                        .then(() => loadDeptGovernance(dept.id))
+                                        .finally(() => setSaving(false));
+                                    }}
+                                  >
+                                    {t('stageF.resumeRunBtn')}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          ))
+                        )}
+
+                        <strong>{t('stageF.maintenanceTitle')}</strong>
+                        {deptMaintenanceItems.length === 0 ? (
+                          <div className="sand-admin-empty">{t('stageF.maintenanceEmpty')}</div>
+                        ) : (
+                          deptMaintenanceItems.map((item) => (
+                            <div
+                              key={item.item_id}
+                              className="sand-stagef-row"
+                              data-testid={`dept-maint-item-${item.item_id}`}
+                            >
+                              <div>
+                                <strong>{item.title}</strong>
+                                <small>
+                                  {item.kind} · {item.severity} · {item.state}
+                                </small>
+                              </div>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
                   </div>
                 )}
               </div>
@@ -2486,12 +2702,52 @@ export const AdminConsolePanel: React.FC = () => {
                   <strong>{opsOverview.storage.backup_status}</strong>
                   <span>{t('adminConsole.adminOps')}</span>
                   <small>
-                    {t('adminConsole.opsStorageStatus', {
-                      bytes: String(opsOverview.storage.db_bytes),
-                      status: opsOverview.storage.backup_status,
-                    })}
+                    {opsOverview.storage.shared_blobs_bytes !== undefined
+                      ? t('stageF.opsSharedStorageDetail', {
+                          dbBytes: String(opsOverview.storage.db_bytes),
+                          blobBytes: String(opsOverview.storage.shared_blobs_bytes),
+                          freeBytes:
+                            opsOverview.storage.free_disk_bytes != null
+                              ? `${opsOverview.storage.free_disk_bytes} B`
+                              : t('stageF.opsUnknownDisk'),
+                        })
+                      : t('adminConsole.opsStorageStatus', {
+                          bytes: String(opsOverview.storage.db_bytes),
+                          status: opsOverview.storage.backup_status,
+                        })}
                   </small>
                 </div>
+                {opsOverview.failure_breakdown && (
+                  <div className="sand-admin-stat" data-testid="ops-failure-breakdown-card">
+                    <strong>
+                      {opsOverview.failure_breakdown.failed +
+                        opsOverview.failure_breakdown.needs_review +
+                        opsOverview.failure_breakdown.budget_exceeded}
+                    </strong>
+                    <span>{t('stageF.opsFailureBreakdownTitle')}</span>
+                    <small>
+                      {t('stageF.opsFailureBreakdownDetail', {
+                        failed: String(opsOverview.failure_breakdown.failed),
+                        needsReview: String(opsOverview.failure_breakdown.needs_review),
+                        budget: String(opsOverview.failure_breakdown.budget_exceeded),
+                      })}
+                    </small>
+                  </div>
+                )}
+                {opsOverview.bot_collab_health && (
+                  <div className="sand-admin-stat" data-testid="ops-collab-health-card">
+                    <strong>{opsOverview.bot_collab_health.open_conversations}</strong>
+                    <span>{t('stageF.opsCollabHealthTitle')}</span>
+                    <small>
+                      {t('stageF.opsCollabHealthDetail', {
+                        open: String(opsOverview.bot_collab_health.open_conversations),
+                        escalated: String(opsOverview.bot_collab_health.escalated_conversations),
+                        queued: String(opsOverview.bot_collab_health.queued_deliveries),
+                        review: String(opsOverview.bot_collab_health.needs_review_deliveries),
+                      })}
+                    </small>
+                  </div>
+                )}
               </div>
 
               {opsOverview.departments.map((deptStat) => (

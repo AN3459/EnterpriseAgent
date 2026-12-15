@@ -429,11 +429,94 @@ impl WorkflowStore {
     }
 
     pub fn cancel_workflow_run(&self, workflow_run_id: &str) -> bool {
-        if let Some(cancel) = self.active_cancels.get(workflow_run_id) {
+        let signalled = if let Some(cancel) = self.active_cancels.get(workflow_run_id) {
             cancel.cancel();
-            return true;
-        }
-        false
+            true
+        } else {
+            false
+        };
+        let _ = self.conn.lock().execute(
+            "UPDATE workflow_runs SET state='cancelled', updated_at_ms=?2
+             WHERE workflow_run_id=?1 AND state IN ('running','queued','waiting_approval')",
+            params![workflow_run_id, now_ms()],
+        );
+        signalled
+    }
+
+    pub fn list_workflows(&self, department_id: &str) -> anyhow::Result<Vec<WorkflowDefinitionRecord>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT definition_id, version, department_id, name, script_body, script_digest,
+                    args_schema_json, phases_json, allowed_jobs_json, allowed_tools_json,
+                    budget_json, approved_by, status
+             FROM workflow_definitions
+             WHERE department_id=?1
+             ORDER BY definition_id ASC, version DESC",
+        )?;
+        let rows = stmt
+            .query_map([department_id], |r| {
+                let args_raw: String = r.get(6)?;
+                let phases_raw: String = r.get(7)?;
+                let jobs_raw: String = r.get(8)?;
+                let tools_raw: String = r.get(9)?;
+                let budget_raw: String = r.get(10)?;
+                Ok(WorkflowDefinitionRecord {
+                    definition_id: r.get(0)?,
+                    version: r.get(1)?,
+                    department_id: r.get(2)?,
+                    name: r.get(3)?,
+                    script_body: r.get(4)?,
+                    script_digest: r.get(5)?,
+                    args_schema: serde_json::from_str(&args_raw).unwrap_or_else(|_| json!({})),
+                    phases: serde_json::from_str(&phases_raw).unwrap_or_default(),
+                    allowed_jobs: serde_json::from_str(&jobs_raw).unwrap_or_default(),
+                    allowed_tools: serde_json::from_str(&tools_raw).unwrap_or_default(),
+                    budget: serde_json::from_str(&budget_raw).unwrap_or_else(|_| json!({})),
+                    approved_by: r.get(11)?,
+                    status: r.get(12)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_workflow_runs(
+        &self,
+        department_id: &str,
+        requester_filter: Option<&str>,
+    ) -> anyhow::Result<Vec<Value>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT workflow_run_id, root_run_id, definition_id, definition_version,
+                    department_id, requester_id, current_phase, journal_path,
+                    args_json, state, result_json, created_at_ms, updated_at_ms
+             FROM workflow_runs
+             WHERE department_id=?1 AND (?2 IS NULL OR requester_id=?2)
+             ORDER BY updated_at_ms DESC
+             LIMIT 100",
+        )?;
+        let rows = stmt
+            .query_map(params![department_id, requester_filter], |r| {
+                let args_raw: String = r.get(8)?;
+                let result_raw: Option<String> = r.get(10)?;
+                Ok(json!({
+                    "workflow_run_id": r.get::<_, String>(0)?,
+                    "root_run_id": r.get::<_, String>(1)?,
+                    "definition_id": r.get::<_, String>(2)?,
+                    "definition_version": r.get::<_, i64>(3)?,
+                    "department_id": r.get::<_, String>(4)?,
+                    "requester_id": r.get::<_, String>(5)?,
+                    "current_phase": r.get::<_, Option<String>>(6)?,
+                    "journal_path": r.get::<_, String>(7)?,
+                    "args": serde_json::from_str::<Value>(&args_raw).unwrap_or(Value::Null),
+                    "state": r.get::<_, String>(9)?,
+                    "result": result_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+                    "created_at_ms": r.get::<_, i64>(11)?,
+                    "updated_at_ms": r.get::<_, i64>(12)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn get_workflow_run(&self, workflow_run_id: &str) -> anyhow::Result<Option<Value>> {
@@ -1374,11 +1457,120 @@ async fn list_maintenance_handler(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
+async fn list_workflows_handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(department_id): AxumPath<String>,
+) -> Result<Json<Vec<WorkflowDefinitionRecord>>, (StatusCode, String)> {
+    let caller = signed(&state, &headers)?;
+    let allowed = state.departments.is_department_admin(&department_id, &caller)
+        || state
+            .departments
+            .database()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM departments d
+                 JOIN department_members m ON m.department_id=d.id
+                 WHERE d.id=?1 AND d.status='active' AND m.principal_id=?2 AND m.status='active')",
+                params![&department_id, &caller.id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+    if !allowed {
+        return Err((StatusCode::FORBIDDEN, "department membership required".into()));
+    }
+    state
+        .workflows
+        .list_workflows(&department_id)
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn list_workflow_runs_handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(department_id): AxumPath<String>,
+) -> Result<Json<Vec<Value>>, (StatusCode, String)> {
+    let caller = signed(&state, &headers)?;
+    let is_admin = state.departments.is_department_admin(&department_id, &caller);
+    let is_member: bool = is_admin
+        || state
+            .departments
+            .database()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM departments d
+                 JOIN department_members m ON m.department_id=d.id
+                 WHERE d.id=?1 AND d.status='active' AND m.principal_id=?2 AND m.status='active')",
+                params![&department_id, &caller.id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+    if !is_member {
+        return Err((StatusCode::FORBIDDEN, "department membership required".into()));
+    }
+    state
+        .workflows
+        .list_workflow_runs(&department_id, (!is_admin).then_some(caller.id.as_str()))
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn resume_workflow_run_handler(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(run_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let caller = signed(&state, &headers)?;
+    if state.is_draining() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Daemon is draining for maintenance".into(),
+        ));
+    }
+    let Some(run) = state
+        .workflows
+        .get_workflow_run(&run_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    else {
+        return Err((StatusCode::NOT_FOUND, "workflow run not found".into()));
+    };
+    let owner = run["requester_id"].as_str().unwrap_or_default();
+    let dept = run["department_id"].as_str().unwrap_or_default().to_string();
+    if owner != caller.id && !state.departments.is_department_admin(&dept, &caller) {
+        return Err((StatusCode::NOT_FOUND, "workflow run not found".into()));
+    }
+    let st = run["state"].as_str().unwrap_or_default();
+    if !matches!(st, "cancelled" | "failed" | "needs_review") {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("workflow run `{run_id}` in state `{st}` cannot be resumed"),
+        ));
+    }
+    let def_id = run["definition_id"].as_str().unwrap_or_default().to_string();
+    let version = run["definition_version"].as_i64();
+    let args = run["args"].clone();
+    let out = execute_published_workflow(
+        &state,
+        &dept,
+        &def_id,
+        version,
+        &caller.id,
+        if args.is_null() { json!({}) } else { args },
+        None,
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(out))
+}
+
 pub fn routes() -> Router<Arc<GatewayState>> {
     Router::new()
         .route(
             "/api/departments/{id}/workflows",
-            post(register_workflow_handler),
+            axum::routing::get(list_workflows_handler).post(register_workflow_handler),
+        )
+        .route(
+            "/api/departments/{id}/workflow-runs",
+            axum::routing::get(list_workflow_runs_handler),
         )
         .route(
             "/api/departments/{id}/workflows/{def_id}/runs",
@@ -1395,6 +1587,10 @@ pub fn routes() -> Router<Arc<GatewayState>> {
         .route(
             "/api/workflow-runs/{id}/cancel",
             post(cancel_workflow_run_handler),
+        )
+        .route(
+            "/api/workflow-runs/{id}/resume",
+            post(resume_workflow_run_handler),
         )
         .route(
             "/api/routines/{id}/bind-workflow",

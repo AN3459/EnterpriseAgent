@@ -1339,7 +1339,7 @@ impl GatewayState {
             inherit_endpoint_key(provider, &cfg.provider);
         }
         if matches!(sub.op, Op::DeliverProactiveMessage { .. }) {
-            return Err(reject(StatusCode::BAD_REQUEST, "forbidden", "DeliverProactiveMessage is internal-only".to_string()));
+            return Err(reject(StatusCode::FORBIDDEN, "forbidden", "DeliverProactiveMessage is internal-only".to_string()));
         }
         if self.is_draining()
             && matches!(
@@ -1464,7 +1464,7 @@ impl GatewayState {
             if is_group && matches!(decision, DecisionKind::AllowForSession) {
                 let msg = "AllowForSession is disabled in group-chat rooms; only ApproveOnce or Deny is permitted.".to_string();
                 handle.emit_error(msg.clone());
-                return Err(reject(StatusCode::BAD_REQUEST, "group_no_allow_for_session", msg));
+                return Err(reject(StatusCode::FORBIDDEN, "group_no_allow_for_session", msg));
             }
             if let Some(aid) = &meta.agent_id
                 && let Ok(Some(agent)) = self.agent_store.get(aid)
@@ -1602,7 +1602,7 @@ impl GatewayState {
                 )
                 .map_err(|error| {
                     handle.emit_error(error.clone());
-                    reject(StatusCode::BAD_REQUEST, "invalid_attachment", error)
+                    reject(StatusCode::FORBIDDEN, "invalid_attachment", error)
                 })?;
             }
             _ => {}

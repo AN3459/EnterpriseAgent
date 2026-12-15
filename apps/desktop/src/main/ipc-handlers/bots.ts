@@ -58,6 +58,13 @@ import type {
   BotCollabPolicyView,
   SharedEntryView,
   SharedReadResponse,
+  WorkflowDefinitionRecord,
+  WorkflowRunRecord,
+  MaintenanceItemRecord,
+  RoutineBindingRecord,
+  DepartmentDispatchPreview,
+  KnowledgeEntryView,
+  KnowledgeProposalReceipt,
 } from '../../shared/ea-types.js';
 import type { MainHandlerHost } from './types.js';
 
@@ -744,5 +751,113 @@ export function createBotHandlers(host: MainHandlerHost) {
         `/api/shared-artifacts/${encodeURIComponent(entryId)}/revoke`,
         body,
       ),
+
+    listDepartmentWorkflows: async ({
+      departmentId,
+    }: MainArguments<'listDepartmentWorkflows'>) =>
+      http.get<WorkflowDefinitionRecord[]>(
+        `/api/departments/${encodeURIComponent(departmentId)}/workflows`,
+      ),
+
+    registerDepartmentWorkflow: async ({
+      departmentId,
+      ...body
+    }: MainArguments<'registerDepartmentWorkflow'>) =>
+      http.post<WorkflowDefinitionRecord>(
+        `/api/departments/${encodeURIComponent(departmentId)}/workflows`,
+        body,
+      ),
+
+    listDepartmentWorkflowRuns: async ({
+      departmentId,
+    }: MainArguments<'listDepartmentWorkflowRuns'>) =>
+      http.get<WorkflowRunRecord[]>(
+        `/api/departments/${encodeURIComponent(departmentId)}/workflow-runs`,
+      ),
+
+    startDepartmentWorkflowRun: async ({
+      departmentId,
+      definitionId,
+      ...body
+    }: MainArguments<'startDepartmentWorkflowRun'>) =>
+      http.post<WorkflowRunRecord>(
+        `/api/departments/${encodeURIComponent(departmentId)}/workflows/${encodeURIComponent(definitionId)}/runs`,
+        body,
+      ),
+
+    getWorkflowRun: async ({ runId }: MainArguments<'getWorkflowRun'>) =>
+      http.get<WorkflowRunRecord>(`/api/workflow-runs/${encodeURIComponent(runId)}`),
+
+    cancelWorkflowRun: async ({ runId }: MainArguments<'cancelWorkflowRun'>) => {
+      await http.post<unknown>(`/api/workflow-runs/${encodeURIComponent(runId)}/cancel`, {});
+      return { cancelled: true };
+    },
+
+    resumeWorkflowRun: async ({ runId }: MainArguments<'resumeWorkflowRun'>) =>
+      http.post<WorkflowRunRecord>(`/api/workflow-runs/${encodeURIComponent(runId)}/resume`, {}),
+
+    listDepartmentMaintenanceItems: async ({
+      departmentId,
+    }: MainArguments<'listDepartmentMaintenanceItems'>) =>
+      http.get<MaintenanceItemRecord[]>(
+        `/api/departments/${encodeURIComponent(departmentId)}/maintenance-items`,
+      ),
+
+    bindRoutineWorkflow: async ({
+      routineId,
+      ...body
+    }: MainArguments<'bindRoutineWorkflow'>) =>
+      http.post<RoutineBindingRecord>(
+        `/api/routines/${encodeURIComponent(routineId)}/bind-workflow`,
+        body,
+      ),
+
+    dispatchDepartmentPreview: async ({
+      departmentId,
+      prompt,
+    }: MainArguments<'dispatchDepartmentPreview'>) =>
+      http.post<DepartmentDispatchPreview>(
+        `/api/departments/${encodeURIComponent(departmentId)}/dispatch`,
+        { prompt },
+      ),
+
+    searchSessionKnowledge: async ({
+      sessionId,
+      q,
+    }: MainArguments<'searchSessionKnowledge'>) => {
+      const qs = q?.trim() ? `?q=${encodeURIComponent(q.trim())}` : '';
+      return http.get<KnowledgeEntryView[]>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/knowledge${qs}`,
+      );
+    },
+
+    proposeSessionKnowledge: async ({
+      sessionId,
+      ...body
+    }: MainArguments<'proposeSessionKnowledge'>) =>
+      http.post<KnowledgeProposalReceipt>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/knowledge`,
+        body,
+      ),
+
+    listSessionKnowledgeReviews: async ({
+      sessionId,
+    }: MainArguments<'listSessionKnowledgeReviews'>) =>
+      http.get<KnowledgeEntryView[]>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/knowledge/reviews`,
+      ),
+
+    decideSessionKnowledge: async ({
+      sessionId,
+      entryId,
+      action,
+      digest,
+    }: MainArguments<'decideSessionKnowledge'>) => {
+      await http.put<unknown>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/knowledge/${encodeURIComponent(entryId)}`,
+        { action, digest },
+      );
+      return { ok: true };
+    },
   };
 }

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import type { AgentProfile, RoutineTrigger } from '../../../shared/ea-types.js';
+import type { AgentProfile, RoutineTrigger, WorkflowDefinitionRecord } from '../../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
 import { canCreateAgentRoutine, canManageTeamBot } from '../../bot-config-navigation/index.js';
 import { CardField, CardItem, CardItems, IconButton } from '../../components/index.js';
@@ -41,6 +41,37 @@ export const AutomationsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => 
   const [intervalSec, setIntervalSec] = useState('3600');
   const [onceDelay, setOnceDelay] = useState('600');
   const [runningIds, setRunningIds] = useState<Set<string>>(() => new Set());
+  const [deptWorkflows, setDeptWorkflows] = useState<WorkflowDefinitionRecord[]>([]);
+  const [workflowPicks, setWorkflowPicks] = useState<Record<string, string>>({});
+  const [boundRoutineNotice, setBoundRoutineNotice] = useState<Record<string, string>>({});
+
+  const botDepartmentId =
+    agent.kind === 'team_bot'
+      ? state.departments.find((d) =>
+          d.bots.some((b) => b.agent_id === agent.id),
+        )?.id ?? null
+      : null;
+
+  useEffect(() => {
+    if (!botDepartmentId) {
+      setDeptWorkflows([]);
+      return;
+    }
+    let cancelled = false;
+    void runtime
+      .listDepartmentWorkflows?.(botDepartmentId)
+      .then((defs) => {
+        if (!cancelled) {
+          setDeptWorkflows((defs ?? []).filter((d) => d.status === 'published'));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDeptWorkflows([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [botDepartmentId, runtime, state.stateRevisions.routines]);
 
   const agentRoutines = state.routines.filter((r) =>
     agent.kind === 'personal'
@@ -148,6 +179,78 @@ export const AutomationsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => 
                   <pre className="sand-mono-box">
                     {`curl -X POST ${daemonUrl}/api/hooks/${routine.webhook_secret}`}
                   </pre>
+                </div>
+              )}
+              {botDepartmentId && canManage && deptWorkflows.length > 0 && (
+                <div
+                  className="sand-stagef-row"
+                  style={{ margin: '0 14px 10px' }}
+                  data-testid={`routine-bind-workflow-${routine.id}`}
+                >
+                  <div>
+                    <strong>{t('stageF.bindWorkflowLabel')}</strong>
+                    {boundRoutineNotice[routine.id] && (
+                      <small className="sand-tool-status">
+                        {t('stageF.workflowBound', {
+                          definition: boundRoutineNotice[routine.id],
+                        })}
+                      </small>
+                    )}
+                  </div>
+                  <div className="sand-workspace-meta-row">
+                    <select
+                      className="sand-input"
+                      data-testid={`routine-wf-select-${routine.id}`}
+                      value={workflowPicks[routine.id] ?? ''}
+                      onChange={(e) =>
+                        setWorkflowPicks((prev) => ({
+                          ...prev,
+                          [routine.id]: e.target.value,
+                        }))
+                      }
+                    >
+                      <option value="">{t('stageF.noWorkflowOption')}</option>
+                      {deptWorkflows.map((wf) => (
+                        <option
+                          key={`${wf.definition_id}@${wf.version}`}
+                          value={`${wf.definition_id}@${wf.version}`}
+                        >
+                          {wf.name} (v{wf.version})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="sand-btn"
+                      data-size="sm"
+                      data-testid={`routine-wf-bind-btn-${routine.id}`}
+                      disabled={!(workflowPicks[routine.id] ?? '')}
+                      onClick={() => {
+                        const raw = workflowPicks[routine.id] ?? '';
+                        const [defId, verStr] = raw.split('@');
+                        if (!defId || !verStr) return;
+                        void runtime
+                          .bindRoutineWorkflow?.({
+                            routineId: routine.id,
+                            department_id: botDepartmentId,
+                            definition_id: defId,
+                            definition_version: Number(verStr),
+                            agent_id: agent.id,
+                          })
+                          .then(() =>
+                            setBoundRoutineNotice((prev) => ({
+                              ...prev,
+                              [routine.id]: `${defId} v${verStr}`,
+                            })),
+                          )
+                          .catch((err) =>
+                            runtime.setError(err instanceof Error ? err.message : String(err)),
+                          );
+                      }}
+                    >
+                      {t('stageF.bindWorkflowBtn')}
+                    </button>
+                  </div>
                 </div>
               )}
             </div>

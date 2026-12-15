@@ -597,19 +597,105 @@ pub async fn get_admin_ops_overview(
         }));
     }
 
+    let mut fail_failed_24h = 0i64;
+    let mut fail_needs_review_24h = 0i64;
+    let mut fail_budget_24h = 0i64;
+    let mut collab_open = 0i64;
+    let mut collab_escalated = 0i64;
+    let mut collab_queued_deliv = 0i64;
+    let mut collab_review_deliv = 0i64;
+
+    if is_sysadmin {
+        let count_state_24h = |st: &str| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM task_runs WHERE state=?1 AND updated_at_ms >= ?2",
+                rusqlite::params![st, recent_cutoff],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+        };
+        fail_failed_24h = count_state_24h("failed");
+        fail_needs_review_24h = count_state_24h("needs_review");
+        fail_budget_24h = count_state_24h("budget_exceeded");
+        collab_open = conn
+            .query_row("SELECT COUNT(*) FROM bot_conversations WHERE status='open'", [], |r| r.get(0))
+            .unwrap_or(0);
+        collab_escalated = conn
+            .query_row("SELECT COUNT(*) FROM bot_conversations WHERE status='escalated'", [], |r| r.get(0))
+            .unwrap_or(0);
+        collab_queued_deliv = conn
+            .query_row("SELECT COUNT(*) FROM bot_deliveries WHERE status='queued'", [], |r| r.get(0))
+            .unwrap_or(0);
+        collab_review_deliv = conn
+            .query_row(
+                "SELECT COUNT(*) FROM bot_deliveries WHERE status IN ('needs_human_review','dead_letter','failed')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+    } else {
+        for dept in &managed_depts {
+            let count_dept_24h = |st: &str| -> i64 {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM task_runs WHERE department_id=?1 AND state=?2 AND updated_at_ms >= ?3",
+                    rusqlite::params![&dept.id, st, recent_cutoff],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+            };
+            fail_failed_24h += count_dept_24h("failed");
+            fail_needs_review_24h += count_dept_24h("needs_review");
+            fail_budget_24h += count_dept_24h("budget_exceeded");
+            collab_open += conn
+                .query_row(
+                    "SELECT COUNT(*) FROM bot_conversations WHERE department_id=?1 AND status='open'",
+                    [&dept.id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            collab_escalated += conn
+                .query_row(
+                    "SELECT COUNT(*) FROM bot_conversations WHERE department_id=?1 AND status='escalated'",
+                    [&dept.id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            collab_queued_deliv += conn
+                .query_row(
+                    "SELECT COUNT(*) FROM bot_deliveries d JOIN bot_conversations c ON c.conversation_id=d.conversation_id WHERE c.department_id=?1 AND d.status='queued'",
+                    [&dept.id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            collab_review_deliv += conn
+                .query_row(
+                    "SELECT COUNT(*) FROM bot_deliveries d JOIN bot_conversations c ON c.conversation_id=d.conversation_id WHERE c.department_id=?1 AND d.status IN ('needs_human_review','dead_letter','failed')",
+                    [&dept.id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+        }
+    }
+
     let storage = if is_sysadmin {
         let db_bytes = std::fs::metadata(state.data_dir.join("enterprise_agent.db"))
             .map(|m| m.len())
             .unwrap_or(0);
+        let shared_blobs_bytes = dir_bytes_recursive(&state.data_dir.join("shared_blobs"));
+        let free_disk_bytes = free_disk_bytes_for(&state.data_dir);
         let latest_backup_at_ms = latest_backup_timestamp(&state.data_dir);
         serde_json::json!({
             "db_bytes": db_bytes,
+            "shared_blobs_bytes": shared_blobs_bytes,
+            "free_disk_bytes": free_disk_bytes,
             "latest_backup_at_ms": latest_backup_at_ms,
             "backup_status": if latest_backup_at_ms.is_some() { "present" } else { "none" },
         })
     } else {
         serde_json::json!({
             "db_bytes": 0,
+            "shared_blobs_bytes": 0,
+            "free_disk_bytes": serde_json::Value::Null,
             "restricted": true,
             "backup_status": "restricted",
         })
@@ -634,9 +720,53 @@ pub async fn get_admin_ops_overview(
             "pending_approvals": total_pending_approvals,
             "recent_failures_24h": total_recent_failures,
         },
+        "failure_breakdown": {
+            "failed": fail_failed_24h,
+            "needs_review": fail_needs_review_24h,
+            "budget_exceeded": fail_budget_24h,
+        },
+        "bot_collab_health": {
+            "open_conversations": collab_open,
+            "escalated_conversations": collab_escalated,
+            "queued_deliveries": collab_queued_deliv,
+            "needs_review_deliveries": collab_review_deliv,
+        },
         "departments": dept_stats,
         "storage": storage,
     })))
+}
+
+fn dir_bytes_recursive(path: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut sum = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                sum = sum.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                sum = sum.saturating_add(dir_bytes_recursive(&p));
+            }
+        }
+    }
+    sum
+}
+
+fn free_disk_bytes_for(path: &std::path::Path) -> Option<u64> {
+    let out = std::process::Command::new("df")
+        .arg("-Pk")
+        .arg(path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let data_line = text.lines().nth(1)?;
+    let kb: u64 = data_line.split_whitespace().nth(3)?.parse().ok()?;
+    Some(kb.saturating_mul(1024))
 }
 
 fn latest_backup_timestamp(data_dir: &std::path::Path) -> Option<i64> {

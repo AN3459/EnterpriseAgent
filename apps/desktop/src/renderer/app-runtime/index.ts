@@ -92,6 +92,13 @@ import type {
   BotCollabPolicyView,
   SharedEntryView,
   SharedReadResponse,
+  WorkflowDefinitionRecord,
+  WorkflowRunRecord,
+  MaintenanceItemRecord,
+  RoutineBindingRecord,
+  DepartmentDispatchPreview,
+  KnowledgeEntryView,
+  KnowledgeProposalReceipt,
 } from '../../shared/ea-types.js';
 import { buildDefaultGroupName } from '../chat-composer-draft-flow/attachments.js';
 import type { AppRoute, BotConfigurationTab } from '../../shared/link-registry/index.js';
@@ -2494,6 +2501,89 @@ export class AppRuntime {
   ): Promise<{ entry_id: string; version?: number | null; revoked: boolean }> {
     const res = await this.mainRpc.revokeSharedArtifact({ entryId, ...options });
     this.handleAgentStateChanged('*', ['shared_artifacts', 'bot_conversations']);
+    return res;
+  }
+
+  async listDepartmentWorkflows(departmentId: string): Promise<WorkflowDefinitionRecord[]> {
+    return this.mainRpc.listDepartmentWorkflows({ departmentId });
+  }
+
+  async registerDepartmentWorkflow(
+    payload: MainArguments<'registerDepartmentWorkflow'>,
+  ): Promise<WorkflowDefinitionRecord> {
+    const res = await this.mainRpc.registerDepartmentWorkflow(payload);
+    this.handleAgentStateChanged('*', ['workflows', 'departments']);
+    return res;
+  }
+
+  async listDepartmentWorkflowRuns(departmentId: string): Promise<WorkflowRunRecord[]> {
+    return this.mainRpc.listDepartmentWorkflowRuns({ departmentId });
+  }
+
+  async startDepartmentWorkflowRun(
+    payload: MainArguments<'startDepartmentWorkflowRun'>,
+  ): Promise<WorkflowRunRecord> {
+    const res = await this.mainRpc.startDepartmentWorkflowRun(payload);
+    this.handleAgentStateChanged('*', ['workflows', 'routines']);
+    return res;
+  }
+
+  async getWorkflowRun(runId: string): Promise<WorkflowRunRecord> {
+    return this.mainRpc.getWorkflowRun({ runId });
+  }
+
+  async cancelWorkflowRun(runId: string): Promise<{ cancelled: boolean }> {
+    const res = await this.mainRpc.cancelWorkflowRun({ runId });
+    this.handleAgentStateChanged('*', ['workflows']);
+    return res;
+  }
+
+  async resumeWorkflowRun(runId: string): Promise<WorkflowRunRecord> {
+    const res = await this.mainRpc.resumeWorkflowRun({ runId });
+    this.handleAgentStateChanged('*', ['workflows']);
+    return res;
+  }
+
+  async listDepartmentMaintenanceItems(departmentId: string): Promise<MaintenanceItemRecord[]> {
+    return this.mainRpc.listDepartmentMaintenanceItems({ departmentId });
+  }
+
+  async bindRoutineWorkflow(
+    payload: MainArguments<'bindRoutineWorkflow'>,
+  ): Promise<RoutineBindingRecord> {
+    const res = await this.mainRpc.bindRoutineWorkflow(payload);
+    this.handleAgentStateChanged('*', ['routines', 'workflows']);
+    return res;
+  }
+
+  async dispatchDepartmentPreview(
+    departmentId: string,
+    prompt: string,
+  ): Promise<DepartmentDispatchPreview> {
+    return this.mainRpc.dispatchDepartmentPreview({ departmentId, prompt });
+  }
+
+  async searchSessionKnowledge(sessionId: string, q?: string): Promise<KnowledgeEntryView[]> {
+    return this.mainRpc.searchSessionKnowledge({ sessionId, q });
+  }
+
+  async proposeSessionKnowledge(
+    payload: MainArguments<'proposeSessionKnowledge'>,
+  ): Promise<KnowledgeProposalReceipt> {
+    const res = await this.mainRpc.proposeSessionKnowledge(payload);
+    this.handleAgentStateChanged('*', ['knowledge']);
+    return res;
+  }
+
+  async listSessionKnowledgeReviews(sessionId: string): Promise<KnowledgeEntryView[]> {
+    return this.mainRpc.listSessionKnowledgeReviews({ sessionId });
+  }
+
+  async decideSessionKnowledge(
+    payload: MainArguments<'decideSessionKnowledge'>,
+  ): Promise<{ ok: boolean }> {
+    const res = await this.mainRpc.decideSessionKnowledge(payload);
+    this.handleAgentStateChanged('*', ['knowledge']);
     return res;
   }
 

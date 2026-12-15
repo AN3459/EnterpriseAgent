@@ -1,7 +1,7 @@
 /** Bot governance, secrets vault, memories & sidebar pin RPC contracts modeled on `bots.ts`. */
 import { rpcMethod } from '../ipc/declaration.js';
 import { externalMcpSpecField } from './integrations.js';
-import { rpcArray, rpcBoolean, rpcEnum, rpcLiteral, rpcNullable, rpcObject, rpcOptional, rpcString, rpcUnion } from '../ipc/schema.js';
+import { rpcArray, rpcBoolean, rpcEnum, rpcLiteral, rpcNullable, rpcNumber, rpcObject, rpcOptional, rpcRecord, rpcString, rpcUnion, rpcUnknown } from '../ipc/schema.js';
 import type {
   AgentProfile,
   AgentConnectorsResult,
@@ -63,8 +63,14 @@ import type {
   BotCollabPolicyView,
   SharedEntryView,
   SharedReadResponse,
+  WorkflowDefinitionRecord,
+  WorkflowRunRecord,
+  MaintenanceItemRecord,
+  RoutineBindingRecord,
+  DepartmentDispatchPreview,
+  KnowledgeEntryView,
+  KnowledgeProposalReceipt,
 } from '../ea-types.js';
-import { rpcNumber } from '../ipc/schema.js';
 import {
   agentIdField,
   agentKindField,
@@ -726,6 +732,75 @@ export function createBotMethods() {
       entryId: nonBlankString,
       version: rpcOptional(rpcNumber()),
       reason: rpcOptional(rpcString()),
+    }),
+    listDepartmentWorkflows: rpcMethod<WorkflowDefinitionRecord[]>().args({
+      departmentId: nonBlankString,
+    }),
+    registerDepartmentWorkflow: rpcMethod<WorkflowDefinitionRecord>().args({
+      departmentId: nonBlankString,
+      definition_id: nonBlankString,
+      version: rpcOptional(rpcNumber()),
+      name: nonBlankString,
+      script_body: nonBlankString,
+      status: rpcOptional(rpcEnum('workflow_status', ['draft', 'published', 'revoked'] as const)),
+      phases: rpcOptional(rpcArray(rpcString())),
+      allowed_jobs: rpcOptional(rpcArray(rpcString())),
+      allowed_tools: rpcOptional(rpcArray(rpcString())),
+      args_schema: rpcOptional(rpcRecord(rpcUnknown())),
+      budget: rpcOptional(rpcRecord(rpcUnknown())),
+    }),
+    listDepartmentWorkflowRuns: rpcMethod<WorkflowRunRecord[]>().args({
+      departmentId: nonBlankString,
+    }),
+    startDepartmentWorkflowRun: rpcMethod<WorkflowRunRecord>().args({
+      departmentId: nonBlankString,
+      definitionId: nonBlankString,
+      version: rpcOptional(rpcNumber()),
+      args: rpcOptional(rpcRecord(rpcUnknown())),
+    }),
+    getWorkflowRun: rpcMethod<WorkflowRunRecord>().args({
+      runId: nonBlankString,
+    }),
+    cancelWorkflowRun: rpcMethod<{ cancelled: boolean }>().args({
+      runId: nonBlankString,
+    }),
+    resumeWorkflowRun: rpcMethod<WorkflowRunRecord>().args({
+      runId: nonBlankString,
+    }),
+    listDepartmentMaintenanceItems: rpcMethod<MaintenanceItemRecord[]>().args({
+      departmentId: nonBlankString,
+    }),
+    bindRoutineWorkflow: rpcMethod<RoutineBindingRecord>().args({
+      routineId: nonBlankString,
+      department_id: nonBlankString,
+      definition_id: nonBlankString,
+      definition_version: rpcNumber(),
+      agent_id: agentIdField,
+      authority_scope: rpcOptional(rpcString()),
+    }),
+    dispatchDepartmentPreview: rpcMethod<DepartmentDispatchPreview>().args({
+      departmentId: nonBlankString,
+      prompt: nonBlankString,
+    }),
+    searchSessionKnowledge: rpcMethod<KnowledgeEntryView[]>().args({
+      sessionId: nonBlankString,
+      q: rpcOptional(rpcString()),
+    }),
+    proposeSessionKnowledge: rpcMethod<KnowledgeProposalReceipt>().args({
+      sessionId: nonBlankString,
+      topic: nonBlankString,
+      content: nonBlankString,
+      source_ref: nonBlankString,
+      valid_until: rpcNumber(),
+    }),
+    listSessionKnowledgeReviews: rpcMethod<KnowledgeEntryView[]>().args({
+      sessionId: nonBlankString,
+    }),
+    decideSessionKnowledge: rpcMethod<{ ok: boolean }>().args({
+      sessionId: nonBlankString,
+      entryId: nonBlankString,
+      action: rpcEnum('knowledge_decision_action', ['publish', 'revoke'] as const),
+      digest: nonBlankString,
     }),
   };
 }

@@ -500,9 +500,22 @@ export interface AdminOpsOverview {
     pending_approvals: number;
     recent_failures_24h: number;
   };
+  failure_breakdown?: {
+    failed: number;
+    needs_review: number;
+    budget_exceeded: number;
+  };
+  bot_collab_health?: {
+    open_conversations: number;
+    escalated_conversations: number;
+    queued_deliveries: number;
+    needs_review_deliveries: number;
+  };
   departments: AdminOpsDepartmentStat[];
   storage: {
     db_bytes: number;
+    shared_blobs_bytes?: number;
+    free_disk_bytes?: number | null;
     latest_backup_at_ms?: number | null;
     backup_status: string;
   };
@@ -2047,4 +2060,82 @@ export interface SharedReadResponse {
   commit_sha?: string | null;
   content: string;
   truncated: boolean;
+}
+
+export interface WorkflowDefinitionRecord {
+  definition_id: string;
+  version: number;
+  department_id: string;
+  name: string;
+  script_body: string;
+  script_digest: string;
+  args_schema: Record<string, unknown>;
+  phases: string[];
+  allowed_jobs: string[];
+  allowed_tools: string[];
+  budget: Record<string, unknown>;
+  approved_by?: string | null;
+  status: string;
+}
+
+export interface WorkflowRunRecord {
+  workflow_run_id: string;
+  department_id: string;
+  definition_id: string;
+  definition_version: number;
+  requester_id: string;
+  state: string;
+  phase?: string | null;
+  args: Record<string, unknown>;
+  summary?: Record<string, unknown> | null;
+  tokens_used: number;
+  elapsed_ms: number;
+  started_at_ms?: number | null;
+  ended_at_ms?: number | null;
+}
+
+export interface MaintenanceItemRecord {
+  item_id: string;
+  department_id: string;
+  workflow_run_id?: string | null;
+  kind: string;
+  title: string;
+  severity: string;
+  state: string;
+  evidence_artifact?: string | null;
+  created_at_ms: number;
+}
+
+export interface RoutineBindingRecord {
+  routine_id: string;
+  definition_id: string;
+  definition_version: number;
+  department_id: string;
+  agent_id: string;
+  authority_scope: string;
+}
+
+export interface DepartmentDispatchPreview {
+  route: string;
+  leader_calls: number;
+  leader_agent_id: string;
+}
+
+export interface KnowledgeEntryView {
+  entry_id: string;
+  topic: string;
+  content: string;
+  source_ref: string;
+  version: number;
+  digest: string;
+  valid_until: number;
+  proposer_id: string;
+  supersedes?: string | null;
+  state: string;
+}
+
+export interface KnowledgeProposalReceipt {
+  entry_id: string;
+  version: number;
+  digest: string;
 }
