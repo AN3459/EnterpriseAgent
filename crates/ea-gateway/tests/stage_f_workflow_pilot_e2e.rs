@@ -34,16 +34,46 @@ fn signed_client(state: &GatewayState, principal_id: &str) -> Client {
         .unwrap()
 }
 
-async fn start_noop_mock_llm() -> String {
+#[derive(Default)]
+struct WorkflowProbe {
+    first: std::sync::atomic::AtomicUsize,
+    second: std::sync::atomic::AtomicUsize,
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+async fn start_noop_mock_llm(probe: Arc<WorkflowProbe>) -> String {
     let app = Router::new().route(
         "/v1/chat/completions",
-        post(|| async {
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let probe = probe.clone();
+            async move {
+            let messages = body["messages"].as_array().unwrap();
+            let pos = messages.iter().rposition(|m| m["role"]=="user").unwrap();
+            let prompt = messages[pos]["content"].as_str().unwrap_or("");
+            let tool = messages[pos+1..].iter().find(|m| m["role"]=="tool");
+            let delta = if prompt.contains("NO_EVIDENCE") {
+                json!({"content":r#"{"require_verified_evidence":false,"pr_url":"https://invalid.example/42","verified":true}"#})
+            } else if (prompt.contains("CHECK_ONE") || prompt.contains("CHECK_TWO")) && tool.is_none() {
+                use std::sync::atomic::Ordering::SeqCst;
+                if prompt.contains("CHECK_ONE") {
+                    probe.first.fetch_add(1, SeqCst);
+                } else if probe.second.fetch_add(1, SeqCst) == 0 {
+                    probe.started.notify_one();
+                    probe.release.notified().await;
+                }
+                let command = include!("common_workflow_check.inc");
+                json!({"tool_calls":[{"index":0,"id":"verify","type":"function","function":{
+                    "name":"run_shell","arguments":json!({"command":command}).to_string()}}]})
+            } else {
+                json!({"content":json!({"route":"dev","rationale":"route to dev","tool":tool.map(|m|&m["content"])}).to_string()})
+            };
             let data = json!({
-                "choices": [{ "delta": { "content": "{\"route\":\"dev\",\"rationale\":\"route to dev\"}" } }],
+                "choices": [{ "delta": delta }],
                 "usage": { "prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30 }
             });
             format!("data: {data}\n\ndata: [DONE]\n\n")
-        }),
+        }}),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -168,7 +198,8 @@ async fn setup_dept(sys: &Client, base: &str) -> (String, String, String) {
 #[tokio::test]
 async fn stage_f_workflows_list_run_cancel_resume_dispatch_and_maintenance() {
     let data = tempfile::tempdir().unwrap();
-    let mock_base = start_noop_mock_llm().await;
+    let probe = Arc::new(WorkflowProbe::default());
+    let mock_base = start_noop_mock_llm(probe.clone()).await;
     let state = GatewayState::initialize(data.path().to_path_buf(), None).unwrap();
     state.config.write().provider = ProviderConfig {
         base_url: mock_base,
@@ -230,7 +261,7 @@ async fn stage_f_workflows_list_run_cancel_resume_dispatch_and_maintenance() {
     assert_eq!(defs.len(), 1);
     assert_eq!(defs[0]["definition_id"], "dep_audit");
 
-    // 3. Execute workflow run -> verify listed for member -> simulate cancelled run -> resume!
+    // 3. Execute workflow run -> verify listed for member -> cancel a live run -> resume!
     let run1: Value = bob
         .post(format!("{base}/api/departments/{dept_id}/workflows/dep_audit/runs"))
         .json(&json!({ "args": { "crate": "reqwest" } }))
@@ -265,14 +296,61 @@ async fn stage_f_workflows_list_run_cancel_resume_dispatch_and_maintenance() {
         .unwrap();
     assert_eq!(bad_resume.status(), StatusCode::CONFLICT);
 
-    {
-        let conn = rusqlite::Connection::open(data.path().join("enterprise_agent.db")).unwrap();
-        conn.execute(
-            "UPDATE workflow_runs SET state='running' WHERE workflow_run_id=?1",
-            [&run1_id],
-        )
-        .unwrap();
+    let workflows = format!("{base}/api/departments/{dept_id}/workflows");
+    for (id, script) in [
+        (
+            "strict",
+            r#"let meta = #{ name: "strict", description: "reject fake evidence" };
+            let a = agent("NO_EVIDENCE", #{agent_type:"dev"});
+            complete(a.output);"#,
+        ),
+        (
+            "recover",
+            r#"let meta = #{ name: "recover", description: "resume verified checks" };
+            let a = agent("CHECK_ONE", #{agent_type:"dev",label:"first"});
+            let b = agent("CHECK_TWO", #{agent_type:"dev",label:"second"});
+            complete(b.output);"#,
+        ),
+    ] {
+        sys.post(&workflows).json(&json!({"definition_id":id,"name":id,"status":"published",
+            "allowed_jobs":["dev"],"budget":{"require_verified_evidence":true},"script_body":script}))
+            .send().await.unwrap().error_for_status().unwrap();
     }
+    let denied: Value = bob
+        .post(format!("{workflows}/strict/runs"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(denied["state"], "needs_review", "{denied}");
+    assert_eq!(denied["steps"][0]["status"], "needs_review");
+    assert_eq!(
+        denied["steps"][0]["output"]["require_verified_evidence"],
+        false
+    );
+    let run1_id = "wfr_interrupted_checks";
+    let request = bob
+        .post(format!("{workflows}/recover/runs"))
+        .json(&json!({"workflow_run_id":run1_id}));
+    let active = tokio::spawn(async move {
+        request
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(15), probe.started.notified())
+        .await
+        .unwrap();
     let cancel_resp = bob
         .post(format!("{base}/api/workflow-runs/{run1_id}/cancel"))
         .send()
@@ -280,6 +358,10 @@ async fn stage_f_workflows_list_run_cancel_resume_dispatch_and_maintenance() {
         .unwrap();
     assert_eq!(cancel_resp.status(), StatusCode::NO_CONTENT);
 
+    probe.release.notify_one();
+    let parent = active.await.unwrap();
+    assert_eq!(parent["state"], "cancelled", "{parent}");
+    assert_eq!(parent["steps"][0]["status"], "completed", "{parent}");
     let resumed: Value = bob
         .post(format!("{base}/api/workflow-runs/{run1_id}/resume"))
         .send()
@@ -290,7 +372,14 @@ async fn stage_f_workflows_list_run_cancel_resume_dispatch_and_maintenance() {
         .json()
         .await
         .unwrap();
-    assert_eq!(resumed["state"], "completed");
+    assert_eq!(resumed["state"], "completed", "{resumed}");
+    assert_eq!(resumed["parent_workflow_run_id"], run1_id);
+    assert_eq!(
+        resumed["steps"][0]["child_run_id"],
+        parent["steps"][0]["child_run_id"]
+    );
+    assert_eq!(probe.first.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(probe.second.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_ne!(resumed["workflow_run_id"], run1_id);
 
     // 4. Bind an approved routine to this workflow + read maintenance items.

@@ -103,9 +103,10 @@ CREATE TABLE IF NOT EXISTS shared_entries (
     publisher_id TEXT NOT NULL,
     revoked INTEGER NOT NULL DEFAULT 0,
     created_at_ms INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL,
-    UNIQUE(department_id, logical_path)
+    updated_at_ms INTEGER NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS shared_path_by_project
+ ON shared_entries(department_id, COALESCE(project_id,''), logical_path);
 
 CREATE TABLE IF NOT EXISTS shared_versions (
     entry_id TEXT NOT NULL REFERENCES shared_entries(entry_id) ON DELETE CASCADE,

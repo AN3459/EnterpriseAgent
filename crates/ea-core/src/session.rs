@@ -169,6 +169,8 @@ pub struct SessionRuntimeConfig {
     pub tool_authz_check: Option<crate::tools::ToolAuthzFn>,
     /// Stage D: live remote Git push authorization hook.
     pub git_push_authz: Option<crate::tools::GitPushAuthzFn>,
+    /// Stage D: live Git relay credentials (department service identity or legacy bot).
+    pub git_relay_creds: Option<crate::tools::GitRelayCredsFn>,
     /// Stage D: enforce OS sandbox fail-closed (no unsandboxed fallback).
     pub require_sandbox: bool,
 }
@@ -541,6 +543,7 @@ impl SessionHandle {
             runtime_cfg.tool_policy_revision,
             runtime_cfg.tool_authz_check,
             runtime_cfg.git_push_authz,
+            runtime_cfg.git_relay_creds,
             runtime_cfg.require_sandbox,
             runtime_cfg.notification_webhook_url,
             runtime_cfg.agent_profile,
@@ -1007,6 +1010,7 @@ async fn run_session_actor(
     tool_policy_revision: Option<i64>,
     tool_authz_check: Option<crate::tools::ToolAuthzFn>,
     git_push_authz: Option<crate::tools::GitPushAuthzFn>,
+    git_relay_creds: Option<crate::tools::GitRelayCredsFn>,
     require_sandbox: bool,
     notification_webhook_url: Option<String>,
     agent_profile: Option<AgentProfile>,
@@ -1970,6 +1974,7 @@ async fn run_session_actor(
                         allowed_tool_names: allowed_tool_names_set.clone(),
                         tool_authz_check: tool_authz_check.clone(),
                         git_push_authz: git_push_authz.clone(),
+                        git_relay_creds: git_relay_creds.clone(),
                         require_sandbox,
                         emit: emit.clone(),
                         request_approval: request_approval.clone(),

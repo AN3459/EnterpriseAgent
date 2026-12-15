@@ -270,10 +270,29 @@ pub(crate) fn git_relay_config(env: &ToolExecEnv) -> Option<GitRelayConfig> {
     if !env.is_team_bot {
         return None;
     }
-    let account = env
-        .mcp_hub
-        .as_ref()?
-        .gitea_git_credentials(env.agent_id.as_deref()?)?;
+    let account = match &env.git_relay_creds {
+        Some(resolve) => resolve()?,
+        None => {
+            let legacy = env
+                .mcp_hub
+                .as_ref()?
+                .gitea_git_credentials(env.agent_id.as_deref()?)?;
+            super::GitRelayCreds {
+                base_url: legacy.base_url,
+                account_login: legacy.account_login,
+                access_token: legacy.access_token,
+                require_write_approval: legacy.require_write_approval,
+                allowed_repos: Vec::new(),
+                protected_refs: Vec::new(),
+                expires_at_ms: None,
+                max_pushes: None,
+            }
+        }
+    };
+    let scoped = !account.allowed_repos.is_empty();
+    if scoped && env.git_push_authz.is_none() {
+        return None;
+    }
     let login = account.account_login.clone();
     let waiter = env.request_approval.clone();
     let push_authz = env.git_push_authz.clone();
@@ -293,7 +312,7 @@ pub(crate) fn git_relay_config(env: &ToolExecEnv) -> Option<GitRelayConfig> {
                         return decision;
                     }
                     Ok(false) => {
-                        if !require_interactive {
+                        if scoped || !require_interactive {
                             let _ = tx.send(false);
                             return decision;
                         }
@@ -319,10 +338,10 @@ pub(crate) fn git_relay_config(env: &ToolExecEnv) -> Option<GitRelayConfig> {
         username: account.account_login,
         token: account.access_token,
         approve_push,
-        allowed_repos: Vec::new(),
-        protected_refs: Vec::new(),
-        expires_at_ms: None,
-        max_pushes: None,
+        allowed_repos: account.allowed_repos,
+        protected_refs: account.protected_refs,
+        expires_at_ms: account.expires_at_ms,
+        max_pushes: account.max_pushes,
     })
 }
 

@@ -26,6 +26,37 @@ type Result<T> = std::result::Result<T, Error>;
 impl Departments {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let mut conn = xai_sqlite_journal::JournalMode::for_db_path(path).open(path)?;
+        // Rebuild only the old parent table. Keep the original child references
+        // intact and check all foreign keys before committing the migration.
+        let legacy: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_index_list('shared_entries') WHERE origin='u')",
+            [],
+            |r| r.get(0),
+        )?;
+        if legacy {
+            conn.pragma_update(None, "foreign_keys", false)?;
+            let migration = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let schema = include_str!("bot_conversations.sql");
+            let definition = schema
+                .split_once("CREATE TABLE IF NOT EXISTS shared_entries")
+                .unwrap()
+                .1
+                .split_once(';')
+                .unwrap()
+                .0;
+            migration.execute_batch(&format!(
+                "CREATE TABLE shared_entries_next{definition};
+                INSERT INTO shared_entries_next SELECT * FROM shared_entries;
+                DROP TABLE shared_entries;
+                ALTER TABLE shared_entries_next RENAME TO shared_entries;"
+            ))?;
+            migration.execute_batch(schema)?;
+            anyhow::ensure!(
+                !migration.prepare("PRAGMA foreign_key_check")?.exists([])?,
+                "Shared artifact migration failed foreign key check"
+            );
+            migration.commit()?;
+        }
         conn.pragma_update(None, "foreign_keys", true)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS org_schema(version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);")?;

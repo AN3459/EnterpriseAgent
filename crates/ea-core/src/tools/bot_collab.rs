@@ -308,6 +308,7 @@ pub(crate) async fn execute_bot_tool(
         }
         "bot_thread_read" => {
             let req = BotThreadReadRequest {
+                session_id: env.session_id.clone(),
                 caller_principal_id: caller_principal.to_string(),
                 caller_agent_id: env.agent_id.clone(),
                 conversation_id: args

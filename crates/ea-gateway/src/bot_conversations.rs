@@ -365,25 +365,49 @@ fn resolve_caller_scope(
 
 fn resolve_session_context(
     state: &GatewayState,
-    session_id: Option<&str>,
-    explicit_agent_id: Option<&str>,
-) -> Result<(Option<String>, Option<String>), BotRouterError> {
-    let sid = session_id.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(sid) = sid
-        && let Some(meta) = state
-            .session_store
-            .get(sid)
-            .map_err(|e| BotRouterError::Internal(e.to_string()))?
+    sid: &str,
+    agent: Option<&str>,
+    caller: &str,
+    write: bool,
+) -> Result<(Option<String>, Option<String>, Option<String>), BotRouterError> {
+    if sid.trim().is_empty() {
+        return Ok((agent.map(str::to_owned), None, None));
+    }
+    let denied = || BotRouterError::Unauthorized("Session scope unavailable".into());
+    let meta = state
+        .session_store
+        .get(sid)
+        .map_err(|_| denied())?
+        .ok_or_else(denied)?;
+    if agent.is_some_and(|id| meta.agent_id.as_deref() != Some(id))
+        || meta.caller_id.as_deref() != Some(caller)
+        || (meta.project_id.is_some() && !state.project_access(&meta, caller, write))
     {
-        return Ok((
-            meta.agent_id.or_else(|| explicit_agent_id.map(ToOwned::to_owned)),
-            meta.department_id,
-        ));
+        return Err(denied());
     }
     Ok((
-        explicit_agent_id.map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned),
-        None,
+        agent.map(str::to_owned),
+        meta.department_id,
+        meta.project_id.filter(|id| !id.is_empty()),
     ))
+}
+
+fn check_conversation(
+    conn: &rusqlite::Connection,
+    cid: Option<&str>,
+    dept: &str,
+    project: Option<&str>,
+) -> Result<(), BotRouterError> {
+    if let Some(id) = cid.filter(|s| !s.is_empty()) {
+        let valid:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM bot_conversations WHERE conversation_id=? AND department_id=? AND NULLIF(project_id,'') IS ?)",
+            params![id,dept,project],|r|r.get(0)).map_err(|e|BotRouterError::Internal(e.to_string()))?;
+        if !valid {
+            return Err(BotRouterError::Unauthorized(
+                "Conversation scope mismatch".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -532,8 +556,13 @@ pub async fn publish_shared_artifact(
         )));
     }
 
-    let (session_agent_id, session_dept_id) =
-        resolve_session_context(state, Some(&req.session_id), req.agent_id.as_deref())?;
+    let (session_agent_id, session_dept_id, project) = resolve_session_context(
+        state,
+        &req.session_id,
+        req.agent_id.as_deref(),
+        &req.caller_principal_id,
+        true,
+    )?;
     let scope = resolve_caller_scope(state, &req.caller_principal_id, session_agent_id.as_deref())?;
     let dept_id = session_dept_id
         .or_else(|| scope.primary_department().map(ToOwned::to_owned))
@@ -562,10 +591,16 @@ pub async fn publish_shared_artifact(
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| BotRouterError::Internal(e.to_string()))?;
 
+        check_conversation(
+            &tx,
+            req.conversation_id.as_deref(),
+            &dept_id,
+            project.as_deref(),
+        )?;
         let existing: Option<(String, i64, i64)> = tx
             .query_row(
-                "SELECT entry_id, latest_version, revoked FROM shared_entries WHERE department_id = ?1 AND logical_path = ?2",
-                params![dept_id, logical_path],
+                "SELECT entry_id, latest_version, revoked FROM shared_entries WHERE department_id = ?1 AND logical_path = ?2 AND NULLIF(project_id,'') IS ?3",
+                params![dept_id, logical_path, project],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
@@ -610,7 +645,7 @@ pub async fn publish_shared_artifact(
                     entry_id, department_id, project_id, task_id, logical_path,
                     latest_version, latest_digest, byte_size, commit_sha, publisher_id,
                     revoked, created_at_ms, updated_at_ms
-                 ) VALUES (?1, ?2, NULL, ?3, ?4, 1, ?5, ?6, ?7, ?8, 0, ?9, ?9)",
+                 ) VALUES (?1, ?2, ?10, ?3, ?4, 1, ?5, ?6, ?7, ?8, 0, ?9, ?9)",
                 params![
                     entry_id,
                     dept_id,
@@ -621,6 +656,7 @@ pub async fn publish_shared_artifact(
                     req.commit_sha,
                     publisher_id,
                     now,
+                    project,
                 ],
             )
             .map_err(|e| BotRouterError::Internal(e.to_string()))?;
@@ -748,8 +784,13 @@ pub async fn list_shared_artifacts(
         None => None,
     };
 
-    let (session_agent_id, _) =
-        resolve_session_context(state, Some(&req.session_id), req.agent_id.as_deref())?;
+    let (session_agent_id, session_dept_id, project) = resolve_session_context(
+        state,
+        &req.session_id,
+        req.agent_id.as_deref(),
+        &req.caller_principal_id,
+        false,
+    )?;
     let scope = resolve_caller_scope(state, &req.caller_principal_id, session_agent_id.as_deref())?;
     let conn = state.departments.database();
     let mut stmt = conn
@@ -786,6 +827,13 @@ pub async fn list_shared_artifacts(
 
     let mut visible = Vec::new();
     for entry in rows {
+        if entry.project_id.as_deref().filter(|s| !s.is_empty()) != project.as_deref()
+            || session_dept_id
+                .as_ref()
+                .is_some_and(|d| d != &entry.department_id)
+        {
+            continue;
+        }
         if let Some(p) = &prefix
             && !entry.logical_path.starts_with(p)
             && entry.logical_path != p.trim_end_matches('/')
@@ -843,8 +891,13 @@ async fn read_shared_artifact_inner(
     req: SharedReadRequest,
     entry_id_hint: Option<&str>,
 ) -> Result<SharedReadResponse, BotRouterError> {
-    let (session_agent_id, _) =
-        resolve_session_context(state, Some(&req.session_id), req.agent_id.as_deref())?;
+    let (session_agent_id, session_dept_id, project) = resolve_session_context(
+        state,
+        &req.session_id,
+        req.agent_id.as_deref(),
+        &req.caller_principal_id,
+        false,
+    )?;
     let scope = resolve_caller_scope(state, &req.caller_principal_id, session_agent_id.as_deref())?;
 
     let logical_path_opt = if entry_id_hint.is_some() {
@@ -913,13 +966,23 @@ async fn read_shared_artifact_inner(
                 .map_err(|e| BotRouterError::Internal(e.to_string()))?
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|e| BotRouterError::Internal(e.to_string()))?;
-            candidates.retain(|e| scope.allows_department(&e.department_id));
+            candidates.retain(|e| {
+                scope.allows_department(&e.department_id)
+                    && e.project_id.as_deref().filter(|s| !s.is_empty()) == project.as_deref()
+                    && session_dept_id
+                        .as_ref()
+                        .is_none_or(|d| d == &e.department_id)
+            });
             candidates.into_iter().next().ok_or_else(|| {
                 BotRouterError::AttachmentError("Shared artifact unavailable".to_string())
             })?
         };
 
-        if entry.revoked
+        if entry.project_id.as_deref().filter(|s| !s.is_empty()) != project.as_deref()
+            || session_dept_id
+                .as_ref()
+                .is_some_and(|d| d != &entry.department_id)
+            || entry.revoked
             || !can_access_shared_entry(
                 &conn,
                 &scope,
@@ -1143,8 +1206,13 @@ pub async fn send_bot_message(
             "bot message body cannot be empty".to_string(),
         ));
     }
-    let (session_agent_id, session_dept_id) =
-        resolve_session_context(state, Some(&req.sender_session_id), req.sender_agent_id.as_deref())?;
+    let (session_agent_id, session_dept_id, project) = resolve_session_context(
+        state,
+        &req.sender_session_id,
+        req.sender_agent_id.as_deref(),
+        &req.caller_principal_id,
+        true,
+    )?;
     let scope = resolve_caller_scope(state, &req.caller_principal_id, session_agent_id.as_deref())?;
 
     let sender_id = session_agent_id
@@ -1205,8 +1273,9 @@ pub async fn send_bot_message(
             }
             (dept, "human".to_string(), "human".to_string())
         } else {
-            let dept = scope
-                .primary_department()
+            let dept = session_dept_id
+                .as_deref()
+                .or_else(|| scope.primary_department())
                 .map(ToOwned::to_owned)
                 .ok_or_else(|| BotRouterError::Unauthorized("Department required".to_string()))?;
             (dept, "human".to_string(), "human".to_string())
@@ -1218,6 +1287,12 @@ pub async fn send_bot_message(
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
+        if !scope.allows_department(&dept_id)
+            || session_dept_id.as_ref().is_some_and(|d| d != &dept_id)
+        {
+            return Err(BotRouterError::Unauthorized("Department mismatch".into()));
+        }
+        check_conversation(&tx, existing_conv_id, &dept_id, project.as_deref())?;
         if let (Some(cid), Some(rk)) = (
             existing_conv_id,
             req.request_key.as_deref().map(str::trim).filter(|s| !s.is_empty()),
@@ -1409,7 +1484,7 @@ pub async fn send_bot_message(
                     conversation_id, department_id, project_id, root_task_id, root_run_id,
                     title, status, next_seq, budget_used, budget_limit,
                     created_by_principal, created_at_ms, updated_at_ms
-                 ) VALUES (?1, ?2, NULL, ?3, ?4, ?5, 'open', 1, 0, ?6, ?7, ?8, ?8)",
+                 ) VALUES (?1, ?2, ?9, ?3, ?4, ?5, 'open', 1, 0, ?6, ?7, ?8, ?8)",
                 params![
                     cid,
                     dept_id,
@@ -1419,6 +1494,7 @@ pub async fn send_bot_message(
                     limit,
                     scope.actor_id,
                     now,
+                    project,
                 ],
             )
             .map_err(|e| BotRouterError::Internal(e.to_string()))?;
@@ -1453,8 +1529,8 @@ pub async fn send_bot_message(
                                 (e.revoked != 0 OR v.revoked != 0)
                          FROM shared_entries e
                          JOIN shared_versions v ON v.entry_id = e.entry_id AND v.version = ?2
-                         WHERE e.department_id = ?3 AND e.logical_path = ?1",
-                        params![lp, art.version, dept_id],
+                         WHERE e.department_id = ?3 AND e.logical_path = ?1 AND NULLIF(e.project_id,'') IS ?4",
+                        params![lp, art.version, dept_id,project],
                         |r| {
                             Ok((
                                 r.get(0)?,
@@ -1475,8 +1551,8 @@ pub async fn send_bot_message(
                                 (e.revoked != 0 OR v.revoked != 0)
                          FROM shared_entries e
                          JOIN shared_versions v ON v.entry_id = e.entry_id AND v.version = e.latest_version
-                         WHERE e.department_id = ?2 AND e.logical_path = ?1",
-                        params![lp, dept_id],
+                         WHERE e.department_id = ?2 AND e.logical_path = ?1 AND NULLIF(e.project_id,'') IS ?3",
+                        params![lp, dept_id,project],
                         |r| {
                             Ok((
                                 r.get(0)?,
@@ -1707,6 +1783,13 @@ pub async fn read_bot_thread(
     state: &Arc<GatewayState>,
     req: BotThreadReadRequest,
 ) -> Result<BotConversationDetailView, BotRouterError> {
+    let (_, dept, project) = resolve_session_context(
+        state,
+        &req.session_id,
+        req.caller_agent_id.as_deref(),
+        &req.caller_principal_id,
+        false,
+    )?;
     let scope = resolve_caller_scope(
         state,
         &req.caller_principal_id,
@@ -1749,7 +1832,12 @@ pub async fn read_bot_thread(
             ))
         })?;
 
-    if !scope.allows_department(&conversation.department_id) {
+    if !scope.allows_department(&conversation.department_id)
+        || dept
+            .as_ref()
+            .is_some_and(|d| d != &conversation.department_id)
+        || conversation.project_id.as_deref().filter(|v| !v.is_empty()) != project.as_deref()
+    {
         return Err(BotRouterError::TargetNotFound(
             "Conversation unavailable".to_string(),
         ));
@@ -1925,6 +2013,7 @@ struct ClaimedDelivery {
     kind: String,
     body: String,
     reply_to_message_id: Option<String>,
+    project_id: Option<String>,
     existing_worker_session_id: Option<String>,
     artifacts: Vec<(String, i64)>,
 }
@@ -1971,11 +2060,31 @@ async fn watch_delivery_turn(
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
     let mut final_error: Option<String> = None;
     let mut completed = false;
+    let mut active = None;
+    let mut renew = tokio::time::interval(std::time::Duration::from_millis(
+        DEFAULT_LEASE_MS as u64 / 3,
+    ));
     loop {
-        let recv = tokio::time::timeout_at(deadline, rx.recv()).await;
+        let recv = tokio::select! {
+            _=renew.tick()=>{
+                let now=now_ms();
+                if state.departments.database().execute("UPDATE bot_deliveries SET lease_until_ms=?3,updated_at_ms=?4
+                    WHERE delivery_id=?1 AND lease_epoch=?2 AND status='processing' AND lease_until_ms>?4",
+                    params![delivery_id,lease_epoch,now+DEFAULT_LEASE_MS,now])!=Ok(1){return;}
+                continue;
+            }
+            result=tokio::time::timeout_at(deadline,rx.recv())=>result,
+        };
         match recv {
             Ok(Ok(ev)) => match ev.msg {
-                EventMsg::TurnCompleted { end, .. } => {
+                EventMsg::TurnStarted {
+                    turn_id,
+                    client_turn_id: Some(key),
+                    ..
+                } if key == client_turn_id => active = Some(turn_id),
+                EventMsg::TurnCompleted { turn_id, end, .. }
+                    if active.as_ref() == Some(&turn_id) =>
+                {
                     if end == TurnEndStatus::Completed {
                         completed = true;
                     } else {
@@ -1983,7 +2092,7 @@ async fn watch_delivery_turn(
                     }
                     break;
                 }
-                EventMsg::Error { message } => {
+                EventMsg::Error { message } if active.is_some() && ev.turn_id == active => {
                     final_error = Some(message);
                     break;
                 }
@@ -2022,6 +2131,9 @@ async fn watch_delivery_turn(
 
 /// Claims due queued Bot inbox deliveries and dispatches them to isolated worker sessions.
 pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
+    if state.is_draining() {
+        return 0;
+    }
     let claimed: Vec<ClaimedDelivery> = {
         let now = now_ms();
         let mut conn = state.departments.database();
@@ -2041,7 +2153,7 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
             "SELECT d.delivery_id, d.message_id, d.conversation_id, c.department_id,
                     d.target_agent_id, d.caller_principal_id, d.lease_epoch, d.attempts,
                     d.max_attempts, m.sender_id, m.sender_job_code, m.kind, m.body,
-                    m.reply_to_message_id
+                    m.reply_to_message_id, NULLIF(c.project_id,'')
              FROM bot_deliveries d
              JOIN bot_messages m ON m.message_id = d.message_id
              JOIN bot_conversations c ON c.conversation_id = d.conversation_id
@@ -2070,6 +2182,7 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
                 kind: r.get(11)?,
                 body: r.get(12)?,
                 reply_to_message_id: r.get(13)?,
+                project_id: r.get(14)?,
                 existing_worker_session_id: None,
                 artifacts: Vec::new(),
             })
@@ -2080,26 +2193,30 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
         drop(stmt);
 
         for item in &mut list {
-            let _ = tx.execute(
-                "UPDATE bot_deliveries
+            if state.is_draining()
+                || tx.execute(
+                    "UPDATE bot_deliveries
                  SET status = 'processing', lease_epoch = ?2, lease_until_ms = ?3,
                      attempts = ?4, updated_at_ms = ?5
                  WHERE delivery_id = ?1",
-                params![
-                    item.delivery_id,
-                    item.lease_epoch,
-                    now + DEFAULT_LEASE_MS,
-                    item.attempts,
-                    now,
-                ],
-            );
+                    params![
+                        item.delivery_id,
+                        item.lease_epoch,
+                        now + DEFAULT_LEASE_MS,
+                        item.attempts,
+                        now,
+                    ],
+                ) != Ok(1)
+            {
+                return 0;
+            }
             item.existing_worker_session_id = tx
                 .query_row(
                     "SELECT worker_session_id FROM bot_deliveries
                      WHERE conversation_id = ?1 AND target_agent_id = ?2
-                       AND worker_session_id IS NOT NULL AND worker_session_id != ''
-                     ORDER BY updated_at_ms DESC LIMIT 1",
-                    params![item.conversation_id, item.target_agent_id],
+                       AND caller_principal_id = ?3 AND worker_session_id IS NOT NULL AND worker_session_id != ''
+                     ORDER BY (delivery_id=?4) DESC, updated_at_ms DESC LIMIT 1",
+                    params![item.conversation_id, item.target_agent_id,item.caller_principal_id,item.delivery_id],
                     |r| r.get(0),
                 )
                 .optional()
@@ -2180,7 +2297,7 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
                     Some(item.caller_principal_id.clone()),
                     None,
                     Some("bcw_"),
-                    None,
+                    item.project_id.clone(),
                 )
                 .await
             {
@@ -2216,16 +2333,66 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
             }
         };
 
-        let worker_sid = target_handle.meta.lock().session_id.clone();
+        let worker = target_handle.meta.lock().clone();
+        if worker.project_id != item.project_id
+            || worker.agent_id.as_ref() != Some(&item.target_agent_id)
+            || worker.caller_id.as_ref() != Some(&item.caller_principal_id)
+            || !state.project_access(&worker, &item.caller_principal_id, false)
+        {
+            finish_delivery_status(
+                state,
+                &item.delivery_id,
+                item.lease_epoch,
+                "dead_letter",
+                Some("Worker scope mismatch"),
+            );
+            continue;
+        }
+        let worker_sid = worker.session_id;
         {
             let conn = state.departments.database();
-            let _ = conn.execute(
-                "UPDATE bot_deliveries SET worker_session_id = ?2, updated_at_ms = ?3 WHERE delivery_id = ?1",
-                params![item.delivery_id, worker_sid, now_ms()],
-            );
+            if conn.execute(
+                "UPDATE bot_deliveries SET worker_session_id = ?2, updated_at_ms = ?3 WHERE delivery_id = ?1 AND status='processing' AND lease_epoch=?4 AND lease_until_ms>?3",
+                params![item.delivery_id, worker_sid, now_ms(),item.lease_epoch],
+            )!=Ok(1){continue;}
         }
 
-        if target_handle.is_turn_active() {
+        let client_turn_id = format!("bc_deliv_{}", item.delivery_id);
+        if let Some(run) = state.executions.lookup_by_source(
+            &worker_sid,
+            &item.caller_principal_id,
+            "delegation",
+            &client_turn_id,
+        ) {
+            match state.executions.run_state_by_id(&run).as_deref() {
+                Some("completed") => finish_delivery_status(
+                    state,
+                    &item.delivery_id,
+                    item.lease_epoch,
+                    "completed",
+                    None,
+                ),
+                Some("needs_review") => finish_delivery_status(
+                    state,
+                    &item.delivery_id,
+                    item.lease_epoch,
+                    "needs_human_review",
+                    Some("Review prior run"),
+                ),
+                Some("accepted" | "running" | "queued" | "verifying") => {
+                    release_busy_delivery(state, &item.delivery_id, item.lease_epoch)
+                }
+                _ => finish_delivery_status(
+                    state,
+                    &item.delivery_id,
+                    item.lease_epoch,
+                    "dead_letter",
+                    Some("Prior run failed"),
+                ),
+            }
+            continue;
+        }
+        if state.is_draining() || target_handle.is_turn_active() {
             release_busy_delivery(state, &item.delivery_id, item.lease_epoch);
             continue;
         }
@@ -2244,8 +2411,16 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
             )
         };
 
+        let instruction = if matches!(item.kind.as_str(), "notice" | "result") {
+            "This is informational. Do not call bot_message_reply or send another message in response.".to_string()
+        } else {
+            format!(
+                "When finished, reply in this same conversation using `bot_message_reply` with conversation_id `{}` and reply_to_message_id `{}`.",
+                item.conversation_id, item.message_id
+            )
+        };
         let inbox_prompt = format!(
-            "[Bot Inbox Message]\nconversation_id: {}\nmessage_id: {}\nsender: {} (job: {})\nkind: {}\n{}\n\nMessage:\n{}{}\n\nWhen finished, reply in this same conversation using `bot_message_reply` with conversation_id `{}` and reply_to_message_id `{}`.",
+            "[Bot Inbox Message]\nconversation_id: {}\nmessage_id: {}\nsender: {} (job: {})\nkind: {}\n{}\n\nMessage:\n{}{}\n\n{instruction}",
             item.conversation_id,
             item.message_id,
             item.sender_id,
@@ -2257,12 +2432,9 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
                 .unwrap_or_default(),
             item.body,
             artifact_block,
-            item.conversation_id,
-            item.message_id,
         );
 
         let rx = target_handle.subscribe();
-        let client_turn_id = format!("bc_deliv_{}_{}", item.delivery_id, item.lease_epoch);
         let caller = state.agent_store.resolve_principal(&item.caller_principal_id);
         let submission = Submission {
             id: format!("bc_sub_{}", Uuid::new_v4().simple()),
@@ -2318,6 +2490,17 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
             continue;
         }
 
+        if let Some(run) = state.executions.lookup_by_source(
+            &worker_sid,
+            &caller.id,
+            "delegation",
+            &client_turn_id,
+        ) {
+            let _ = state.departments.database().execute(
+                "UPDATE bot_deliveries SET run_id=?1 WHERE delivery_id=?2 AND lease_epoch=?3 AND status='processing'",
+                params![run, item.delivery_id, item.lease_epoch],
+            );
+        }
         tokio::spawn(watch_delivery_turn(
             state.clone(),
             item.delivery_id.clone(),
@@ -2340,12 +2523,16 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
 
 #[derive(Deserialize)]
 struct ConversationListQuery {
+    #[serde(default)]
+    session_id: String,
     department_id: Option<String>,
     agent_id: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct SharedListQuery {
+    #[serde(default)]
+    session_id: String,
     prefix: Option<String>,
     conversation_id: Option<String>,
     task_id: Option<String>,
@@ -2353,6 +2540,8 @@ struct SharedListQuery {
 
 #[derive(Deserialize)]
 struct SharedReadQuery {
+    #[serde(default)]
+    session_id: String,
     version: Option<i64>,
     conversation_id: Option<String>,
 }
@@ -2360,6 +2549,8 @@ struct SharedReadQuery {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HttpSendMessageReq {
+    #[serde(default)]
+    session_id: String,
     conversation_id: Option<String>,
     target: Option<String>,
     target_agent_id: Option<String>,
@@ -2376,6 +2567,8 @@ struct HttpSendMessageReq {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HttpPublishSharedReq {
+    #[serde(default)]
+    session_id: String,
     logical_path: String,
     content: String,
     expected_version: Option<i64>,
@@ -2389,6 +2582,8 @@ struct HttpPublishSharedReq {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HttpRevokeSharedReq {
+    #[serde(default)]
+    session_id: String,
     version: Option<i64>,
     reason: Option<String>,
 }
@@ -2444,6 +2639,8 @@ async fn list_conversations_handler(
     Query(q): Query<ConversationListQuery>,
 ) -> Result<Json<Vec<BotConversationView>>, HttpFailure> {
     let actor = signed(&state, &headers)?;
+    let (_, dept, project) = resolve_session_context(&state, &q.session_id, None, &actor.id, false)
+        .map_err(map_bot_err)?;
     let scope = resolve_caller_scope(&state, &actor.id, None).map_err(map_bot_err)?;
     let conn = state.departments.database();
     let mut rows = conn
@@ -2480,6 +2677,11 @@ async fn list_conversations_handler(
 
     let mut out = Vec::new();
     for mut conv in rows.drain(..) {
+        if conv.project_id.as_deref().filter(|p| !p.is_empty()) != project.as_deref()
+            || dept.as_ref().is_some_and(|d| d != &conv.department_id)
+        {
+            continue;
+        }
         if !scope.allows_department(&conv.department_id) {
             continue;
         }
@@ -2523,11 +2725,13 @@ async fn get_conversation_handler(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    Query(q): Query<ConversationListQuery>,
 ) -> Result<Json<BotConversationDetailView>, HttpFailure> {
     let actor = signed(&state, &headers)?;
     let detail = read_bot_thread(
         &state,
         BotThreadReadRequest {
+            session_id: q.session_id,
             caller_principal_id: actor.id,
             caller_agent_id: None,
             conversation_id: id,
@@ -2555,7 +2759,7 @@ async fn post_conversation_message_handler(
     let res = send_bot_message(
         &state,
         BotMessageSendRequest {
-            sender_session_id: String::new(),
+            sender_session_id: req.session_id,
             sender_agent_id: None,
             sender_attempt_id: format!("http_{}", Uuid::new_v4().simple()),
             caller_principal_id: actor.id,
@@ -2583,15 +2787,18 @@ async fn transition_conversation_status(
     state: Arc<GatewayState>,
     headers: HeaderMap,
     id: String,
+    session_id: String,
     target_status: &'static str,
 ) -> Result<Json<Value>, HttpFailure> {
     let actor = signed(&state, &headers)?;
+    let (_, _, project) = resolve_session_context(&state, &session_id, None, &actor.id, true)
+        .map_err(map_bot_err)?;
     let scope = resolve_caller_scope(&state, &actor.id, None).map_err(map_bot_err)?;
     let conn = state.departments.database();
     let (dept_id, creator): (String, String) = conn
         .query_row(
-            "SELECT department_id, created_by_principal FROM bot_conversations WHERE conversation_id = ?1",
-            [&id],
+            "SELECT department_id, created_by_principal FROM bot_conversations WHERE conversation_id = ?1 AND NULLIF(project_id,'') IS ?2",
+            params![id,project],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
@@ -2628,24 +2835,29 @@ async fn close_conversation_handler(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    Query(q): Query<ConversationListQuery>,
 ) -> Result<Json<Value>, HttpFailure> {
-    transition_conversation_status(state, headers, id, "closed").await
+    transition_conversation_status(state, headers, id, q.session_id, "closed").await
 }
 
 async fn escalate_conversation_handler(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    Query(q): Query<ConversationListQuery>,
 ) -> Result<Json<Value>, HttpFailure> {
-    transition_conversation_status(state, headers, id, "escalated").await
+    transition_conversation_status(state, headers, id, q.session_id, "escalated").await
 }
 
 async fn retry_delivery_handler(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     AxumPath(delivery_id): AxumPath<String>,
+    Query(q): Query<ConversationListQuery>,
 ) -> Result<Json<Value>, HttpFailure> {
     let actor = signed(&state, &headers)?;
+    let (_, _, project) = resolve_session_context(&state, &q.session_id, None, &actor.id, true)
+        .map_err(map_bot_err)?;
     let scope = resolve_caller_scope(&state, &actor.id, None).map_err(map_bot_err)?;
     let (dept_id, target_agent_id) = {
         let conn = state.departments.database();
@@ -2654,8 +2866,8 @@ async fn retry_delivery_handler(
                 "SELECT c.department_id, d.target_agent_id, d.status
                  FROM bot_deliveries d
                  JOIN bot_conversations c ON c.conversation_id = d.conversation_id
-                 WHERE d.delivery_id = ?1",
-                [&delivery_id],
+                 WHERE d.delivery_id = ?1 AND NULLIF(c.project_id,'') IS ?2",
+                params![delivery_id,project],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
@@ -2837,7 +3049,7 @@ async fn list_shared_handler(
     let list = list_shared_artifacts(
         &state,
         SharedListRequest {
-            session_id: String::new(),
+            session_id: q.session_id,
             agent_id: None,
             caller_principal_id: actor.id,
             prefix: q.prefix,
@@ -2859,7 +3071,7 @@ async fn publish_shared_handler(
     let res = publish_shared_artifact(
         &state,
         SharedPublishRequest {
-            session_id: String::new(),
+            session_id: req.session_id,
             agent_id: None,
             caller_principal_id: actor.id,
             root_run_id: None,
@@ -2887,7 +3099,7 @@ async fn read_shared_version_handler(
     let res = read_shared_artifact_inner(
         &state,
         SharedReadRequest {
-            session_id: String::new(),
+            session_id: q.session_id,
             agent_id: None,
             caller_principal_id: actor.id,
             logical_path: String::new(),
@@ -2911,12 +3123,14 @@ async fn revoke_shared_handler(
 ) -> Result<Json<Value>, HttpFailure> {
     let actor = signed(&state, &headers)?;
     let scope = resolve_caller_scope(&state, &actor.id, None).map_err(map_bot_err)?;
+    let (_, _, project) = resolve_session_context(&state, &req.session_id, None, &actor.id, true)
+        .map_err(map_bot_err)?;
     let dept_id = {
         let mut conn = state.departments.database();
         let row: (String, String) = conn
             .query_row(
-                "SELECT department_id, publisher_id FROM shared_entries WHERE entry_id = ?1",
-                [&entry_id],
+                "SELECT department_id, publisher_id FROM shared_entries WHERE entry_id = ?1 AND NULLIF(project_id,'') IS ?2",
+                params![entry_id,project],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()

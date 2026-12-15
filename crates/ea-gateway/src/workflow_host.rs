@@ -92,6 +92,7 @@ impl WorkflowStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("workflow.sql"))?;
         for alter in [
+            "ALTER TABLE workflow_runs ADD COLUMN parent_workflow_run_id TEXT",
             "ALTER TABLE workflow_step_ledger ADD COLUMN model_turn_status TEXT",
             "ALTER TABLE workflow_step_ledger ADD COLUMN run_state TEXT",
             "ALTER TABLE workflow_step_ledger ADD COLUMN verified INTEGER",
@@ -489,7 +490,7 @@ impl WorkflowStore {
         let mut stmt = conn.prepare(
             "SELECT workflow_run_id, root_run_id, definition_id, definition_version,
                     department_id, requester_id, current_phase, journal_path,
-                    args_json, state, result_json, created_at_ms, updated_at_ms
+                    args_json, state, result_json, created_at_ms, updated_at_ms, parent_workflow_run_id
              FROM workflow_runs
              WHERE department_id=?1 AND (?2 IS NULL OR requester_id=?2)
              ORDER BY updated_at_ms DESC
@@ -513,6 +514,7 @@ impl WorkflowStore {
                     "result": result_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
                     "created_at_ms": r.get::<_, i64>(11)?,
                     "updated_at_ms": r.get::<_, i64>(12)?,
+                    "parent_workflow_run_id": r.get::<_, Option<String>>(13)?,
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -525,7 +527,7 @@ impl WorkflowStore {
             .query_row(
                 "SELECT workflow_run_id, root_run_id, definition_id, definition_version,
                         department_id, requester_id, current_phase, journal_path,
-                        args_json, state, result_json, created_at_ms, updated_at_ms
+                        args_json, state, result_json, created_at_ms, updated_at_ms, parent_workflow_run_id
                  FROM workflow_runs WHERE workflow_run_id=?1",
                 [workflow_run_id],
                 |r| {
@@ -545,6 +547,7 @@ impl WorkflowStore {
                         "result": result_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
                         "created_at_ms": r.get::<_, i64>(11)?,
                         "updated_at_ms": r.get::<_, i64>(12)?,
+                        "parent_workflow_run_id": r.get::<_, Option<String>>(13)?,
                     }))
                 },
             )
@@ -764,6 +767,9 @@ impl WorkflowHost for GatewayWorkflowHost {
             .optional()
             .map_err(|e| HostError::Failed(e.to_string()))?
         {
+            if matches!(job_code.to_ascii_lowercase().as_str(), "dev" | "backend" | "eng" | "secops") {
+                *self.last_dev_agent_id.lock() = Some(cached.agent_id.clone());
+            }
             return Ok(cached);
         }
 
@@ -980,18 +986,24 @@ impl WorkflowHost for GatewayWorkflowHost {
             .as_ref()
             .and_then(|v| v.get("failure").and_then(|f| f.as_str()));
         let evidence_str = run_result_val.as_ref().map(|v| v.to_string());
-        let external_receipt = parsed_output
-            .get("pr_url")
-            .or_else(|| parsed_output.get("pr_ref"))
-            .or_else(|| parsed_output.get("commit_sha"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned);
-        let require_verified = parsed_output
-            .get("require_verified_evidence")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let evidence_failure = matches!(failure_tag, Some("tool_error" | "output_truncated"))
+        // Only a server-side tool receipt can suppress a future external action.
+        let external_receipt = run_result_val
+            .as_ref()
+            .and_then(|v| v.pointer("/verification/engineering/pr_ref"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let budget = &self.definition.budget;
+        let require_verified = budget["require_verified_evidence"].as_bool() == Some(true)
+            || budget["require_verified_jobs"]
+                .as_array()
+                .is_some_and(|jobs| {
+                    jobs.iter().any(|j| {
+                        j.as_str()
+                            .is_some_and(|v| v.eq_ignore_ascii_case(&job_code))
+                    })
+                });
+        let evidence_failure = failure_tag.is_some()
+            || verified_opt == Some(false)
             || (require_verified && verified_opt != Some(true));
         let model_turn_status = match &end_status {
             TurnEndStatus::Completed => "completed",
@@ -1011,8 +1023,12 @@ impl WorkflowHost for GatewayWorkflowHost {
             "failed"
         };
 
-        let _ = state.workflows.conn.lock().execute(
-            "INSERT INTO workflow_step_ledger(
+        state
+            .workflows
+            .conn
+            .lock()
+            .execute(
+                "INSERT INTO workflow_step_ledger(
                 workflow_run_id, step_key, child_run_id, job_code, agent_id,
                 input_digest, output_json, status, model_turn_status, run_state,
                 verified, evidence_json, external_receipt, tokens_used, duration_ms, recorded_at_ms
@@ -1029,25 +1045,26 @@ impl WorkflowHost for GatewayWorkflowHost {
                 tokens_used=excluded.tokens_used,
                 duration_ms=excluded.duration_ms,
                 recorded_at_ms=excluded.recorded_at_ms",
-            params![
-                self.workflow_run_id,
-                step_key,
-                child_run_id,
-                job_code,
-                target_agent.id,
-                input_digest,
-                parsed_output.to_string(),
-                status_label,
-                model_turn_status,
-                run_state_opt,
-                verified_opt.map(|b| if b { 1i64 } else { 0i64 }),
-                evidence_str,
-                external_receipt,
-                tokens_used as i64,
-                duration_ms as i64,
-                now_ms(),
-            ],
-        );
+                params![
+                    self.workflow_run_id,
+                    step_key,
+                    child_run_id,
+                    job_code,
+                    target_agent.id,
+                    input_digest,
+                    parsed_output.to_string(),
+                    status_label,
+                    model_turn_status,
+                    run_state_opt,
+                    verified_opt.map(|b| if b { 1i64 } else { 0i64 }),
+                    evidence_str,
+                    external_receipt,
+                    tokens_used as i64,
+                    duration_ms as i64,
+                    now_ms(),
+                ],
+            )
+            .map_err(|e| HostError::Failed(e.to_string()))?;
 
         if cancelled {
             return Err(HostError::Cancelled);
@@ -1073,6 +1090,29 @@ pub async fn execute_published_workflow(
     args: Value,
     workflow_run_id_opt: Option<String>,
 ) -> anyhow::Result<Value> {
+    execute_published_workflow_with_parent(
+        state,
+        department_id,
+        definition_id,
+        version,
+        requester_id,
+        args,
+        workflow_run_id_opt,
+        None,
+    )
+    .await
+}
+
+pub async fn execute_published_workflow_with_parent(
+    state: &Arc<GatewayState>,
+    department_id: &str,
+    definition_id: &str,
+    version: Option<i64>,
+    requester_id: &str,
+    args: Value,
+    workflow_run_id_opt: Option<String>,
+    parent_workflow_run_id: Option<&str>,
+) -> anyhow::Result<Value> {
     anyhow::ensure!(!state.is_draining(), "daemon_draining");
     let def = state
         .workflows
@@ -1082,17 +1122,31 @@ pub async fn execute_published_workflow(
     let workflow_run_id = workflow_run_id_opt
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("wfr_{}", Uuid::new_v4().simple()));
-    let existing_root: Option<String> = state
-        .workflows
-        .conn
-        .lock()
-        .query_row(
-            "SELECT root_run_id FROM workflow_runs WHERE workflow_run_id=?1",
-            [&workflow_run_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let root_run_id = existing_root
+    anyhow::ensure!(
+        workflow_run_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+        "invalid workflow run id"
+    );
+    let existing = state.workflows.get_workflow_run(&workflow_run_id)?;
+    if let Some(run) = &existing {
+        anyhow::ensure!(
+            parent_workflow_run_id.is_none()
+                && run["requester_id"] == requester_id
+                && run["department_id"] == department_id
+                && run["definition_id"] == definition_id
+                && run["definition_version"] == def.version
+                && run["args"] == args
+                && run["state"] != "running",
+            "workflow run conflict"
+        );
+        if run["state"] == "completed" {
+            return Ok(run.clone());
+        }
+    }
+    let root_run_id = existing
+        .as_ref()
+        .and_then(|run| run["root_run_id"].as_str())
         .and_then(|s| s.parse::<Uuid>().ok())
         .unwrap_or_else(Uuid::new_v4);
 
@@ -1102,26 +1156,56 @@ pub async fn execute_published_workflow(
     std::fs::create_dir_all(&scratch_dir)?;
 
     let now = now_ms();
-    state.workflows.conn.lock().execute(
+    {
+        let mut conn = state.workflows.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(parent) = parent_workflow_run_id {
+            let valid: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE workflow_run_id=? AND department_id=?
+                 AND definition_id=? AND definition_version=? AND args_json=? AND state IN ('cancelled','failed','needs_review'))",
+                params![parent, department_id, definition_id, def.version, args.to_string()], |r| r.get(0))?;
+            anyhow::ensure!(valid, "incompatible workflow parent");
+        }
+        let changed = tx.execute(
         "INSERT INTO workflow_runs(
             workflow_run_id, root_run_id, definition_id, definition_version,
             department_id, requester_id, current_phase, journal_path,
-            args_json, state, result_json, created_at_ms, updated_at_ms
-         ) VALUES(?1,?2,?3,?4,?5,?6,NULL,?7,?8,'running',NULL,?9,?9)
+            args_json, state, result_json, created_at_ms, updated_at_ms, parent_workflow_run_id
+         ) VALUES(?1,?2,?3,?4,?5,?6,NULL,?7,?8,'running',NULL,?9,?9,?10)
          ON CONFLICT(workflow_run_id) DO UPDATE SET
-            state='running', updated_at_ms=excluded.updated_at_ms",
-        params![
-            workflow_run_id,
-            root_run_id.to_string(),
-            def.definition_id,
-            def.version,
-            def.department_id,
-            requester_id,
-            journal_path.to_string_lossy().to_string(),
-            args.to_string(),
-            now,
-        ],
-    )?;
+            state='running', updated_at_ms=excluded.updated_at_ms
+            WHERE ?11 AND workflow_runs.state NOT IN ('running','completed')",
+            params![
+                workflow_run_id,
+                root_run_id.to_string(),
+                def.definition_id,
+                def.version,
+                def.department_id,
+                requester_id,
+                journal_path.to_string_lossy().to_string(),
+                args.to_string(),
+                now,
+                parent_workflow_run_id,
+                existing.is_some(),
+            ],
+        )?;
+
+        anyhow::ensure!(changed == 1, "workflow run conflict");
+        if let Some(parent) = parent_workflow_run_id {
+            tx.execute(
+                "INSERT INTO workflow_step_ledger(
+                    workflow_run_id, step_key, child_run_id, job_code, agent_id, input_digest, output_json,
+                    status, model_turn_status, run_state, verified, evidence_json, external_receipt,
+                    tokens_used, duration_ms, recorded_at_ms)
+                 SELECT ?1, step_key, child_run_id, job_code, agent_id, input_digest, output_json,
+                    'completed', model_turn_status, run_state, verified, evidence_json, external_receipt,
+                    tokens_used, duration_ms, recorded_at_ms
+                 FROM workflow_step_ledger WHERE workflow_run_id=?2
+                    AND (status='completed' OR length(trim(external_receipt))>0)",
+                params![workflow_run_id, parent])?;
+        }
+        tx.commit()?;
+    }
 
     let max_agent_calls = def
         .budget
@@ -1185,6 +1269,18 @@ pub async fn execute_published_workflow(
         Err(err) => ("failed", Some(json!({ "error": err.to_string() }))),
     };
 
+    // A script calling complete() cannot override a failed evidence check.
+    let rejected: bool = state.workflows.conn.lock().query_row(
+        "SELECT EXISTS(SELECT 1 FROM workflow_step_ledger WHERE workflow_run_id=?
+            AND (status='needs_review' OR verified=0))",
+        [&workflow_run_id],
+        |r| r.get(0),
+    )?;
+    let final_state = if rejected && final_state == "completed" {
+        "needs_review"
+    } else {
+        final_state
+    };
     if final_state == "completed"
         && let Some(items) = result_json
             .as_ref()
@@ -1548,7 +1644,7 @@ async fn resume_workflow_run_handler(
     let def_id = run["definition_id"].as_str().unwrap_or_default().to_string();
     let version = run["definition_version"].as_i64();
     let args = run["args"].clone();
-    let out = execute_published_workflow(
+    let out = execute_published_workflow_with_parent(
         &state,
         &dept,
         &def_id,
@@ -1556,6 +1652,7 @@ async fn resume_workflow_run_handler(
         &caller.id,
         if args.is_null() { json!({}) } else { args },
         None,
+        Some(&run_id),
     )
     .await
     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;

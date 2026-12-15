@@ -130,6 +130,8 @@ pub struct BotMessageReplyRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotThreadReadRequest {
+    #[serde(default)]
+    pub session_id: String,
     pub caller_principal_id: String,
     pub caller_agent_id: Option<String>,
     pub conversation_id: String,

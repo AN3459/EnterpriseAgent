@@ -719,7 +719,7 @@ async fn diagnose_agent(
         baseline_sha = Some(sha);
         branch = Some("main".into());
     }
-    let has_gitea_cred = s.mcp_hub.gitea_git_credentials(&agent_id).is_some();
+    let has_gitea_cred = s.resolve_git_relay_creds(&agent_id).is_some();
     let report = run_diagnostic_probe(
         &s,
         DiagnosticTarget {
@@ -767,7 +767,7 @@ async fn diagnose_session(
     let has_gitea_cred = meta
         .agent_id
         .as_deref()
-        .is_some_and(|aid| s.mcp_hub.gitea_git_credentials(aid).is_some());
+        .is_some_and(|aid| s.resolve_git_relay_creds(aid).is_some());
     let report = run_diagnostic_probe(
         &s,
         DiagnosticTarget {

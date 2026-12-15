@@ -752,6 +752,7 @@ pub async fn ensure_group_worker_session(
             tool_policy_revision: None,
             tool_authz_check: None,
             git_push_authz: None,
+            git_relay_creds: None,
             require_sandbox: department.is_some()
                 && (cfg!(target_os = "macos") || cfg!(target_os = "windows")),
         },

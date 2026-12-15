@@ -953,3 +953,283 @@ async fn remote_git_push_approval_binding_expiry_sha_change_and_protected_branch
 
     server.abort();
 }
+
+#[tokio::test]
+async fn department_git_relay_resolves_from_service_identity_without_legacy_mcp_hub() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = GatewayState::initialize(dir.path().to_path_buf(), None).unwrap();
+    state.config.write().provider = ProviderConfig::mock_default();
+    let base = start_gateway(state.clone()).await;
+
+    let sys = signed_client(&state, "usr_alice");
+    let (dept_id, dev_id, _) = setup_eng_dept(&sys, &base, None, "dev").await;
+
+    // Confirm legacy mcp_hub has zero per-bot credentials for dev_id
+    assert!(state.mcp_hub.gitea_git_credentials(&dev_id).is_none());
+    assert!(state.resolve_git_relay_creds(&dev_id).is_none());
+
+    // Register a department-owned BuiltinGitea server (NOT a legacy agent server)
+    ea_mcp::store::McpStore::open(&dir.path().join("enterprise_agent.db"))
+        .unwrap()
+        .save(&ea_protocol::McpServerRecord {
+            id: "dept_srv_gitea".into(),
+            owner_agent_id: None,
+            owner_department_id: Some(dept_id.clone()),
+            preset_id: Some("gitea".into()),
+            account_identity: Some("dept-git-bot".into()),
+            name: "Dept Gitea".into(),
+            enabled: true,
+            spec: ea_protocol::McpTransportSpec::BuiltinGitea {
+                base_url: "https://gitea.dept.example/forge".into(),
+                access_token: String::new(),
+                account_login: "dept-git-bot".into(),
+                default_owner: "team".into(),
+                account_email: "git-bot@dept.example".into(),
+                require_write_approval: true,
+            },
+            created_at_ms: ea_protocol::now_ms(),
+        })
+        .unwrap();
+
+    let ident: Value = sys
+        .post(format!("{base}/api/departments/{dept_id}/identities"))
+        .json(&json!({
+            "provider": "gitea",
+            "external_ref": "dept-git-bot",
+            "display_label": "Platform Gitea Identity",
+            "default_mailbox": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let identity_id = ident["identity_id"].as_str().unwrap();
+
+    let conn: Value = sys
+        .post(format!("{base}/api/departments/{dept_id}/connectors"))
+        .json(&json!({
+            "identity_id": identity_id,
+            "mcp_server_id": "dept_srv_gitea",
+            "ceiling": [
+                { "action": "git_push", "resource": "team/demo", "may_write": true }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let connector_id = conn["connector_id"].as_str().unwrap();
+
+    let grant: Value = sys
+        .post(format!(
+            "{base}/api/departments/{dept_id}/connectors/{connector_id}/grants"
+        ))
+        .json(&json!({
+            "agent_id": dev_id,
+            "action": "git_push",
+            "resource": "team/demo",
+            "expires_at_ms": ea_protocol::now_ms() + 60_000,
+            "leader_only": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let grant_id = grant["grant_id"].as_str().unwrap();
+
+    assert!(state.resolve_git_relay_creds(&dev_id).is_none());
+    let auth = state
+        .agent_store
+        .create_auth_session("usr_alice", false, "session_token")
+        .unwrap();
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-ea-session-token", auth.session_token.parse().unwrap());
+    state
+        .rotate_department_git(
+            &headers,
+            &dept_id,
+            connector_id,
+            1,
+            "dept-git-bot",
+            "dept_gitea_tok_xyz".into(),
+            ea_protocol::now_ms() + 60_000,
+        )
+        .unwrap();
+
+    // Still absent from legacy mcp_hub, yet resolved cleanly via department service identity!
+    assert!(state.mcp_hub.gitea_git_credentials(&dev_id).is_none());
+    let creds = state
+        .resolve_git_relay_creds(&dev_id)
+        .expect("department service identity must resolve git relay creds");
+    assert_eq!(creds.base_url, "https://gitea.dept.example/forge");
+    assert_eq!(creds.account_login, "dept-git-bot");
+    assert_eq!(creds.access_token, "dept_gitea_tok_xyz");
+    assert!(creds.require_write_approval);
+    assert_eq!(creds.allowed_repos, vec!["team/demo".to_string()]);
+
+    // Workspace diagnostic check also sees Gitea credentials enabled
+    sys.put(format!("{base}/api/agents/{dev_id}/workspace-config"))
+        .json(&json!({
+            "workspace_kind": "managed_git_repo",
+            "allow_remote_git": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let diag: WorkspaceDiagnosticReport = sys
+        .post(format!("{base}/api/agents/{dev_id}/workspace/diagnose"))
+        .json(&json!({ "probe_write": false }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        diag.checks
+            .iter()
+            .any(|c| c.id == "remote_git_authz" && c.status == "pass")
+    );
+
+    // Revoking the department grant immediately disables Git relay credentials
+    let rev = sys
+        .delete(format!(
+            "{base}/api/departments/{dept_id}/connectors/{connector_id}/grants/{grant_id}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev.status(), StatusCode::NO_CONTENT);
+    assert!(state.resolve_git_relay_creds(&dev_id).is_none());
+}
+
+#[tokio::test]
+async fn pinned_baseline_ref_enforces_exact_source_commit_on_project_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "Tester"]);
+    run_git(&["config", "user.email", "tester@example.com"]);
+    std::fs::write(repo_dir.path().join("README.md"), "v1\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-m", "v1"]);
+    let sha1 = run_git(&["rev-parse", "HEAD"]);
+
+    let proj_root_canon = dunce::canonicalize(repo_dir.path()).unwrap();
+    let state = GatewayState::initialize(dir.path().to_path_buf(), None).unwrap();
+    {
+        let mut cfg = state.config.write();
+        cfg.provider = ProviderConfig::mock_default();
+        cfg.workspace_roots = vec![proj_root_canon.clone()];
+    }
+    let base = start_gateway(state.clone()).await;
+
+    let sys = signed_client(&state, "usr_alice");
+
+    let (dept_id, bot_id, _) = setup_eng_dept(&sys, &base, None, "dev").await;
+
+    let roots: Vec<Value> = sys
+        .get(format!("{base}/api/project-roots"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(roots.len(), 1);
+    let resource_id = roots[0]["resource_id"].as_str().unwrap().to_string();
+
+    let created: Value = sys
+        .post(format!("{base}/api/departments/{dept_id}/projects"))
+        .json(&json!({
+            "resource_id": resource_id,
+            "name": "Core App",
+            "write_policy": "publish_via_copy",
+            "agents": [&bot_id],
+            "members": [
+                { "principal_id": "usr_alice", "role": "owner" },
+                { "principal_id": "usr_bob", "role": "editor" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project_id = created["project_id"].as_str().unwrap().to_string();
+
+    // Configure pinned_baseline_ref = sha1 on the bot -> session creation succeeds at sha1
+    sys.put(format!("{base}/api/agents/{bot_id}/workspace-config"))
+        .json(&json!({
+            "workspace_kind": "authorized_project_copy",
+            "default_project_id": project_id,
+            "pinned_baseline_ref": sha1
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let ok_resp = sys
+        .post(format!("{base}/api/agents/{bot_id}/sessions"))
+        .json(&json!({ "project_id": project_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+
+    // Advance source repo HEAD to sha2 -> subsequent checkout must fail with pinned_baseline_ref mismatch
+    std::fs::write(repo_dir.path().join("README.md"), "v2\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-m", "v2"]);
+
+    let fail_resp = sys
+        .post(format!("{base}/api/agents/{bot_id}/sessions"))
+        .json(&json!({ "project_id": project_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(fail_resp.status(), StatusCode::OK);
+    let err_body = fail_resp.text().await.unwrap();
+    assert!(
+        err_body.contains("pinned_baseline_ref mismatch"),
+        "expected pinned_baseline_ref mismatch error, got: {err_body}"
+    );
+}

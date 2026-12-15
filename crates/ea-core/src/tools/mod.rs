@@ -100,6 +100,21 @@ pub type ApprovalNotifyFn = Arc<dyn Fn(ApprovalNotice) + Send + Sync>;
 /// discovery, and subagent/routine step. Returns `Err(reason)` when blocked.
 pub type ToolAuthzFn = Arc<dyn Fn(&str, &Value) -> Result<(), String> + Send + Sync>;
 
+#[derive(Clone)]
+pub struct GitRelayCreds {
+    pub base_url: String,
+    pub account_login: String,
+    pub access_token: String,
+    pub require_write_approval: bool,
+    pub allowed_repos: Vec<String>,
+    pub protected_refs: Vec<String>,
+    pub expires_at_ms: Option<i64>,
+    pub max_pushes: Option<usize>,
+}
+
+/// Live credential lookup for the host Git HTTP relay (department service identity or legacy bot).
+pub type GitRelayCredsFn = Arc<dyn Fn() -> Option<GitRelayCreds> + Send + Sync>;
+
 /// Live server-side remote Git push approval verifier evaluated by the host Git relay.
 /// Arguments: `(repo, target_ref, new_sha)`.
 /// - `Ok(true)`: valid SHA-bound approval ticket consumed; proceed immediately.
@@ -155,6 +170,8 @@ pub struct ToolExecEnv {
     pub tool_authz_check: Option<ToolAuthzFn>,
     /// Live host-side remote Git push ticket validator for sandboxed `git push`.
     pub git_push_authz: Option<GitPushAuthzFn>,
+    /// Live Git relay credentials resolved from department service identity or legacy bot MCP config.
+    pub git_relay_creds: Option<GitRelayCredsFn>,
     /// Refuse shell/PTY execution when mandatory OS sandboxing is unavailable.
     pub require_sandbox: bool,
     pub emit: EmitFn,
@@ -610,6 +627,7 @@ pub(crate) mod tests {
             allowed_tool_names: None,
             tool_authz_check: None,
             git_push_authz: None,
+            git_relay_creds: None,
             require_sandbox: false,
             emit,
             request_approval: req_apr,

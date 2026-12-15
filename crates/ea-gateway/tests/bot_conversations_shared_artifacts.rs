@@ -22,6 +22,9 @@ use serde_json::{Value, json};
 
 #[derive(Default)]
 struct StageETestTrace {
+    notice: tokio::sync::Notify,
+    release_notice: tokio::sync::Notify,
+    notice_text: Mutex<String>,
     qa_msg1_reads: Mutex<Vec<String>>,
     qa_msg3_reads: Mutex<Vec<String>>,
     qa_msg1_exec_count: AtomicUsize,
@@ -98,7 +101,12 @@ async fn serve_stage_e_llm(trace: Arc<StageETestTrace>, call_counter: Arc<Atomic
                 let tool_count = turn_tools.len();
                 let idx = call_counter.fetch_add(1, Ordering::SeqCst);
 
-                let delta = if user_text.contains("EA-142 Dev start") {
+                let delta = if user_text.contains("FYI_SCOPE") {
+                    *trace.notice_text.lock() = user_text.clone();
+                    trace.notice.notify_one();
+                    trace.release_notice.notified().await;
+                    json!({"content":"received"})
+                } else if user_text.contains("EA-142 Dev start") {
                     match tool_count {
                         0 => tool_call_delta(
                             &format!("call_{idx}"),
@@ -506,6 +514,7 @@ async fn drain_until_idle(state: &Arc<GatewayState>, expected_min_messages: usiz
         if let Ok(detail) = state
             .bot_router
             .read_bot_thread(BotThreadReadRequest {
+                session_id: String::new(),
                 caller_principal_id: "usr_alice".to_string(),
                 caller_agent_id: None,
                 conversation_id: conv_id.to_string(),
@@ -1133,4 +1142,192 @@ async fn stage_e_collab_policy_budget_archived_target_idempotency_and_retry() {
         .await
         .unwrap();
     assert_eq!(retry_resp["status"], "queued");
+}
+
+#[tokio::test]
+async fn project_scoped_shared_paths_conversations_and_drain() {
+    let data = tempfile::tempdir().unwrap();
+    let roots = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let state = GatewayState::initialize(data.path().into(), None).unwrap();
+    state.config.write().workspace_roots = roots
+        .iter()
+        .map(|d| dunce::canonicalize(d.path()).unwrap())
+        .collect();
+    let trace = Arc::new(StageETestTrace::default());
+    let endpoint = serve_stage_e_llm(trace.clone(), Arc::new(AtomicUsize::new(0))).await;
+    state.config.write().provider = ProviderConfig {
+        base_url: endpoint,
+        ..ProviderConfig::mac_studio_qwen_template()
+    };
+    let base = start_gateway(state.clone()).await;
+    let sys = signed_client(&state, "usr_alice");
+    let (dept, _, dev, qa) = setup_dept_dev_qa(&sys, &base).await;
+    let roots: Vec<Value> = sys
+        .get(format!("{base}/api/project-roots"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut sessions = Vec::new();
+    let mut entries = Vec::new();
+    for root in roots {
+        let project: Value = sys
+            .post(format!("{base}/api/departments/{dept}/projects"))
+            .json(&json!({"resource_id":root["resource_id"],"agents":[dev,qa],
+                "members":[{"principal_id":"usr_alice","role":"owner"}]}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let session: Value = sys
+            .post(format!("{base}/api/agents/{dev}/sessions"))
+            .json(&json!({"project_id":project["project_id"]}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sid = session["session_id"].as_str().unwrap().to_owned();
+        let entry: Value = sys
+            .post(format!("{base}/api/shared-artifacts/publish"))
+            .json(&json!({"session_id":sid,"logical_path":"shared/same.md","content":sid}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(entry["version"], 1);
+        let list: Vec<Value> = sys
+            .get(format!("{base}/api/shared-artifacts?session_id={sid}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["project_id"], project["project_id"]);
+        entries.push(entry["entry_id"].as_str().unwrap().to_owned());
+        sessions.push(sid);
+    }
+    assert_eq!(sessions.len(), 2);
+    assert_ne!(entries[0], entries[1]);
+    let (a, b) = (&sessions[0], &sessions[1]);
+    let path = format!("{base}/api/shared-artifacts/{}/versions/1", entries[0]);
+    assert!(
+        sys.get(format!("{path}?session_id={a}"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    for other in [b.as_str(), ""] {
+        assert!(
+            sys.get(format!("{path}?session_id={other}"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_client_error()
+        );
+    }
+    let msg: Value = sys.post(format!("{base}/api/bot-conversations/_new/messages"))
+        .json(&json!({"session_id":a,"target":qa,"kind":"notice","body":"FYI_SCOPE","request_key":"m1"}))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let cid = msg["conversation_id"].as_str().unwrap();
+    let url = format!("{base}/api/bot-conversations/{cid}");
+    assert!(
+        sys.get(format!("{url}?session_id={a}"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert!(
+        sys.get(format!("{url}?session_id={b}"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_client_error()
+    );
+    assert!(
+        sys.post(format!("{url}/messages"))
+            .json(&json!({"session_id":b,"target":qa,
+        "body":"wrong project","reply_to_message_id":msg["message_id"],"request_key":"m1"}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_client_error()
+    );
+    state.set_draining(true);
+    assert_eq!(
+        bot_conversations::drain_bot_deliveries_once(&state).await,
+        0
+    );
+    state.set_draining(false);
+    assert_eq!(
+        bot_conversations::drain_bot_deliveries_once(&state).await,
+        1
+    );
+    tokio::time::timeout(Duration::from_secs(5), trace.notice.notified())
+        .await
+        .unwrap();
+    assert!(
+        trace
+            .notice_text
+            .lock()
+            .contains("Do not call bot_message_reply")
+    );
+    let db = rusqlite::Connection::open(data.path().join("enterprise_agent.db")).unwrap();
+    let did = msg["delivery_id"].as_str().unwrap();
+    let (worker,key):(String,String) = db.query_row(
+        "SELECT d.worker_session_id,r.request_key FROM bot_deliveries d JOIN task_runs r USING(run_id)
+         WHERE d.delivery_id=?", [did], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(key, format!("bc_deliv_{did}"));
+    let handle = state.ensure_session_loaded(&worker).await.unwrap();
+    handle.emit_event_msg(ea_protocol::EventMsg::TurnCompleted {
+        turn_id: "unrelated".into(),
+        usage: Default::default(),
+        end: TurnEndStatus::Completed,
+        speaker: None,
+    });
+    tokio::task::yield_now().await;
+    let status = || {
+        db.query_row(
+            "SELECT status FROM bot_deliveries WHERE delivery_id=?",
+            [did],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(status(), "processing");
+    trace.release_notice.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while status() == "processing" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(status(), "completed");
 }

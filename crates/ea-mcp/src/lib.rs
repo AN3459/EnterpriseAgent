@@ -1181,6 +1181,34 @@ impl McpHub {
         })
     }
 
+    pub fn department_git_endpoint(
+        &self,
+        department: &str,
+        server: &str,
+        identity: &str,
+    ) -> Option<String> {
+        let record = self.store.department_record(department, server).ok()??;
+        if !record.enabled
+            || record.account_identity.as_deref() != Some(identity)
+            || record.preset_id.as_deref() != Some("gitea")
+        {
+            return None;
+        }
+        store::department_hosts(&record.spec).ok()?;
+        let McpTransportSpec::BuiltinGitea {
+            base_url,
+            account_login,
+            ..
+        } = record.spec
+        else {
+            return None;
+        };
+        if !account_login.is_empty() && account_login != identity {
+            return None;
+        }
+        Some(gitea::instance_url(&base_url).ok()?.to_string())
+    }
+
     pub fn gitea_git_credentials(&self, agent_id: &str) -> Option<GiteaGitCredentials> {
         let meta = self.effective_servers().ok()?.into_iter().find(|m| {
             m.record.owner_agent_id.as_deref() == Some(agent_id)

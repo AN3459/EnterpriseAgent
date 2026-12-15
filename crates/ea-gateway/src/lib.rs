@@ -571,10 +571,27 @@ impl GatewayState {
             effective_project_id = ws_cfg.default_project_id;
         }
         if let Some(project) = &effective_project_id {
-            let dept = department_id.as_deref().ok_or_else(|| anyhow::anyhow!("Department required"))?;
-            let agent = agent_id.as_deref().ok_or_else(|| anyhow::anyhow!("Team Bot required"))?;
-            self.prepare_project(project,dept,agent,&caller.id,&session_id,&effective_cwd)
-                .map_err(|_|anyhow::anyhow!("Project unavailable"))?;
+            let dept = department_id
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("Department required"))?;
+            let agent = agent_id
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("Team Bot required"))?;
+            self.prepare_project(
+                project,
+                dept,
+                agent,
+                &caller.id,
+                &session_id,
+                &effective_cwd,
+            )
+            .map_err(|err| {
+                if err.to_string().contains("pinned_baseline_ref") {
+                    err
+                } else {
+                    anyhow::anyhow!("Project unavailable")
+                }
+            })?;
         }
         let project_id = effective_project_id;
         let effective_mode = if viewer_role == Some(ea_protocol::BotAccessRole::Viewer) {
@@ -669,9 +686,32 @@ impl GatewayState {
                 meta.caller_id.clone(),
             )
         });
-        let git_push_authz = (meta.department_id.is_some() || meta.agent_kind == Some(AgentKind::TeamBot))
-            .then(|| self.self_weak.upgrade().map(|gw| gw.build_git_push_authz_hook(meta.session_id.clone())))
-            .flatten();
+        let git_push_authz = (meta.department_id.is_some()
+            || meta.agent_kind == Some(AgentKind::TeamBot))
+        .then(|| {
+            self.self_weak
+                .upgrade()
+                .map(|gw| gw.build_git_push_authz_hook(meta.session_id.clone()))
+        })
+        .flatten();
+        let git_relay_creds = (meta.department_id.is_some()
+            || meta.agent_kind == Some(AgentKind::TeamBot))
+        .then(|| {
+            let aid = meta.agent_id.clone()?;
+            let gw = self.self_weak.clone();
+            let dept = meta.department_id.clone();
+            Some(Arc::new(move || {
+                let gw = gw.upgrade()?;
+                if gw.departments.department_of(&aid).ok()? != dept {
+                    return None;
+                }
+                if dept.is_some() && !gw.resolve_bot_workspace_config(&aid).ok()?.allow_remote_git {
+                    return None;
+                }
+                gw.resolve_git_relay_creds(&aid)
+            }) as ea_core::tools::GitRelayCredsFn)
+        })
+        .flatten();
         let require_sandbox = meta.department_id.is_some()
             || meta.agent_kind == Some(AgentKind::TeamBot)
             || cfg.enterprise.mode == ea_protocol::DeploymentMode::Enterprise;
@@ -726,6 +766,7 @@ impl GatewayState {
                 tool_policy_revision: Some(resolved_tools.policy_revision),
                 tool_authz_check,
                 git_push_authz,
+                git_relay_creds,
                 require_sandbox,
             },
             self.llm.clone(),
@@ -941,9 +982,32 @@ impl GatewayState {
                 meta.caller_id.clone(),
             )
         });
-        let git_push_authz = (meta.department_id.is_some() || meta.agent_kind == Some(AgentKind::TeamBot))
-            .then(|| self.self_weak.upgrade().map(|gw| gw.build_git_push_authz_hook(meta.session_id.clone())))
-            .flatten();
+        let git_push_authz = (meta.department_id.is_some()
+            || meta.agent_kind == Some(AgentKind::TeamBot))
+        .then(|| {
+            self.self_weak
+                .upgrade()
+                .map(|gw| gw.build_git_push_authz_hook(meta.session_id.clone()))
+        })
+        .flatten();
+        let git_relay_creds = (meta.department_id.is_some()
+            || meta.agent_kind == Some(AgentKind::TeamBot))
+        .then(|| {
+            let aid = meta.agent_id.clone()?;
+            let gw = self.self_weak.clone();
+            let dept = meta.department_id.clone();
+            Some(Arc::new(move || {
+                let gw = gw.upgrade()?;
+                if gw.departments.department_of(&aid).ok()? != dept {
+                    return None;
+                }
+                if dept.is_some() && !gw.resolve_bot_workspace_config(&aid).ok()?.allow_remote_git {
+                    return None;
+                }
+                gw.resolve_git_relay_creds(&aid)
+            }) as ea_core::tools::GitRelayCredsFn)
+        })
+        .flatten();
         let require_sandbox = meta.department_id.is_some()
             || meta.agent_kind == Some(AgentKind::TeamBot)
             || cfg.enterprise.mode == ea_protocol::DeploymentMode::Enterprise;
@@ -998,6 +1062,7 @@ impl GatewayState {
                 tool_policy_revision: Some(resolved_tools.policy_revision),
                 tool_authz_check,
                 git_push_authz,
+                git_relay_creds,
                 require_sandbox,
             },
             self.llm.clone(),

@@ -53,6 +53,24 @@ impl LlmClient for WorkflowMockLlm {
             }
         }
 
+        if prompt.contains("REPLAY_STEP_")
+            && matches!(messages.last(), Some(LlmMessage::User { .. }))
+        {
+            return Ok(LlmResponse {
+                content: String::new(),
+                reasoning_content: None,
+                tool_calls: vec![ea_llm::ToolCallSpec {
+                    id: format!("check_{}", self.calls.load(Ordering::SeqCst)),
+                    name: "run_shell".into(),
+                    arguments: json!({"command":include!("common_workflow_check.inc")}).to_string(),
+                }],
+                usage: LlmUsage {
+                    prompt_tokens: 20,
+                    completion_tokens: 10,
+                    cached_tokens: 0,
+                },
+            });
+        }
         let reply = if prompt.contains("FLOW_A_PM_SPEC") {
             json!({
                 "spec_id": "IMP-101",
@@ -488,7 +506,7 @@ async fn workflow_security_cancel_budget_unsupported_and_replay() {
         .json()
         .await
         .unwrap();
-    assert_eq!(first["state"], "completed");
+    assert_eq!(first["state"], "completed", "{first}");
     let calls_after_first = llm.calls.load(Ordering::SeqCst);
 
     let replayed: Value = alice_signed
@@ -728,7 +746,11 @@ async fn flow_a_bulk_employee_import_requirement_to_pr_with_qa_retry() {
         .await
         .unwrap();
 
-    assert_eq!(run_out["state"], "completed", "Flow A outcome: {run_out}");
+    // Model-only QA claims and a literal PR URL cannot constitute delivery.
+    assert_eq!(
+        run_out["state"], "needs_review",
+        "Flow A outcome: {run_out}"
+    );
     assert_eq!(run_out["result"]["qa_approved"], true);
     assert_eq!(
         run_out["result"]["pr_url"],
@@ -746,7 +768,7 @@ async fn flow_a_bulk_employee_import_requirement_to_pr_with_qa_retry() {
         .json()
         .await
         .unwrap();
-    assert_eq!(inspected["state"], "completed");
+    assert_eq!(inspected["state"], "needs_review");
 
     let steps = inspected["steps"].as_array().unwrap();
     assert_eq!(steps.len(), 6, "expected pm + arch + dev + qa1 + dev_fix + qa2 steps");
@@ -770,7 +792,7 @@ async fn flow_a_bulk_employee_import_requirement_to_pr_with_qa_retry() {
     }
 
     for step in steps {
-        assert_eq!(step["status"], "completed");
+        assert_eq!(step["status"], "needs_review");
         assert!(
             step["child_run_id"].as_str().is_some_and(|s| !s.is_empty()),
             "missing child_run_id on step {step}"

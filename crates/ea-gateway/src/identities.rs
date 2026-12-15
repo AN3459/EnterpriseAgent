@@ -38,7 +38,18 @@ struct ActiveService {
     client: Arc<ea_mcp::department::DepartmentHttp>,
 }
 
-pub struct Identities(Mutex<Connection>, dashmap::DashMap<String, ActiveService>);
+struct GitBinding {
+    revision: i64,
+    endpoint: String,
+    token: String,
+    expiry: i64,
+}
+
+pub struct Identities(
+    Mutex<Connection>,
+    dashmap::DashMap<String, ActiveService>,
+    dashmap::DashMap<String, GitBinding>,
+);
 impl Identities {
     pub(crate) fn open(path: &std::path::Path) -> anyhow::Result<Self> {
         let mut c = xai_sqlite_journal::JournalMode::for_db_path(path).open(path)?;
@@ -46,7 +57,7 @@ impl Identities {
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("identities.sql"))?;
         tx.commit()?;
-        Ok(Self(Mutex::new(c), Default::default()))
+        Ok(Self(Mutex::new(c), Default::default(), Default::default()))
     }
 }
 
@@ -203,7 +214,13 @@ async fn bind(
         WHERE i.department_id=?2 AND i.identity_id=?3 AND s.id=?4 AND s.enabled=1 AND i.status='active'",
         params![cid,id,req.identity_id,req.mcp_server_id]).map_err(storage)?!=1{return Err(denied())}
     for cap in req.ceiling {
-        if !key(&cap.action) || !key(&cap.resource) {
+        let repo = cap.action == "git_push"
+            && cap.resource.split_once('/').is_some_and(|(owner, name)| {
+                [owner, name]
+                    .iter()
+                    .all(|part| key(part) && !matches!(*part, "." | ".."))
+            });
+        if !key(&cap.action) || !(key(&cap.resource) || repo) {
             return Err(denied());
         }
         tx.execute(
@@ -763,5 +780,132 @@ impl GatewayState {
             },
         )
         .await
+    }
+
+    /// IT broker only. Bind a verified Git token to one connector revision in memory.
+    pub fn rotate_department_git(
+        &self,
+        admin: &HeaderMap,
+        department: &str,
+        connector: &str,
+        revision: i64,
+        account: &str,
+        token: String,
+        expiry: i64,
+    ) -> Result<()> {
+        require_it(self, admin)?;
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) || expiry <= now_ms() {
+            return Err(denied());
+        }
+        let mut conn = self.identities.0.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let server: String = tx.query_row(
+            "SELECT k.mcp_server_id FROM department_connectors k
+             JOIN service_identities i ON i.identity_id=k.identity_id AND i.department_id=k.department_id
+             JOIN departments d ON d.id=k.department_id
+             WHERE k.department_id=? AND k.connector_id=? AND k.revision=? AND i.external_ref=?
+             AND i.provider='gitea' AND i.status='active' AND k.status='active' AND d.status='active'",
+            params![department, connector, revision, account], |r| r.get(0)
+        ).map_err(|_| denied())?;
+        let endpoint = self
+            .mcp_hub
+            .department_git_endpoint(department, &server, account)
+            .ok_or_else(denied)?;
+        tx.execute(
+            "UPDATE department_connectors SET revision=revision+1 WHERE connector_id=?",
+            [connector],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        self.identities.2.insert(
+            connector.to_owned(),
+            GitBinding {
+                revision: revision + 1,
+                endpoint,
+                token,
+                expiry,
+            },
+        );
+        Ok(())
+    }
+
+    /// Resolve Git HTTP relay credentials from an active department service identity + connector
+    /// grant (never falling back to legacy personal/global Hub entries for department bots).
+    pub fn resolve_git_relay_creds(&self, agent_id: &str) -> Option<ea_core::tools::GitRelayCreds> {
+        let dept = self.departments.department_of(agent_id).ok()?;
+        if let Some(dept_id) = dept {
+            let now = now_ms();
+            let conn = self.identities.0.lock();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT k.mcp_server_id, i.external_ref, k.connector_id, g.resource_scope, g.expires_at_ms, k.revision
+                     FROM connector_grants g
+                     JOIN department_connectors k ON k.connector_id = g.connector_id
+                     JOIN service_identities i ON i.identity_id = k.identity_id AND i.department_id = k.department_id
+                     JOIN departments d ON d.id = k.department_id
+                     JOIN department_bots b ON b.agent_id=g.agent_id AND b.department_id=d.id
+                     JOIN connector_ceiling c ON c.connector_id=k.connector_id AND c.action=g.action AND c.resource_scope=g.resource_scope
+                     WHERE d.id=?1 AND g.agent_id=?2 AND b.status='active' AND d.status='active'
+                       AND i.status='active' AND k.status='active' AND g.status='active'
+                       AND (g.leader_only=0 OR d.leader_agent_id=b.agent_id)
+                       AND g.action='git_push' AND c.may_write=1
+                       AND g.approval_policy='required' AND length(trim(g.resource_scope))>0
+                       AND g.expires_at_ms>?3 ORDER BY g.grant_id",
+                )
+                .ok()?;
+            let grants = stmt
+                .query_map(params![dept_id, agent_id, now], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })
+                .ok()?;
+            for row in grants {
+                let (server, account, connector, repo, expires, revision) = row.ok()?;
+                let Some(binding) = self.identities.2.get(&connector) else {
+                    continue;
+                };
+                if binding.revision != revision
+                    || binding.expiry <= now
+                    || self
+                        .mcp_hub
+                        .department_git_endpoint(&dept_id, &server, &account)
+                        .as_ref()
+                        != Some(&binding.endpoint)
+                {
+                    continue;
+                }
+                return Some(ea_core::tools::GitRelayCreds {
+                    base_url: binding.endpoint.clone(),
+                    account_login: account,
+                    access_token: binding.token.clone(),
+                    require_write_approval: true,
+                    allowed_repos: vec![repo],
+                    protected_refs: Vec::new(),
+                    expires_at_ms: Some(expires.min(binding.expiry)),
+                    max_pushes: None,
+                });
+            }
+            return None;
+        }
+
+        let legacy = self.mcp_hub.gitea_git_credentials(agent_id)?;
+        Some(ea_core::tools::GitRelayCreds {
+            base_url: legacy.base_url,
+            account_login: legacy.account_login,
+            access_token: legacy.access_token,
+            require_write_approval: legacy.require_write_approval,
+            allowed_repos: Vec::new(),
+            protected_refs: Vec::new(),
+            expires_at_ms: None,
+            max_pushes: None,
+        })
     }
 }

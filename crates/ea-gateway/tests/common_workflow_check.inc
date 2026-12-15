@@ -1,0 +1,1 @@
+r#"mkdir -p verify && cd verify && printf '%s' '{"scripts":{"test":"node < check.js"}}' > package.json && printf '%s' 'const assert = require("node:assert"); assert.deepStrictEqual("id,name".split(","), ["id","name"]);' > check.js && npm test --offline"#

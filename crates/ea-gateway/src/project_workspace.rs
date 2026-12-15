@@ -473,6 +473,13 @@ impl GatewayState {
             "Nonempty task copy"
         );
         let _lease = self.repo_ledger.publication_lease(&self.data_dir, &root)?;
+        if let Some(expected_ref) = self
+            .resolve_bot_workspace_config(agent)?
+            .pinned_baseline_ref
+            .filter(|s| !s.trim().is_empty())
+        {
+            verify_pinned_baseline_ref(&root, &expected_ref)?;
+        }
         let mut files = vec![];
         copy_tree(&root, dest, FsPath::new(""), &mut files)?;
         let mut c = self.departments.database();
@@ -487,6 +494,39 @@ impl GatewayState {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn verify_pinned_baseline_ref(root: &FsPath, expected_ref: &str) -> anyhow::Result<()> {
+    let trimmed = expected_ref.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let rev_parse = |args: &[&str]| -> anyhow::Result<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .map_err(|e| anyhow::anyhow!("pinned_baseline_ref verification failed: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            anyhow::bail!("pinned_baseline_ref verification failed: {err}");
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let head_sha = rev_parse(&["rev-parse", "HEAD"])
+        .map_err(|e| anyhow::anyhow!("pinned_baseline_ref mismatch: {e}"))?;
+    anyhow::ensure!(
+        matches!(trimmed.len(), 40 | 64) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()),
+        "pinned_baseline_ref mismatch: full commit SHA required"
+    );
+    let target_sha = trimmed;
+    if !head_sha.eq_ignore_ascii_case(&target_sha) {
+        anyhow::bail!(
+            "pinned_baseline_ref mismatch: expected `{trimmed}` ({target_sha}), repository HEAD is `{head_sha}`"
+        );
+    }
+    Ok(())
 }
 
 fn is_safe_build_dotfile(name: &str) -> bool {
