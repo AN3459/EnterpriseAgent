@@ -78,6 +78,12 @@ edition = "2024"
 license = "Apache-2.0"
 version = "0.1.0"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"
+
 [workspace.lints.clippy]
 doc_lazy_continuation = "allow"
 doc_overindented_list_items = "allow"

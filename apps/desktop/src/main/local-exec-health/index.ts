@@ -173,6 +173,23 @@ export class LocalDaemonSupervisor {
       args.push('--data-dir', this.#dataDirOverride);
     }
 
+    const spawnedAtMs = Date.now();
+    let firstOutputAtMs: number | null = null;
+    let lastPhase = 'spawned';
+    let procExited = false;
+    let exitCode: number | null = null;
+    let exitSignal: string | null = null;
+    const recordStartupLine = (line: string) => {
+      if (firstOutputAtMs === null) {
+        firstOutputAtMs = Date.now();
+        lastPhase = 'output_received';
+      }
+      const m = /\bphase=([a-z0-9_]+)/i.exec(line);
+      if (m?.[1]) {
+        lastPhase = m[1];
+      }
+    };
+
     this.#appendLog(`spawning ${bin} ${args.join(' ')}`);
     const proc = spawn(bin, args, {
       cwd: this.#repoRoot,
@@ -184,15 +201,24 @@ export class LocalDaemonSupervisor {
 
     proc.stdout?.on('data', (chunk: Buffer) => {
       for (const line of chunk.toString('utf8').split(/\r?\n/)) {
-        if (line.trim()) this.#appendLog(line);
+        if (line.trim()) {
+          recordStartupLine(line);
+          this.#appendLog(line);
+        }
       }
     });
     proc.stderr?.on('data', (chunk: Buffer) => {
       for (const line of chunk.toString('utf8').split(/\r?\n/)) {
-        if (line.trim()) this.#appendLog(`[stderr] ${line}`);
+        if (line.trim()) {
+          recordStartupLine(line);
+          this.#appendLog(`[stderr] ${line}`);
+        }
       }
     });
     proc.on('exit', (code, signal) => {
+      procExited = true;
+      exitCode = code;
+      exitSignal = signal;
       this.#appendLog(`ea-daemon exited (code=${String(code)}, signal=${String(signal)})`);
       if (this.#proc === proc) {
         this.#proc = null;
@@ -200,8 +226,15 @@ export class LocalDaemonSupervisor {
     });
 
     for (let attempt = 0; attempt < 40; attempt += 1) {
+      if (procExited) break;
       const health = await this.checkHealth();
       if (health) {
+        const readyMs = Date.now() - spawnedAtMs;
+        this.#appendLog(
+          `daemon ready in ${readyMs}ms (attempts=${attempt + 1}, first_log_ms=${
+            firstOutputAtMs !== null ? firstOutputAtMs - spawnedAtMs : -1
+          }, last_phase=${lastPhase})`,
+        );
         this.#lastErrorKey = null;
         this.#lastErrorParams = undefined;
         return this.getDiagnostics(health);
@@ -209,6 +242,12 @@ export class LocalDaemonSupervisor {
       await new Promise((r) => setTimeout(r, 150));
     }
 
+    const totalMs = Date.now() - spawnedAtMs;
+    this.#appendLog(
+      `daemon startup failed after ${totalMs}ms (last_phase=${lastPhase}, exited=${String(
+        procExited,
+      )}, code=${String(exitCode)}, signal=${String(exitSignal)})`,
+    );
     this.#setError('daemon.errors.healthTimeout');
     return this.getDiagnostics(null);
   }

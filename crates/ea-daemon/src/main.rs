@@ -261,10 +261,16 @@ fn main() -> anyhow::Result<()> {
                 .enable_all()
                 .build()?;
             rt.block_on(async move {
+                let boot_start = std::time::Instant::now();
                 let addr = SocketAddr::new(host.trim_matches(['[', ']']).parse()?, port);
                 let state = timed!(try: info, "gateway_initialize", {
                     GatewayState::initialize(resolved_data.clone(), auth_token)
                 })?;
+                tracing::info!(
+                    phase = "gateway_ready",
+                    elapsed_ms = boot_start.elapsed().as_millis() as u64,
+                    "EnterpriseAgent daemon initialized gateway state"
+                );
                 {
                     let mut config = state.config.write();
                     let roots_from_env = std::env::var_os("EA_WORKSPACE_ROOTS").unwrap_or_default();
@@ -276,6 +282,11 @@ fn main() -> anyhow::Result<()> {
                     config.allow_private_egress_ips |= allow_private_egress;
                 }
                 state.start_background_services();
+                tracing::info!(
+                    phase = "background_started",
+                    elapsed_ms = boot_start.elapsed().as_millis() as u64,
+                    "EnterpriseAgent daemon started background services and watcher"
+                );
 
                 let scheduler_for_wake = state.scheduler.clone();
                 let _power_listener = xai_system_power::SystemPowerListener::start(move |ev| {
@@ -323,6 +334,8 @@ fn main() -> anyhow::Result<()> {
                 let listener = tokio::net::TcpListener::bind(addr).await?;
                 diag.set_connected();
                 tracing::info!(
+                    phase = "listener_bound",
+                    elapsed_ms = boot_start.elapsed().as_millis() as u64,
                     "EnterpriseAgent Daemon listening on http://{addr} (data_dir={})",
                     resolved_data.display()
                 );
