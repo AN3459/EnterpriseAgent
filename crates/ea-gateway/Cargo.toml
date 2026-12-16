@@ -6,6 +6,7 @@ license.workspace = true
 description = "Axum HTTP/WebSocket Gateway with SQLite session indexing and seq-based rollout replay"
 
 [dependencies]
+ea-computer = { path = "../ea-computer" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }

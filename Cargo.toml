@@ -63,6 +63,7 @@ members = [
     "crates/ea-protocol",
     "crates/ea-llm",
     "crates/ea-policy",
+    "crates/ea-computer",
     "crates/ea-workspace",
     "crates/ea-sandbox",
     "crates/ea-mcp",

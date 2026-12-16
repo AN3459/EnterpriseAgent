@@ -1764,3 +1764,12 @@ mod tests {
         assert_eq!(h1, h2);
     }
 }
+
+/// Kept out of the implicit catalog, including legacy pins and inherited profiles.
+pub fn requires_explicit_capability(name:&str)->bool {ea_computer::TOOLS.contains(&name)}
+pub fn computer_definitions() -> Vec<ToolDefinition> {
+ ea_computer::TOOLS.into_iter().zip([vec!["inspect"],vec!["edit_copy","export"],vec!["read","download"]]).map(|(name,ops)|ToolDefinition{
+ name:name.into(),description:"Use an assigned task alias only. Never pass text, URLs, paths, coordinates or credentials.".into(),
+ parameters:serde_json::json!({"type":"object","additionalProperties":false,"required":["target","op"],"properties":{"target":{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},"op":{"type":"string","enum":ops}}})
+ }).collect()
+}

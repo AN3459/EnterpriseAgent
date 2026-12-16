@@ -1304,6 +1304,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
+name = "ea-computer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ea-core"
 version = "0.1.0"
 dependencies = [
@@ -1314,6 +1323,7 @@ dependencies = [
  "csv",
  "dashmap",
  "dunce",
+ "ea-computer",
  "ea-extensions",
  "ea-llm",
  "ea-mcp",
@@ -1432,6 +1442,7 @@ dependencies = [
  "chrono",
  "dashmap",
  "dunce",
+ "ea-computer",
  "ea-core",
  "ea-extensions",
  "ea-llm",

@@ -128,6 +128,7 @@ impl ExecutionStore {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let _ = tx.execute("DROP TRIGGER IF EXISTS record_run_transition", []);
         tx.execute_batch(include_str!("execution.sql"))?;
+        tx.execute_batch(include_str!("desktop.sql"))?;
         for stmt in [
             "ALTER TABLE approval_requests ADD COLUMN category TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE approval_requests ADD COLUMN action_summary TEXT NOT NULL DEFAULT ''",

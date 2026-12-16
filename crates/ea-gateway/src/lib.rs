@@ -1,3 +1,4 @@
+pub mod desktop_policy;
 pub mod agents;
 pub mod attachments;
 mod office_routes;
@@ -2817,6 +2818,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/api/skills/{name}/revoke", post(routes_ext::revoke_skill))
         .route("/api/skills/{name}/restore", post(routes_ext::restore_skill))
         .merge(tool_profiles::routes())
+        .merge(desktop_policy::routes())
         .route(
             "/api/hooks",
             get(routes_ext::list_hooks).post(routes_ext::create_hook),
