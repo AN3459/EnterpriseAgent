@@ -370,62 +370,67 @@ mod tests {
         assert_eq!(start, None);
     }
 
-    /// The thread gauge tracks live threads, not a plausible constant: parking N new threads raises the sampled count by at
-    /// least N. Unrelated tests in this binary start and stop threads concurrently, so one attempt can under-observe; the
-    /// invariant must hold within a few tries.
+    /// A process-wide gauge needs a dedicated process. Other tests in this
+    /// binary can finish threads between the baseline and the second sample.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn thread_gauge_tracks_spawned_threads() {
         use std::sync::mpsc::channel;
 
         const SPAWNED: u64 = 4;
-        let mut deltas = Vec::new();
-        for _ in 0..5 {
-            let before = sample_process_memory().threads.expect("threads");
-
-            let (stop_tx, stop_rx) = channel::<()>();
-            let (ready_tx, ready_rx) = channel::<()>();
-            let stop_rx = std::sync::Arc::new(std::sync::Mutex::new(stop_rx));
-            let handles: Vec<_> = (0..SPAWNED)
-                .map(|_| {
-                    let ready = ready_tx.clone();
-                    let stop = stop_rx.clone();
-                    std::thread::spawn(move || {
-                        ready.send(()).ok();
-                        // Release the sender before parking: with the parent's copy dropped too, a thread that dies before signaling closes
-                        // the channel and errors the recv below instead of blocking it.
-                        drop(ready);
-                        // Park until released (the lock serializes the
-                        // recvs; each thread consumes one stop token).
-                        let guard = stop.lock().unwrap_or_else(|p| p.into_inner());
-                        guard.recv().ok();
-                    })
-                })
-                .collect();
-            // The parent holds no sender past this point, so a thread dying
-            // before it signals errors the recv instead of blocking it.
-            drop(ready_tx);
-            for _ in 0..SPAWNED {
-                ready_rx.recv().expect("spawned thread ready");
-            }
-
-            let during = sample_process_memory().threads.expect("threads");
-
-            for _ in 0..SPAWNED {
-                stop_tx.send(()).ok();
-            }
-            for handle in handles {
-                let _ = handle.join();
-            }
-
-            if during >= before + SPAWNED {
-                return;
-            }
-            deltas.push(during as i64 - before as i64);
+        const CHILD: &str = "XAI_TTY_THREAD_GAUGE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().expect("named libtest").to_owned();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .expect("run isolated thread gauge");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stderr.contains("thread gauge sampled"),
+                "isolated thread gauge did not pass: {stderr}"
+            );
+            return;
         }
-        panic!(
-            "thread gauge never observed the {SPAWNED} parked threads \
-             (deltas across attempts: {deltas:?})"
-        );
+        let before = sample_process_memory().threads.expect("threads");
+
+        let (stop_tx, stop_rx) = channel::<()>();
+        let (ready_tx, ready_rx) = channel::<()>();
+        let stop_rx = std::sync::Arc::new(std::sync::Mutex::new(stop_rx));
+        let handles: Vec<_> = (0..SPAWNED)
+            .map(|_| {
+                let ready = ready_tx.clone();
+                let stop = stop_rx.clone();
+                std::thread::spawn(move || {
+                    ready.send(()).ok();
+                    // Release the sender before parking: with the parent's copy dropped too, a thread that dies before signaling closes
+                    // the channel and errors the recv below instead of blocking it.
+                    drop(ready);
+                    // Park until released (the lock serializes the
+                    // recvs; each thread consumes one stop token).
+                    let guard = stop.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.recv().ok();
+                })
+            })
+            .collect();
+        // The parent holds no sender past this point, so a thread dying
+        // before it signals errors the recv instead of blocking it.
+        drop(ready_tx);
+        for _ in 0..SPAWNED {
+            ready_rx.recv().expect("spawned thread ready");
+        }
+
+        let during = sample_process_memory().threads.expect("threads");
+
+        for _ in 0..SPAWNED {
+            stop_tx.send(()).ok();
+        }
+        for handle in handles {
+            handle.join().expect("parked thread exited");
+        }
+
+        assert!(during >= before + SPAWNED, "before={before}, during={during}");
+        eprintln!("thread gauge sampled");
     }
 }
