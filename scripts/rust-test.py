@@ -150,6 +150,23 @@ def select_related_targets(repo_root: Path, meta: dict[str, Any]) -> dict[str, A
         if norm.startswith("scripts/"):
             continue
 
+        if (norm.startswith(("apps/mac-bridge/", "workers/browser/", "deploy/mac-bridge", "deploy/browser-worker", "deploy/desktop-pilot",
+                             "crates/ea-computer/", "crates/ea-gateway/src/desktop",
+                             "crates/ea-gateway/tests/desktop", "crates/ea-policy/src/computer",
+                             "crates/ea-core/src/tools/computer"))
+                or norm.endswith(("/desktop-controls.tsx", "/desktop-controls.test.tsx"))
+                or norm in {"crates/ea-gateway/src/execution_store.rs", "crates/ea-gateway/src/run_approvals.rs",
+                            "crates/ea-gateway/src/recovery.rs", "crates/ea-gateway/src/continuous_chat.rs",
+                            "crates/ea-core/src/tools/mod.rs", "crates/ea-core/src/session.rs",
+                            "crates/ea-core/src/context.rs", "crates/ea-protocol/src/lib.rs"}):
+            affected_pkgs.update(["ea-computer", "ea-core", "ea-policy", "ea-gateway"])
+            include_gateway_lib = True
+            gateway_tests.update(["desktop_policy", "desktop_scheduler", "desktop_recovery",
+                                  "tool_profile_enforcement", "continuous_chat", "durable_run_recovery",
+                                  "bot_conversations_shared_artifacts", "stage_f_workflow_pilot_e2e"])
+            if norm.startswith(("apps/", "workers/", "deploy/", "crates/ea-gateway/tests/desktop_support/")):
+                continue
+
         matched_pkg = None
         for name, pkg in packages.items():
             pkg_dir = os.path.relpath(Path(pkg["manifest_path"]).parent, repo_root).replace("\\", "/")

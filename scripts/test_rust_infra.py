@@ -27,6 +27,23 @@ cache_mod = load_module("rust_cache_report", SCRIPTS_DIR / "rust-cache-report.py
 
 
 class RustInfraTests(unittest.TestCase):
+    def test_computer_related_selection(self) -> None:
+        from unittest.mock import patch
+        runner = load_module("rust_test", SCRIPTS_DIR / "rust-test.py")
+        root = SCRIPTS_DIR.parent
+        metadata = runner.cargo_metadata(root)
+        for changed in ("crates/ea-computer/src/lib.rs", "crates/ea-gateway/src/desktop.sql",
+                        "crates/ea-gateway/tests/desktop_support/mod.rs", "workers/browser/worker.mjs",
+                        "apps/mac-bridge/Sources/ConsoleOwner.swift", "crates/ea-policy/src/computer.rs",
+                        "apps/desktop/src/renderer/components/desktop-controls.tsx"):
+            with self.subTest(changed=changed), patch.object(runner, "changed_files", return_value=[changed]):
+                result = runner.select_related_targets(root, metadata)
+                self.assertFalse(result["escalated"])
+                self.assertTrue(result["gateway_lib"])
+                self.assertTrue({"ea-core","ea-computer","ea-gateway"} <= set(result["packages"]))
+                self.assertTrue({"desktop_policy","desktop_scheduler","desktop_recovery"} <= set(result["gateway_tests"]))
+                self.assertNotIn("mod",result["gateway_tests"])
+
     def test_cache_report_deep_and_preview_are_strictly_read_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp) / "ws"
