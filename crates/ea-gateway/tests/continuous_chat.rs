@@ -584,6 +584,7 @@ async fn mutating_tool_pauses_before_execution_when_new_user_input_is_pending() 
         allowed_tool_names: None,
         tool_authz_check: None,
         git_push_authz: None,
+        computer: None,
         git_relay_creds: None,
         require_sandbox: false,
         emit: Arc::new(|_| {}),

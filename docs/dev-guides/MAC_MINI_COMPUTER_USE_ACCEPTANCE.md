@@ -27,3 +27,11 @@ cargo check --locked -p ea-gateway --jobs 4 通过。case desktop_policy 和 too
 - SwiftPM 4 项通过，覆盖健康分支、授权代次、接管、不可重复副作用日志及签名要求构造。Bridge 独立菜单、物理机文件锁、活动监测、单测试窗口签名和 AX 读回、窗口限定取图、XPC 双端签名约束与暂停接口已构建。仅允许固定测试控件。XPC challenge 仅做协议回显，尚无配对密钥交换或网关原生动作通道。未开放通用键鼠、Keynote、登录、系统授权或原始画面。锁屏无法确认时拒绝。Swift 菜单仅做编译与资源检查。
 - workers/browser 使用固定 playwright-core 和本机 Chrome。npm ci 后 npm test 2 项通过。两个真实无头进程并行访问同一合成站点，各自 Cookie 和临时文件隔离，跨站请求失败，退出目录清除。合成站点由 route 提供，未验证真实身份登录、真实下载或受管网络。读取只允许管理员指定的 HTTPS 公网源固定路径，DNS 地址固定，禁止跳转、脚本和任意上传。只接收限定格式周报。内网、认证站点和通用交互未准入。
 - 安装脚本 bash -n 通过。独立打包要求 EA_TEAM_ID、EA_SIGN_IDENTITY 与新 .app 路径，安装前校验签名和 Gatekeeper。未使用证书、未启用 LaunchAgent。默认 desktop.enabled 和 browser.enabled 均为 false。停止使用 deploy/mac-bridge.sh drain，uninstall 保留停用包和审计。
+
+## P4 工具与交付
+
+会话入口只给新建、项目明确、已有 web_fetch 的岗位按显式策略固定 browser_task。历史会话恢复必须命中独立 pin，策略版本变化需新会话。共享发布另需固定和实时 shared_publish，使用内容摘要命名与 expected_version=0，复用项目和版本 ACL。调用必须匹配人类请求者、在职岗位、运行中业务租约及部门，等待一次性审批或浏览器空位不持有前台资源。周期复核，工具失败计入 reported_error。只写别名关联的状态和摘要，不记录原始浏览器返回或模型参数。混合批次整批拒绝，直接分派和 MCP 同名调用拒绝。
+
+独立受限报表 worker 仅支持 anonymous，管理员配置的域名还需位于既有出站目录。node 和 browser/worker.mjs 需通过 IT 只读部署，后者与 ea-daemon 同级目录下的 browser 子目录匹配。不得在共享登录用户有未隔离代码时启用。原生两个工具只定义了严格协议，保持不可发现。无明确委派证明的例程、工作流、Leader 和 Bot 收件箱拒绝实时控制。尚未验证带真实业务身份的周报、Office 制作、跨 Bot 交付及发件回执，也未启用易失视觉推理。回退关闭浏览器后结束新工具会话，不重放未结步骤。
+
+分层 case ea-core 29 项通过，含混合批次拒绝与参数清除。desktop_policy、continuous_chat、bot_conversations_shared_artifacts、stage_f_workflow_pilot_e2e 合计 21 项通过。已有业务回归不证明新工具真实交付。

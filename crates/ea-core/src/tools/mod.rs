@@ -123,7 +123,9 @@ pub type GitRelayCredsFn = Arc<dyn Fn() -> Option<GitRelayCreds> + Send + Sync>;
 pub type GitPushAuthzFn =
     Arc<dyn Fn(&str, Option<&str>, Option<&str>) -> Result<bool, String> + Send + Sync>;
 
+pub mod computer;
 pub struct ToolExecEnv {
+    pub computer: Option<computer::ComputerFn>,
     pub session_id: String,
     pub turn_id: String,
     pub agent_id: Option<String>,
@@ -233,6 +235,7 @@ pub fn summarize_args(args: &Value) -> String {
 }
 
 pub struct ToolExecOutcome {
+    pub computer_status: Option<ea_computer::Status>,
     pub call: ToolCallSpec,
     pub output: String,
     pub modified_files: bool,
@@ -243,6 +246,14 @@ pub async fn execute_tool_batch(
     env: Arc<ToolExecEnv>,
     calls: Vec<ToolCallSpec>,
 ) -> Vec<ToolExecOutcome> {
+    if calls.iter().any(|c|crate::context::requires_explicit_capability(&c.name)) {
+        let reply = if calls.len()==1 { computer::execute(&env,&calls[0]).await }
+                    else { json!({"status":"denied","reason_code":"split_batch"}) };
+        return computer::safe_calls(&calls).into_iter().map(|call|ToolExecOutcome{
+            computer_status: Some(serde_json::from_value(reply["status"].clone()).unwrap_or(ea_computer::Status::Failed)),
+            call, output:reply.to_string(), modified_files:false, images:Vec::new()
+        }).collect();
+    }
     let gate = Arc::new(RwLock::new(()));
     let futs = calls.into_iter().map(|call| {
         let env = env.clone();
@@ -280,6 +291,7 @@ pub async fn execute_tool_batch(
                     speaker: env.default_speaker.clone(),
                 });
                 return ToolExecOutcome {
+                    computer_status: None,
                     call,
                     output: paused_msg,
                     modified_files: false,
@@ -295,6 +307,7 @@ pub async fn execute_tool_batch(
                     if env.cancel.is_cancelled() { "cancelled" } else { "returned" });
             }
             ToolExecOutcome {
+                computer_status: None,
                 call,
                 output,
                 modified_files,
@@ -473,6 +486,9 @@ pub(crate) async fn execute_tool_dispatch(
     call: &ToolCallSpec,
     args: &Value,
 ) -> (String, bool) {
+    if crate::context::requires_explicit_capability(&call.name) {
+        return ("BLOCKED: explicit session dispatch required".into(),false)
+    }
     let args = normalize_lenient_args(&call.name, args);
     let args = &args;
     match call.name.as_str() {
@@ -627,6 +643,7 @@ pub(crate) mod tests {
             allowed_tool_names: None,
             tool_authz_check: None,
             git_push_authz: None,
+            computer: None,
             git_relay_creds: None,
             require_sandbox: false,
             emit,
@@ -634,6 +651,25 @@ pub(crate) mod tests {
             pending_input_check: None,
             cancel: CancellationToken::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn computer_mixed_batch_never_dispatches_or_echoes_raw_args() {
+        let ws = tempfile::tempdir().unwrap();
+        let env = Arc::new(make_test_env(ws.path(),ws.path(),None,McpInheritance::None));
+        let calls = vec![
+            ToolCallSpec { id:"1".into(),name:"computer_act".into(),arguments:r#"{"target":"secret_marker","op":"edit_copy"}"#.into() },
+            ToolCallSpec { id:"2".into(),name:"write_file".into(),arguments:r#"{"path":"touched","content":"bad"}"#.into() },
+        ];
+        let results=execute_tool_batch(env.clone(),calls.clone()).await;
+        assert_eq!(results.len(),2);
+        assert!(results.iter().all(|r|r.output.contains("split_batch")&&!r.modified_files));
+        assert_eq!(results[0].call.arguments,"{}");
+        assert!(!ws.path().join("touched").exists());
+        let (blocked,_) = execute_tool_dispatch(&env,&calls[0],&json!({})).await;
+        assert!(blocked.starts_with("BLOCKED"));
+        let items=execute_tool_batch(env,vec![calls[0].clone()]).await;
+        assert!(items[0].output.contains("denied"));
     }
 
     #[tokio::test]

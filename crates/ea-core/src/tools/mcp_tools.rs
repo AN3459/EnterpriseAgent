@@ -49,6 +49,9 @@ pub(crate) async fn execute_use_tool(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
+    if crate::context::requires_explicit_capability(tool_name) {
+        return ("BLOCKED: computer tools cannot be called via MCP".into(),false)
+    }
     if tool_name.is_empty() {
         return ("use_tool error: tool_name is required".to_string(), false);
     }

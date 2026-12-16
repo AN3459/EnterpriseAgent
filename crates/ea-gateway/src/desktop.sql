@@ -54,3 +54,5 @@ CREATE TRIGGER IF NOT EXISTS desktop_revoke AFTER INSERT ON computer_policy_revi
 BEGIN
  UPDATE desktop_requests SET state='cancelled' WHERE state IN ('queued','active','reserving');
 END;
+CREATE TABLE IF NOT EXISTS desktop_pins(session_id TEXT PRIMARY KEY,revision INTEGER NOT NULL,tools TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS browser_steps(run_id TEXT NOT NULL REFERENCES task_runs,effect TEXT NOT NULL,state TEXT NOT NULL,receipt TEXT,PRIMARY KEY(run_id,effect));

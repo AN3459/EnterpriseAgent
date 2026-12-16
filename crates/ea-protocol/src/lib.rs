@@ -636,6 +636,7 @@ pub enum ApprovalCategory {
     FileWrite,
     NetworkEgress,
     ConnectorWrite,
+    ComputerAction,
 }
 
 /// Summary of an active or unmerged teammate session operating against the same Git repository.

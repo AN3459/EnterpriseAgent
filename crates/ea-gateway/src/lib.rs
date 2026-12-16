@@ -1,4 +1,5 @@
 pub mod desktop_artifacts;
+mod desktop_tools;
 pub mod desktop_scheduler;
 pub mod desktop_policy;
 pub mod agents;
@@ -674,12 +675,13 @@ impl GatewayState {
             .and_then(|_| agent_profile.as_ref().map(|a| a.skill_names.clone()));
 
         let input_feed = self.build_input_feed(&meta);
-        let resolved_tools = tool_profiles::resolve_session_tool_config(
+        let mut resolved_tools = tool_profiles::resolve_session_tool_config(
             self,
             meta.agent_id.as_deref(),
             meta.department_id.as_deref(),
             None,
         );
+        let computer = desktop_tools::bind(self, &meta, &mut resolved_tools, true);
         let tool_authz_check = self.self_weak.upgrade().map(|gw| {
             tool_profiles::build_session_tool_authz(
                 gw,
@@ -769,6 +771,7 @@ impl GatewayState {
                 tool_policy_revision: Some(resolved_tools.policy_revision),
                 tool_authz_check,
                 git_push_authz,
+                computer,
                 git_relay_creds,
                 require_sandbox,
             },
@@ -970,12 +973,13 @@ impl GatewayState {
             .as_ref()
             .and_then(|_| agent_profile.as_ref().map(|a| a.skill_names.clone()));
         let input_feed = self.build_input_feed(&meta);
-        let resolved_tools = tool_profiles::resolve_session_tool_config(
+        let mut resolved_tools = tool_profiles::resolve_session_tool_config(
             self,
             meta.agent_id.as_deref(),
             meta.department_id.as_deref(),
             Some(&meta),
         );
+        let computer = desktop_tools::bind(self, &meta, &mut resolved_tools, false);
         let tool_authz_check = self.self_weak.upgrade().map(|gw| {
             tool_profiles::build_session_tool_authz(
                 gw,
@@ -1065,6 +1069,7 @@ impl GatewayState {
                 tool_policy_revision: Some(resolved_tools.policy_revision),
                 tool_authz_check,
                 git_push_authz,
+                computer,
                 git_relay_creds,
                 require_sandbox,
             },
@@ -2963,7 +2968,7 @@ async fn capabilities_handler(
         "protocol_version": 2, "minimum_client_version": minimum,
         "negotiated_version": version.min(2),
         "continuous_chat_v1": true,
-        "protocol_features": ["continuous_chat_v1"],
+        "protocol_features": ["continuous_chat_v1", "desktop_v1"],
         "capabilities": state.agent_store.compute_capabilities(&caller),
         "features": cfg.enterprise,
         "primary_leader_agent_id":primary_leader,
@@ -3012,7 +3017,7 @@ async fn put_config_handler(
     let mut current = state.config.write();
     let mut body = body;
     let old = serde_json::json!(&*current);
-    for field in ["workspace_roots", "enterprise", "inference"] {
+    for field in ["workspace_roots", "enterprise", "inference", "desktop", "browser"] {
         if let Some(update) = body.get_mut(field) {
             if let (Some(dst), Some(src)) = (update.as_object_mut(), old[field].as_object()) {
                 for (key, value) in src {

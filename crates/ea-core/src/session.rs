@@ -170,6 +170,7 @@ pub struct SessionRuntimeConfig {
     /// Stage D: live remote Git push authorization hook.
     pub git_push_authz: Option<crate::tools::GitPushAuthzFn>,
     /// Stage D: live Git relay credentials (department service identity or legacy bot).
+    pub computer: Option<crate::tools::computer::ComputerFn>,
     pub git_relay_creds: Option<crate::tools::GitRelayCredsFn>,
     /// Stage D: enforce OS sandbox fail-closed (no unsandboxed fallback).
     pub require_sandbox: bool,
@@ -543,6 +544,7 @@ impl SessionHandle {
             runtime_cfg.tool_policy_revision,
             runtime_cfg.tool_authz_check,
             runtime_cfg.git_push_authz,
+            runtime_cfg.computer,
             runtime_cfg.git_relay_creds,
             runtime_cfg.require_sandbox,
             runtime_cfg.notification_webhook_url,
@@ -1010,6 +1012,7 @@ async fn run_session_actor(
     tool_policy_revision: Option<i64>,
     tool_authz_check: Option<crate::tools::ToolAuthzFn>,
     git_push_authz: Option<crate::tools::GitPushAuthzFn>,
+    computer: Option<crate::tools::computer::ComputerFn>,
     git_relay_creds: Option<crate::tools::GitRelayCredsFn>,
     require_sandbox: bool,
     notification_webhook_url: Option<String>,
@@ -1073,7 +1076,10 @@ async fn run_session_actor(
         String,
         Option<Arc<std::collections::HashSet<String>>>,
     ) = if let Some(ref ids) = pinned_ids {
-        let tools = crate::context::select_tool_definitions(Some(ids));
+        let mut tools = crate::context::select_tool_definitions(Some(ids));
+        if computer.is_some() {
+            tools.extend(crate::context::computer_definitions().into_iter().filter(|t|ids.contains(&t.name)));
+        }
         let variant = system_prompt_variant
             .clone()
             .unwrap_or_else(|| "scoped_v1".to_string());
@@ -1895,7 +1901,7 @@ async fn run_session_actor(
                     history.push(LlmMessage::Assistant {
                         content: resp.content,
                         reasoning_content: resp.reasoning_content,
-                        tool_calls: calls.clone(),
+                        tool_calls: crate::tools::computer::safe_calls(&calls),
                     });
                     sync_history_state(&history, &live_history, &chat_state);
 
@@ -1974,6 +1980,7 @@ async fn run_session_actor(
                         allowed_tool_names: allowed_tool_names_set.clone(),
                         tool_authz_check: tool_authz_check.clone(),
                         git_push_authz: git_push_authz.clone(),
+                        computer: computer.clone(),
                         git_relay_creds: git_relay_creds.clone(),
                         require_sandbox,
                         emit: emit.clone(),
@@ -1996,7 +2003,9 @@ async fn run_session_actor(
                     let mut frames = Vec::new();
                     for result in results {
                         workspace_touched |= result.modified_files;
-                        let is_err = result.output.starts_with("Error:")
+                        let is_err = result.output.starts_with("BLOCKED") ||
+                            result.computer_status.is_some_and(|s|s!=ea_computer::Status::Verified) ||
+                            result.output.starts_with("Error:")
                             || result.output.starts_with("error:");
                         if capture_evidence {
                             run.record_tool(ea_protocol::ToolEvidence {
