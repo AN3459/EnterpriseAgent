@@ -56,3 +56,7 @@ BEGIN
 END;
 CREATE TABLE IF NOT EXISTS desktop_pins(session_id TEXT PRIMARY KEY,revision INTEGER NOT NULL,tools TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS browser_steps(run_id TEXT NOT NULL REFERENCES task_runs,effect TEXT NOT NULL,state TEXT NOT NULL,receipt TEXT,PRIMARY KEY(run_id,effect));
+CREATE TABLE IF NOT EXISTS desktop_commands(
+ actor TEXT NOT NULL,operation TEXT NOT NULL,subject TEXT NOT NULL,command TEXT NOT NULL,reason TEXT NOT NULL,at_ms INTEGER NOT NULL,
+ PRIMARY KEY(actor,operation));
+CREATE INDEX IF NOT EXISTS by_desktop_subject ON desktop_commands(subject,command);

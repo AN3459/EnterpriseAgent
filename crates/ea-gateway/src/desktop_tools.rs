@@ -62,7 +62,7 @@ fn event(s: &GatewayState, run: &str, status: &str) -> Result<()> {
 fn live(s: &GatewayState, m: &SessionMeta, run: &str, rev: i64) -> Result<(i64, i64)> {
     let db = s.executions.db.lock();
     ensure!(desktop_policy::revision(&db)? == rev && !s.is_draining());
-    Ok(db.query_row("SELECT lease_epoch,(SELECT coalesce(max(server_seq),0) FROM session_inputs WHERE session_id=r.session_id) FROM task_runs r JOIN queue_entries q USING(run_id) WHERE r.run_id=?1 AND r.session_id=?2 AND r.agent_id=?3 AND r.requester_id=?4 AND r.department_id=?5 AND r.project_id=?6 AND r.source='human' AND r.state='running' AND q.lease_owner=?7 AND q.lease_until>?8 AND r.deadline>?8",params![run,m.session_id,m.agent_id,m.caller_id,m.department_id,m.project_id,s.executions.owner,now_ms()],|r|Ok((r.get(0)?,r.get(1)?)))?)
+    Ok(db.query_row("SELECT lease_epoch,(SELECT coalesce(max(server_seq),0) FROM session_inputs WHERE session_id=r.session_id) FROM task_runs r JOIN queue_entries q USING(run_id) WHERE r.run_id=?1 AND r.session_id=?2 AND r.agent_id=?3 AND r.requester_id=?4 AND r.department_id=?5 AND r.project_id=?6 AND NOT EXISTS(SELECT 1 FROM desktop_commands WHERE subject=r.run_id AND command IN ('stop','handoff')) AND r.source='human' AND r.state='running' AND q.lease_owner=?7 AND q.lease_until>?8 AND r.deadline>?8",params![run,m.session_id,m.agent_id,m.caller_id,m.department_id,m.project_id,s.executions.owner,now_ms()],|r|Ok((r.get(0)?,r.get(1)?)))?)
 }
 async fn execute(
     s: &Arc<GatewayState>,

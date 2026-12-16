@@ -41,6 +41,8 @@ export interface InferenceConfig {
 }
 
 export interface DaemonConfig {
+  desktop?: { enabled:boolean; host_pool:string };
+  browser?: { enabled:boolean; slots:number };
   enterprise?: EnterpriseConfig;
   inference?: InferenceConfig;
   provider: ProviderConfig;
@@ -843,7 +845,7 @@ export type DecisionKind =
   | { kind: 'allow_for_session' }
   | { kind: 'deny'; reason?: string | null };
 
-export type ApprovalCategory = 'shell_command' | 'file_write' | 'network_egress' | 'connector_write';
+export type ApprovalCategory = 'shell_command' | 'file_write' | 'network_egress' | 'connector_write' | 'computer_action';
 
 export type AttachmentKind = 'image' | 'text' | 'pdf' | 'spreadsheet' | 'presentation' | 'file';
 
@@ -2148,3 +2150,8 @@ export interface KnowledgeProposalReceipt {
   version: number;
   digest: string;
 }
+
+export type DesktopEvent = { event_id:string; run_id:string; event_seq:number; phase:string; at:number; revision:number; allowed_commands:string[] };
+export type DesktopDevice = {id:string; state:string; department:string; revision:number;seen:number};
+export type DesktopRule = {scope:string;host:string;target:string;resource:string;identity:string;enabled:boolean;mode:string;actions:string[];expires_ms:number;max_steps:number};
+export type DesktopOverview = {hosts:DesktopDevice[];browser:{enabled:boolean;slots:number};desktop:{enabled:boolean;host_pool:string};revision:number;rules:DesktopRule[];queue:{run:string;host:string;phase:string;at:number}[]};

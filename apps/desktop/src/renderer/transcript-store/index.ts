@@ -55,6 +55,7 @@ export interface ApprovalEntry {
 }
 
 export function localizeApproval(approval: ApprovalEntry, t: TranslateFn): { title: string; detail: string } {
+  if(approval.category==='computer_action') return {title:t('machine.approve'),detail:t('machine.once',{target:approval.commandOrOrigin??'',action:approval.title})};
   return approval.category === 'connector_write'
     ? formatConnectorApproval(approval.detail, approval.commandOrOrigin, t)
     : { title: approval.title, detail: approval.detail };

@@ -35,3 +35,13 @@ cargo check --locked -p ea-gateway --jobs 4 通过。case desktop_policy 和 too
 独立受限报表 worker 仅支持 anonymous，管理员配置的域名还需位于既有出站目录。node 和 browser/worker.mjs 需通过 IT 只读部署，后者与 ea-daemon 同级目录下的 browser 子目录匹配。不得在共享登录用户有未隔离代码时启用。原生两个工具只定义了严格协议，保持不可发现。无明确委派证明的例程、工作流、Leader 和 Bot 收件箱拒绝实时控制。尚未验证带真实业务身份的周报、Office 制作、跨 Bot 交付及发件回执，也未启用易失视觉推理。回退关闭浏览器后结束新工具会话，不重放未结步骤。
 
 分层 case ea-core 29 项通过，含混合批次拒绝与参数清除。desktop_policy、continuous_chat、bot_conversations_shared_artifacts、stage_f_workflow_pilot_e2e 合计 21 项通过。已有业务回归不证明新工具真实交付。
+
+## P5 管理与聊天
+
+系统管理员从设置的组织与权限进入执行设备。登记仅创建离线记录，不授予系统权限。可排空、隔离、停用、调整浏览器槽位和选择主机。使用变更原因和当前版本逐层保存规则，按会话 ID、目标和首个所选动作预览已保存策略。项目会话在原输入框上方显示最近 100 条记录，按 ID 去重，服务端只给有权的本人返回。停止与请求接管会中止该回合并转人工复核，不代表撤回已有副作用。未提供远程归还。老客户端省略 desktop 和 browser 时保留当前值。
+
+Rust 定向 11 项通过，含非管理员拒绝、重复登记和强制启用拒绝。处理停止回合时修正一次 Rust 所有权编译错误。桌面首次执行将新 Vitest 文件交给 Node，已加入 DOM 测试清单。新增回放、审批翻译及 IPC 用例。首次视觉检查发现 toast 遮挡接管操作，已将提示锚定到操作卡上方。
+
+尚缺部门和 Bot 管理者自助收窄、创建向导联动、完整模板回滚、硬件准入向导、独立核验及本机归还闭环。队列视图为请求摘要，未开放远程强制解隔离。回退先停用浏览器，结束相关活动会话并复查审批，再切换客户端。
+
+重建 daemon 53.07 秒，npm test 完成类型检查、65 项 Node、22 文件 140 项 Vitest 和构建。npm run smoke 三种模式通过，有 WebGL GL_INVALID_VALUE 警告。真实 Electron BrowserWindow 加载 AppShell，夹具提供隔离应用数据与 IPC。zh-CN、ja-JP、en-US × 浅色深色 × 1400×900 和 1080×700，共 60 张图。设备、授权、聊天、通知两种侧栏状态均检查变更区域和尺寸，修复后 toast 与接管无重叠。前台同会话已读不弹、其他会话 1 条浮层、隐藏时仅请求原生通知。未核实 OS 最终送达。截图归档 MacMini-Electron-20261216.zip 的 SHA-256 为 4aa5f4658f5e2f746cf518ac4cbed8ca66f4964ee36792824b7995a9b9a11eea。

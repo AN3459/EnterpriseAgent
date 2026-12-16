@@ -1,6 +1,7 @@
 import { GatewayHttpError } from '../../coordinator/transport/gateway-http.js';
 import type { MainArguments } from '../../shared/desktop-contracts/edges.js';
 import type {
+  DesktopEvent, DesktopOverview,
   AgentProfile,
   AgentConnectorsResponse,
   AgentConnectorsResult,
@@ -661,6 +662,17 @@ export function createBotHandlers(host: MainHandlerHost) {
         `/api/sessions/${encodeURIComponent(sessionId)}/git-remote-approvals`, body,
       ),
 
+    desktopOverview:async()=>{
+      const [hosts,policy,queue]=await Promise.all([
+        http.get<Pick<DesktopOverview,'hosts'|'browser'|'desktop'>>('/api/desktop/hosts'),
+        http.get<Pick<DesktopOverview,'revision'|'rules'>>('/api/desktop/policy'),
+        http.get<DesktopOverview['queue']>('/api/desktop/queue')]);
+      return {...hosts,...policy,queue};
+    },
+    desktopEvents:async({sessionId}:MainArguments<'desktopEvents'>)=>http.get<DesktopEvent[]>(`/api/sessions/${encodeURIComponent(sessionId)}/desktop-events`),
+    desktopCommand:async({target,id,...body}:MainArguments<'desktopCommand'>)=>http.post<{ok:boolean}>(target==='hosts'?`/api/desktop/hosts/${encodeURIComponent(id)}/commands`:`/api/runs/${encodeURIComponent(id)}/desktop-commands`,body),
+    desktopPublish:async(body:MainArguments<'desktopPublish'>)=>http.post<{revision:number}>('/api/desktop/policy',body),
+    desktopPreview:async(body:MainArguments<'desktopPreview'>)=>http.post<{verdict:string;matched_rule_ids:string[]}>('/api/desktop/preview',body),
     listGitRemoteApprovals: async ({ sessionId }: MainArguments<'listGitRemoteApprovals'>) =>
       http.get<GitRemoteApprovalView[]>(
         `/api/sessions/${encodeURIComponent(sessionId)}/git-remote-approvals`,

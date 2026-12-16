@@ -6521,3 +6521,25 @@ code,
 .sand-diff { max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .sand-diff [data-change="-"] { background: var(--sand-danger-soft); }
 .sand-diff [data-change="+"] { background: color-mix(in srgb, var(--sand-success-bright) 14%, transparent); }
+
+.ea-machine {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.ea-machine > * { flex-shrink: 0; }
+.ea-machine .ea-line { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.ea-machine .ea-fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,180px),1fr)); gap: 12px; }
+.ea-machine .ea-fields label {display:grid; gap: 5px; min-width:0;}
+.ea-machine .ea-fields .sand-input {width:100%; min-width:0;box-sizing:border-box;}
+.ea-machine input { color-scheme: inherit; }
+.ea-history {margin: 4px 16px; max-height: 140px; overflow: auto; flex-shrink:0;}
+.ea-history summary { cursor:pointer; }
+.ea-history { anchor-name: --computer-history; }
+.sand-shell:has(.ea-history) .sand-notification-toasts {
+  bottom: 276px;
+  bottom: max(120px, calc(anchor(--computer-history top, 264px) + 12px));
+}

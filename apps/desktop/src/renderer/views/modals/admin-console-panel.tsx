@@ -1,4 +1,5 @@
 import React from 'react';
+import { DesktopPanel } from '../../components/desktop-controls.js';
 import type {
   AdminOpsOverview,
   AdminSystemOverview,
@@ -39,7 +40,7 @@ import { canConfigureSystem, canCreateTeamBot } from '../../bot-config-navigatio
 import { BulkUserImportDialog } from './bulk-user-import-dialog.js';
 import { profileSaveError } from './profile-save-error.js';
 
-type Tab = 'users' | 'bots' | 'groups' | 'departments' | 'ops';
+type Tab = 'users' | 'bots' | 'groups' | 'departments' | 'ops' | 'devices';
 
 const PROFILE_FIELDS = [
   ['display_name', 'adminConsole.adminDisplayName'],
@@ -755,6 +756,7 @@ export const AdminConsolePanel: React.FC = () => {
           options={
             systemAdmin
               ? [
+                  { value: 'devices', label: t('machine.title') },
                   { value: 'users', label: t('adminConsole.adminUsers') },
                   { value: 'bots', label: t('adminConsole.adminBots') },
                   { value: 'groups', label: t('adminConsole.adminGroups') },
@@ -2672,6 +2674,7 @@ export const AdminConsolePanel: React.FC = () => {
         </div>
       )}
 
+      {systemAdmin && tab === 'devices' && <DesktopPanel />}
       {tab === 'ops' && (
         <div className="sand-admin-list" data-testid="admin-ops-panel">
           {!opsOverview ? (

@@ -247,6 +247,8 @@ export function createAccountMethods() {
     }),
     getDaemonConfig: rpcMethod<DaemonConfig>().noArgs,
     updateDaemonConfig: rpcMethod<DaemonConfig>().args({
+      desktop:rpcOptional(rpcObject({enabled:rpcBoolean(),host_pool:rpcString()})),
+      browser:rpcOptional(rpcObject({enabled:rpcBoolean(),slots:rpcNumber()})),
       enterprise: rpcOptional(rpcObject({
         mode: rpcEnum('DeploymentMode', ['legacy', 'enterprise'] as const),
         personal_agent_enabled: rpcBoolean(),

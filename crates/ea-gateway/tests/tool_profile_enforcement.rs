@@ -1053,3 +1053,23 @@ async fn stage_c_skills_governance_warnings_and_env_migration() {
         .expect("migrated binding must exist");
     assert_eq!(binding.allowed_tools, vec!["read_file", "list_dir", "search_files"]);
 }
+
+#[tokio::test]
+async fn desktop_admin_host_access_and_replay() {
+    let dir=tempfile::tempdir().unwrap();
+    let state=GatewayState::initialize(dir.path().to_path_buf(),None).unwrap();
+    let base=start_gateway(state.clone()).await;
+    let admin=signed_client(&state,"usr_alice");
+    let member=signed_client(&state,"usr_bob");
+    let body=json!({"command":"register","expected_revision":0,"operation":"one","reason":"test","department":"demo"});
+    let cmd=format!("{base}/api/desktop/hosts/mini/commands");
+    for endpoint in ["hosts","policy","queue","hosts/mini/health"] {
+        assert_eq!(member.get(format!("{base}/api/desktop/{endpoint}")).send().await.unwrap().status(),StatusCode::FORBIDDEN);
+    }
+    assert_eq!(member.post(&cmd).json(&body).send().await.unwrap().status(),StatusCode::FORBIDDEN);
+    for _ in 0..2 {assert!(admin.post(&cmd).json(&body).send().await.unwrap().status().is_success());}
+    let host:Value=admin.get(format!("{base}/api/desktop/hosts")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(host["hosts"][0]["state"],"offline");
+    assert_eq!(host["native_ready"],false);
+    assert_eq!(admin.post(&cmd).json(&json!({"command":"enable","expected_revision":1,"operation":"two","reason":"test"})).send().await.unwrap().status(),StatusCode::CONFLICT);
+}

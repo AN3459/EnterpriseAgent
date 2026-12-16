@@ -1,3 +1,4 @@
+mod desktop_routes;
 pub mod desktop_artifacts;
 mod desktop_tools;
 pub mod desktop_scheduler;
@@ -2826,6 +2827,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/api/skills/{name}/restore", post(routes_ext::restore_skill))
         .merge(tool_profiles::routes())
         .merge(desktop_policy::routes())
+        .merge(desktop_routes::routes())
         .route(
             "/api/hooks",
             get(routes_ext::list_hooks).post(routes_ext::create_hook),
@@ -2856,6 +2858,9 @@ fn inherit_endpoint_key(provider: &mut ProviderConfig, previous: &ProviderConfig
 }
 
 pub(crate) fn validate_policy(cfg: &DaemonConfig) -> anyhow::Result<()> {
+    anyhow::ensure!((1..=2).contains(&cfg.browser.slots), "Invalid browser slot limit");
+    anyhow::ensure!(!cfg.desktop.enabled, "Native input requires signed pilot admission");
+    anyhow::ensure!(!cfg.browser.enabled || !cfg.desktop.host_pool.trim().is_empty(), "Missing browser host");
     let limits = &cfg.inference;
     anyhow::ensure!(
         limits.max_in_flight > 0

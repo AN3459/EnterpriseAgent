@@ -3,6 +3,7 @@ import { rpcMethod } from '../ipc/declaration.js';
 import { externalMcpSpecField } from './integrations.js';
 import { rpcArray, rpcBoolean, rpcEnum, rpcLiteral, rpcNullable, rpcNumber, rpcObject, rpcOptional, rpcRecord, rpcString, rpcUnion, rpcUnknown } from '../ipc/schema.js';
 import type {
+  DesktopEvent, DesktopOverview,
   AgentProfile,
   AgentConnectorsResult,
   DeviceCodeChallenge,
@@ -682,6 +683,17 @@ export function createBotMethods() {
       commit_sha: nonBlankString,
       diff_summary: nonBlankString,
     }),
+    desktopOverview: rpcMethod<DesktopOverview>().noArgs,
+    desktopEvents: rpcMethod<DesktopEvent[]>().args({sessionId:nonBlankString}),
+    desktopCommand: rpcMethod<{ok:boolean}>().args({
+      target:rpcEnum('DesktopTarget',['hosts','runs'] as const), id:nonBlankString,
+      command:rpcEnum('DesktopCommand',['register','disable','isolate','drain','stop','handoff'] as const),
+      operation:nonBlankString, expected_revision:rpcNumber(),reason:nonBlankString,department:rpcOptional(nonBlankString)
+    }),
+    desktopPublish:rpcMethod<{revision:number}>().args({operation:nonBlankString,expected_revision:rpcNumber(),reason:nonBlankString,
+      rules:rpcArray(rpcObject({scope:nonBlankString,host:nonBlankString,target:nonBlankString,resource:nonBlankString,identity:nonBlankString,
+        enabled:rpcBoolean(),mode:rpcEnum('DesktopMode',['observe','confirm','dedicated_auto'] as const),actions:rpcArray(nonBlankString),expires_ms:rpcNumber(),max_steps:rpcNumber()}))}),
+    desktopPreview:rpcMethod<{verdict:string;matched_rule_ids:string[]}>().args({session_id:nonBlankString,host:nonBlankString,target:nonBlankString,op:nonBlankString}),
     listGitRemoteApprovals: rpcMethod<GitRemoteApprovalView[]>().args({
       sessionId: nonBlankString,
     }),

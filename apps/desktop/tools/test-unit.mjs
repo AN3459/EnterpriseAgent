@@ -23,6 +23,7 @@ const domSuites = [
   'stage-d-managed-git-workspace.test.tsx',
   'stage-e-bot-collab-shared-artifacts.test.tsx',
   'stage-f-workflows-knowledge-ops.test.tsx',
+  'desktop-controls.test.tsx',
 ];
 const testFiles = [
   ...readdirSync('tests')

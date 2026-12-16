@@ -9,6 +9,7 @@
  * - Floating Scroll-to-Bottom CTA (`sand-scroll-bottom-btn`)
  * - Unified Grok Bot `<ChatComposer />` with `+` picker, paste capture, staged tray, `@mention` popover
  */
+import { DesktopHistory } from '../components/desktop-controls.js';
 import { formatRoutineFinishedBody, formatTeamBotDuplicateReply } from '../../shared/i18n/notification-copy.js';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { localizeApproval } from '../transcript-store/index.js';
@@ -1418,7 +1419,7 @@ export const TranscriptStage: React.FC = () => {
                         >
                           {t('chat.allowOnce')}
                         </button>
-                        {!standingDisabled && ap.category !== 'connector_write' && (
+                        {!standingDisabled && ap.category !== 'connector_write' && ap.category !== 'computer_action' && (
                           <button
                             type="button"
                             className="sand-btn"
@@ -1523,6 +1524,7 @@ export const TranscriptStage: React.FC = () => {
         </div>
       )}
 
+      {activeSession?.project_id && currentPrincipal && <DesktopHistory key={JSON.stringify([currentPrincipal.id,activeSession.session_id])} sessionId={activeSession.session_id} />}
       <ChatComposer
         textareaRef={textareaRef}
         draft={draft}
