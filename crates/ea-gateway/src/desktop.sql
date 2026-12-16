@@ -60,3 +60,7 @@ CREATE TABLE IF NOT EXISTS desktop_commands(
  actor TEXT NOT NULL,operation TEXT NOT NULL,subject TEXT NOT NULL,command TEXT NOT NULL,reason TEXT NOT NULL,at_ms INTEGER NOT NULL,
  PRIMARY KEY(actor,operation));
 CREATE INDEX IF NOT EXISTS by_desktop_subject ON desktop_commands(subject,command);
+CREATE TRIGGER IF NOT EXISTS computer_revision_no_update BEFORE UPDATE ON computer_policy_revisions
+BEGIN SELECT RAISE(ABORT,'immutable computer policy'); END;
+CREATE TRIGGER IF NOT EXISTS computer_revision_no_delete BEFORE DELETE ON computer_policy_revisions
+BEGIN SELECT RAISE(ABORT,'immutable computer policy'); END;

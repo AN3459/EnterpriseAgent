@@ -1220,6 +1220,12 @@ async fn desktop_pins_require_registration_correct_job_and_new_session() {
             .contains("browser_task")
     );
     assert_eq!(check().await["verdict"], "allow");
+    let historical=post("desktop/preview".into(),json!({"session_id":before["session_id"],"host":"mini","target":"weekly","op":"read"})).await;
+    assert_eq!(historical["verdict"],"deny");
+    assert_eq!(historical["reason_code"],"session_rebuild_required");
+    state.config.write().browser.enabled=false;
+    assert_eq!(check().await["reason_code"],"device_unavailable");
+    state.config.write().browser.enabled=true;
     rules[3]["enabled"] = json!(false);
     post(
         "desktop/policy".into(),
@@ -1232,4 +1238,95 @@ async fn desktop_pins_require_registration_correct_job_and_new_session() {
             .to_string()
             .contains("browser_task")
     );
+}
+
+#[tokio::test]
+async fn department_admin_can_only_reduce_their_existing_ceiling() {
+    let data = tempfile::tempdir().unwrap();
+    let state = GatewayState::initialize(data.path().into(), None).unwrap();
+    let base = start_gateway(state.clone()).await;
+    let admin = signed_client(&state, "usr_alice");
+    let owner = signed_client(&state, "usr_carol");
+    let (other, dept, _, _) = setup_dept_and_bots(&admin, &base).await;
+    let url = format!("{base}/api/desktop/policy");
+    let rule = |scope: String| {
+        json!({"scope":scope,"enabled":true,"host":"mini","target":"reports",
+        "resource":"https://reports.example.test","identity":"anonymous","actions":["read","download"],
+        "max_steps":4,"expires_ms":2000000000000_i64,"mode":"dedicated_auto"})
+    };
+    let own = rule(format!("job:{dept}:office"));
+    let foreign = rule(format!("department:{other}"));
+    let payload = |n, op: &str, rules: Vec<Value>| json!({"operation":op,"reason":"scope","expected_revision":n,"rules":rules});
+    admin
+        .post(&url)
+        .json(&payload(0, "create", vec![own.clone(), foreign.clone()]))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let view: Value = owner
+        .get(&url)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(view["rules"], json!([own]));
+    assert_eq!(view["restrict_only"], true);
+    let mut lower = own.clone();
+    lower["mode"] = json!("confirm");
+    lower["actions"] = json!(["read"]);
+    for denied in [
+        vec![lower.clone(), foreign],
+        vec![rule(format!("job:{dept}:new"))],
+    ] {
+        assert_eq!(
+            owner
+                .post(&url)
+                .json(&payload(1, "bad", denied))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    for _ in 0..2 {
+        let response: Value = owner
+            .post(&url)
+            .json(&payload(1, "reduce", vec![lower.clone()]))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(response["revision"], 2);
+    }
+    assert_eq!(
+        owner
+            .post(&url)
+            .json(&payload(2, "expand", vec![own.clone()]))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let conflict = admin
+        .post(&url)
+        .json(&payload(1, "stale", vec![own]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let diff: Value = conflict.json().await.unwrap();
+    assert_eq!(diff["revision"], 2);
+    assert_eq!(diff["changed"][0]["scope"], lower["scope"]);
 }

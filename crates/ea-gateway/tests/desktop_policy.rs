@@ -3,7 +3,8 @@ use ea_policy::computer::*;
 use rusqlite::Connection;
 fn fixture() -> (Connection, Change, Vec<String>) {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(include_str!("../src/execution.sql")).unwrap();
+    db.execute_batch(include_str!("../src/execution.sql"))
+        .unwrap();
     db.execute_batch(SCHEMA).unwrap();
     let keys: Vec<String> = [
         "enterprise",
@@ -120,4 +121,62 @@ fn delegation_requires_independent_authority() {
         evaluate_computer_action(&ctx, "report", "read").verdict,
         Verdict::Deny
     );
+}
+
+#[test]
+fn simultaneous_edits_have_one_winner_and_history_cannot_be_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("policy.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(include_str!("../src/execution.sql"))
+        .unwrap();
+    db.execute_batch(SCHEMA).unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let tasks = ["owner", "it"].map(|actor| {
+        let fence = barrier.clone();
+        let mut conn = Connection::open(&path).unwrap();
+        std::thread::spawn(move || {
+            let (_, change, _) = fixture();
+            fence.wait();
+            publish(&mut conn, actor, &change).is_ok()
+        })
+    });
+    assert_eq!(
+        tasks
+            .map(|h| h.join().unwrap())
+            .into_iter()
+            .filter(|x| *x)
+            .count(),
+        1
+    );
+    assert_eq!(revision(&db).unwrap(), 1);
+    assert!(
+        db.execute("DELETE FROM computer_policy_revisions", [])
+            .is_err()
+    );
+    assert!(
+        db.execute("UPDATE computer_policy_revisions SET reason='changed'", [])
+            .is_err()
+    );
+}
+
+#[test]
+fn delegated_edits_never_drop_confirmation_or_expand_grants() {
+    let (_, v, _) = fixture();
+    let mut base = v.rules[2].clone();
+    base.mode = Mode::Confirm;
+    let mut new = base.clone();
+    new.actions.clear();
+    assert!(new.restricts(&base));
+    new.mode = Mode::Observe;
+    assert!(!new.restricts(&base));
+    new.mode = Mode::Confirm;
+    new.resource.push_str("/another");
+    assert!(!new.restricts(&base));
+    new = base.clone();
+    new.max_steps += 1;
+    assert!(!new.restricts(&base));
+    new = base.clone();
+    base.enabled = false;
+    assert!(!new.restricts(&base));
 }

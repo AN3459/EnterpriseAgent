@@ -29,6 +29,9 @@ pub struct Change {
     pub rules: Vec<Rule>,
 }
 pub fn publish(db: &mut Connection, actor: &str, v: &Change) -> Result<i64> {
+    publish_as(db, actor, v, false)
+}
+fn publish_as(db: &mut Connection, actor: &str, v: &Change, restrict: bool) -> Result<i64> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let body = serde_json::to_string(&v.rules)?;
     if let Some((rev,rules,reason,parent))=tx.query_row("SELECT revision,rules,reason,parent FROM computer_policy_revisions WHERE actor=? AND operation=?",params![actor,v.operation],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?))).optional()?{
@@ -55,6 +58,43 @@ pub fn publish(db: &mut Connection, actor: &str, v: &Change) -> Result<i64> {
                     .any(|p| rule.scope.starts_with(p) && rule.scope.len() > p.len()),
             "invalid_scope"
         );
+        ensure!(
+            rule.actions.iter().all(|a| matches!(
+                a.as_str(),
+                "read"
+                    | "inspect"
+                    | "edit_copy"
+                    | "export"
+                    | "download"
+                    | "upload"
+                    | "send"
+                    | "publish"
+                    | "delete"
+                    | "login"
+                    | "mfa"
+                    | "payment"
+            )) && [rule.host.as_str(), &rule.resource, &rule.identity]
+                .iter()
+                .all(|x| !x.is_empty()
+                    && x.len() <= 512
+                    && x.trim() == *x
+                    && !x.chars().any(char::is_control)),
+            "invalid_rule"
+        );
+        if restrict {
+            let old = tx
+                .query_row(
+                    "SELECT rule FROM computer_policy_bindings WHERE scope=? AND target=?",
+                    params![rule.scope, rule.target],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            ensure!(
+                old.and_then(|body| serde_json::from_str::<Rule>(&body).ok())
+                    .is_some_and(|o| rule.restricts(&o)),
+                "ceiling_exceeded"
+            );
+        }
         ea_computer::Intent {
             target: rule.target.clone(),
             op: "inspect".into(),
@@ -114,6 +154,7 @@ pub(crate) fn decide(
     op: &str,
     run: &str,
     steps: u32,
+    pinned: bool,
 ) -> Result<Decision> {
     let agent = m
         .agent_id
@@ -137,7 +178,8 @@ pub(crate) fn decide(
         .get(agent)?
         .and_then(|a| a.effective_role_for(&person));
     let job = s.departments.job_code_of(agent)?.unwrap_or_default();
-    let auth = !job.is_empty()
+    let auth = s.departments.department_of(agent)?.as_deref() == Some(dept)
+        && !job.is_empty()
         && m.mode == ea_protocol::AgentMode::Execute
         && role.is_some()
         && role != Some(ea_protocol::BotAccessRole::Viewer)
@@ -151,6 +193,26 @@ pub(crate) fn decide(
         format!("bot:{agent}"),
         format!("project:{project}"),
     ];
+    let browser = matches!(op, "read" | "download");
+    let cfg = s.config.read().clone();
+    let ready = !browser
+        || (cfg.browser.enabled
+            && cfg.browser.slots > 0
+            && cfg.desktop.host_pool == host
+            && crate::desktop_tools::registered(s, m, host)
+            && !s.is_draining());
+    let (live, _, _) =
+        crate::tool_profiles::resolve_live_allowed_tools(s, Some(agent), Some(dept), Some(&job));
+    let permits = |tool: &str| {
+        live.as_ref()
+            .is_some_and(|ids| ids.iter().any(|id| id == tool))
+            && (!pinned
+                || m.pinned_tool_ids
+                    .as_ref()
+                    .is_some_and(|ids| ids.iter().any(|id| id == tool)))
+    };
+    let tool_ok =
+        !browser || (permits("web_fetch") && (op != "download" || permits("shared_publish")));
     let mut db = s.executions.db.lock();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let task = format!("task:{run}");
@@ -161,7 +223,38 @@ pub(crate) fn decide(
     )? {
         keys.push(task)
     }
-    let d = resolve(&tx, &keys, target, op, auth, steps)?;
+    let mut d = resolve(&tx, &keys, target, op, auth, steps)?;
+    if browser && matches!(d.verdict, Verdict::Allow | Verdict::Ask) {
+        let current_pin = !pinned || tx.query_row(
+          "SELECT EXISTS(SELECT 1 FROM desktop_pins WHERE session_id=? AND revision=? AND tools='browser_task')",
+          params![m.session_id,revision(&tx)?], |r|r.get::<_,bool>(0))?;
+        let body: String = tx.query_row(
+            "SELECT rule FROM computer_policy_bindings WHERE scope='enterprise' AND target=?",
+            [target],
+            |r| r.get(0),
+        )?;
+        let rule: Rule = serde_json::from_str(&body)?;
+        let blocked = if !current_pin {
+            Some("session_rebuild_required")
+        } else if !tool_ok {
+            Some("tool_scope_denied")
+        } else if !ready {
+            Some("device_unavailable")
+        } else if rule.identity != "anonymous"
+            || !cfg
+                .allowed_egress_hosts
+                .iter()
+                .any(|h| rule.resource == format!("https://{h}"))
+        {
+            Some("origin_unavailable")
+        } else {
+            None
+        };
+        if let Some(reason) = blocked {
+            d.verdict = Verdict::Deny;
+            d.reason_code = reason;
+        }
+    }
     tx.execute(
         "INSERT INTO computer_decisions(session_id,revision,decision,at_ms) VALUES(?,?,?,?)",
         params![
@@ -182,30 +275,83 @@ pub(crate) fn admin(s: &GatewayState, h: &HeaderMap) -> Result<String, (StatusCo
     }
     Ok(p.id)
 }
+fn can_edit(s: &GatewayState, p: &ea_protocol::PrincipalRecord, scope: &str) -> bool {
+    if p.system_role == SystemRole::SystemAdmin {
+        return true;
+    }
+    if let Some(id) = scope.strip_prefix("bot:") {
+        let Some(d) = s.departments.department_of(id).ok().flatten() else {
+            return false;
+        };
+        return s.departments.is_department_admin(&d, p)
+            || s.agent_store
+                .get(id)
+                .ok()
+                .flatten()
+                .and_then(|a| a.effective_role_for(p))
+                .is_some_and(|r| {
+                    matches!(
+                        r,
+                        ea_protocol::BotAccessRole::Owner | ea_protocol::BotAccessRole::Manager
+                    )
+                });
+    }
+    let dept = scope
+        .strip_prefix("department:")
+        .or_else(|| scope.strip_prefix("job:")?.split_once(':').map(|(d, _)| d));
+    dept.is_some_and(|d| s.departments.is_department_admin(d, p))
+}
 async fn list(State(s): State<Arc<GatewayState>>, h: HeaderMap) -> Reply {
-    admin(&s, &h)?;
-    let db = s.executions.db.lock();
-    let read = || -> Result<Value> {
-        let rows = db
+    let p = signed(&s, &h)?;
+    let read = || -> Result<_> {
+        let mut db = s.executions.db.lock();
+        let tx = db.transaction()?;
+        let rows = tx
             .prepare("SELECT rule FROM computer_policy_bindings ORDER BY target,scope")?
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(
-            json!({"revision":revision(&db)?,"rules":rows.iter().map(|x|serde_json::from_str::<Value>(x)).collect::<Result<Vec<_>,_>>()?,"tools":ea_core::context::computer_definitions()}),
-        )
+        Ok((revision(&tx)?, rows))
     };
-    read()
-        .map(Json)
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "policy_error".into()))
+    let (version, rows) =
+        read().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "policy_error".into()))?;
+    let mut rules = vec![];
+    for body in rows {
+        let rule: Rule = serde_json::from_str(&body)
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "policy_error".into()))?;
+        if can_edit(&s, &p, &rule.scope) {
+            rules.push(rule);
+        }
+    }
+    let limited = p.system_role != SystemRole::SystemAdmin;
+    if limited && rules.is_empty() {
+        return Err((StatusCode::FORBIDDEN, "scope_denied".into()));
+    }
+    Ok(Json(
+        json!({"revision":version,"restrict_only":limited,"rules":rules,"tools":ea_core::context::computer_definitions()}),
+    ))
 }
 async fn save(State(s): State<Arc<GatewayState>>, h: HeaderMap, Json(v): Json<Change>) -> Reply {
-    let actor = admin(&s, &h)?;
+    let p = signed(&s, &h)?;
+    if v.rules.is_empty() || !v.rules.iter().all(|r| can_edit(&s, &p, &r.scope)) {
+        return Err((StatusCode::FORBIDDEN, "scope_denied".into()));
+    }
     let mut db = s.executions.db.lock();
-    publish(&mut db, &actor, &v)
+    publish_as(&mut db, &p.id, &v, p.system_role!=SystemRole::SystemAdmin)
         .map(|r| Json(json!({"revision":r})))
-        .map_err(|_| (StatusCode::CONFLICT, "refresh_policy".into()))
+        .map_err(|e|match e.to_string().as_str(){
+            "ceiling_exceeded" => (StatusCode::FORBIDDEN,"ceiling_exceeded".into()),
+            "operation_conflict"|"revision_conflict" => {
+                let changed:Vec<_>=v.rules.iter().filter(|r|db.query_row(
+                    "SELECT revision>? FROM computer_policy_bindings WHERE scope=? AND target=?",
+                    params![v.expected_revision,r.scope,r.target],|row|row.get::<_,bool>(0)).unwrap_or(false))
+                    .map(|r|json!({"scope":r.scope,"target":r.target})).collect();
+                (StatusCode::CONFLICT,json!({"reason_code":"refresh_policy","revision":revision(&db).ok(),"changed":changed}).to_string())
+            }
+            _ => (StatusCode::BAD_REQUEST,"invalid_change".into())
+        })
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Preview {
     session_id: String,
     host: String,
@@ -217,14 +363,21 @@ async fn preview(
     h: HeaderMap,
     Json(v): Json<Preview>,
 ) -> Reply {
-    admin(&s, &h)?;
+    let p = signed(&s, &h)?;
     let m = s
         .session_store
         .get(&v.session_id)
         .ok()
         .flatten()
         .ok_or((StatusCode::NOT_FOUND, "missing_session".into()))?;
-    decide(&s, &m, &v.host, &v.target, &v.op, "", 0)
+    if !m
+        .agent_id
+        .as_ref()
+        .is_some_and(|a| can_edit(&s, &p, &format!("bot:{a}")))
+    {
+        return Err((StatusCode::FORBIDDEN, "scope_denied".into()));
+    }
+    decide(&s, &m, &v.host, &v.target, &v.op, "", 0, true)
         .map(|d| Json(json!(d)))
         .map_err(|_| (StatusCode::FORBIDDEN, "scope_denied".into()))
 }

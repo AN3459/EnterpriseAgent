@@ -107,3 +107,26 @@ pub fn evaluate_computer_action(c: &Context, target: &str, effect: &str) -> Deci
     };
     d
 }
+
+impl Rule {
+    /// A delegated editor may remove capabilities, but never redirect them,
+    /// extend a grant or remove an existing confirmation requirement.
+    pub fn restricts(&self, old: &Self) -> bool {
+        let rank = |mode| match mode {
+            Mode::Observe => 0,
+            Mode::Confirm => 1,
+            Mode::DedicatedAuto => 2,
+        };
+        self.scope == old.scope
+            && self.target == old.target
+            && self.resource == old.resource
+            && self.identity == old.identity
+            && self.host == old.host
+            && (!self.enabled || old.enabled)
+            && rank(self.mode) <= rank(old.mode)
+            && self.expires_ms <= old.expires_ms
+            && self.max_steps <= old.max_steps
+            && self.actions.iter().all(|a| old.actions.contains(a))
+            && !(old.mode == Mode::Confirm && self.mode == Mode::Observe)
+    }
+}
