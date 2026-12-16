@@ -6504,3 +6504,20 @@ code,
   resize: vertical;
   box-sizing: border-box;
 }
+
+.sand-plan, .sand-delivery {
+  display: grid;
+  grid-template-columns: minmax(0,1fr);
+  gap: 6px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  padding-block: 6px;
+}
+.sand-plan { padding: 0 14px 12px; color: var(--sand-text-secondary); }
+.sand-delivery { border-top: 1px solid var(--sand-border-secondary-translucent); }
+.sand-delivery .sand-input { min-width: 0; box-sizing: border-box; width: 100%; }
+.sand-plan summary, .sand-collab-card summary { cursor: pointer; color: var(--sand-accent-bright); padding-block: 4px; }
+.sand-collab-card input[type="number"] { width: 5em; background: var(--sand-bg-secondary); color: inherit; border: 1px solid var(--sand-border-secondary-translucent); border-radius: 4px; }
+.sand-diff { max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sand-diff [data-change="-"] { background: var(--sand-danger-soft); }
+.sand-diff [data-change="+"] { background: color-mix(in srgb, var(--sand-success-bright) 14%, transparent); }

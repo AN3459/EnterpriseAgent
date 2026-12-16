@@ -1321,6 +1321,19 @@ async fn project_scoped_shared_paths_conversations_and_drain() {
         .unwrap()
     };
     assert_eq!(status(), "processing");
+    // Exercise three lease renewals on Tokio's clock while the actual worker is held.
+    let lease = || db.query_row("SELECT lease_until_ms FROM bot_deliveries WHERE delivery_id=?",
+        [did], |r| r.get::<_, i64>(0)).unwrap();
+    for _ in 0..3 {
+        let prior = lease();
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(41)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        assert!(lease() > prior);
+        assert_eq!(bot_conversations::drain_bot_deliveries_once(&state).await, 0);
+    }
     trace.release_notice.notify_one();
     tokio::time::timeout(Duration::from_secs(5), async {
         while status() == "processing" {

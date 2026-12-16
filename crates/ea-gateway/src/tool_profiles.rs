@@ -1393,7 +1393,10 @@ async fn preview_tool_profile(
     });
 
     let catalog = tool_catalog();
-    let model = state.config.read().provider.model.clone();
+    let (provider_kind, model) = {
+        let config = state.config.read();
+        (config.provider.kind, config.provider.model.clone())
+    };
 
     // Current baseline
     let (current_opt, _, current_src) = resolve_live_allowed_tools(
@@ -1485,6 +1488,7 @@ async fn preview_tool_profile(
         .unwrap_or(0);
 
     Ok(Json(ToolProfilePreviewResponse {
+        provider_kind,
         model,
         template_version: "scoped_v1".to_string(),
         schema_hash,

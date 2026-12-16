@@ -578,6 +578,7 @@ async fn stage_c_tool_profiles_wire_enforcement_preview_rbac_and_restart() {
         .json()
         .await
         .unwrap();
+    assert_eq!(vs_unrestricted["provider_kind"], json!(provider.kind));
     assert_eq!(vs_unrestricted["schema_hash"], review_hash);
 
     // Drop & restart GatewayState on same DB/data_dir -> persistence check

@@ -385,7 +385,10 @@ it('BotDetailsPane renders collab threads, delivery retry, shared preview, and r
   (runtime as unknown as { listSharedArtifacts: () => Promise<SharedEntryView[]> }).listSharedArtifacts =
     async () => [SAMPLE_SHARED];
   (runtime as unknown as { readSharedArtifactVersion: () => Promise<SharedReadResponse> }).readSharedArtifactVersion =
-    async () => SAMPLE_SHARED_READ;
+    async (_id?:string,version?:number) => version===3 ? {...SAMPLE_SHARED_READ,content:'old version'} : SAMPLE_SHARED_READ;
+  const publish = vi.spyOn(runtime,'publishSharedArtifact').mockResolvedValue({
+    entry_id:'other',version:1,path:'shared/note.md',digest:'000',byte_size:4,
+  });
   (runtime as unknown as { revokeSharedArtifact: typeof revokeSpy }).revokeSharedArtifact = revokeSpy;
   (runtime as unknown as { listDepartmentProjects: () => Promise<never[]> }).listDepartmentProjects =
     async () => [];
@@ -439,7 +442,20 @@ it('BotDetailsPane renders collab threads, delivery retry, shared preview, and r
   await act(async () => {
     retryBtn.click();
   });
-  expect(retrySpy).toHaveBeenCalledWith('bdel_failed_1');
+  expect(retrySpy).toHaveBeenCalledWith('bdel_failed_1', 'sess_stage_e_1');
+
+  await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="diff-shr_spec_1"]')!.click());
+  expect(host.querySelector('.sand-diff')?.textContent).toContain('- old version');
+  expect(host.querySelector('.sand-diff')?.textContent).toContain('+ v4: EMP-XXXX');
+  for(const [tag,value] of [['input','shared/note.md'],['textarea','note']]) {
+    const el=host.querySelector('[data-testid="bot-shared-deliverables-card"] '+tag)!;
+    await act(async()=>{
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value')!.set!.call(el,value);
+      el.dispatchEvent(new Event('input',{bubbles:true}));
+    });
+  }
+  await act(async()=>host.querySelector<HTMLButtonElement>('[data-testid="publish-shared"]')!.click());
+  expect(publish).toHaveBeenCalledWith({session_id:'sess_stage_e_1',logical_path:'shared/note.md',content:'note',expected_version:0});
 
   const previewBtn = host.querySelector('[data-testid="shared-preview-btn-shr_spec_1"]') as HTMLButtonElement;
   await act(async () => {
@@ -452,7 +468,27 @@ it('BotDetailsPane renders collab threads, delivery retry, shared preview, and r
   await act(async () => {
     revokeBtn.click();
   });
-  expect(revokeSpy).toHaveBeenCalledWith('shr_spec_1', { reason: 'revoked in UI' });
+  expect(revokeSpy).toHaveBeenCalledWith('shr_spec_1', { reason: 'revoked in UI', session_id: 'sess_stage_e_1' });
 
   await act(async () => root.unmount());
+});
+
+it('preserves session scope and version through the shared artifact IPC edge', async () => {
+  const { createBotHandlers } = await import('../../main/ipc-handlers/bots.js');
+  const http = { get: vi.fn(), post: vi.fn() };
+  const handlers = createBotHandlers({ coordinator: { http } } as never);
+  const body = { session_id: 'sess-a', logical_path: 'shared/report.md', expected_version: 2, content: 'new' };
+  await handlers.publishSharedArtifact(body);
+  expect(http.post).toHaveBeenCalledWith('/api/shared-artifacts/publish', body);
+  await handlers.readSharedArtifactVersion({ entryId: 'file', version: 2, session_id: 'sess-a' });
+  expect(http.get).toHaveBeenCalledWith('/api/shared-artifacts/file/versions/2?session_id=sess-a');
+  await handlers.listSharedArtifacts({ session_id: 'sess-b' });
+  expect(http.get).toHaveBeenCalledWith('/api/shared-artifacts?session_id=sess-b');
+});
+
+it('compares versions without dropping blank lines or duplicating common context', async () => {
+  const { lineChanges } = await import('../components/delivery-controls.js');
+  expect(lineChanges('a\n\nb','a\nx\nb')).toEqual(['- ', '+ x']);
+  expect(lineChanges('a','a\n')).toEqual(['+ ']);
+  expect(lineChanges('a','a')).toEqual([]);
 });

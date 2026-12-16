@@ -57,6 +57,7 @@ import type {
   BotConversationDetailView,
   BotCollabPolicyView,
   SharedEntryView,
+  SharedArtifactRef,
   SharedReadResponse,
   WorkflowDefinitionRecord,
   WorkflowRunRecord,
@@ -70,6 +71,7 @@ import type { MainHandlerHost } from './types.js';
 
 export function createBotHandlers(host: MainHandlerHost) {
   const { http } = host.coordinator;
+  const sessionQuery = (id?: string) => id ? `?session_id=${encodeURIComponent(id)}` : '';
   const connectorPath = (agentId: string) => `/api/agents/${encodeURIComponent(agentId)}/connectors`;
 
   return {
@@ -654,6 +656,11 @@ export function createBotHandlers(host: MainHandlerHost) {
         body,
       ),
 
+    createGitRemoteApproval: async ({ sessionId, ...body }: MainArguments<'createGitRemoteApproval'>) =>
+      http.post<GitRemoteApprovalView>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/git-remote-approvals`, body,
+      ),
+
     listGitRemoteApprovals: async ({ sessionId }: MainArguments<'listGitRemoteApprovals'>) =>
       http.get<GitRemoteApprovalView[]>(
         `/api/sessions/${encodeURIComponent(sessionId)}/git-remote-approvals`,
@@ -669,39 +676,40 @@ export function createBotHandlers(host: MainHandlerHost) {
         body,
       ),
 
-    listBotConversations: async ({
+    listBotConversations: async ({ session_id,
       departmentId,
       agentId,
     }: MainArguments<'listBotConversations'>) => {
       const qs = new URLSearchParams();
+      if (session_id) qs.set('session_id', session_id);
       if (departmentId) qs.set('department_id', departmentId);
       if (agentId) qs.set('agent_id', agentId);
       const q = qs.toString();
       return http.get<BotConversationView[]>(`/api/bot-conversations${q ? `?${q}` : ''}`);
     },
 
-    getBotConversation: async ({ conversationId }: MainArguments<'getBotConversation'>) =>
+    getBotConversation: async ({ session_id, conversationId }: MainArguments<'getBotConversation'>) =>
       http.get<BotConversationDetailView>(
-        `/api/bot-conversations/${encodeURIComponent(conversationId)}`,
+        `/api/bot-conversations/${encodeURIComponent(conversationId)}${sessionQuery(session_id)}`,
       ),
 
-    closeBotConversation: async ({ conversationId }: MainArguments<'closeBotConversation'>) =>
+    closeBotConversation: async ({ session_id, conversationId }: MainArguments<'closeBotConversation'>) =>
       http.post<{ conversation_id: string; status: string }>(
-        `/api/bot-conversations/${encodeURIComponent(conversationId)}/close`,
+        `/api/bot-conversations/${encodeURIComponent(conversationId)}/close${sessionQuery(session_id)}`,
         {},
       ),
 
-    escalateBotConversation: async ({
+    escalateBotConversation: async ({ session_id,
       conversationId,
     }: MainArguments<'escalateBotConversation'>) =>
       http.post<{ conversation_id: string; status: string }>(
-        `/api/bot-conversations/${encodeURIComponent(conversationId)}/escalate`,
+        `/api/bot-conversations/${encodeURIComponent(conversationId)}/escalate${sessionQuery(session_id)}`,
         {},
       ),
 
-    retryBotDelivery: async ({ deliveryId }: MainArguments<'retryBotDelivery'>) =>
+    retryBotDelivery: async ({ session_id, deliveryId }: MainArguments<'retryBotDelivery'>) =>
       http.post<{ delivery_id: string; status: string }>(
-        `/api/bot-deliveries/${encodeURIComponent(deliveryId)}/retry`,
+        `/api/bot-deliveries/${encodeURIComponent(deliveryId)}/retry${sessionQuery(session_id)}`,
         {},
       ),
 
@@ -719,12 +727,16 @@ export function createBotHandlers(host: MainHandlerHost) {
         { policies },
       ),
 
-    listSharedArtifacts: async ({
+    publishSharedArtifact: async (body: MainArguments<'publishSharedArtifact'>) =>
+      http.post<SharedArtifactRef>('/api/shared-artifacts/publish', body),
+
+    listSharedArtifacts: async ({ session_id,
       prefix,
       conversationId,
       taskId,
     }: MainArguments<'listSharedArtifacts'>) => {
       const qs = new URLSearchParams();
+      if (session_id) qs.set('session_id', session_id);
       if (prefix) qs.set('prefix', prefix);
       if (conversationId) qs.set('conversation_id', conversationId);
       if (taskId) qs.set('task_id', taskId);
@@ -732,12 +744,15 @@ export function createBotHandlers(host: MainHandlerHost) {
       return http.get<SharedEntryView[]>(`/api/shared-artifacts${q ? `?${q}` : ''}`);
     },
 
-    readSharedArtifactVersion: async ({
+    readSharedArtifactVersion: async ({ session_id,
       entryId,
       version,
       conversationId,
     }: MainArguments<'readSharedArtifactVersion'>) => {
-      const qs = conversationId ? `?conversation_id=${encodeURIComponent(conversationId)}` : '';
+      const query = new URLSearchParams();
+      if (session_id) query.set('session_id', session_id);
+      if (conversationId) query.set('conversation_id', conversationId);
+      const qs = query.size ? `?${query}` : '';
       return http.get<SharedReadResponse>(
         `/api/shared-artifacts/${encodeURIComponent(entryId)}/versions/${encodeURIComponent(String(version))}${qs}`,
       );

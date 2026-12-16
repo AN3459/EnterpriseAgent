@@ -790,6 +790,13 @@ async fn remote_git_push_approval_binding_expiry_sha_change_and_protected_branch
     .error_for_status()
     .unwrap();
 
+    // Incomplete requests must never consume a SHA-bound ticket.
+    for (branch, sha) in [(Some("refs/heads/ea/task-1"), None), (None, Some(sha_a.as_str()))] {
+        assert!(verify_and_consume_git_push_approval(
+            &state, &sess.session_id, "team/demo", branch, sha,
+        ).is_err());
+    }
+
     // Start mock upstream & GitRelay wired to server-side ticket check
     async fn mock_ok() -> impl IntoResponse {
         "upstream_push_ok"

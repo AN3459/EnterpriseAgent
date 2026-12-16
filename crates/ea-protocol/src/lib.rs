@@ -1546,6 +1546,7 @@ pub struct ToolProfilePreviewRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolProfilePreviewResponse {
+    pub provider_kind: ProviderKind,
     pub model: String,
     pub template_version: String,
     pub schema_hash: String,

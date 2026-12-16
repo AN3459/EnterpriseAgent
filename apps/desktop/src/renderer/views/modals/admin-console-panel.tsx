@@ -85,7 +85,24 @@ export const visibilityLabel = (
 export const AdminConsolePanel: React.FC = () => {
   const runtime = useAppRuntime();
   const state = useAppState();
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const labels: Record<string,string> = {
+    running: t('peers.running'), waiting_approval: t('peers.waitingApproval'),
+    completed: t('usage.completed'), failed: t('usage.failed'), none: t('details.none'),
+    cancelled: t('stageF.cancelled'),
+    queued: t('stageF.queued'),
+    needs_review: t('stageF.needs_review'),
+    budget_exceeded: t('stageF.budget_exceeded'),
+    present: t('stageF.present'),
+    restricted: t('stageF.restricted'),
+    healthy: t('stageF.healthy'),
+    medium: t('stageF.medium'),
+    open: t('stageF.open'),
+    dependency_advisory: t('stageF.dependency_advisory'),
+    checked: t('stageF.checked'),
+  };
+  const label = (code: string) => labels[code] ?? code;
+
   const [overview, setOverview] = React.useState<AdminSystemOverview | null>(null);
   const [departments, setDepartments] = React.useState<DepartmentView[]>(() => state.departments ?? []);
   const [opsOverview, setOpsOverview] = React.useState<AdminOpsOverview | null>(
@@ -2554,11 +2571,15 @@ export const AdminConsolePanel: React.FC = () => {
                             >
                               <div>
                                 <strong>{run.definition_id}</strong>
+                                <small style={{ overflowWrap: 'anywhere' }}>{run.workflow_run_id}</small>
+                                {run.parent_workflow_run_id && <small style={{ overflowWrap: 'anywhere' }}>
+                                  {t('stageF.parent', { id: run.parent_workflow_run_id })}
+                                </small>}
                                 <small>
                                   {t('stageF.workflowRunMeta', {
                                     version: String(run.definition_version),
-                                    tokens: String(run.tokens_used),
-                                    state: run.state,
+                                    tokens: String(run.tokens_used ?? '—'),
+                                    state: label(run.state),
                                   })}
                                 </small>
                               </div>
@@ -2593,11 +2614,26 @@ export const AdminConsolePanel: React.FC = () => {
                                       void runtime
                                         .resumeWorkflowRun?.(run.workflow_run_id)
                                         .then(() => loadDeptGovernance(dept.id))
+                                        .catch(() => setError(t('stageF.failed')))
                                         .finally(() => setSaving(false));
                                     }}
                                   >
                                     {t('stageF.resumeRunBtn')}
                                   </button>
+                                )}
+                                {['completed','cancelled','failed','needs_review','budget_exceeded'].includes(run.state) && (
+                                  <button type="button" className="sand-btn" data-size="sm"
+                                    data-testid={`rerun-wf-run-${run.workflow_run_id}`} disabled={saving}
+                                    onClick={() => {
+                                      if (!window.confirm(t('stageF.rerunConfirm'))) return;
+                                      setSaving(true);
+                                      void runtime.startDepartmentWorkflowRun({
+                                        departmentId: dept.id, definitionId: run.definition_id,
+                                        version: run.definition_version, args: run.args,
+                                      }).then(() => loadDeptGovernance(dept.id))
+                                        .catch(() => setError(t('stageF.failed')))
+                                        .finally(() => setSaving(false));
+                                    }}>{t('stageF.rerun')}</button>
                                 )}
                               </div>
                             </div>
@@ -2610,14 +2646,14 @@ export const AdminConsolePanel: React.FC = () => {
                         ) : (
                           deptMaintenanceItems.map((item) => (
                             <div
-                              key={item.item_id}
+                              key={item.item_id ?? item.item_key}
                               className="sand-stagef-row"
-                              data-testid={`dept-maint-item-${item.item_id}`}
+                              data-testid={`dept-maint-item-${item.item_id ?? item.item_key}`}
                             >
                               <div>
-                                <strong>{item.title}</strong>
+                                <strong>{item.title ?? [item.package_name, item.advisory_id].join(' · ')}</strong>
                                 <small>
-                                  {item.kind} · {item.severity} · {item.state}
+                                  {[item.kind, item.severity, item.state ?? item.status].filter(Boolean).map(label).join(' · ')}
                                 </small>
                               </div>
                             </div>
@@ -2688,6 +2724,7 @@ export const AdminConsolePanel: React.FC = () => {
                       opsOverview.queue_summary.waiting_approval_runs +
                       opsOverview.queue_summary.waiting_child_runs}
                   </strong>
+                  <small>{t('stageF.age', { ms: String(opsOverview.queue_summary.max_queue_age_ms ?? '—') })}</small>
                   <span>{t('adminConsole.opsQueueSummary')}</span>
                   <small>
                     {t('adminConsole.opsQueueStats', {
@@ -2699,7 +2736,9 @@ export const AdminConsolePanel: React.FC = () => {
                   </small>
                 </div>
                 <div className="sand-admin-stat" data-testid="ops-storage-card">
-                  <strong>{opsOverview.storage.backup_status}</strong>
+                  <strong>{label(opsOverview.storage.backup_status)}</strong>
+                  <small>{t('stageF.backup', { date: opsOverview.storage.latest_backup_at_ms == null ? '—'
+                    : new Date(opsOverview.storage.latest_backup_at_ms).toLocaleString(locale) })}</small>
                   <span>{t('adminConsole.adminOps')}</span>
                   <small>
                     {opsOverview.storage.shared_blobs_bytes !== undefined
@@ -2713,7 +2752,7 @@ export const AdminConsolePanel: React.FC = () => {
                         })
                       : t('adminConsole.opsStorageStatus', {
                           bytes: String(opsOverview.storage.db_bytes),
-                          status: opsOverview.storage.backup_status,
+                          status: label(opsOverview.storage.backup_status),
                         })}
                   </small>
                 </div>

@@ -504,13 +504,12 @@ pub fn verify_and_consume_git_push_approval(
     if now > *expires_at_ms {
         return Err("git_push_approval_expired".into());
     }
-    if let Some(sha) = new_sha
-        && !sha.is_empty()
-        && sha != approved_sha
-    {
+    if !new_sha.is_some_and(|sha| {
+        matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) && sha == approved_sha
+    }) {
         return Err("git_push_commit_sha_mismatch".into());
     }
-    if norm_ref.is_some_and(|nr| normalize_branch_ref(r_ref) != nr) {
+    if norm_ref.is_none_or(|nr| normalize_branch_ref(r_ref) != nr) {
         return Err("git_push_target_ref_mismatch".into());
     }
 

@@ -88,7 +88,7 @@ export const AppShell: React.FC = () => {
     >
       <SidebarPane />
       {state.composingNewChat ? <NewConversationStage /> : <TranscriptStage />}
-      <BotDetailsPane />
+      <BotDetailsPane key={JSON.stringify([identityKey, state.selectedAgentId, state.selectedSessionId])} />
       <NotificationCenter />
 
       {state.modal?.kind === 'command-palette' && <CommandPaletteModal />}

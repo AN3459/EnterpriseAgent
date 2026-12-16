@@ -38,7 +38,8 @@ import {
   useSessionTranscript,
   useSidebarState,
 } from '../app-runtime/index.js';
-import { canConfigureSystem, canManageTeamBot } from '../bot-config-navigation/index.js';
+import { GitRequests, PublishShared, SharedDiff } from '../components/delivery-controls.js';
+import { canApproveAgentAction, canConfigureSystem, canManageTeamBot } from '../bot-config-navigation/index.js';
 import {
   formatAttachmentBytes,
   formatAttachmentExtension,
@@ -187,10 +188,10 @@ export const BotDetailsPane: React.FC = () => {
           Promise.resolve(EMPTY_PROJECTS)
         : Promise.resolve(EMPTY_PROJECTS),
       agent?.kind === 'team_bot'
-        ? runtime.listBotConversations?.({ agentId }).catch(() => []) ?? Promise.resolve([])
+        ? runtime.listBotConversations?.({ agentId, session_id: sessionId ?? undefined }).catch(() => []) ?? Promise.resolve([])
         : Promise.resolve([]),
       agent?.kind === 'team_bot'
-        ? runtime.listSharedArtifacts?.().catch(() => []) ?? Promise.resolve([])
+        ? runtime.listSharedArtifacts?.({session_id: sessionId ?? undefined}).catch(() => []) ?? Promise.resolve([])
         : Promise.resolve([]),
       sessionId && agent?.kind === 'team_bot'
         ? runtime.searchSessionKnowledge?.(sessionId, knowledgeSearch).catch(() => []) ??
@@ -211,7 +212,7 @@ export const BotDetailsPane: React.FC = () => {
     setKnowledgeEntries(foundKnowledge ?? []);
     setKnowledgeReviews(pendingKnowledge ?? []);
     if (selectedCollabId) {
-      const detail = await runtime.getBotConversation?.(selectedCollabId).catch(() => null);
+      const detail = await runtime.getBotConversation?.(selectedCollabId, sessionId ?? undefined).catch(() => null);
       if (detail) setSelectedCollabDetail(detail);
     }
     const matchingProjects = (deptProjs ?? EMPTY_PROJECTS).filter(
@@ -1449,6 +1450,8 @@ export const BotDetailsPane: React.FC = () => {
                   </button>
                 )}
               </div>
+              {isTeamBot && activeSession.git_initialized && <GitRequests sessionId={activeSession.session_id}
+                canDecide={canTuneTeamBot || Boolean(activeBotDepartment?.can_manage) || canApproveAgentAction(activeAgent, currentPrincipal?.id ?? '')} />}
               {workspaceDiag && (
                 <div className="sand-diag-list" data-testid="bot-workspace-diag-results">
                   {workspaceDiag.checks.map((chk) => (
@@ -1631,7 +1634,7 @@ export const BotDetailsPane: React.FC = () => {
                       setSelectedCollabId(conv.conversation_id);
                       setCollabBusy(true);
                       void runtime
-                        .getBotConversation?.(conv.conversation_id)
+                        .getBotConversation?.(conv.conversation_id, activeSession?.session_id)
                         .then((d) => setSelectedCollabDetail(d ?? null))
                         .finally(() => setCollabBusy(false));
                     }}
@@ -1682,7 +1685,7 @@ export const BotDetailsPane: React.FC = () => {
                           setCollabBusy(true);
                           void runtime
                             .escalateBotConversation?.(
-                              selectedCollabDetail.conversation.conversation_id,
+                              selectedCollabDetail.conversation.conversation_id, activeSession?.session_id,
                             )
                             .then(() => loadAgentPanels())
                             .finally(() => setCollabBusy(false));
@@ -1700,7 +1703,7 @@ export const BotDetailsPane: React.FC = () => {
                           setCollabBusy(true);
                           void runtime
                             .closeBotConversation?.(
-                              selectedCollabDetail.conversation.conversation_id,
+                              selectedCollabDetail.conversation.conversation_id, activeSession?.session_id,
                             )
                             .then(() => loadAgentPanels())
                             .finally(() => setCollabBusy(false));
@@ -1732,7 +1735,7 @@ export const BotDetailsPane: React.FC = () => {
                                 .readSharedArtifactVersion?.(
                                   a.entry_id,
                                   a.version,
-                                  selectedCollabDetail.conversation.conversation_id,
+                                  selectedCollabDetail.conversation.conversation_id, activeSession?.session_id,
                                 )
                                 .then((res) => setSharedPreview(res ?? null));
                             }}
@@ -1775,7 +1778,7 @@ export const BotDetailsPane: React.FC = () => {
                             onClick={() => {
                               setCollabBusy(true);
                               void runtime
-                                .retryBotDelivery?.(d.delivery_id)
+                                .retryBotDelivery?.(d.delivery_id, activeSession?.session_id)
                                 .then(() => loadAgentPanels())
                                 .finally(() => setCollabBusy(false));
                             }}
@@ -1795,6 +1798,7 @@ export const BotDetailsPane: React.FC = () => {
             <div className="sand-workspace-meta-row">
               <strong>{t('botCollab.deliverablesTitle')}</strong>
             </div>
+            {activeSession && <PublishShared sessionId={activeSession.session_id} entries={sharedDeliverables} reload={loadAgentPanels} />}
             {sharedDeliverables.length === 0 ? (
               <span className="sand-hint">{t('botCollab.deliverablesEmpty')}</span>
             ) : (
@@ -1824,7 +1828,7 @@ export const BotDetailsPane: React.FC = () => {
                         onClick={() => {
                           setCollabBusy(true);
                           void runtime
-                            .readSharedArtifactVersion?.(entry.entry_id, entry.latest_version)
+                            .readSharedArtifactVersion?.(entry.entry_id, entry.latest_version, undefined, activeSession?.session_id)
                             .then((res) => setSharedPreview(res ?? null))
                             .finally(() => setCollabBusy(false));
                         }}
@@ -1843,7 +1847,7 @@ export const BotDetailsPane: React.FC = () => {
                           onClick={() => {
                             setCollabBusy(true);
                             void runtime
-                              .revokeSharedArtifact?.(entry.entry_id, { reason: 'revoked in UI' })
+                              .revokeSharedArtifact?.(entry.entry_id, { reason: 'revoked in UI', session_id: activeSession?.session_id })
                               .then(() => {
                                 if (sharedPreview?.entry_id === entry.entry_id) {
                                   setSharedPreview(null);
@@ -1857,6 +1861,7 @@ export const BotDetailsPane: React.FC = () => {
                         </button>
                       )}
                     </div>
+                    {entry.latest_version > 1 && <SharedDiff key={entry.latest_version} entry={entry} sessionId={activeSession?.session_id} />}
                   </div>
                 ))}
               </div>

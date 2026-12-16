@@ -243,6 +243,7 @@ it('AdminConsolePanel manages department workflows/runs/maintenance and Ops fail
   const runs: WorkflowRunRecord[] = [
     {
       workflow_run_id: 'wfr_cancelled_1',
+      parent_workflow_run_id: 'wfr_original',
       department_id: 'dept_eng',
       definition_id: 'dep_audit',
       definition_version: 1,
@@ -374,6 +375,12 @@ it('AdminConsolePanel manages department workflows/runs/maintenance and Ops fail
     (host.querySelector('[data-testid="resume-wf-run-wfr_cancelled_1"]') as HTMLButtonElement).click();
   });
   expect(resumeSpy).toHaveBeenCalledWith('wfr_cancelled_1');
+  expect(host.textContent).toContain('Resumed from wfr_original');
+  const confirm = vi.spyOn(window,'confirm').mockReturnValue(true);
+  await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="rerun-wf-run-wfr_cancelled_1"]')!.click());
+  expect(runSpy).toHaveBeenLastCalledWith({ departmentId:'dept_eng',definitionId:'dep_audit',version:1,args:{} });
+  expect(resumeSpy).toHaveBeenCalledTimes(1);
+  confirm.mockRestore();
 
   const opsTab = Array.from(host.querySelectorAll('button')).find((b) =>
     b.textContent?.includes(enUS.adminConsole.adminOps),
@@ -384,6 +391,8 @@ it('AdminConsolePanel manages department workflows/runs/maintenance and Ops fail
   });
   expect(host.querySelector('[data-testid="ops-failure-breakdown-card"]')?.textContent).toContain('Needs review: 1');
   expect(host.querySelector('[data-testid="ops-collab-health-card"]')?.textContent).toContain('Open threads: 3');
+  expect(host.textContent).toContain('Oldest in queue · 0 ms');
+  expect(host.textContent).toContain('Last backup · '+new Date(900).toLocaleString('en-US'));
   expect(host.querySelector('[data-testid="ops-storage-card"]')?.textContent).toContain('Shared blobs 4096 B');
 
   await act(async () => {
@@ -537,6 +546,9 @@ it('AutomationsTab binds an approved department workflow to a Team Bot routine',
 
   const routine: RoutineRecord = {
     id: 'rtn_eng_1',
+    timezone: 'UTC+08:00',
+    budget: {context_tokens:32768,output_tokens:2048},
+    dry_run: {workflow:'dep_audit v1',draining:false,manual_allowed:true},
     name: 'Nightly Audit',
     cwd: '/tmp/ea-stage-f',
     prompt: 'Audit dependencies',
@@ -617,6 +629,9 @@ it('AutomationsTab binds an approved department workflow to a Team Bot routine',
     );
   });
 
+  expect(host.textContent).toContain('UTC+08:00');
+  expect(host.textContent).toContain('32,768');
+  expect(host.querySelector('[data-testid="dry-run-rtn_eng_1"]')?.textContent).toContain('dep_audit v1');
   const select = host.querySelector('[data-testid="routine-wf-select-rtn_eng_1"]') as HTMLSelectElement;
   await act(async () => {
     setFieldValue(select, 'dep_audit@2');

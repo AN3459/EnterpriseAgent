@@ -62,6 +62,7 @@ import type {
   BotConversationDetailView,
   BotCollabPolicyView,
   SharedEntryView,
+  SharedArtifactRef,
   SharedReadResponse,
   WorkflowDefinitionRecord,
   WorkflowRunRecord,
@@ -674,6 +675,13 @@ export function createBotMethods() {
       force_drain: rpcOptional(rpcBoolean()),
       rollback: rpcOptional(rpcBoolean()),
     }),
+    createGitRemoteApproval: rpcMethod<GitRemoteApprovalView>().args({
+      sessionId: nonBlankString,
+      repo: nonBlankString,
+      target_ref: nonBlankString,
+      commit_sha: nonBlankString,
+      diff_summary: nonBlankString,
+    }),
     listGitRemoteApprovals: rpcMethod<GitRemoteApprovalView[]>().args({
       sessionId: nonBlankString,
     }),
@@ -685,19 +693,24 @@ export function createBotMethods() {
       allow_protected_branch: rpcOptional(rpcBoolean()),
     }),
     listBotConversations: rpcMethod<BotConversationView[]>().args({
+      session_id: rpcOptional(nonBlankString),
       departmentId: rpcOptional(nonBlankString),
       agentId: rpcOptional(agentIdField),
     }),
     getBotConversation: rpcMethod<BotConversationDetailView>().args({
+      session_id: rpcOptional(nonBlankString),
       conversationId: nonBlankString,
     }),
     closeBotConversation: rpcMethod<{ conversation_id: string; status: string }>().args({
+      session_id: rpcOptional(nonBlankString),
       conversationId: nonBlankString,
     }),
     escalateBotConversation: rpcMethod<{ conversation_id: string; status: string }>().args({
+      session_id: rpcOptional(nonBlankString),
       conversationId: nonBlankString,
     }),
     retryBotDelivery: rpcMethod<{ delivery_id: string; status: string }>().args({
+      session_id: rpcOptional(nonBlankString),
       deliveryId: nonBlankString,
     }),
     listCollabPolicies: rpcMethod<BotCollabPolicyView[]>().args({
@@ -718,17 +731,26 @@ export function createBotMethods() {
         }),
       ),
     }),
+    publishSharedArtifact: rpcMethod<SharedArtifactRef>().args({
+      session_id: nonBlankString,
+      logical_path: nonBlankString,
+      content: nonBlankString,
+      expected_version: rpcNumber(),
+    }),
     listSharedArtifacts: rpcMethod<SharedEntryView[]>().args({
+      session_id: rpcOptional(nonBlankString),
       prefix: rpcOptional(rpcString()),
       conversationId: rpcOptional(nonBlankString),
       taskId: rpcOptional(nonBlankString),
     }),
     readSharedArtifactVersion: rpcMethod<SharedReadResponse>().args({
+      session_id: rpcOptional(nonBlankString),
       entryId: nonBlankString,
       version: rpcNumber(),
       conversationId: rpcOptional(nonBlankString),
     }),
     revokeSharedArtifact: rpcMethod<{ entry_id: string; version?: number | null; revoked: boolean }>().args({
+      session_id: rpcOptional(nonBlankString),
       entryId: nonBlankString,
       version: rpcOptional(rpcNumber()),
       reason: rpcOptional(rpcString()),

@@ -2614,6 +2614,10 @@ export class AppRuntime {
     return res;
   }
 
+  async createGitRemoteApproval(payload: MainArguments<'createGitRemoteApproval'>) {
+    return this.mainRpc.createGitRemoteApproval(payload);
+  }
+
   async listGitRemoteApprovals(sessionId: string): Promise<GitRemoteApprovalView[]> {
     return this.mainRpc.listGitRemoteApprovals({ sessionId });
   }
@@ -2633,30 +2637,31 @@ export class AppRuntime {
   }
 
   async listBotConversations(payload?: {
+    session_id?: string;
     departmentId?: string;
     agentId?: string;
   }): Promise<BotConversationView[]> {
     return this.mainRpc.listBotConversations(payload ?? {});
   }
 
-  async getBotConversation(conversationId: string): Promise<BotConversationDetailView> {
-    return this.mainRpc.getBotConversation({ conversationId });
+  async getBotConversation(conversationId: string, session_id?: string): Promise<BotConversationDetailView> {
+    return this.mainRpc.getBotConversation({ conversationId, session_id });
   }
 
-  async closeBotConversation(conversationId: string): Promise<{ conversation_id: string; status: string }> {
-    const res = await this.mainRpc.closeBotConversation({ conversationId });
+  async closeBotConversation(conversationId: string, session_id?: string): Promise<{ conversation_id: string; status: string }> {
+    const res = await this.mainRpc.closeBotConversation({ conversationId, session_id });
     this.handleAgentStateChanged('*', ['bot_conversations']);
     return res;
   }
 
-  async escalateBotConversation(conversationId: string): Promise<{ conversation_id: string; status: string }> {
-    const res = await this.mainRpc.escalateBotConversation({ conversationId });
+  async escalateBotConversation(conversationId: string, session_id?: string): Promise<{ conversation_id: string; status: string }> {
+    const res = await this.mainRpc.escalateBotConversation({ conversationId, session_id });
     this.handleAgentStateChanged('*', ['bot_conversations']);
     return res;
   }
 
-  async retryBotDelivery(deliveryId: string): Promise<{ delivery_id: string; status: string }> {
-    const res = await this.mainRpc.retryBotDelivery({ deliveryId });
+  async retryBotDelivery(deliveryId: string, session_id?: string): Promise<{ delivery_id: string; status: string }> {
+    const res = await this.mainRpc.retryBotDelivery({ deliveryId, session_id });
     this.handleAgentStateChanged('*', ['bot_conversations']);
     return res;
   }
@@ -2674,7 +2679,14 @@ export class AppRuntime {
     return res;
   }
 
+  async publishSharedArtifact(payload: MainArguments<'publishSharedArtifact'>) {
+    const result = await this.mainRpc.publishSharedArtifact(payload);
+    this.handleAgentStateChanged('*', ['shared_artifacts', 'bot_conversations']);
+    return result;
+  }
+
   async listSharedArtifacts(payload?: {
+    session_id?: string;
     prefix?: string;
     conversationId?: string;
     taskId?: string;
@@ -2686,13 +2698,14 @@ export class AppRuntime {
     entryId: string,
     version: number,
     conversationId?: string,
+    session_id?: string,
   ): Promise<SharedReadResponse> {
-    return this.mainRpc.readSharedArtifactVersion({ entryId, version, conversationId });
+    return this.mainRpc.readSharedArtifactVersion({ entryId, version, conversationId, session_id });
   }
 
   async revokeSharedArtifact(
     entryId: string,
-    options?: { version?: number; reason?: string },
+    options?: { session_id?: string; version?: number; reason?: string },
   ): Promise<{ entry_id: string; version?: number | null; revoked: boolean }> {
     const res = await this.mainRpc.revokeSharedArtifact({ entryId, ...options });
     this.handleAgentStateChanged('*', ['shared_artifacts', 'bot_conversations']);

@@ -459,11 +459,34 @@ pub struct TriggerRoutineResponse {
     pub cooldown_or_running: bool,
 }
 
+/// Read-only projection of the next scheduled execution. Never claims a trigger.
+#[derive(Serialize)]
+pub struct RoutinePreview {
+    #[serde(flatten)]
+    record: RoutineRecord,
+    timezone: String,
+    budget: RoutineBudget,
+    dry_run: RoutinePlan,
+}
+
+#[derive(Serialize)]
+struct RoutineBudget {
+    context_tokens: u64,
+    output_tokens: u32,
+}
+
+#[derive(Serialize)]
+struct RoutinePlan {
+    workflow: Option<String>,
+    draining: bool,
+    manual_allowed: bool,
+}
+
 pub async fn list_routines(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     Query(q): Query<RoutineQuery>,
-) -> Result<Json<Vec<RoutineRecord>>, (StatusCode, String)> {
+) -> Result<Json<Vec<RoutinePreview>>, (StatusCode, String)> {
     if !state.is_authorized(&headers, None) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
@@ -515,7 +538,40 @@ pub async fn list_routines(
         routine.viewer_can_toggle = Some(manager || creator_self);
         routine.viewer_can_delete = Some(manager || creator_self);
     }
-    Ok(Json(list))
+    let config = state.config.read();
+    let mut previews = Vec::with_capacity(list.len());
+    for record in list {
+        let when = record
+            .next_run_ms
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .unwrap_or_else(chrono::Utc::now)
+            .with_timezone(&chrono::Local);
+        let binding = state
+            .workflows
+            .get_routine_binding(&record.id)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let draining = state.is_draining();
+        previews.push(RoutinePreview {
+            timezone: format!("UTC{}", when.format("%:z")),
+            budget: RoutineBudget {
+                context_tokens: config
+                    .provider
+                    .context_window
+                    .min(config.inference.task_context_tokens.into()),
+                output_tokens: config
+                    .provider
+                    .max_output_tokens
+                    .min(config.inference.task_output_tokens),
+            },
+            dry_run: RoutinePlan {
+                workflow: binding.map(|b| format!("{} v{}", b.definition_id, b.definition_version)),
+                draining,
+                manual_allowed: record.viewer_can_trigger == Some(true) && !draining,
+            },
+            record,
+        });
+    }
+    Ok(Json(previews))
 }
 
 pub async fn create_routine(

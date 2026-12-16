@@ -415,6 +415,9 @@ export const ToolPolicyEditor: React.FC<ToolPolicyEditorProps> = ({
               </span>
             </div>
             <small>
+              <span data-testid="provider-estimate">{t('stageF.estimate', {
+                provider: preview.provider_kind ?? '—', model: preview.model,
+              })}</span><br />
               {t('toolsPolicy.previewBreakdown', {
                 tools: String(preview.breakdown.tool_definitions_tokens),
                 prompt: String(preview.breakdown.static_prompt_tokens),

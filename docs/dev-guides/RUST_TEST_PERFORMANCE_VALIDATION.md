@@ -53,4 +53,23 @@
 2. **回退默认测试命令**：直接使用 `cargo test --workspace --locked --jobs 4 --no-fail-fast`，不影响任何测试逻辑。
 3. **清理实验脚本**：删除 `scripts/rust-cache-report.py`、`scripts/rust-test.py`、`scripts/test_rust_infra.py` 并还原 `Makefile` 即可。
 
-*(待下一提交阶段完成全部产品修复后，将在本文档追加完整回归后的全工作区最终对比数据。)*
+## 4. 产品修复后工作区复核（2026-12-16）
+
+沿用上方机器与工具链，使用默认 standard、4 个构建任务，未指定用例过滤器、测试线程数或 watcher 后端。历史 macOS FSEvents 注册曾超时，本轮沿用默认配置，未切换 kqueue。没有清理、自动重试或单独创建 target。
+
+```sh
+python3 scripts/test_rust_infra.py
+python3 scripts/rust-test.py --scope workspace --jobs 4 --no-fail-fast --timeout 1200
+python3 scripts/rust-cache-report.py --deep
+python3 scripts/rust-cache-report.py --preview-clean
+```
+
+独立基础设施夹具 3/3 通过。工作区使用 Cargo 的 `--locked --jobs 4 --no-fail-fast --workspace`。首次全量墙钟 656.584 秒，Cargo 编译约 152 秒，脚本汇总 4335 通过、1 失败、12 忽略，退出 101。唯一失败为 `department_routines::flow_b_oss_scheduled_maintenance_two_projects_and_idempotent_prs`，原用例预期 completed，实际因模型声明缺少工具证据进入 needs_review。补充本地真实执行、伪造回执拒止和存储引用保留验证后，该组 3/3 通过，再执行全量。
+
+最终全量退出 0，墙钟 443.254 秒，Cargo 增量编译 52.96 秒，其余约 390.29 秒含运行、启动和调度。默认 FSEvents 相关用例通过。脚本汇总 214 份结果，4337 通过、0 失败、12 项已有忽略。Cargo 日志有 148 个测试目标和 65 组 Doc-tests，另有 stderr_redirect_roundtrip_body 子进程单独汇报 1 项通过、62 项过滤。去掉该嵌套汇报后外层共 4336 项通过。standard 将文档测试计入总数，JSON 单列 doctest_counts 为零，按原始日志复核文档测试为 8 通过、7 个示例原有忽略。其余 5 个忽略为 APFS 文件名限制与子进程辅助入口。本轮未新增忽略或跳过套件。
+
+最终深扫按 inode 去重，target 合计 33.92 GiB，其中 debug 约 29.85 GiB，接近 30 GiB 预警线。deps 21.80 GiB、78578 项，incremental 7.49 GiB，release 3.20 GiB。磁盘剩余 130.44 GiB。预算状态 ok，结束后只读预览 Safe=True，未执行清理。
+
+运行中预览给出 Safe=False，报告活动 Cargo 或 daemon，未执行清理。空间预警线为 30/60 GiB、deps 达 100000 项或可用空间不足 15 GiB。未在真实磁盘上注入满盘、权限或中断故障。
+
+两轮代码、用例及编译缓存不同，不能据此宣称达到暖回归中位数降低 40%、相关测试降低 50% 或所有常规热测中位数不超过 10 秒。第 2 节冷编译和容量收益仅适用于代表套件。仍需在受控环境进行同集配对、多轮修改后峰值和稳态增长采样、故障恢复演练。桌面新结果与现场边界见[企业验收记录](ENTERPRISE_ACCEPTANCE_REMEDIATION_VALIDATION.md)。

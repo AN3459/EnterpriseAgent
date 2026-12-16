@@ -490,7 +490,9 @@ impl WorkflowStore {
         let mut stmt = conn.prepare(
             "SELECT workflow_run_id, root_run_id, definition_id, definition_version,
                     department_id, requester_id, current_phase, journal_path,
-                    args_json, state, result_json, created_at_ms, updated_at_ms, parent_workflow_run_id
+                    args_json, state, result_json, created_at_ms, updated_at_ms, parent_workflow_run_id,
+                    (SELECT COALESCE(SUM(tokens_used),0) FROM workflow_step_ledger l
+                     WHERE l.workflow_run_id=workflow_runs.workflow_run_id)
              FROM workflow_runs
              WHERE department_id=?1 AND (?2 IS NULL OR requester_id=?2)
              ORDER BY updated_at_ms DESC
@@ -515,6 +517,8 @@ impl WorkflowStore {
                     "created_at_ms": r.get::<_, i64>(11)?,
                     "updated_at_ms": r.get::<_, i64>(12)?,
                     "parent_workflow_run_id": r.get::<_, Option<String>>(13)?,
+                    "tokens_used": r.get::<_, i64>(14)?,
+                    "elapsed_ms": r.get::<_, i64>(12)?.saturating_sub(r.get::<_, i64>(11)?),
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -992,19 +996,11 @@ impl WorkflowHost for GatewayWorkflowHost {
             .and_then(|v| v.pointer("/verification/engineering/pr_ref"))
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty());
-        let budget = &self.definition.budget;
-        let require_verified = budget["require_verified_evidence"].as_bool() == Some(true)
-            || budget["require_verified_jobs"]
-                .as_array()
-                .is_some_and(|jobs| {
-                    jobs.iter().any(|j| {
-                        j.as_str()
-                            .is_some_and(|v| v.eq_ignore_ascii_case(&job_code))
-                    })
-                });
         let evidence_failure = failure_tag.is_some()
             || verified_opt == Some(false)
-            || (require_verified && verified_opt != Some(true));
+            || (requires_verification(&self.definition.budget, &job_code)
+                && verified_opt != Some(true))
+            || !claims_match(&parsed_output, run_result_val.as_slice());
         let model_turn_status = match &end_status {
             TurnEndStatus::Completed => "completed",
             TurnEndStatus::Interrupted => "cancelled",
@@ -1077,6 +1073,41 @@ impl WorkflowHost for GatewayWorkflowHost {
             tokens_used,
             duration_ms,
         })
+    }
+}
+
+fn requires_verification(budget: &Value, job: &str) -> bool {
+    budget["require_verified_evidence"].as_bool() == Some(true)
+        || budget["require_verified_jobs"]
+            .as_array()
+            .is_some_and(|jobs| {
+                jobs.iter().any(|j| {
+                    j.as_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(job))
+                })
+            })
+}
+
+// Check both step output and the script's final projection, including nested maintenance items.
+fn claims_match(output: &Value, evidence: &[Value]) -> bool {
+    match output {
+        Value::Object(fields) => fields.iter().all(|(name, value)| {
+            let key = match name.as_str() {
+                "pr_url" | "pr_ref" => "pr_ref",
+                "commit_sha" => "head_commit",
+                _ => return claims_match(value, evidence),
+            };
+            value.is_null()
+                || value.as_str().is_some_and(|claim| {
+                    !claim.trim().is_empty()
+                        && evidence.iter().any(|ev| {
+                            ev["verified"] == true
+                                && ev["verification"]["engineering"][key] == claim
+                        })
+                })
+        }),
+        Value::Array(items) => items.iter().all(|item| claims_match(item, evidence)),
+        _ => true,
     }
 }
 
@@ -1270,12 +1301,41 @@ pub async fn execute_published_workflow_with_parent(
     };
 
     // A script calling complete() cannot override a failed evidence check.
-    let rejected: bool = state.workflows.conn.lock().query_row(
-        "SELECT EXISTS(SELECT 1 FROM workflow_step_ledger WHERE workflow_run_id=?
-            AND (status='needs_review' OR verified=0))",
-        [&workflow_run_id],
-        |r| r.get(0),
-    )?;
+    let rejected = {
+        let conn = state.workflows.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT job_code, status, evidence_json, output_json FROM workflow_step_ledger
+             WHERE workflow_run_id=?",
+        )?;
+        let mut rows = stmt.query([&workflow_run_id])?;
+        let mut evidence = Vec::new();
+        let mut rejected = false;
+        while let Some(row) = rows.next()? {
+            let job: String = row.get(0)?;
+            let status: String = row.get(1)?;
+            let ev: Value = serde_json::from_str(
+                row.get::<_, Option<String>>(2)?
+                    .as_deref()
+                    .unwrap_or("null"),
+            )?;
+            let output: Value = serde_json::from_str(
+                row.get::<_, Option<String>>(3)?
+                    .as_deref()
+                    .unwrap_or("null"),
+            )?;
+            rejected |= status != "completed"
+                || ev["verified"] == false
+                || !ev["failure"].is_null()
+                || (requires_verification(&def.budget, &job) && ev["verified"] != true)
+                || !claims_match(&output, std::slice::from_ref(&ev));
+            evidence.push(ev);
+        }
+        rejected
+            || (def.budget["require_verified_evidence"] == true && evidence.is_empty())
+            || result_json
+                .as_ref()
+                .is_some_and(|result| !claims_match(result, &evidence))
+    };
     let final_state = if rejected && final_state == "completed" {
         "needs_review"
     } else {
@@ -1305,7 +1365,7 @@ pub async fn execute_published_workflow_with_parent(
             let owner_principal_id = item.get("owner_principal_id").and_then(|v| v.as_str());
             let pr_ref = item.get("pr_ref").and_then(|v| v.as_str());
             let deferred_until_ms = item.get("deferred_until_ms").and_then(|v| v.as_i64());
-            let _ = state.workflows.upsert_maintenance_item(
+            state.workflows.upsert_maintenance_item(
                 department_id,
                 project_id,
                 advisory_id,
@@ -1314,7 +1374,7 @@ pub async fn execute_published_workflow_with_parent(
                 owner_principal_id,
                 pr_ref,
                 deferred_until_ms,
-            );
+            )?;
         }
     }
 

@@ -293,6 +293,9 @@ pub(crate) fn git_relay_config(env: &ToolExecEnv) -> Option<GitRelayConfig> {
     if scoped && env.git_push_authz.is_none() {
         return None;
     }
+    let resolve = env.git_relay_creds.clone();
+    let endpoint = account.base_url.clone();
+    let token_digest = blake3::hash(account.access_token.as_bytes());
     let login = account.account_login.clone();
     let waiter = env.request_approval.clone();
     let push_authz = env.git_push_authz.clone();
@@ -301,6 +304,14 @@ pub(crate) fn git_relay_config(env: &ToolExecEnv) -> Option<GitRelayConfig> {
     let approve_push: Option<GitPushApproval> = if push_authz.is_some() || require_interactive {
         Some(Arc::new(move |req: GitPushRequest| {
             let (tx, decision) = oneshot::channel();
+            if scoped && !resolve.as_ref().and_then(|get| get()).is_some_and(|current| {
+                current.base_url == endpoint && current.account_login == login
+                    && blake3::hash(current.access_token.as_bytes()) == token_digest
+                    && current.allowed_repos.iter().any(|repo| repo.eq_ignore_ascii_case(&req.repo))
+            }) {
+                let _ = tx.send(false);
+                return decision;
+            }
             if let Some(authz) = &push_authz {
                 match authz(&req.repo, req.target_ref.as_deref(), req.new_sha.as_deref()) {
                     Ok(true) => {

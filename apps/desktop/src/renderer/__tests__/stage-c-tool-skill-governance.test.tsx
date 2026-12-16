@@ -116,6 +116,7 @@ function makeTeamBot(id: string, overrides: Partial<AgentProfile> = {}): AgentPr
 function makePreview(allowed: string[]): ToolProfilePreviewResponse {
   return {
     model: 'mock-qwen',
+    provider_kind: 'open_ai_compat',
     template_version: 'scoped_v1',
     schema_hash: 'hash_abc123',
     current_tool_count: 3,
@@ -212,6 +213,7 @@ it('ToolPolicyEditor supports search/filter, explicit 0-tool save, quick-add war
   });
   await flushUi();
 
+  expect(host.querySelector('[data-testid="provider-estimate"]')?.textContent).toContain('open_ai_compat · mock-qwen');
   // Dependency warning rendered with Quick-add button (not auto-checked!)
   const shellCheckbox = host.querySelector<HTMLInputElement>('[data-testid="unit-tp-check-run_shell"]')!;
   expect(shellCheckbox.checked).toBe(false);

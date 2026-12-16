@@ -380,6 +380,10 @@ async fn stage_f_workflows_list_run_cancel_resume_dispatch_and_maintenance() {
     );
     assert_eq!(probe.first.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(probe.second.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let runs = state.workflows.list_workflow_runs(&dept_id, Some("usr_bob")).unwrap();
+    let listed = runs.iter().find(|run| run["workflow_run_id"] == resumed["workflow_run_id"]).unwrap();
+    assert_eq!(listed["parent_workflow_run_id"], run1_id);
+    assert!(listed["tokens_used"].as_i64().unwrap() > 0);
     assert_ne!(resumed["workflow_run_id"], run1_id);
 
     // 4. Bind an approved routine to this workflow + read maintenance items.

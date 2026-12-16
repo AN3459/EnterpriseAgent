@@ -39,13 +39,30 @@ impl LlmClient for RoutineMockLlm {
             })
             .unwrap_or_default();
 
+        let local = prompt.contains("LOCAL_CHECK");
+        if local && matches!(messages.last(), Some(LlmMessage::User { .. })) {
+            return Ok(LlmResponse {
+                content: String::new(),
+                reasoning_content: None,
+                tool_calls: vec![ea_llm::ToolCallSpec {
+                    id: format!("check_{call_num}"),
+                    name: "run_shell".into(),
+                    arguments: json!({"command":include!("common_workflow_check.inc")}).to_string(),
+                }],
+                usage: LlmUsage {
+                    prompt_tokens: 18,
+                    completion_tokens: 9,
+                    cached_tokens: 0,
+                },
+            });
+        }
         let reply = if prompt.contains("FLOW_B_MAINT_PATCH") {
             let status = if prompt.contains("PASS_2") {
                 "pr_verified"
             } else {
                 "pr_opened"
             };
-            json!({
+            let mut output = json!({
                 "items": [
                     {
                         "project_id": "proj_alpha",
@@ -63,8 +80,14 @@ impl LlmClient for RoutineMockLlm {
                     }
                 ],
                 "summary": "2 projects checked; 2 advisories updated"
-            })
-            .to_string()
+            });
+            if local && !prompt.contains("FORGED") {
+                for item in output["items"].as_array_mut().unwrap() {
+                    item.as_object_mut().unwrap().remove("pr_ref");
+                    item["status"] = json!("checked");
+                }
+            }
+            output.to_string()
         } else {
             json!({ "ok": true }).to_string()
         };
@@ -375,11 +398,72 @@ async fn flow_b_oss_scheduled_maintenance_two_projects_and_idempotent_prs() {
         .error_for_status()
         .unwrap();
 
-    // First scheduled trigger creates 2 maintenance items with PR refs.
+    // A model-only PR claim must not create a delivery or any maintenance rows.
+    let rejected = state
+        .execute_routine(
+            maint_routine.clone(),
+            Some(r#"{"pass":"PASS_1"}"#.into()),
+            "schedule:unverified",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        state
+            .workflows
+            .get_workflow_run(&rejected)
+            .unwrap()
+            .unwrap()["state"],
+        "needs_review"
+    );
+    assert!(
+        state
+            .workflows
+            .list_maintenance_items(&dept_id)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Even a passing local test cannot verify a model-supplied remote PR URL.
+    let forged = state
+        .execute_routine(
+            maint_routine.clone(),
+            Some(r#"{"pass":"LOCAL_CHECK_FORGED"}"#.into()),
+            "schedule:forged",
+        )
+        .await
+        .unwrap();
+    let run = state.workflows.get_workflow_run(&forged).unwrap().unwrap();
+    assert_eq!(run["state"], "needs_review");
+    assert!(
+        state
+            .workflows
+            .list_maintenance_items(&dept_id)
+            .unwrap()
+            .is_empty()
+    );
+    let preview: Vec<Value> = alice_signed
+        .get(format!("{base}/api/routines?agent_id=agt_team_sec_fixer"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let plan = preview
+        .iter()
+        .find(|r| r["id"] == maint_routine.id)
+        .unwrap();
+    assert!(plan["timezone"].as_str().unwrap().starts_with("UTC"));
+    assert!(plan["budget"]["output_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(plan["dry_run"]["workflow"], "flow_b_oss_maint v1");
+
+    // A local test can complete the check, but cannot supply a PR receipt.
     let run1_id = state
         .execute_routine(
             maint_routine.clone(),
-            Some(r#"{"pass":"PASS_1"}"#.to_string()),
+            Some(r#"{"pass":"LOCAL_CHECK_1"}"#.to_string()),
             "schedule:weekly:2026-w50",
         )
         .await
@@ -389,6 +473,70 @@ async fn flow_b_oss_scheduled_maintenance_two_projects_and_idempotent_prs() {
 
     let items_pass1: Vec<Value> = alice_signed
         .get(format!("{base}/api/departments/{dept_id}/maintenance-items"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(items_pass1.len(), 2);
+    assert!(
+        items_pass1
+            .iter()
+            .all(|item| item["status"] == "checked" && item["pr_ref"].is_null())
+    );
+    // Running the same checks again must preserve both item keys.
+    let run2_id = state
+        .execute_routine(
+            maint_routine,
+            Some(r#"{"pass":"LOCAL_CHECK_2"}"#.to_string()),
+            "schedule:weekly:2026-w51",
+        )
+        .await
+        .unwrap();
+    let run2 = state.workflows.get_workflow_run(&run2_id).unwrap().unwrap();
+    assert_eq!(run2["state"], "completed");
+
+    let checked = state.workflows.list_maintenance_items(&dept_id).unwrap();
+    assert_eq!(checked.len(), 2);
+    assert!(checked.iter().all(|row| row.pr_ref.is_none()));
+}
+
+#[tokio::test]
+async fn maintenance_store_preserves_original_refs_on_status_change() {
+    // Storage contract only. Fixture references never count as delivery evidence.
+    let dir = tempfile::tempdir().unwrap();
+    let state = GatewayState::initialize(dir.path().into(), None).unwrap();
+    let alice_signed = signed_client(&state, "usr_alice");
+    let base = start_server(state.clone()).await;
+    let dept_id = seed_maintenance_dept(&alice_signed, &base).await;
+    let write = |number: u8, status: &str| {
+        for (project, advisory, package) in [
+            ("proj_alpha", "GHSA-1111-alpha", "openssl"),
+            ("proj_beta", "CVE-2026-2222", "serde_yaml"),
+        ] {
+            state
+                .workflows
+                .upsert_maintenance_item(
+                    &dept_id,
+                    project,
+                    advisory,
+                    package,
+                    status,
+                    None,
+                    Some(&format!("https://fixture.invalid/{project}/pulls/{number}")),
+                    None,
+                )
+                .unwrap();
+        }
+    };
+    write(1, "pr_opened");
+    let items_pass1: Vec<Value> = alice_signed
+        .get(format!(
+            "{base}/api/departments/{dept_id}/maintenance-items"
+        ))
         .send()
         .await
         .unwrap()
@@ -415,18 +563,7 @@ async fn flow_b_oss_scheduled_maintenance_two_projects_and_idempotent_prs() {
     assert!(initial_pr_alpha.contains("pulls/1"));
     assert!(initial_pr_beta.contains("pulls/1"));
 
-    // Next week's run updates status idempotently while keeping the existing PR refs (no duplicate PR rows).
-    let run2_id = state
-        .execute_routine(
-            maint_routine,
-            Some(r#"{"pass":"PASS_2"}"#.to_string()),
-            "schedule:weekly:2026-w51",
-        )
-        .await
-        .unwrap();
-    let run2 = state.workflows.get_workflow_run(&run2_id).unwrap().unwrap();
-    assert_eq!(run2["state"], "completed");
-
+    write(2, "pr_verified");
     let items_pass2: Vec<Value> = alice_signed
         .get(format!("{base}/api/departments/{dept_id}/maintenance-items"))
         .send()

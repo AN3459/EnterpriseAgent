@@ -485,6 +485,18 @@ it('BotDetailsPane renders workspace diagnostics, sanitized copy, and multi-file
   (runtime as unknown as { listDepartmentProjects: () => Promise<DepartmentProjectView[]> }).listDepartmentProjects =
     async () => [SAMPLE_PROJECT];
 
+  const requests = ['a','b'].map(id=>({
+    id,session_id:'sess_proj_1',agent_id:'agt_dev_1',department_id:'dept_eng',
+    requester_id:'usr_bob',job_code:'dev',repo:'team/demo',target_ref:'refs/heads/feature',
+    baseline_sha:'a'.repeat(40),commit_sha:'b'.repeat(40),diff_summary:'README.md',
+    status:'pending',expires_at_ms:Date.now()+60000,created_at_ms:1,
+  }));
+  runtime.listGitRemoteApprovals = async () => requests;
+  const decisions = vi.spyOn(runtime,'decideGitRemoteApproval').mockImplementation(async (_,id,action)=>{
+    const row=requests.find(r=>r.id===id)!;
+    row.status=action==='approve'?'approved':action==='revoke'?'revoked':'rejected';
+    return row;
+  });
   runtime.appStore.update((prev) => ({
     ...prev,
     authSession: {
@@ -522,6 +534,19 @@ it('BotDetailsPane renders workspace diagnostics, sanitized copy, and multi-file
   });
   await flushUi();
 
+  for(const [action,id] of [['approve','a'],['reject','b']]){
+    await act(async()=>host.querySelector<HTMLButtonElement>(`[data-testid="${action}-${id}"]`)!.click());
+    expect(decisions).toHaveBeenCalledWith('sess_proj_1',id,action,{});
+  }
+  await act(async()=>host.querySelector<HTMLButtonElement>('[data-testid="revoke-a"]')!.click());
+  expect(decisions).toHaveBeenCalledWith('sess_proj_1','a','revoke',{});
+  const create = vi.spyOn(runtime,'createGitRemoteApproval').mockResolvedValue(requests[0]);
+  const form = host.querySelector<HTMLFormElement>('[data-testid="git-request-form"] form')!;
+  for(const [key,value] of Object.entries({repo:'team/demo',branch:'feature',commit:'a'.repeat(40),summary:'README.md'})){
+    form.querySelector<HTMLInputElement>(`[name="${key}"]`)!.value=value;
+  }
+  await act(async()=>form.requestSubmit());
+  expect(create).toHaveBeenCalledWith({sessionId:'sess_proj_1',repo:'team/demo',target_ref:'feature',commit_sha:'a'.repeat(40),diff_summary:'README.md'});
   expect(host.querySelector('[data-testid="bot-workspace-card"]')).not.toBeNull();
   expect(host.querySelector('[data-testid="bot-workspace-sha"]')?.textContent).toContain('abcdef1');
 

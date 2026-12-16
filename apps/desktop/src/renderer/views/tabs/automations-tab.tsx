@@ -125,7 +125,7 @@ export const AutomationsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => 
             <div key={routine.id} style={{ display: 'flex', flexDirection: 'column' }}>
               <CardItem
                 title={routine.name}
-                description={`${formatTrigger(routine.trigger, locale)} · ${routine.mode} · ${
+                description={`${formatTrigger(routine.trigger, locale)} · ${routine.mode === 'execute' ? t('stageF.execute') : t('stageF.plan')} · ${
                   routine.enabled ? t('tabs.automations.enabled') : t('tabs.automations.paused')
                 }`}
                 trailing={
@@ -174,7 +174,24 @@ export const AutomationsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => 
                   </div>
                 }
               />
-              {routine.trigger.kind === 'webhook' && (
+              <div className="sand-plan">
+                <span>{t('stageF.timezone', { zone: routine.timezone ?? '—' })}</span>
+                <span>{t('stageF.budget', {
+                  context: routine.budget?.context_tokens.toLocaleString(locale) ?? '—',
+                  output: routine.budget?.output_tokens.toLocaleString(locale) ?? '—',
+                })}</span>
+                <details data-testid={`dry-run-${routine.id}`}>
+                  <summary>{t('stageF.preview')}</summary>
+                  <div>{t('stageF.next', { date: routine.enabled && routine.next_run_ms
+                    ? new Date(routine.next_run_ms).toLocaleString(locale, { dateStyle: 'medium', timeStyle: 'long' }) : '—' })}</div>
+                  <div>{t('stageF.actor', { name: routine.run_as_display_name ?? '—' })}</div>
+                  <div>{t('stageF.target', { name: routine.dry_run?.workflow ?? agent.name })}</div>
+                  <div>{routine.dry_run?.draining ? t('stageF.drain') : routine.dry_run?.manual_allowed
+                    ? t('stageF.manual') : t('stageF.blocked')}</div>
+                  <div>{routine.notify_on_complete ? t('stageF.notify') : t('stageF.quiet')}</div>
+                </details>
+              </div>
+              {routine.trigger.kind === 'webhook'  && (
                 <div style={{ padding: '0 14px 10px' }}>
                   <pre className="sand-mono-box">
                     {`curl -X POST ${daemonUrl}/api/hooks/${routine.webhook_secret}`}

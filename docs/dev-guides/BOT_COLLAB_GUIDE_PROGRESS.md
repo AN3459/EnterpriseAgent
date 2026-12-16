@@ -3,6 +3,15 @@
 > **依据指南**：[BOT_CONVERSATIONS_SHARED_ARTIFACTS_AND_SANDBOXED_GIT_DEV_GUIDE.md](BOT_CONVERSATIONS_SHARED_ARTIFACTS_AND_SANDBOXED_GIT_DEV_GUIDE.md)
 > **维护原则**：每完成一个阶段并通过适用验证后更新本台账并提交推送，确保跨会话/压缩后无断点接续。
 
+## 2026-12-16 企业验收复核
+
+本节更新下方历史阶段的验收口径。历史“已验收”限于当时的本地测试。分项状态见[企业修复与验收记录](ENTERPRISE_ACCEPTANCE_REMEDIATION_VALIDATION.md)，性能数据见[Rust 测试报告](RUST_TEST_PERFORMANCE_VALIDATION.md)。
+
+- A 至 C 已复核严格沙盒能力、HOME 读边界、队列重复提交、未确认出箱及按供应商标注的工具开销估算。对应提交为 `c6e6a3f` 和 Batch 3。
+- D 至 E 已接入部门服务身份、固定基线、推送审批、会话项目隔离、共享发布与版本差异、投递续租及终态过滤。对应提交为 `66119bb` 和 Batch 3。
+- F 已验证取消后恢复、父运行关联、复用回执及服务端证据约束。单凭模型返回的 PR 进入复核。已补齐例程计划、预算与运维时间字段。详见 Batch 3 的本机与现场边界。
+- 桌面 65 项 Node、137 项 Vitest 和三种 Smoke 通过。Electron 三语、双色、两种窗口共 120 张截图已检查。真实 IdP、受控 Git、跨机恢复及目标硬件仍待现场验收。
+
 ---
 
 ## 阶段总览

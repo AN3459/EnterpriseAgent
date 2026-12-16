@@ -1395,6 +1395,9 @@ export type RoutineTrigger =
   | { kind: 'webhook' };
 
 export interface RoutineRecord {
+  timezone?: string;
+  budget?: { context_tokens: number; output_tokens: number };
+  dry_run?: { workflow?: string | null; draining: boolean; manual_allowed: boolean };
   id: string;
   name: string;
   cwd: string;
@@ -1685,6 +1688,7 @@ export interface ToolProfilePreviewRequest {
 }
 
 export interface ToolProfilePreviewResponse {
+  provider_kind?: string;
   model: string;
   template_version: string;
   schema_hash: string;
@@ -2079,6 +2083,7 @@ export interface WorkflowDefinitionRecord {
 }
 
 export interface WorkflowRunRecord {
+  parent_workflow_run_id?: string | null;
   workflow_run_id: string;
   department_id: string;
   definition_id: string;
@@ -2095,6 +2100,10 @@ export interface WorkflowRunRecord {
 }
 
 export interface MaintenanceItemRecord {
+  item_key?: string;
+  package_name?: string;
+  advisory_id?: string;
+  status?: string;
   item_id: string;
   department_id: string;
   workflow_run_id?: string | null;
