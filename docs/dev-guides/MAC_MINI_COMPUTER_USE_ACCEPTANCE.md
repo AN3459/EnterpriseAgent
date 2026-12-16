@@ -82,6 +82,8 @@ Rust 定向 11 项通过，含非管理员拒绝、重复登记和强制启用�
 
 2026-12-17 04:42 CST，基于 1921f70 及本批待提交改动，rustc 1.91.1，macOS arm64。执行 `python3 scripts/rust-test.py --scope workspace --jobs 4 --no-fail-fast --timeout 1200`，实际为 `cargo test --locked --jobs 4 --no-fail-fast --workspace`。standard 运行 551.88 秒，退出 0，未切换文件监听后端。脚本汇总 220 个结果段，4350 通过、0 失败、12 个原有忽略。扣除 stderr_redirect_roundtrip_body 子进程的一行独立汇总，153 个普通测试目标和 66 个 doctest 目标合计 4349 通过。doctest 8 通过、7 个原有忽略。未增加忽略项。
 
+部署与准入代码已提交 35265ed。提交后在干净工作区执行 `python3 scripts/rust-test.py --scope related --jobs 4`，默认选择 4 个结果段、32 项全部通过，33.05 秒。
+
 最终发布包构建用时 2 分 33 秒，ea-daemon-mac-mini-bundle.tar.gz 的 SHA-256 为 c4a2670467936c26abcf16e0c0fa241a028778eecd2da95c34a69a4b26952635。校验通过，解包后使用 backup --offline 演练恢复和二次启动通过。包内有 daemon、部署脚本和浏览器源码及依赖锁，独立签名应用须另行制作。未代签、未公证。
 
 `python3 scripts/rust-cache-report.py --deep` 实测 target 48.52 GiB，debug 44.31 GiB，deps 118152 项，磁盘可用 115.43 GiB。超过 30 GiB 和 100000 项预警线。--preview-clean 在构建期间阻断，完成后只读检查 Safe=True。未执行清理。
