@@ -8,7 +8,7 @@ const desktop = fileURLToPath(new URL('..', import.meta.url));
 const configPath = path.join(desktop, 'build', 'app', 'bundled-server-config.json');
 const builder = path.join(desktop, 'node_modules', 'electron-builder', 'out', 'cli', 'cli.js');
 const help =
-  'Usage: build-client-installer --server URL [--token TOKEN | --token-file FILE] [--server-label LABEL] [--platform mac|win|all] [--probe]';
+  'Usage: build-client-installer --server URL [--token TOKEN | --token-file FILE] [--server-label LABEL] [--platform mac|win|all] [--electron-mirror URL] [--proxy URL] [--probe]';
 const { values } = parseArgs({
   options: {
     server: { type: 'string' },
@@ -16,6 +16,8 @@ const { values } = parseArgs({
     'token-file': { type: 'string' },
     'server-label': { type: 'string' },
     platform: { type: 'string', default: process.platform === 'darwin' ? 'mac' : 'win' },
+    'electron-mirror': { type: 'string' },
+    proxy: { type: 'string' },
     probe: { type: 'boolean', default: false },
     help: { type: 'boolean', short: 'h' },
   },
@@ -56,6 +58,25 @@ if (values['token-file']) {
   token = tokenLine ? tokenLine.slice('EA_AUTH_TOKEN='.length) : file;
 }
 if (/\r|\n/.test(token)) fail('The gateway token must be a single line.');
+
+const defaultElectronMirror = 'https://cdn.npmmirror.com/binaries/electron/';
+const defaultBuilderBinariesMirror = 'https://npmmirror.com/mirrors/electron-builder-binaries/';
+if (values['electron-mirror']) {
+  process.env.ELECTRON_MIRROR = values['electron-mirror'].trim();
+} else if (!process.env.ELECTRON_MIRROR) {
+  process.env.ELECTRON_MIRROR = defaultElectronMirror;
+}
+if (!process.env.ELECTRON_BUILDER_BINARIES_MIRROR) {
+  process.env.ELECTRON_BUILDER_BINARIES_MIRROR = defaultBuilderBinariesMirror;
+}
+
+if (values.proxy) {
+  process.env.HTTPS_PROXY = values.proxy;
+  process.env.NO_PROXY = 'localhost,127.0.0.1';
+  // @electron/get 只在 ELECTRON_GET_USE_PROXY 置位时才启用代理
+  //（它内部用的 got 11 不会自动读 HTTPS_PROXY）。
+  process.env.ELECTRON_GET_USE_PROXY = '1';
+}
 
 if (values.probe) {
   const baseUrl = server.href.replace(/\/+$/, '');
