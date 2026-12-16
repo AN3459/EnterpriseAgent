@@ -1,6 +1,6 @@
 # Mac mini 计算机操作验收记录
 
-2026-12-16 起，依据 [P0 至 P6 指南](MAC_MINI_COMPUTER_USE_AND_BOT_PERMISSIONS_DEV_GUIDE.md)，起点 c879f6f。默认关闭。开发机上的自动化结果不得用于生产开通。
+2026-12-16 至 2026-12-17，依据 [P0 至 P6 指南](MAC_MINI_COMPUTER_USE_AND_BOT_PERMISSIONS_DEV_GUIDE.md)，起点 c879f6f。默认关闭。开发机上的自动化结果不得用于生产开通。
 
 ## P0 基线
 
@@ -24,7 +24,7 @@ cargo check --locked -p ea-gateway --jobs 4 通过。case desktop_policy 和 too
 
 ## P3 本机与浏览器
 
-- SwiftPM 4 项通过，覆盖健康分支、授权代次、接管、不可重复副作用日志及签名要求构造。Bridge 独立菜单、物理机文件锁、活动监测、单测试窗口签名和 AX 读回、窗口限定取图、XPC 双端签名约束与暂停接口已构建。仅允许固定测试控件。XPC challenge 仅做协议回显，尚无配对密钥交换或网关原生动作通道。未开放通用键鼠、Keynote、登录、系统授权或原始画面。锁屏无法确认时拒绝。Swift 菜单仅做编译与资源检查。
+- SwiftPM 4 项通过，覆盖健康分支、授权代次、接管、不可重复副作用日志及签名要求构造。Bridge 独立菜单、物理机文件锁、活动监测、单测试窗口签名和 AX 读回、窗口限定取图、XPC 双端签名约束与暂停接口已构建。仅允许固定测试控件。P3 时 XPC 仅回显。P6 已增加诊断连接密钥交换，仍无网关原生动作通道。未开放通用键鼠、Keynote、登录、系统授权或原始画面。锁屏无法确认时拒绝。Swift 菜单仅做编译与资源检查。
 - workers/browser 使用固定 playwright-core 和本机 Chrome。npm ci 后 npm test 2 项通过。两个真实无头进程并行访问同一合成站点，各自 Cookie 和临时文件隔离，跨站请求失败，退出目录清除。合成站点由 route 提供，未验证真实身份登录、真实下载或受管网络。读取只允许管理员指定的 HTTPS 公网源固定路径，DNS 地址固定，禁止跳转、脚本和任意上传。只接收限定格式周报。内网、认证站点和通用交互未准入。
 - 安装脚本 bash -n 通过。独立打包要求 EA_TEAM_ID、EA_SIGN_IDENTITY 与新 .app 路径，安装前校验签名和 Gatekeeper。未使用证书、未启用 LaunchAgent。默认 desktop.enabled 和 browser.enabled 均为 false。停止使用 deploy/mac-bridge.sh drain，uninstall 保留停用包和审计。
 
@@ -49,3 +49,59 @@ Rust 定向 11 项通过，含非管理员拒绝、重复登记和强制启用�
 ## P6 回归故障追踪
 
 初轮 workspace 编译 83 秒，发现两处兼容性问题。department_lifecycle 中的个人助手夹具用全局字符串替换意外开启新增桌面能力。改为只设原有个人功能，新增两个默认关闭断言。durable_run_recovery 中拒绝结果正确记作错误，但提前退出丢失了 Office 未执行检查清单。改为保留领域核验报告，仍要求 needs_review 且 verified=false。原断言完整保留。两组定向复验 17/17，26.74 秒。基础设施选测映射独立提交 6a397f7，python3 -B scripts/test_rust_infra.py 4/4。
+
+首轮 `python3 scripts/rust-test.py --scope workspace --jobs 4 --no-fail-fast --timeout 1200` 历时 546.45 秒，进程退出 101，报告 4347 通过、2 失败、12 忽略。修复提交 83d3c9c。未修改生产文件监听后端。使用相同命令复验，计数见文末。
+
+### P6 设备准入、安装与诊断
+
+- 实际签名 HTTP 客户端构建部门、岗位、Bot、项目与会话。未登记设备、岗位不匹配、既有会话均无新能力。新增项目会话能按当前策略获得浏览器投影，撤权后有效工具列表同步收窄。tool_profile_enforcement 四项通过，21.76 秒。浏览器允许使用已登记但 GUI 离线的设备，排空、停用或隔离时拒绝。启动前逐字节核对 worker 与编译版本，每个进程独用临时 HOME，下载后校验 SHA-256。相关依赖仍须由 IT 只读部署。
+- `swift test --package-path apps/mac-bridge` 最终 10 项通过，`swift build -c release --package-path apps/mac-bridge` 构建通过。P3 诊断回显已由独立 EAController 的 XPC 签名要求、Curve25519、HKDF 和 HMAC 序号校验替代。临时连接 8 秒内最多 6 个健康请求。暂停无需先完成握手，仍要求有效 XPC 身份。未签发生产注册密钥。回执目录内存在未完成或损坏记录时，新编号也拒绝执行。三语资源经 plutil 和键集合测试。独立测试包要求打包、安装和运行时匹配指定 LocalHostName。人工确认 AX 自检、单窗口取图和固定输入为三个独立入口。取图只在内存检查，不返回图像。开发机未安装、未运行菜单、未执行窗口操作。
+- `cd workers/browser && npm ci --ignore-scripts --no-audit --no-fund && npm test` 4 项通过，9.26 秒。新增恶意脚本和第三方框架拒绝、异常清理、同源新配置目录及 Cookie 隔离。临时 EA_DAEMON_HOME 中，开关打开时拒绝激活，关闭后 stage、activate、doctor、rollback 通过。未注册 LaunchAgent。
+- `python3 -B scripts/test_desktop_pilot.py` 3 项通过。仅用测试库验证重复迁移、未知回执阻断、备份副本完整性、配置改写与观测阈值。未对运行中的业务库执行写入。四个部署脚本经 bash -n 检查。
+- 最新 `cargo build --locked --jobs 4 -p ea-daemon` 47.21 秒，随后在 apps/desktop 执行 npm test 和 npm run smoke。65 项 Node、22 个文件 140 项 Vitest、构建和三种 Smoke 再次通过。WebGL 警告仍可见。
+
+### 部署步骤与停用顺序
+
+以下为隔离验收环境操作说明。当前版本**不准入生产**。指定独立标准用户、受管出口、独立的工作区运行身份与测试项目。Mac Studio 只提供经现有服务配置接入的模型，先检查模型路由、网络和数据分级。先在离线副本上验证恢复，再升级。不要给终端或 Electron 授予系统控制权限。
+
+1. 在构建机设置新的 EA_BUNDLE_OUTPUT 目录，运行 `bash deploy/pack-daemon-bundle.sh`。在交付目录核对 `shasum -a 256 -c ea-daemon-mac-mini-bundle.tar.gz.sha256`。解包后的 mac-mini-daemon.sh 使用原 install 或 update 流程，旧实例先 backup。运行 `./mac-mini-daemon.sh preflight --check-model` 和 status。预检通过也不能证明原生能力已授权。
+2. macOS 14 以上、Swift 及有效 Developer ID 证书环境设置 EA_TEAM_ID 和 EA_SIGN_IDENTITY。源码根目录分别执行 `deploy/mac-bridge.sh package "/新目录/EA Desktop Bridge.app"`、`deploy/mac-bridge.sh package-controller "/新目录/EA Controller.app"`。IT 完成公证和装订，保存验证日志。仅指定测试机可另设 EA_DESIGNATED_TEST_MACHINE，使用 package-test-bridge 和 package-fixture 生成测试专用包。测试包不可替换生产包。
+3. 在指定图形会话使用 `./mac-bridge.sh install "/已公证路径/EA Desktop Bridge.app"`、status、doctor。执行已签名 EA Controller.app/Contents/MacOS/EAController 查询 XPC 健康，加 --pause 暂停。授权由现场人员按最小范围单独处理。缺签名、锁屏状态不确定、无活动用户、显示或监听异常都应停用。对未知回执保留原目录并隔离设备，不得删除回执以通过检查。
+4. 安装 Node、Python 3.11 以上及受管 Google Chrome。先停用两项能力，执行 `./mac-mini-daemon.sh stop`，依次执行 `./browser-worker.sh stage`、activate、doctor，再执行 `./mac-mini-daemon.sh restart`。必须先确认任意代码和 MCP 子进程无法触达工作机资料及控制服务。试点未完成前只做离线策略预览。
+5. 设置 → 组织与权限 → 执行设备，系统管理员登记主机与对应部门，选择主机和浏览器槽位。按 enterprise、host:<设备>、department:<部门>、job:<部门>:<岗位代码>、bot:<Bot>、project:<项目> 逐层保存规则，可追加 task:<run> 限制。各层统一主机、别名、HTTPS origin、anonymous，设置到期和步数，先选 observe 的 read。confirm 要求审批，dedicated_auto 仍需所有层允许。服务出站列表须包含相同主机。保存每次变更原因，预览后仅在通过隔离验收的试点机开启浏览器。角色须显式具备 web_fetch，新建执行模式项目会话。只读检查站点根路径的单个可见 main[data-ea-report="weekly"]。下载还需 shared_publish 和 download，固定 /report.csv，最多 1 MiB，表头 week,quality，例 2026-W01,98。策略变化后重建会话。原生 desktop.enabled=true 由服务端拒绝。
+6. 观测用 `python3 deploy/desktop-pilot.py "$EA_DAEMON_HOME/data"`，未设目录时改用 ~/.enterprise-agent/data。输出队列、前台含清理耗时、未结审批、隔离、在途和未知结果。可传 --samples 本地 JSONL，每行仅 phase、metric、value 三项，phase 取 baseline 或 pilot，value 为非负整数。支持 chat_first_ms、background_per_hour、takeover_ms、approval_foreground_ms、model_ms、visual_tokens、cost_micros 等白名单。外部样本须同负载同口径，未采集显示缺项，统计结果不授予权限。
+7. 回退先暂停、撤权、关闭浏览器，停止新派发。对照主机、业务回执与共享版本，隔离未确认效果，停服并做完整 backup。对新目录运行 `python3 deploy/desktop-pilot.py "$EA_DAEMON_HOME/data" --rehearse "/安全目录/新副本"`。存在会话 pin 等待处理状态会阻断。仅复制数据库和配置，副本关闭能力并将主机离线，不可替代完整恢复。受控环境用 mac-mini-daemon.sh restore 加备份归档演练。浏览器用 rollback，Bridge 用 drain 后 rollback 到已核验前版，或 uninstall 并人工撤销系统权限。保留数据、审计及交付物。复核旧会话、Git、Office、审批和共享目录后再恢复兼容服务。
+
+### 12 月 17 日增量验证
+
+- 第二轮 workspace 用时 475.04 秒，退出 101。已修复的两个目标通过，新增失败为 xai-tty-utils 的 thread_gauge_tracks_spawned_threads。并行测试退出的线程抵消了采样增量，五次观测为 2、3、0、3、1。独立提交 1921f70 将基线与新增 4 个线程的采样放入单独的 libtest 进程，去掉原循环，要求子进程成功、采样完成且增量至少 4。`python3 scripts/rust-test.py --scope case -p xai-tty-utils --lib --jobs 4` 10.16 秒，外层 63 项全部通过，报告含 stderr 子进程另 1 项。
+- Bridge 测试包只接受签名 EAFixture 的单一窗口和指定文本框。按位置信息重新核对显示器、缩放、窗口、控件边界和命中测试。键鼠自检只向该进程投递一次点击和一个固定按键，测试窗口消费事件，逐步读回并还原。任何不确定结果保留未结回执。操作不能从网关、Shell、通用脚本或 XPC 诊断请求发起。独立读回期间禁止第二操作，过期后须停机确认清理，心跳至多 8 秒且不得跨过段开始后 20 秒。10 项 Swift 测试包含负坐标、缩放、移动、遮挡条件、代次、事件来源和异步恢复，未在开发机创建测试窗口或投递事件。Release 静默诊断显示 sessionLockKnown=false、locked_or_unknown、恢复建议 confirm_unlocked_session，未获得辅助功能、输入投递或监听能力。
+- 实际发布包演练用临时 HOME、随机本机端口和私有数据目录，不加载服务。命令为 `python3 -B scripts/test_mac_pilot_restore.py /已解包目录`。通过 daemon 首次启动迁移建库，用 desktop-pilot.py 在副本上核对完整性与外键。备份后在测试目录创建标记，恢复时校验归档、原数据库摘要及标记消失，再次启动并对照审计统计。新增 backup --offline 在服务已加载时拒绝备份，不尝试停止现有服务。此项只覆盖新建空业务环境，未覆盖生产历史数据、外部 Git 或密钥恢复。
+
+### 最终工作区与构建证据
+
+2026-12-17 04:42 CST，基于 1921f70 及本批待提交改动，rustc 1.91.1，macOS arm64。执行 `python3 scripts/rust-test.py --scope workspace --jobs 4 --no-fail-fast --timeout 1200`，实际为 `cargo test --locked --jobs 4 --no-fail-fast --workspace`。standard 运行 551.88 秒，退出 0，未切换文件监听后端。脚本汇总 220 个结果段，4350 通过、0 失败、12 个原有忽略。扣除 stderr_redirect_roundtrip_body 子进程的一行独立汇总，153 个普通测试目标和 66 个 doctest 目标合计 4349 通过。doctest 8 通过、7 个原有忽略。未增加忽略项。
+
+最终发布包构建用时 2 分 33 秒，ea-daemon-mac-mini-bundle.tar.gz 的 SHA-256 为 c4a2670467936c26abcf16e0c0fa241a028778eecd2da95c34a69a4b26952635。校验通过，解包后使用 backup --offline 演练恢复和二次启动通过。包内有 daemon、部署脚本和浏览器源码及依赖锁，独立签名应用须另行制作。未代签、未公证。
+
+`python3 scripts/rust-cache-report.py --deep` 实测 target 48.52 GiB，debug 44.31 GiB，deps 118152 项，磁盘可用 115.43 GiB。超过 30 GiB 和 100000 项预警线。--preview-clean 在构建期间阻断，完成后只读检查 Safe=True。未执行清理。
+
+### 阶段交付和未通过的退出条件
+
+| 阶段和提交 | 本次已验证范围 | 仍需实施或验收 |
+| --- | --- | --- |
+| P0 33ec40e | 兼容性快照、静默诊断 | 目标 mini 基线和 Studio 视觉能力 |
+| P1 510fa12 | 六个必需层级及任务限制、审计、旧会话不扩权 | 部门及 Bot 管理员授权收窄、批量模板、实际身份委派与跨入口一致性 |
+| P2 b5f8a13 | 持久化事务、双调度器争用、确定性假驱动与恢复测试 | 生产发放循环、跨进程清理 ACK、等待输入再认领、完整断电满盘和旧备份故障矩阵 |
+| P3 745f83c | Swift 核心、签名打包脚本、限定测试窗口、真实无头进程 | 设备持久注册、签名 daemon 与 Bridge 动作通道、实际应用适配、业务登录、下载和上传 |
+| P4 6d71db6 | 人工项目会话限权 browser_task、审批及受限 CSV 交付代码 | computer_observe 和 computer_act 仍不对模型开放。缺少模型等待后的重观察、视觉预算、Skill、Workflow、定时任务、Leader 和 Bot 委派执行、真实 QA 与唯一发送回执 |
+| P5 e0d1f71 | 系统管理员设备和规则、聊天记录、停止与请求接管、Electron 截图 | 完整角色向导、审核证据、人工归还、恢复重排、菜单与系统通知送达实测 |
+| P6 6a397f7、83d3c9c、1921f70 及本次部署改动 | 分层选测、回归修复、诊断、临时备份恢复和包校验 | 生产隔离、设备签名公证、授权、事故复盘与至少一个完整工作日的真实混合试点 |
+
+**放行决定为保持关闭。** 尚未证明终端、MCP、第三方脚本和同用户进程在目标镜像下的完整隔离。未实测 30 次本机接管 p95 ≤ 250 ms、断网期间零新增输入、双占用为零、未知效果零重放、跨任务敏感信息零泄露、等待审批零占屏、聊天首字 p95 增幅 ≤ 10%。未在真机进行锁屏、注销、快速切换、睡眠唤醒、外接屏变化、模态框、应用崩溃和运行期撤销 TCC 验证。模拟调度、合成网页与本地备份不构成真实业务验收。
+
+### 可复制的后续实施说明
+
+```text
+在 EnterpriseAgent 当前分支，先读 AGENTS.md、DEVELOPMENT_CONVENTIONS.md、MAC_MINI_COMPUTER_USE_AND_BOT_PERMISSIONS_DEV_GUIDE.md 和同目录 MAC_MINI_COMPUTER_USE_ACCEPTANCE.md，保护未提交修改，只读参考 OSS/codex。按 P0 到 P6 逐项补足验收表最后一列。保持新权限默认关闭，完成分层委派、真实任务调度和签名原生动作通道、应用适配与受控浏览器身份、等待模型释放及重观察、接管归还和未知回执对账、三工具与全部业务入口、视觉预算、共享与 QA 发送证据、分角色管理台和聊天恢复。仅在指定测试机上经人工批准测试真实输入，不可开启生产权限或自动重放不明效果。完成三语两主题两尺寸、分层及完整回归、签名部署、并发故障、备份恢复、30 次人工接管和一个工作日试点。保留每项证据和未通过门槛，按阶段独立提交并推送。
+```

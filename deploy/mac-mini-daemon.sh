@@ -8,7 +8,7 @@ Usage: mac-mini-daemon.sh install [--admin-password PASSWORD] [--workspace-root 
        mac-mini-daemon.sh update [--workspace-root DIRECTORY ...]
        mac-mini-daemon.sh preflight [--check-model]
        mac-mini-daemon.sh restore BACKUP_ARCHIVE
-       mac-mini-daemon.sh status | logs | backup | restart | stop | uninstall
+       mac-mini-daemon.sh status | logs | backup [--offline] | restart | stop | uninstall
 
 A fresh installation prompts for the E1001 password when no password is supplied.
 Install and update register a repositories directory alongside the daemon data directory.
@@ -50,6 +50,7 @@ workspace_root() {
 password=
 roots=()
 check_model=false
+offline_backup=false
 restore_archive=
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -61,6 +62,9 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 && -d "$2" ]] || fail 'Provide an existing workspace directory.'
       root="$(workspace_root "$2")"
       roots+=("$root"); shift 2 ;;
+    --offline)
+      [[ "$command" == backup ]] || fail 'Use --offline with backup.'
+      offline_backup=true; shift ;;
     --check-model)
       [[ "$command" == preflight ]] || fail 'Use --check-model with preflight.'
       check_model=true; shift ;;
@@ -264,6 +268,7 @@ case "$command" in
   backup)
     [[ -f "$data/enterprise_agent.db" ]] || fail 'No daemon database to back up.'
     if is_loaded; then
+      if "$offline_backup"; then fail 'Offline backup refused while the service is loaded.'; fi
       drain_before_stop
       resume_service=true
       stop_service

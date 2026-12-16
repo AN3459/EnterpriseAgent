@@ -10,3 +10,11 @@
 "no_display" = "No display";
 "permission_missing" = "Permissions missing";
 "unpaired" = "Not paired";
+"fixture" = "Test fixture";
+"verify" = "Run a reversible text check on this designated Mac?";
+"verified" = "Verified";
+"review" = "Review required";
+"capture" = "Check window capture";
+"verifyCapture" = "Capture only the signed test window once? The image stays in memory and is discarded.";
+"input" = "Check mouse and keyboard";
+"verifyInput" = "Send one click and one test key to the signed test window on this designated Mac?";

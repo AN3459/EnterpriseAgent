@@ -10,3 +10,11 @@
 "no_display" = "无显示器";
 "permission_missing" = "缺少权限";
 "unpaired" = "未配对";
+"fixture" = "测试窗口自检";
+"verify" = "在这台指定测试机上修改并还原测试文本？";
+"verified" = "已核验";
+"review" = "待核查";
+"capture" = "测试窗口取图";
+"verifyCapture" = "仅截取一次已签名的测试窗口？图像只在内存中检查，随即丢弃。";
+"input" = "测试键鼠输入";
+"verifyInput" = "仅向这台指定测试机上的签名测试窗口发送一次点击和一个测试按键？";

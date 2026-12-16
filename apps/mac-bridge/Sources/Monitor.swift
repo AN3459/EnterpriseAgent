@@ -10,7 +10,16 @@ public final class Monitor {
     token = NSEvent.addGlobalMonitorForEvents(matching: [
       .keyDown, .flagsChanged, .mouseMoved, .scrollWheel, .leftMouseDown, .rightMouseDown,
       .leftMouseDragged, .otherMouseDown,
-    ]) { [owner] _ in owner.stop() }
+    ]) { [owner] event in
+      if let e = event.cgEvent,
+        FixtureDriver.isProbeEvent(
+          source: e.getIntegerValueField(.eventSourceUnixProcessID),
+          marker: e.getIntegerValueField(.eventSourceUserData))
+      {
+        return
+      }
+      owner.stop()
+    }
     guard token != nil else { throw Failure.unavailable }
     for event in [
       NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification,

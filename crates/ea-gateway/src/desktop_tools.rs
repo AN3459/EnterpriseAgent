@@ -10,6 +10,39 @@ use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
+// Registration is independent from GUI availability. A drained, isolated or disabled
+// machine cannot start browser work either. Offline here means no signed GUI heartbeat.
+fn registered(s: &GatewayState, m: &SessionMeta, host: &str) -> bool {
+    s.executions.db.lock().query_row("SELECT EXISTS(SELECT 1 FROM desktop_hosts h WHERE h.host_id=?1 AND trust_domain=?2 AND state IN ('offline','ready','busy') AND NOT EXISTS(SELECT 1 FROM desktop_commands WHERE subject=h.host_id AND command IN ('disable','isolate','drain')))",params![host,m.department_id],|r|r.get(0)).unwrap_or(false)
+}
+
+fn eligible(s: &GatewayState, m: &SessionMeta, host: &str, rev: i64, require_pin: bool) -> bool {
+    let aliases = (|| -> rusqlite::Result<Vec<String>> {
+        let db=s.executions.db.lock();
+        if require_pin && !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM desktop_pins WHERE session_id=? AND revision=? AND tools='browser_task')",
+            params![m.session_id,rev],|r|r.get::<_,bool>(0),
+        )? {return Ok(vec![])}
+        let mut stmt=db.prepare("SELECT target FROM computer_policy_bindings WHERE scope='enterprise' ORDER BY target LIMIT 128")?;
+        stmt.query_map([],|r|r.get(0))?.collect()
+    })().unwrap_or_default();
+    aliases.iter().any(|alias| {
+        ["read", "download"].iter().any(|op| {
+            desktop_policy::decide(s, m, host, alias, op, "", 0)
+                .is_ok_and(|d| matches!(d.verdict, Verdict::Allow | Verdict::Ask))
+        })
+    })
+}
+
+pub(crate) fn pinned_browser_live(s: &GatewayState, m: &SessionMeta) -> bool {
+    let cfg = s.config.read().clone();
+    if !cfg.browser.enabled || !registered(s, m, &cfg.desktop.host_pool) {
+        return false;
+    }
+    let rev = desktop_policy::revision(&s.executions.db.lock());
+    rev.is_ok_and(|r| eligible(s, m, &cfg.desktop.host_pool, r, true))
+}
+
 pub fn bind(
     s: &GatewayState,
     m: &SessionMeta,
@@ -21,6 +54,7 @@ pub fn bind(
         || cfg.desktop.host_pool.is_empty()
         || m.mode != ea_protocol::AgentMode::Execute
         || m.project_id.is_none()
+        || !registered(s, m, &cfg.desktop.host_pool)
     {
         return None;
     }
@@ -30,11 +64,19 @@ pub fn bind(
     }
     let sid = m.session_id.clone();
     let rev = desktop_policy::revision(&s.executions.db.lock()).ok()?;
-    if new{
- let aliases=s.executions.db.lock().prepare("SELECT target FROM computer_policy_bindings WHERE scope='enterprise' LIMIT 128").ok()?.query_map([],|r|r.get::<_,String>(0)).ok()?.collect::<Result<Vec<_>,_>>().ok()?;
- if !aliases.iter().any(|t|["read","download"].iter().any(|op|desktop_policy::decide(s,m,&cfg.desktop.host_pool,t,op,"",0).is_ok_and(|d|matches!(d.verdict,Verdict::Allow|Verdict::Ask)))){return None}
- s.executions.db.lock().execute("INSERT INTO desktop_pins VALUES(?,?,?)",params![sid,rev,"browser_task"]).ok()?;
- }else if !s.executions.db.lock().query_row("SELECT EXISTS(SELECT 1 FROM desktop_pins WHERE session_id=? AND revision=? AND tools='browser_task')",params![sid,rev],|r|r.get::<_,bool>(0)).ok()?{return None}
+    if !eligible(s, m, &cfg.desktop.host_pool, rev, !new) {
+        return None;
+    }
+    if new {
+        s.executions
+            .db
+            .lock()
+            .execute(
+                "INSERT INTO desktop_pins VALUES(?,?,?)",
+                params![sid, rev, "browser_task"],
+            )
+            .ok()?;
+    }
     if !ids.iter().any(|i| i == "browser_task") {
         ids.push("browser_task".into())
     }
@@ -102,6 +144,7 @@ async fn execute(
                 .any(|h| rule.resource == format!("https://{h}"))
     );
     let check = || -> Result<Verdict> {
+        ensure!(registered(s, &m, &cfg.desktop.host_pool));
         let (live_ids, _, _) = crate::tool_profiles::resolve_live_allowed_tools(
             s,
             m.agent_id.as_deref(),
@@ -151,7 +194,10 @@ async fn execute(
         .parent()
         .unwrap()
         .join("browser/worker.mjs");
-    ensure!(path.is_file());
+    ensure!(path.is_file() && !path.is_symlink());
+    // Reject a stale worker after a partial upgrade. Dependencies are staged from the locked manifest.
+    ensure!(std::fs::read(&path)? == include_bytes!("../../../workers/browser/worker.mjs"));
+    let private = tempfile::Builder::new().prefix("ea-report-").tempdir()?;
     s.executions.db.lock().execute(
         "INSERT INTO browser_steps VALUES(?,?,'started',NULL)",
         params![run, effect],
@@ -160,6 +206,9 @@ async fn execute(
     let mut child = tokio::process::Command::new("node")
         .arg(path)
         .env_clear()
+        .env("TMPDIR", private.path())
+        .env("HOME", private.path())
+        .current_dir(private.path())
         .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
         .kill_on_drop(true)
         .stdin(Stdio::piped())
@@ -196,6 +245,8 @@ async fn execute(
     let mut proof = json!({"status":"verified","digest":digest});
     if i.op == "download" {
         let bytes = result["csv"].as_str().unwrap_or("").as_bytes();
+        use sha2::Digest;
+        ensure!(format!("{:x}", sha2::Sha256::digest(bytes)) == digest);
         let key = crate::desktop_artifacts::report(bytes)?;
         let (allowed, _, _) = crate::tool_profiles::resolve_live_allowed_tools(
             s,

@@ -1542,9 +1542,15 @@ async fn get_session_effective_tools(
         meta.department_id.as_deref(),
         None,
     );
-    let live_allowed_tools: Vec<String> = live_opt
+    let mut live_allowed_tools: Vec<String> = live_opt
         .clone()
         .unwrap_or_else(|| catalog.iter().map(|c| c.id.clone()).collect());
+    if pinned_tools.iter().any(|t|t=="browser_task")
+        && live_allowed_tools.iter().any(|t|t=="web_fetch")
+        && crate::desktop_tools::pinned_browser_live(&state,&meta)
+    {
+        live_allowed_tools.push("browser_task".to_string());
+    }
     let live_set: HashSet<String> = live_allowed_tools.iter().cloned().collect();
     let pinned_set: HashSet<String> = pinned_tools.iter().cloned().collect();
     let revoked_since_session_start: Vec<String> = pinned_tools

@@ -42,7 +42,11 @@ public struct FixtureDriver {
     AXUIElementSetMessagingTimeout(root, 0.2)
     guard let windows = attr(root, kAXWindowsAttribute) as? [AXUIElement], windows.count == 1,
       attr(windows[0], kAXTitleAttribute) as? String == "EA Fixture",
-      let children = attr(windows[0], kAXChildrenAttribute) as? [AXUIElement], children.count == 1,
+      let elements = attr(windows[0], kAXChildrenAttribute) as? [AXUIElement]
+    else { throw Failure.stale }
+    // Window controls also occur in AXChildren on a titled window.
+    let children = elements.filter { attr($0, kAXIdentifierAttribute) as? String == "ea.title" }
+    guard children.count == 1,
       attr(children[0], kAXRoleAttribute) as? String == kAXTextFieldRole,
       attr(children[0], kAXIdentifierAttribute) as? String == "ea.title",
       attr(children[0], kAXSubroleAttribute) as? String != kAXSecureTextFieldSubrole
@@ -51,8 +55,10 @@ public struct FixtureDriver {
   }
   public func reversibleCheck() throws {
     let node = try field()
+    let baseline = try geometry(node)
     guard attr(node, kAXValueAttribute) as? String == "fixture" else { throw Failure.stale }
     for value in ["verified", "fixture"] {
+      try checkTarget(node, baseline)
       guard CFEqual(try field(), node), owner.permits(epoch),
         AXUIElementSetAttributeValue(node, kAXValueAttribute as CFString, value as CFString)
           == .success,
@@ -60,8 +66,11 @@ public struct FixtureDriver {
       else { throw Failure.unknown }
     }
   }
-  public func windowDigest() async throws -> Int {
-    _ = try field()
+  @MainActor public func checkWindowCapture() async throws {
+    let original = try field()
+    let baseline = try geometry(original)
+    try checkTarget(original, baseline)
+    guard attr(original, kAXValueAttribute) as? String == "fixture" else { throw Failure.stale }
     guard CGPreflightScreenCaptureAccess() else { throw Failure.unavailable }
     let content = try await SCShareableContent.excludingDesktopWindows(
       true, onScreenWindowsOnly: true)
@@ -75,9 +84,72 @@ public struct FixtureDriver {
     config.capturesAudio = false
     config.width = 360
     config.height = 110
+    guard CFEqual(original, try field()), owner.permits(epoch) else { throw Failure.stale }
+    try checkTarget(original, baseline)
     let frame = try await SCScreenshotManager.captureImage(
       contentFilter: SCContentFilter(desktopIndependentWindow: windows[0]), configuration: config)
-    _ = try field()
-    return frame.width
+    try checkTarget(original, baseline)
+    guard CFEqual(original, try field()), owner.permits(epoch),
+      attr(original, kAXValueAttribute) as? String == "fixture",
+      frame.width == 360, frame.height == 110, frame.dataProvider != nil
+    else { throw Failure.stale }
+    // No image or persistent fingerprint leaves this local preflight.
+  }
+}
+
+extension FixtureDriver {
+  static let marker = Int64.random(in: 1...Int64.max)
+  static func isProbeEvent(source: Int64, marker: Int64) -> Bool {
+    source == Int64(getpid()) && marker == Self.marker
+  }
+
+  // No caller-supplied key, coordinate, process or event. The separately
+  // signed fixture consumes the pairs locally and reports each completed pair.
+  @MainActor public func inputCheck() async throws {
+    guard Bundle.main.bundleIdentifier == "com.enterpriseagent.bridge",
+      Bundle.main.infoDictionary?["EAFixturePilot"] as? Bool == true
+    else { throw Failure.unavailable }
+    let node = try field()
+    let baseline = try geometry(node)
+    func check(_ expected: String) throws {
+      try checkTarget(node, baseline)
+      guard CFEqual(try field(), node),
+        attr(node, kAXValueAttribute) as? String == expected,
+        CGEventSource.flagsState(.combinedSessionState).intersection(
+          [.maskShift, .maskControl, .maskAlternate, .maskCommand, .maskSecondaryFn]).isEmpty,
+        owner.permits(epoch)
+      else { throw Failure.stale }
+    }
+    try check("fixture")
+    let center = try baseline.target()
+    guard let source = CGEventSource(stateID: .privateState),
+      let click = CGEvent(
+        mouseEventSource: source, mouseType: .leftMouseDown,
+        mouseCursorPosition: center, mouseButton: .left),
+      let release = CGEvent(
+        mouseEventSource: source, mouseType: .leftMouseUp,
+        mouseCursorPosition: center, mouseButton: .left),
+      let press = CGEvent(keyboardEventSource: source, virtualKey: 7, keyDown: true),
+      let lift = CGEvent(keyboardEventSource: source, virtualKey: 7, keyDown: false)
+    else { throw Failure.unavailable }
+    func pair(_ down: CGEvent, _ up: CGEvent, before: String, after: String) async throws {
+      for e in [down, up] {
+        e.flags = []
+        e.setIntegerValueField(.eventSourceUserData, value: Self.marker)
+      }
+      try check(before)
+      let pid = app.processIdentifier
+      down.postToPid(pid)
+      up.postToPid(pid)
+      try await Task.sleep(for: .milliseconds(150))
+      try check(after)
+    }
+    try await pair(click, release, before: "fixture", after: "clicked")
+    try await pair(press, lift, before: "clicked", after: "confirmed")
+    guard owner.permits(epoch),
+      AXUIElementSetAttributeValue(node, kAXValueAttribute as CFString, "fixture" as CFString)
+        == .success
+    else { throw Failure.unknown }
+    try check("fixture")
   }
 }

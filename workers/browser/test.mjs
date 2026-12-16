@@ -24,3 +24,37 @@ test('two real headless profiles on one synthetic site',async()=>{
  assert.deepEqual(result,['alice','bob']);assert.notEqual(...dirs);
  assert.ok(dirs.every(d=>!existsSync(d)));
 });
+
+test('hostile markup cannot run script or open a frame; failure destroys the profile',async()=>{
+  const url=validate('https://reports.example.test','read');
+  const html=Buffer.from(`<main>Weekly</main>
+    <script>document.title="unexpected"; document.cookie="secret=1"</script>
+    <iframe src="https://other.example.test/"></iframe>
+    <form action="https://other.example.test/"><input type=submit></form>`);
+  let profile;
+  const stop=new Error('interrupted');
+  await assert.rejects(isolated(url,html,async(page,dir)=>{
+    profile=dir;
+    assert.equal(await page.title(),'');
+    assert.deepEqual(await page.context().cookies(),[]);
+    assert.equal(page.frames().some(f=>f.url().startsWith('https://other.example.test')),false);
+    assert.equal(await page.locator('main').innerText(),'Weekly');
+    throw stop;
+  }),e=>e===stop);
+  assert.ok(profile && !existsSync(profile));
+});
+
+test('each replacement worker starts with a fresh account and no prior cache',async()=>{
+  const url=validate('https://reports.example.test','read');
+  const profiles=[];
+  for(const label of ['first','second']){
+    await isolated(url,Buffer.from(`<main>${label}</main>`),async(page,dir)=>{
+      assert.deepEqual(await page.context().cookies(),[]);
+      assert.equal(await page.locator('main').innerText(),label);
+      await page.context().addCookies([{url:url.href,name:'report',value:label}]);
+      profiles.push(dir);
+    });
+  }
+  assert.notEqual(...profiles);
+  assert.ok(profiles.every(dir=>!existsSync(dir)));
+});

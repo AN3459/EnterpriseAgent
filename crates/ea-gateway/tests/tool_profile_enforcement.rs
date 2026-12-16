@@ -1056,20 +1056,180 @@ async fn stage_c_skills_governance_warnings_and_env_migration() {
 
 #[tokio::test]
 async fn desktop_admin_host_access_and_replay() {
-    let dir=tempfile::tempdir().unwrap();
-    let state=GatewayState::initialize(dir.path().to_path_buf(),None).unwrap();
-    let base=start_gateway(state.clone()).await;
-    let admin=signed_client(&state,"usr_alice");
-    let member=signed_client(&state,"usr_bob");
-    let body=json!({"command":"register","expected_revision":0,"operation":"one","reason":"test","department":"demo"});
-    let cmd=format!("{base}/api/desktop/hosts/mini/commands");
-    for endpoint in ["hosts","policy","queue","hosts/mini/health"] {
-        assert_eq!(member.get(format!("{base}/api/desktop/{endpoint}")).send().await.unwrap().status(),StatusCode::FORBIDDEN);
+    let dir = tempfile::tempdir().unwrap();
+    let state = GatewayState::initialize(dir.path().to_path_buf(), None).unwrap();
+    let base = start_gateway(state.clone()).await;
+    let admin = signed_client(&state, "usr_alice");
+    let member = signed_client(&state, "usr_bob");
+    let body = json!({"command":"register","expected_revision":0,"operation":"one","reason":"test","department":"demo"});
+    let cmd = format!("{base}/api/desktop/hosts/mini/commands");
+    for endpoint in ["hosts", "policy", "queue", "hosts/mini/health"] {
+        assert_eq!(
+            member
+                .get(format!("{base}/api/desktop/{endpoint}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
     }
-    assert_eq!(member.post(&cmd).json(&body).send().await.unwrap().status(),StatusCode::FORBIDDEN);
-    for _ in 0..2 {assert!(admin.post(&cmd).json(&body).send().await.unwrap().status().is_success());}
-    let host:Value=admin.get(format!("{base}/api/desktop/hosts")).send().await.unwrap().json().await.unwrap();
-    assert_eq!(host["hosts"][0]["state"],"offline");
-    assert_eq!(host["native_ready"],false);
-    assert_eq!(admin.post(&cmd).json(&json!({"command":"enable","expected_revision":1,"operation":"two","reason":"test"})).send().await.unwrap().status(),StatusCode::CONFLICT);
+    assert_eq!(
+        member.post(&cmd).json(&body).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    for _ in 0..2 {
+        assert!(
+            admin
+                .post(&cmd)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+    }
+    let host: Value = admin
+        .get(format!("{base}/api/desktop/hosts"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(host["hosts"][0]["state"], "offline");
+    assert_eq!(host["native_ready"], false);
+    assert_eq!(
+        admin
+            .post(&cmd)
+            .json(
+                &json!({"command":"enable","expected_revision":1,"operation":"two","reason":"test"})
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
+async fn desktop_pins_require_registration_correct_job_and_new_session() {
+    let data = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let state = GatewayState::initialize(data.path().into(), None).unwrap();
+    {
+        let mut c = state.config.write();
+        c.workspace_roots = vec![dunce::canonicalize(root.path()).unwrap()];
+        c.browser.enabled = true;
+        c.desktop.host_pool = "mini".into();
+        c.allowed_egress_hosts.push("reports.example.test".into());
+    }
+    let base = start_gateway(state.clone()).await;
+    let a = signed_client(&state, "usr_alice");
+    let (dept, _, dev, _) = setup_dept_and_bots(&a, &base).await;
+    let post = |path: String, v: Value| {
+        let req = a.post(format!("{base}/api/{path}")).json(&v);
+        async move {
+            req.send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let roots: Vec<Value> = a
+        .get(format!("{base}/api/project-roots"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let project=post(format!("departments/{dept}/projects"),json!({"resource_id":roots[0]["resource_id"],"agents":[dev],"members":[{"principal_id":"usr_alice","role":"owner"}]})).await;
+    let pid = project["project_id"].as_str().unwrap();
+    post(format!("departments/{dept}/tool-profiles"),json!({"job_code":"dev","name":"Read","expected_revision":0,"selection_mode":"explicit","allowed_tools":["web_fetch"],"denied_tools":[],"change_reason":"test"})).await;
+    let create = || post(format!("agents/{dev}/sessions"), json!({"project_id":pid}));
+    let before = create().await;
+    let scopes = vec![
+        "enterprise".into(),
+        "host:mini".into(),
+        format!("department:{dept}"),
+        format!("job:{dept}:dev"),
+        format!("bot:{dev}"),
+        format!("project:{pid}"),
+    ];
+    let mut rules:Vec<Value>=scopes.iter().map(|key|json!({"scope":key,"enabled":true,"host":"mini","target":"weekly","resource":"https://reports.example.test","identity":"anonymous","mode":"dedicated_auto","actions":["read"],"expires_ms":ea_protocol::now_ms()+60000,"max_steps":3})).collect();
+    post(
+        "desktop/policy".into(),
+        json!({"expected_revision":0,"rules":rules,"operation":"grant","reason":"test"}),
+    )
+    .await;
+    assert!(
+        !create().await["pinned_tool_ids"]
+            .to_string()
+            .contains("browser_task")
+    );
+    post("desktop/hosts/mini/commands".into(),json!({"command":"register","department":dept,"operation":"enrol","reason":"test","expected_revision":0})).await;
+    let after = create().await;
+    let pinned = |v: &Value| {
+        let state = state.clone();
+        let sid = v["session_id"].as_str().unwrap().to_owned();
+        async move {
+            for _ in 0..100 {
+                let m = state.session_store.get(&sid).unwrap().unwrap();
+                if let Some(ids) = m.pinned_tool_ids {
+                    return ids;
+                }
+                tokio::task::yield_now().await
+            }
+            panic!("session pin missing")
+        }
+    };
+    assert!(!pinned(&before).await.contains(&"browser_task".to_string()));
+    assert!(pinned(&after).await.contains(&"browser_task".to_string()));
+    let check = || {
+        post(
+            "desktop/preview".into(),
+            json!({"session_id":after["session_id"],"host":"mini","target":"weekly","op":"read"}),
+        )
+    };
+    let effective = || {
+        let req = a.get(format!(
+            "{base}/api/sessions/{}/effective-tools",
+            after["session_id"].as_str().unwrap()
+        ));
+        async move {
+            req.send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    assert!(
+        effective().await["live_allowed_tools"]
+            .to_string()
+            .contains("browser_task")
+    );
+    assert_eq!(check().await["verdict"], "allow");
+    rules[3]["enabled"] = json!(false);
+    post(
+        "desktop/policy".into(),
+        json!({"expected_revision":1,"rules":rules,"operation":"revoke","reason":"test"}),
+    )
+    .await;
+    assert_eq!(check().await["verdict"], "deny");
+    assert!(
+        effective().await["revoked_since_session_start"]
+            .to_string()
+            .contains("browser_task")
+    );
 }

@@ -17,6 +17,40 @@ if CommandLine.arguments.contains("--self-test") {
   field.stringValue = old
   exit(field.stringValue == old ? 0 : 1)
 }
+// Test window only. Consume the marked pairs without inserting user text
+// or persisting any event data. No observer outside our application.
+var probeMarker: Int64?
+var expected = NSEvent.EventType.leftMouseDown
+let probe = NSEvent.addLocalMonitorForEvents(matching: [
+  .leftMouseDown, .leftMouseUp, .keyDown, .keyUp,
+]) { event in
+  guard let cg = event.cgEvent, event.window === window else { return event }
+  let value = cg.getIntegerValueField(.eventSourceUserData)
+  guard value != 0 else { return event }
+  if event.type == .leftMouseDown && field.stringValue == "fixture"
+    && field.frame.contains(event.locationInWindow)
+  {
+    probeMarker = value
+    expected = .leftMouseUp
+    return nil
+  }
+  guard probeMarker == value, event.type == expected else { return event }
+  switch event.type {
+  case .leftMouseUp:
+    guard field.frame.contains(event.locationInWindow) else { return nil }
+    field.stringValue = "clicked"
+    expected = .keyDown
+  case .keyDown:
+    expected = .keyUp
+  case .keyUp:
+    field.stringValue = "confirmed"
+    probeMarker = nil
+    expected = .leftMouseDown
+  default: break
+  }
+  return nil
+}
+guard probe != nil else { exit(78) }
 window.center()
 window.makeKeyAndOrderFront(nil)
 app.run()
