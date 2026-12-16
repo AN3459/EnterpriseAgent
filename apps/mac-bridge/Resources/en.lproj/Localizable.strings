@@ -1,0 +1,12 @@
+"take" = "Take over now";
+"pause" = "Pause all";
+"return" = "Return control";
+"health" = "Diagnostics";
+"paused" = "Paused";
+"clean" = "Confirm the workspace is clean";
+"cancel" = "Cancel";
+"no_console" = "No console";
+"locked_or_unknown" = "Locked or unknown";
+"no_display" = "No display";
+"permission_missing" = "Permissions missing";
+"unpaired" = "Not paired";

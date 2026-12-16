@@ -21,3 +21,9 @@ cargo check --locked -p ea-gateway --jobs 4 通过。case desktop_policy 和 too
 同库增量迁移 desktop.sql，按物理 host_id 唯一租约，事务保留、代次与随机数、重复 ACK、受限心跳、清理确认、故障隔离。队列按优先级 4/2/1 与近期主体和 Bot 服务次数选取，30 秒老化，120 秒封顶。session_inputs 插入、策略发布及业务退出 running 通过同库触发器撤销，当前策略变动保守取消全部桌面请求。未知回执阻止自动再入队及成功结案。重启后活动主机需要复检，不用过期时间证明清理完成。降级前先停发、核对 unknown、备份并封存新会话，保留审计表。
 
 两个独立 SQLite 连接同时抢占只有一个成功。种子 20261216，20 Bot、1000 段，fake 只接受 1000 个当前动作，旧代次没有执行，余项超时。另测双主机、15 秒虚拟迟到、丢 ACK、回执丢失、只读日志、审批、反向时钟、超时和补发。夹具首次缺少 session_inputs，补齐业务表后审批夹具又漏增 revision，已按真实表约束修正。未在真机注入断电或满盘，未证明本地执行器交接时延。
+
+## P3 本机与浏览器
+
+- SwiftPM 4 项通过，覆盖健康分支、授权代次、接管、不可重复副作用日志及签名要求构造。Bridge 独立菜单、物理机文件锁、活动监测、单测试窗口签名和 AX 读回、窗口限定取图、XPC 双端签名约束与暂停接口已构建。仅允许固定测试控件。XPC challenge 仅做协议回显，尚无配对密钥交换或网关原生动作通道。未开放通用键鼠、Keynote、登录、系统授权或原始画面。锁屏无法确认时拒绝。Swift 菜单仅做编译与资源检查。
+- workers/browser 使用固定 playwright-core 和本机 Chrome。npm ci 后 npm test 2 项通过。两个真实无头进程并行访问同一合成站点，各自 Cookie 和临时文件隔离，跨站请求失败，退出目录清除。合成站点由 route 提供，未验证真实身份登录、真实下载或受管网络。读取只允许管理员指定的 HTTPS 公网源固定路径，DNS 地址固定，禁止跳转、脚本和任意上传。只接收限定格式周报。内网、认证站点和通用交互未准入。
+- 安装脚本 bash -n 通过。独立打包要求 EA_TEAM_ID、EA_SIGN_IDENTITY 与新 .app 路径，安装前校验签名和 Gatekeeper。未使用证书、未启用 LaunchAgent。默认 desktop.enabled 和 browser.enabled 均为 false。停止使用 deploy/mac-bridge.sh drain，uninstall 保留停用包和审计。

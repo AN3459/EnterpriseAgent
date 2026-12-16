@@ -1,0 +1,12 @@
+"take" = "立即接管";
+"pause" = "全部暂停";
+"return" = "归还控制权";
+"health" = "健康检查";
+"paused" = "已暂停";
+"clean" = "确认工作区已清理";
+"cancel" = "取消";
+"no_console" = "无活动会话";
+"locked_or_unknown" = "已锁定或状态未知";
+"no_display" = "无显示器";
+"permission_missing" = "缺少权限";
+"unpaired" = "未配对";

@@ -1,3 +1,4 @@
+pub mod desktop_artifacts;
 pub mod desktop_scheduler;
 pub mod desktop_policy;
 pub mod agents;

@@ -200,9 +200,29 @@ impl Default for InferenceConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DesktopConfig {
+    pub enabled: bool,
+    pub host_pool: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BrowserConfig {
+    pub enabled: bool,
+    pub slots: usize,
+}
+impl Default for BrowserConfig {
+    fn default() -> Self { Self { enabled:false, slots:2 } }
+}
+
 /// Global daemon configuration persisted to `<data_dir>/config.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonConfig {
+    #[serde(default)]
+    pub desktop: DesktopConfig,
+    #[serde(default)]
+    pub browser: BrowserConfig,
     #[serde(default)]
     pub enterprise: EnterpriseConfig,
     #[serde(default)]
@@ -223,6 +243,8 @@ pub struct DaemonConfig {
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
+            desktop: DesktopConfig::default(),
+            browser: BrowserConfig::default(),
             enterprise: EnterpriseConfig::default(),
             inference: InferenceConfig::default(),
             provider: ProviderConfig::deepseek_default(),

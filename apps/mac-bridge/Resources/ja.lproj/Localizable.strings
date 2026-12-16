@@ -1,0 +1,12 @@
+"take" = "今すぐ引き継ぐ";
+"pause" = "すべて一時停止";
+"return" = "操作を返す";
+"health" = "診断";
+"paused" = "停止中";
+"clean" = "作業領域の消去を確認してください";
+"cancel" = "キャンセル";
+"no_console" = "セッションなし";
+"locked_or_unknown" = "ロック中または不明";
+"no_display" = "画面なし";
+"permission_missing" = "権限不足";
+"unpaired" = "未ペアリング";
