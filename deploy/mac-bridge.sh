@@ -53,6 +53,8 @@ package|package-controller|package-fixture|package-test-bridge)
  plutil -insert EAProtocol -string desktop_v1 "$info"
  if [[ "$product" != EAFixture ]]; then plutil -insert LSUIElement -bool YES "$info";fi
  if [[ "$1" == package-test-bridge ]]; then
+   plutil -insert EAHost -string "${EA_PILOT_HOST:?Set registered host}" "$info"
+   plutil -insert EADepartment -string "${EA_PILOT_DEPARTMENT:?Set trust domain}" "$info"
    plutil -insert EAFixturePilot -bool YES "$info"
    plutil -insert EATestMachine -string "${EA_DESIGNATED_TEST_MACHINE:?Specify the designated Mac LocalHostName}" "$info"
  fi

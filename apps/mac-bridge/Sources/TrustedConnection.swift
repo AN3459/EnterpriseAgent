@@ -4,6 +4,7 @@ import Foundation
 @objc public protocol BridgeControl {
   func challenge(_ random: Data, reply: @escaping (Data) -> Void)
   func health(_ tag: Data, sequence: UInt64, reply: @escaping (Data) -> Void)
+  func pilotCommand(_ bytes: Data, tag: Data, reply: @escaping (Data) -> Void)
   func pause(_ reply: @escaping (Bool) -> Void)
 }
 /// No arbitrary command or frame stream. Only installed IT-signed controller clients.
@@ -11,7 +12,9 @@ public final class TrustedConnection: NSObject, NSXPCListenerDelegate, BridgeCon
   private let exchange = Challenge()
   let team: String
   let owner: ConsoleOwner
-  public init(team: String, owner: ConsoleOwner) {
+  let pilot: Pilot?
+  public init(team: String, owner: ConsoleOwner, pilot: Pilot? = nil) {
+    self.pilot = pilot
     self.team = team
     self.owner = owner
   }
@@ -30,9 +33,14 @@ public final class TrustedConnection: NSObject, NSXPCListenerDelegate, BridgeCon
     else { return false }
     c.setCodeSigningRequirement(requirement)
     c.exportedInterface = NSXPCInterface(with: BridgeControl.self)
-    c.exportedObject = TrustedConnection(team: team, owner: owner)
+    let channel = TrustedConnection(team: team, owner: owner, pilot: pilot)
+    c.exportedObject = channel
     c.interruptionHandler = { [owner] in owner.stop() }
-    c.invalidationHandler = { [owner] in owner.stop() }
+    // Each signed controller is short-lived. No transport carries more than
+    // one request. Unexpected termination while acting must fence the console.
+    c.invalidationHandler = {
+      channel.disconnected()
+    }
     c.resume()
     return true
   }
@@ -56,6 +64,31 @@ public final class TrustedConnection: NSObject, NSXPCListenerDelegate, BridgeCon
         var health = Health.probe()
         health.localOwner = owner.status
         reply((try? JSONEncoder().encode(health)) ?? Data())
+      }
+    } catch { reply(Data()) }
+  }
+  private let lock = NSLock()
+  private var inFlight = false
+  private func disconnected() {
+    if lock.withLock({ inFlight }) { owner.stop() }
+  }
+  public func pilotCommand(_ bytes: Data, tag: Data, reply: @escaping (Data) -> Void) {
+    guard bytes.count <= 4096, let pilot else {
+      reply(Data())
+      return
+    }
+    do {
+      try exchange.verify(tag, seq: 1, command: "pilot/" + bytes.base64EncodedString())
+      lock.withLock { inFlight = true }
+      Task { @MainActor in
+        defer { self.lock.withLock { self.inFlight = false } }
+        guard let result = try? pilot.handle(bytes),
+          let proof = try? self.exchange.sign(bytes + result)
+        else {
+          reply(Data())
+          return
+        }
+        reply(proof + result)
       }
     } catch { reply(Data()) }
   }

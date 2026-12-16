@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { isolated,validate } from './worker.mjs';
+import { isolated,validate,stagedReport } from './worker.mjs';
 test('origins and arbitrary scripts rejected',()=>{
  for(const x of ['file:///etc','https://a.test:8888','http://a.test','https://127.0.0.1','https://u@a.test','https://a.test/x'])assert.throws(()=>validate(x,'read'));
  assert.throws(()=>validate('https://a.test','eval'));
@@ -57,4 +57,27 @@ test('each replacement worker starts with a fresh account and no prior cache',as
   }
   assert.notEqual(...profiles);
   assert.ok(profiles.every(dir=>!existsSync(dir)));
+});
+
+test('parallel same-name downloads are private, checked and destroyed', async()=>{
+  const dirs=[];
+  let proceed;
+  const ready=new Promise(resolve=>{proceed=resolve});
+  await Promise.all([91,77].map(score=>{
+    const data=Buffer.from('week,quality\n2026-W02,'+score+'\n');
+    return stagedReport(data,async(result,dir)=>{
+      dirs.push(dir);
+      if(dirs.length===2)proceed();
+      await ready;
+      const file=join(dir,'report.csv');
+      assert.equal(statSync(file).mode & 0o777,0o600);
+      assert.deepEqual(readFileSync(file),data);
+      assert.equal(result.csv,data.toString());
+    });
+  }));
+  assert.notEqual(...dirs);
+  assert.ok(dirs.every(dir=>!existsSync(dir)));
+  for(const bad of ['2026-W01,=1','2026-W00,56','2026-W02,101','2026-W02,92026-W03,8']){
+    await assert.rejects(stagedReport(Buffer.from('week,quality\n'+bad),()=>assert.fail()),/format/);
+  }
 });

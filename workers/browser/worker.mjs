@@ -1,5 +1,5 @@
 import { chromium } from 'playwright-core';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { get } from 'node:https';
@@ -58,18 +58,39 @@ export async function isolated(url, content, inspect) {
     if(page.url()!==url.href) throw Error('navigation');
     return await inspect(page,dir);
   } finally {
-    await context?.close();
-    await rm(dir,{recursive:true,force:true});
+    try { await context?.close(); } finally { await rm(dir,{recursive:true,force:true}); }
   }
+}
+// A download has exactly one private, exclusive payload. Read the same file
+// descriptor back, never a path supplied by a site or a model.
+export async function stagedReport(content, consume) {
+  if (!content.length || content.length > 1024*1024) throw Error('limit');
+  const csv=new TextDecoder('utf-8',{fatal:true}).decode(content);
+  const lines=csv.replace(/\r?\n$/,'').split(/\r?\n/);
+  if(lines.shift()!=='week,quality' || !lines.length || lines.some(line=>
+    !/^\d{4}-W(?:0[1-9]|[1-4]\d|5[0-3]),(?:\d{1,2}|100)$/.test(line))) throw Error('format');
+  const dir=await mkdtemp(join(tmpdir(),'ea-download-'));
+  try {
+    const fd=await open(join(dir,'report.csv'),'wx+',0o600);
+    try {
+      await fd.writeFile(content);
+      await fd.sync();
+      const result=Buffer.alloc(content.length);
+      let offset=0;
+      while(offset<result.length) {
+        const {bytesRead}=await fd.read(result,offset,result.length-offset,offset);
+        if(!bytesRead)throw Error('truncated');
+        offset+=bytesRead;
+      }
+      if(!result.equals(content) || (await fd.stat()).nlink!==1)throw Error('changed');
+      return await consume({status:'verified',digest:createHash('sha256').update(result).digest('hex'),csv},dir);
+    } finally {await fd.close();}
+  } finally {await rm(dir,{recursive:true,force:true});}
 }
 export async function run({origin,op}) {
   const url=validate(origin,op);
   const content=await retrieve(url);
-  if(op==='download') {
-    const csv=new TextDecoder('utf-8',{fatal:true}).decode(content);
-    if(!/^week,quality\r?\n(?:\d{4}-W\d\d,\d{1,3}\r?\n?)+$/.test(csv)) throw Error('format');
-    return {status:'verified',digest:createHash('sha256').update(content).digest('hex'),csv};
-  }
+  if(op==='download') return stagedReport(content,report=>report);
   return isolated(url,content,async page=>{
     const item=page.locator('main[data-ea-report="weekly"]');
     if(await item.count()!==1 || !(await item.isVisible())) throw Error('anchor');

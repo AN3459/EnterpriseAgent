@@ -130,7 +130,8 @@ item.menu = menu
 delegate.stop()
 let monitoring = (try? monitor.start()) != nil
 let peer = TrustedConnection(
-  team: Bundle.main.infoDictionary?["EATeam"] as? String ?? "", owner: owner)
+  team: Bundle.main.infoDictionary?["EATeam"] as? String ?? "", owner: owner,
+  pilot: Pilot(owner: owner, monitoring: monitoring))
 let listener = NSXPCListener(machServiceName: "com.enterpriseagent.bridge.control")
 listener.delegate = peer
 listener.resume()

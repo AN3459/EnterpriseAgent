@@ -46,6 +46,13 @@ public final class ConsoleOwner {
       until = started + .milliseconds(ms)
     }
   }
+  public func finish(_ current: UInt64) throws {
+    try lock.withLock {
+      guard phase == .active, epoch == current, until > .now else { throw Failure.stale }
+      phase = .ready
+      until = .now
+    }
+  }
   public func heartbeat(_ current: UInt64, ms: Int) throws {
     try lock.withLock {
       let now = ContinuousClock.now

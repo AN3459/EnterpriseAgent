@@ -90,3 +90,4 @@ impl DesktopDriver for FakeDesktop {
         Status::Verified
     }
 }
+pub mod pilot;
