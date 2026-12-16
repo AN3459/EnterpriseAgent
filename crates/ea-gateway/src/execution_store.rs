@@ -137,6 +137,9 @@ impl ExecutionStore {
         ] {
             let _ = tx.execute(stmt, []);
         }
+        tx.execute("UPDATE desktop_requests SET state='quarantined' WHERE state IN ('reserving','active','releasing')",[])?;
+        tx.execute("UPDATE desktop_hosts SET state='offline' WHERE state='ready'",[])?;
+        tx.execute("UPDATE task_runs SET state='needs_review', revision=revision+1 WHERE state='queued' AND run_id IN (SELECT run_id FROM desktop_actions WHERE state IN ('unknown','dispatching'))",[])?;
         // Only never-started inputs are safe to replay. An interrupted write or a
         // lost approval channel needs reconciliation before any further execution.
         tx.execute("UPDATE task_runs SET state='needs_review', revision=revision+1, updated_at_ms=? WHERE state IN ('accepted','running','waiting_approval','waiting_child','verifying') OR (state='queued' AND deadline<=?)",params![now_ms(),now_ms()])?;
@@ -363,7 +366,10 @@ impl ExecutionStore {
             TurnEndStatus::Failed { .. } => (RunState::Failed, Some(RunFailure::TurnFailed)),
             TurnEndStatus::Completed => {
                 evidence.turn_finished = true;
-                if evidence.truncated {
+                if self.db.lock().query_row("SELECT EXISTS(SELECT 1 FROM desktop_actions a JOIN queue_entries q USING(run_id) WHERE q.queue_id=? AND a.state IN ('unknown','dispatching'))",[queue],|r|r.get::<_,bool>(0)).unwrap_or(true) {
+                    evidence.verified=false;
+                    (RunState::NeedsReview,Some(RunFailure::ToolError))
+                } else if evidence.truncated {
                     evidence.verified = false;
                     (RunState::NeedsReview, Some(RunFailure::OutputTruncated))
                 } else if evidence.tools.iter().any(|t| t.reported_error) {

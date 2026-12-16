@@ -15,3 +15,9 @@
 P0 已接在远端安装器提交 249ab0a 后。新增 ea-computer 语义命令和 fake、ea-policy 纯决策、ExecutionStore 同库增量建表。管理员 GET/POST /api/desktop/policy 读写整批版本，POST /api/desktop/preview 按已有会话模拟。绑定顺序为 enterprise、host、department、job、bot、project，可选 task。规则按别名和作用域匹配，资源、账号及主机必须一致。暂停用 enabled=false，旧版本通过读取历史后重新发布，不删除表。仅系统管理员可以发布，部门自助管理尚待分层授权。旧工具 API 与新配置隔离。
 
 cargo check --locked -p ea-gateway --jobs 4 通过。case desktop_policy 和 tool_profile_enforcement 通过 5 项，涵盖旧 pin、显式空、过期额度、角色降级、跨部门、未授权委派、乐观锁冲突、重复操作、撤权和配置损坏。旧提示摘要另由 desktop_legacy 检查。未启用真实驱动。离线 cargo metadata 在本机缺少非目标平台包，当前 macOS 锁定构建通过。
+
+## P2 前台调度
+
+同库增量迁移 desktop.sql，按物理 host_id 唯一租约，事务保留、代次与随机数、重复 ACK、受限心跳、清理确认、故障隔离。队列按优先级 4/2/1 与近期主体和 Bot 服务次数选取，30 秒老化，120 秒封顶。session_inputs 插入、策略发布及业务退出 running 通过同库触发器撤销，当前策略变动保守取消全部桌面请求。未知回执阻止自动再入队及成功结案。重启后活动主机需要复检，不用过期时间证明清理完成。降级前先停发、核对 unknown、备份并封存新会话，保留审计表。
+
+两个独立 SQLite 连接同时抢占只有一个成功。种子 20261216，20 Bot、1000 段，fake 只接受 1000 个当前动作，旧代次没有执行，余项超时。另测双主机、15 秒虚拟迟到、丢 ACK、回执丢失、只读日志、审批、反向时钟、超时和补发。夹具首次缺少 session_inputs，补齐业务表后审批夹具又漏增 revision，已按真实表约束修正。未在真机注入断电或满盘，未证明本地执行器交接时延。

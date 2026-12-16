@@ -3,6 +3,7 @@ use ea_policy::computer::*;
 use rusqlite::Connection;
 fn fixture() -> (Connection, Change, Vec<String>) {
     let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("../src/execution.sql")).unwrap();
     db.execute_batch(SCHEMA).unwrap();
     let keys: Vec<String> = [
         "enterprise",
