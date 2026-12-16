@@ -373,6 +373,10 @@ impl ExecutionStore {
                     evidence.verified = false;
                     (RunState::NeedsReview, Some(RunFailure::OutputTruncated))
                 } else if evidence.tools.iter().any(|t| t.reported_error) {
+                    // Keep missing domain checks visible even when policy blocked the tool.
+                    evidence.verification = crate::run_verifiers::evaluate_run_verification(
+                        &evidence, cwd, artifact_version, audience_scope,
+                    );
                     evidence.verified = false;
                     (RunState::NeedsReview, Some(RunFailure::ToolError))
                 } else {

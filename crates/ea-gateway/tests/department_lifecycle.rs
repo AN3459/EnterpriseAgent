@@ -301,14 +301,12 @@ async fn existing_room_keeps_boro_seat_when_personal_is_off() {
     let config = include_str!("../../../deploy/enterprise.example.toml")
         .replace("mode = \"enterprise\"", "mode = \"legacy\"");
     let path = dir.path().join("config.toml");
-    std::fs::write(
-        &path,
-        config.replace("= false", "= true").replace(
-            "cloud_fallback_enabled = true",
-            "cloud_fallback_enabled = false",
-        ),
-    )
-    .unwrap();
+    let mut initial: ea_protocol::DaemonConfig = toml::from_str(&config).unwrap();
+    assert!(!initial.desktop.enabled && !initial.browser.enabled);
+    initial.enterprise.personal_agent_enabled = true;
+    initial.enterprise.personal_routines_enabled = true;
+    initial.enterprise.personal_connectors_enabled = true;
+    std::fs::write(&path, toml::to_string(&initial).unwrap()).unwrap();
     let init = || GatewayState::initialize(dir.path().into(), None).unwrap();
     let group = {
         let state = init();

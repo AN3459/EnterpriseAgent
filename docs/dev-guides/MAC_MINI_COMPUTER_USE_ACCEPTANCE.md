@@ -45,3 +45,7 @@ Rust 定向 11 项通过，含非管理员拒绝、重复登记和强制启用�
 尚缺部门和 Bot 管理者自助收窄、创建向导联动、完整模板回滚、硬件准入向导、独立核验及本机归还闭环。队列视图为请求摘要，未开放远程强制解隔离。回退先停用浏览器，结束相关活动会话并复查审批，再切换客户端。
 
 重建 daemon 53.07 秒，npm test 完成类型检查、65 项 Node、22 文件 140 项 Vitest 和构建。npm run smoke 三种模式通过，有 WebGL GL_INVALID_VALUE 警告。真实 Electron BrowserWindow 加载 AppShell，夹具提供隔离应用数据与 IPC。zh-CN、ja-JP、en-US × 浅色深色 × 1400×900 和 1080×700，共 60 张图。设备、授权、聊天、通知两种侧栏状态均检查变更区域和尺寸，修复后 toast 与接管无重叠。前台同会话已读不弹、其他会话 1 条浮层、隐藏时仅请求原生通知。未核实 OS 最终送达。截图归档 MacMini-Electron-20261216.zip 的 SHA-256 为 4aa5f4658f5e2f746cf518ac4cbed8ca66f4964ee36792824b7995a9b9a11eea。
+
+## P6 回归故障追踪
+
+初轮 workspace 编译 83 秒，发现两处兼容性问题。department_lifecycle 中的个人助手夹具用全局字符串替换意外开启新增桌面能力。改为只设原有个人功能，新增两个默认关闭断言。durable_run_recovery 中拒绝结果正确记作错误，但提前退出丢失了 Office 未执行检查清单。改为保留领域核验报告，仍要求 needs_review 且 verified=false。原断言完整保留。两组定向复验 17/17，26.74 秒。基础设施选测映射独立提交 6a397f7，python3 -B scripts/test_rust_infra.py 4/4。
