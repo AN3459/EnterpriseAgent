@@ -20,6 +20,8 @@ pub fn routes() -> Router<Arc<GatewayState>> {
         .route("/api/desktop/hosts/{id}/health", get(health))
         .route("/api/desktop/hosts/{id}/commands", post(host_command))
         .route("/api/desktop/queue", get(queue))
+        .route("/api/desktop/reviews", get(pending_reviews))
+        .route("/api/desktop/reviews/{id}", post(review_action))
         .route("/api/runs/{id}/desktop-events", get(events))
         .route("/api/sessions/{id}/desktop-events", get(history))
         .route("/api/runs/{id}/desktop-commands", post(run_command))
@@ -197,4 +199,29 @@ async fn run_command(
     Json(v): Json<Command>,
 ) -> Reply {
     apply(&s, access(&s, &h, &session(&s, &id)?)?, id, v, false)
+}
+
+async fn pending_reviews(State(s): State<Arc<GatewayState>>, h: HeaderMap) -> Reply {
+    admin(&s, &h)?;
+    let db = s.executions.db.lock();
+    let mut stmt=db.prepare("SELECT action_id,host_id,run_id,updated_ms FROM desktop_actions WHERE state='unknown' ORDER BY updated_ms,action_id LIMIT 100").map_err(fail)?;
+    let rows=stmt.query_map([],|r|Ok(json!({"action_id":r.get::<_,String>(0)?,"host_id":r.get::<_,String>(1)?,"run_id":r.get::<_,String>(2)?,"updated_ms":r.get::<_,i64>(3)?}))).map_err(fail)?.collect::<rusqlite::Result<Vec<_>>>().map_err(fail)?;
+    Ok(Json(json!(rows)))
+}
+async fn review_action(
+    State(s): State<Arc<GatewayState>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(v): Json<crate::desktop_scheduler::Review>,
+) -> Reply {
+    let p = admin(&s, &h)?;
+    crate::desktop_scheduler::review(
+        &mut s.executions.db.lock(),
+        &p,
+        &id,
+        &v,
+        ea_protocol::now_ms(),
+    )
+    .map_err(|_| (StatusCode::CONFLICT, "review_conflict".into()))?;
+    Ok(Json(json!({"status":"reviewed"})))
 }

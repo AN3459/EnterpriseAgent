@@ -315,6 +315,9 @@ impl GatewayState {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
+                if let Err(error) = desktop_scheduler::sweep(&bot_inbox.executions.db.lock(), ea_protocol::now_ms()) {
+                    tracing::warn!(%error, "desktop lease sweep failed");
+                }
                 let _ = crate::bot_conversations::drain_bot_deliveries_once(&bot_inbox).await;
             }
         });

@@ -139,7 +139,7 @@ impl ExecutionStore {
         }
         tx.execute("UPDATE desktop_requests SET state='quarantined' WHERE state IN ('reserving','active','releasing')",[])?;
         tx.execute("UPDATE desktop_hosts SET state='offline' WHERE state='ready'",[])?;
-        tx.execute("UPDATE task_runs SET state='needs_review', revision=revision+1 WHERE state='queued' AND run_id IN (SELECT run_id FROM desktop_actions WHERE state IN ('unknown','dispatching'))",[])?;
+        tx.execute("UPDATE task_runs SET state='needs_review', revision=revision+1 WHERE state='queued' AND run_id IN (SELECT run_id FROM unresolved_computer_runs)",[])?;
         // Only never-started inputs are safe to replay. An interrupted write or a
         // lost approval channel needs reconciliation before any further execution.
         tx.execute("UPDATE task_runs SET state='needs_review', revision=revision+1, updated_at_ms=? WHERE state IN ('accepted','running','waiting_approval','waiting_child','verifying') OR (state='queued' AND deadline<=?)",params![now_ms(),now_ms()])?;
@@ -266,7 +266,7 @@ impl ExecutionStore {
         let mut db = self.db.lock();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now_ms();
-        if tx.execute("UPDATE task_runs SET state='running',revision=revision+1,updated_at_ms=?1 WHERE run_id=(SELECT run_id FROM queue_entries WHERE queue_id=?2) AND state='queued' AND deadline>?1",params![now,queue])?!=1{return Ok(None)}
+        if tx.execute("UPDATE task_runs SET state='running',revision=revision+1,updated_at_ms=?1 WHERE run_id=(SELECT run_id FROM queue_entries WHERE queue_id=?2) AND state='queued' AND deadline>?1 AND run_id NOT IN (SELECT run_id FROM unresolved_computer_runs)",params![now,queue])?!=1{return Ok(None)}
         if !crate::run_deliveries::claim_callback(&tx, queue)? {
             return Ok(None);
         }
@@ -366,7 +366,7 @@ impl ExecutionStore {
             TurnEndStatus::Failed { .. } => (RunState::Failed, Some(RunFailure::TurnFailed)),
             TurnEndStatus::Completed => {
                 evidence.turn_finished = true;
-                if self.db.lock().query_row("SELECT EXISTS(SELECT 1 FROM desktop_actions a JOIN queue_entries q USING(run_id) WHERE q.queue_id=? AND a.state IN ('unknown','dispatching'))",[queue],|r|r.get::<_,bool>(0)).unwrap_or(true) {
+                if self.db.lock().query_row("SELECT EXISTS(SELECT 1 FROM unresolved_computer_runs a JOIN queue_entries q USING(run_id) WHERE q.queue_id=?)",[queue],|r|r.get::<_,bool>(0)).unwrap_or(true) {
                     evidence.verified=false;
                     (RunState::NeedsReview,Some(RunFailure::ToolError))
                 } else if evidence.truncated {

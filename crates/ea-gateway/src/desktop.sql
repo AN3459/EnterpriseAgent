@@ -64,3 +64,26 @@ CREATE TRIGGER IF NOT EXISTS computer_revision_no_update BEFORE UPDATE ON comput
 BEGIN SELECT RAISE(ABORT,'immutable computer policy'); END;
 CREATE TRIGGER IF NOT EXISTS computer_revision_no_delete BEFORE DELETE ON computer_policy_revisions
 BEGIN SELECT RAISE(ABORT,'immutable computer policy'); END;
+CREATE INDEX IF NOT EXISTS desktop_actions_on_host ON desktop_actions(host_id,state);
+CREATE VIEW IF NOT EXISTS unresolved_computer_runs AS
+ SELECT run_id FROM desktop_actions WHERE state IN ('unknown','dispatching','reviewed')
+ UNION SELECT run_id FROM browser_steps WHERE state IN ('started','unknown');
+CREATE TABLE IF NOT EXISTS desktop_reviews(
+ action_id TEXT PRIMARY KEY REFERENCES desktop_actions(action_id), actor TEXT NOT NULL,
+ operation TEXT NOT NULL, disposition TEXT NOT NULL, proof_digest TEXT NOT NULL, reviewed_ms INTEGER NOT NULL,
+ UNIQUE(actor,operation));
+CREATE TRIGGER IF NOT EXISTS desktop_reviews_immutable BEFORE UPDATE ON desktop_reviews
+BEGIN SELECT RAISE(ABORT,'immutable review'); END;
+CREATE TRIGGER IF NOT EXISTS desktop_reviews_keep BEFORE DELETE ON desktop_reviews
+BEGIN SELECT RAISE(ABORT,'immutable review'); END;
+CREATE TRIGGER IF NOT EXISTS desktop_fence_lease AFTER UPDATE OF lease_owner,lease_epoch ON queue_entries
+ WHEN NEW.lease_epoch!=OLD.lease_epoch OR NEW.lease_owner IS NOT OLD.lease_owner
+BEGIN
+ UPDATE desktop_requests SET state='cancelled' WHERE run_id=NEW.run_id AND state IN ('active','reserving','queued','releasing');
+END;
+CREATE TRIGGER IF NOT EXISTS desktop_fence_console AFTER UPDATE OF bridge_instance,console_generation,registration_id ON desktop_hosts
+ WHEN NEW.bridge_instance!=OLD.bridge_instance OR NEW.console_generation!=OLD.console_generation OR NEW.registration_id!=OLD.registration_id
+BEGIN
+ UPDATE desktop_requests SET state='quarantined' WHERE host_pool=NEW.host_id AND state IN ('active','reserving','releasing');
+ UPDATE desktop_requests SET state='cancelled' WHERE host_pool=NEW.host_id AND state='queued';
+END;

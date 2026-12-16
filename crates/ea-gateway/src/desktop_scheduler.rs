@@ -15,12 +15,13 @@ pub fn enqueue(
     digest: &str,
     now: i64,
 ) -> Result<String> {
+    ensure!(!digest.is_empty() && !owner.is_empty());
     let request = id();
     ensure!(db.execute("INSERT INTO desktop_requests SELECT ?1,r.run_id,q.lease_epoch,?1,r.agent_id,r.requester_id,h.host_id,?2,?3,min(?3+120000,r.deadline,q.lease_until),'queued',NULL,?4,
  (SELECT coalesce(max(server_seq),0) FROM session_inputs WHERE session_id=r.session_id)
  FROM task_runs r JOIN queue_entries q USING(run_id) JOIN desktop_hosts h ON h.host_id=?5 AND h.trust_domain=r.department_id
  WHERE r.run_id=?6 AND r.state='running' AND q.lease_owner=?7 AND q.lease_until>?3 AND r.deadline>?3 AND h.state IN ('ready','busy','reserving','cleaning') AND ?2 BETWEEN 0 AND 2
- AND NOT EXISTS(SELECT 1 FROM desktop_actions WHERE run_id=?6 AND state IN ('unknown','dispatching'))",params![request,priority,now,digest,host,run,owner])?==1,"not_eligible");
+ AND NOT EXISTS(SELECT 1 FROM unresolved_computer_runs WHERE run_id=?6) AND NOT EXISTS(SELECT 1 FROM desktop_actions WHERE run_id=?6 AND state='reviewed')",params![request,priority,now,digest,host,run,owner])?==1,"not_eligible");
     Ok(request)
 }
 pub fn sweep(db: &Connection, now: i64) -> Result<()> {
@@ -30,6 +31,15 @@ pub fn sweep(db: &Connection, now: i64) -> Result<()> {
     Ok(())
 }
 pub fn reserve(db: &mut Connection, host: &str, now: i64) -> Result<Option<Grant>> {
+    reserve_for(db, host, now, None)
+}
+/// A per-run waiter can claim only its own turn at the head of the fair queue.
+pub fn reserve_for(
+    db: &mut Connection,
+    host: &str,
+    now: i64,
+    expected: Option<&str>,
+) -> Result<Option<Grant>> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     sweep(&tx, now)?;
     let row=tx.query_row("SELECT epoch+1,bridge_instance,console_generation FROM desktop_hosts WHERE host_id=? AND state='ready' AND last_seen_ms BETWEEN ?-8000 AND ?",params![host,now,now],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?))).optional()?;
@@ -40,12 +50,17 @@ pub fn reserve(db: &mut Connection, host: &str, now: i64) -> Result<Option<Grant
     let class = [0, 1, 0, 2, 0, 1, 0][((epoch - 1) % 7) as usize];
     let next=tx.query_row("SELECT request_id,input_revision,min(deadline_ms,?2+8000),policy_digest FROM desktop_requests d WHERE host_pool=?1 AND state='queued'
  ORDER BY CASE WHEN ?2-queued_ms>=60000 THEN -1 WHEN max(0,priority-(?2-queued_ms)/30000)=?3 THEN 0 ELSE 1 END,
+ CASE WHEN ?2-queued_ms>=60000 THEN queued_ms ELSE 0 END,
  (SELECT count(*) FROM desktop_requests p WHERE p.host_pool=?1 AND p.state='completed' AND p.principal_id=d.principal_id AND p.queued_ms>=?2-120000),
  (SELECT count(*) FROM desktop_requests p WHERE p.host_pool=?1 AND p.state='completed' AND p.agent_id=d.agent_id AND p.queued_ms>=?2-120000),queued_ms,d.rowid LIMIT 1",params![host,now,class],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?))).optional()?;
     let Some((request, input, expires, digest)) = next else {
         tx.commit()?;
         return Ok(None);
     };
+    if expected.is_some_and(|wanted| wanted != request) {
+        tx.commit()?;
+        return Ok(None);
+    }
     let nonce = id();
     tx.execute(
         "UPDATE desktop_hosts SET epoch=?,state='reserving' WHERE host_id=?",
@@ -76,7 +91,7 @@ pub fn reserve(db: &mut Connection, host: &str, now: i64) -> Result<Option<Grant
 fn check(db: &Connection, g: &Grant, now: i64) -> Result<String> {
     Ok(db.query_row("SELECT phase FROM desktop_leases l JOIN desktop_hosts h USING(host_id,epoch,bridge_instance,console_generation) JOIN desktop_requests d USING(request_id)
  JOIN task_runs r USING(run_id) JOIN queue_entries q USING(run_id)
- WHERE host_id=?1 AND epoch=?2 AND grant_nonce=?3 AND request_id=?4 AND bridge_instance=?5 AND console_generation=?6 AND l.input_revision=?7 AND expires_ms>?8 AND started_ms<=?8 AND d.deadline_ms>?8 AND r.state='running' AND q.lease_epoch=d.business_epoch AND q.lease_owner IS NOT NULL AND q.lease_until>?8 AND h.state IN ('reserving','busy','cleaning') AND h.last_seen_ms BETWEEN ?8-8000 AND ?8 AND ?9>?8",
+ WHERE host_id=?1 AND epoch=?2 AND grant_nonce=?3 AND request_id=?4 AND bridge_instance=?5 AND console_generation=?6 AND l.input_revision=?7 AND d.input_revision=?7 AND d.policy_digest=l.policy_digest AND d.state=phase AND expires_ms=?9 AND expires_ms>?8 AND started_ms<=?8 AND d.deadline_ms>?8 AND r.state='running' AND q.lease_epoch=d.business_epoch AND q.lease_owner IS NOT NULL AND q.lease_until>?8 AND h.state IN ('reserving','busy','cleaning') AND h.last_seen_ms BETWEEN ?8-8000 AND ?8 AND ?9>?8",
  params![g.host,g.epoch,g.nonce,g.request,g.instance,g.generation,g.input,now,g.expires],|r|r.get(0))?)
 }
 pub fn ack(db: &mut Connection, g: &Grant, now: i64) -> Result<()> {
@@ -160,6 +175,98 @@ pub fn release(
         "DELETE FROM desktop_leases WHERE request_id=?",
         [&g.request],
     )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Persist each readback before authorizing another action in the same grant.
+/// An identical late ACK is informational and does not extend the lease.
+pub fn record_receipt(
+    db: &mut Connection,
+    g: &Grant,
+    action: &str,
+    proof: &str,
+    now: i64,
+) -> Result<()> {
+    ensure!(proof.len() == 64 && proof.bytes().all(|b| b.is_ascii_hexdigit()));
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing=tx.query_row("SELECT state,receipt_ref FROM desktop_actions WHERE action_id=? AND request_id=? AND host_id=? AND epoch=?",
+        params![action,g.request,g.host,g.epoch],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?)))?;
+    if existing.0 == "verified" {
+        ensure!(existing.1.as_deref() == Some(proof), "receipt_conflict");
+        return Ok(());
+    }
+    ensure!(check(&tx, g, now)? == "active" && existing.0 == "dispatching");
+    ensure!(tx.execute("UPDATE desktop_actions SET state='verified',receipt_ref=?,updated_ms=? WHERE action_id=? AND state='dispatching'",params![proof,now,action])?==1);
+    tx.commit()?;
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Review {
+    pub operation: String,
+    pub disposition: String,
+    pub proof_digest: String,
+}
+
+/// A manual record is never an automatic proof of delivery. Keep the original
+/// action and effect key forever and leave the run and machine stopped.
+pub fn review(
+    db: &mut Connection,
+    actor: &str,
+    action: &str,
+    input: &Review,
+    now: i64,
+) -> Result<()> {
+    ensure!(
+        !actor.is_empty()
+            && (1..=128).contains(&input.operation.len())
+            && matches!(input.disposition.as_str(), "observed" | "not_observed")
+            && input.proof_digest.len() == 64
+            && input.proof_digest.bytes().all(|b| b.is_ascii_hexdigit())
+    );
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let inserted=tx.execute("INSERT OR IGNORE INTO desktop_reviews SELECT action_id,?1,?2,?3,?4,?5 FROM desktop_actions WHERE action_id=?6 AND state='unknown'",
+        params![actor,input.operation,input.disposition,input.proof_digest,now,action])?;
+    if inserted == 0 {
+        ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM desktop_reviews WHERE action_id=? AND actor=? AND operation=? AND disposition=? AND proof_digest=?)",
+           params![action,actor,input.operation,input.disposition,input.proof_digest],|r|r.get::<_,bool>(0))?,"review_conflict");
+    } else {
+        tx.execute(
+            "UPDATE desktop_actions SET state='reviewed',updated_ms=? WHERE action_id=?",
+            params![now, action],
+        )?;
+        tx.execute("INSERT INTO desktop_events SELECT ?1,a.run_id,(SELECT coalesce(max(event_seq),0)+1 FROM desktop_events WHERE run_id=a.run_id),a.action_id,'reviewed',?2,'',?3 FROM desktop_actions a WHERE a.action_id=?4",
+            params![id(),input.disposition,now,action])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Only the authenticated local adapter can supply a new instance after a
+/// clean-console attestation. This transition is never exposed as an HTTP command.
+pub fn reconnect(
+    db: &mut Connection,
+    host: &str,
+    registration: &str,
+    instance: &str,
+    generation: i64,
+    clean: bool,
+    now: i64,
+) -> Result<()> {
+    ensure!(clean && !instance.is_empty() && !registration.is_empty());
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM desktop_hosts WHERE host_id=?1 AND registration_id=?2
+      AND bridge_instance!=?3 AND console_generation<?4 AND state IN ('offline','quarantined')
+      AND NOT EXISTS(SELECT 1 FROM desktop_actions WHERE host_id=?1 AND state IN ('dispatching','unknown'))
+      AND NOT EXISTS(SELECT 1 FROM desktop_commands WHERE subject=?1 AND command IN ('isolate','disable','drain')))",
+      params![host,registration,instance,generation],|r|r.get::<_,bool>(0))?);
+    tx.execute(
+        "DELETE FROM desktop_leases WHERE host_id=? AND phase='revoked'",
+        [host],
+    )?;
+    ensure!(tx.execute("UPDATE desktop_hosts SET state='ready',epoch=epoch+1,revision=revision+1,bridge_instance=?1,console_generation=?2,last_seen_ms=?3 WHERE host_id=?4 AND NOT EXISTS(SELECT 1 FROM desktop_leases WHERE host_id=?4)",params![instance,generation,now,host])?==1);
     tx.commit()?;
     Ok(())
 }

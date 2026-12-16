@@ -85,3 +85,30 @@ fn seeded_1000_segments() {
         0
     );
 }
+
+#[test]
+fn waiters_cannot_claim_each_other_and_late_calls_cannot_cross_turns() {
+    let mut db = Connection::open_in_memory().unwrap();
+    desktop_support::setup(&db);
+    let a = enqueue(&db, "1", "owner", "h", 0, "rule", 0).unwrap();
+    let b = enqueue(&db, "2", "owner", "h", 1, "rule", 1).unwrap();
+    assert!(reserve_for(&mut db, "h", 2, Some(&b)).unwrap().is_none());
+    let first = reserve_for(&mut db, "h", 3, Some(&a)).unwrap().unwrap();
+    ack(&mut db, &first, 4).unwrap();
+    release(&mut db, &first, None, true, 5).unwrap();
+    let second = reserve_for(&mut db, "h", 6, Some(&b)).unwrap().unwrap();
+    ack(&mut db, &second, 7).unwrap();
+    let mut driver = FakeDesktop::default();
+    driver.active = Some(second.clone());
+    let intent = Intent {
+        target: "fixture".into(),
+        op: "inspect".into(),
+    };
+    assert_eq!(driver.execute(&first, 1, 8, &intent), Status::Interrupted);
+    assert_eq!(driver.calls, 0);
+    let action = dispatch(&mut db, &second, 1, "observe", "rule", 8).unwrap();
+    assert_eq!(driver.execute(&second, 1, 9, &intent), Status::Verified);
+    record_receipt(&mut db, &second, &action, &"b".repeat(64), 10).unwrap();
+    release(&mut db, &second, None, true, 11).unwrap();
+    assert_eq!(driver.calls, 1);
+}

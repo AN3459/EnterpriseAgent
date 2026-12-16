@@ -66,3 +66,107 @@ fn lost_ack_and_unwritable_journal_are_fail_closed() {
     .unwrap();
     assert!(dispatch(&mut db, &g, 1, "late", "r", 4).is_err());
 }
+
+#[test]
+fn receipt_replay_is_not_an_action_and_conflicting_proof_is_rejected() {
+    let (mut db, mut grant) = active();
+    let first = dispatch(&mut db, &grant, 1, "a", "r", 4).unwrap();
+    let digest = "a".repeat(64);
+    assert!(dispatch(&mut db, &grant, 2, "b", "r", 5).is_err());
+    record_receipt(&mut db, &grant, &first, &digest, 6).unwrap();
+    assert!(record_receipt(&mut db, &grant, &first, &"b".repeat(64), 6).is_err());
+    let old = grant.clone();
+    heartbeat(&mut db, &mut grant, 1000).unwrap();
+    assert!(dispatch(&mut db, &old, 2, "b", "r", 1001).is_err());
+    let second = dispatch(&mut db, &grant, 2, "b", "r", 1002).unwrap();
+    release(&mut db, &grant, Some((&second, &digest)), true, 1003).unwrap();
+    record_receipt(&mut db, &grant, &first, &digest, 9000).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM desktop_actions WHERE state='verified'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn manual_disposition_does_not_repeat_or_reenable_machine() {
+    let (mut db, g) = active();
+    let id = dispatch(&mut db, &g, 1, "write", "r", 3).unwrap();
+    sweep(&db, 10000).unwrap();
+    assert!(reconnect(&mut db, "h", "h", "new", 2, true, 10001).is_err());
+    let mut input = Review {
+        operation: "op".into(),
+        disposition: "observed".into(),
+        proof_digest: "f".repeat(64),
+    };
+    review(&mut db, "admin", &id, &input, 10002).unwrap();
+    review(&mut db, "admin", &id, &input, 10003).unwrap();
+    input.disposition = "not_observed".into();
+    assert!(review(&mut db, "admin", &id, &input, 10004).is_err());
+    assert!(reserve(&mut db, "h", 10005).unwrap().is_none());
+    for (reg, instance, generation, clean) in [
+        ("other", "new", 2, true),
+        ("h", "instance", 2, true),
+        ("h", "new", 1, true),
+        ("h", "new", 2, false),
+    ] {
+        assert!(reconnect(&mut db, "h", reg, instance, generation, clean, 10006).is_err());
+    }
+    reconnect(&mut db, "h", "h", "new", 2, true, 10007).unwrap();
+    assert!(enqueue(&db, "1", "owner", "h", 1, "r", 10008).is_err());
+    enqueue(&db, "2", "owner", "h", 1, "r", 10009).unwrap();
+    let fresh = reserve(&mut db, "h", 10010).unwrap().unwrap();
+    assert!(fresh.epoch > g.epoch);
+    assert!(ack(&mut db, &g, 10011).is_err());
+    ack(&mut db, &fresh, 10011).unwrap();
+}
+
+#[test]
+fn restored_console_and_replaced_business_owner_fence_before_dispatch() {
+    for event in [
+        "UPDATE desktop_hosts SET bridge_instance='replacement',console_generation=2 WHERE host_id='h'",
+        "UPDATE queue_entries SET lease_owner='replacement' WHERE run_id='1'",
+        "UPDATE queue_entries SET lease_epoch=2 WHERE run_id='1'",
+    ] {
+        let (mut db, g) = active();
+        db.execute(event, []).unwrap();
+        assert!(dispatch(&mut db, &g, 1, "late", "r", 3).is_err());
+        assert_eq!(
+            db.query_row(
+                "SELECT state FROM desktop_hosts WHERE host_id='h'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "quarantined"
+        );
+    }
+}
+
+#[test]
+fn waiting_for_approval_holds_no_foreground_and_timeout_cannot_restore_grant() {
+    let (mut db, g) = active();
+    release(&mut db, &g, None, true, 3).unwrap();
+    db.execute(
+        "UPDATE task_runs SET state='waiting_approval',revision=revision+1 WHERE run_id='1'",
+        [],
+    )
+    .unwrap();
+    db.execute("INSERT INTO approval_requests(approval_id,run_id,lease_epoch,action_digest,scope_digest,deadline,category) VALUES('approval','1',1,'effect','policy',100,'computer_action')",[]).unwrap();
+    enqueue(&db, "2", "owner", "h", 1, "r", 4).unwrap();
+    let next = reserve(&mut db, "h", 5).unwrap().unwrap();
+    ack(&mut db, &next, 6).unwrap();
+    db.execute("UPDATE task_runs SET state='needs_review',revision=revision+1,updated_at_ms=101 WHERE run_id='1'",[]).unwrap();
+    assert_eq!(
+        db.query_row("SELECT status FROM approval_requests", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "expired"
+    );
+    assert!(dispatch(&mut db, &g, 1, "late", "r", 102).is_err());
+    assert!(dispatch(&mut db, &next, 1, "current", "r", 103).is_ok());
+}
