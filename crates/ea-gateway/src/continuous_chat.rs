@@ -117,6 +117,30 @@ impl GatewaySessionInputFeed {
         }
     }
 
+    fn revalidate(&self,state:&Arc<GatewayState>,principal:&str)->anyhow::Result<()>{
+            let still_authorized = state
+                .sessions
+                .get(&self.session_id)
+                .map(|h| h.meta.lock().clone())
+                .or_else(|| state.session_store.get(&self.session_id).ok().flatten())
+                .is_some_and(|meta| {
+                    let workspace_ok = meta.department_id.is_none() || WorkspaceResolver(&state).check(&meta);
+                    let dept_ok = state.department_access(&meta, &principal);
+                    let agent_ok = meta.agent_id.as_deref().is_none_or(|aid| {
+                        let caller = state.agent_store.resolve_principal(&principal);
+                        state
+                            .agent_store
+                            .get(aid)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|a| a.is_visible_to_principal(&caller))
+                    });
+                    workspace_ok && dept_ok && agent_ok
+                });
+
+            anyhow::ensure!(still_authorized,"access_revoked");
+            Ok(())
+    }
     fn principal_id(&self) -> String {
         self.hub
             .lock
@@ -129,6 +153,34 @@ impl GatewaySessionInputFeed {
 }
 
 impl SessionInputFeed for GatewaySessionInputFeed {
+    fn record_segment(&self,record:ea_core::session::SegmentRecord<'_>)->anyhow::Result<()>{
+        let state=self.state.upgrade().ok_or_else(||anyhow::anyhow!("gateway_closed"))?;
+        let mut db=state.executions.db.lock();
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now=ea_protocol::now_ms();
+        let sid=&self.session_id;
+        let rid=&record.run;
+        let (epoch,live)=tx.query_row(
+            "SELECT COALESCE(MAX(q.lease_epoch),0),COALESCE(MIN(q.lease_owner=? AND q.lease_until>? AND t.deadline>? AND t.state IN ('running','waiting_approval','waiting_child')),1)
+             FROM queue_entries q JOIN task_runs t USING(run_id) WHERE q.run_id=? AND t.session_id=?",
+            rusqlite::params![state.executions.owner,now,now,rid,sid],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?)))?;
+        if matches!(record.phase,"dispatch"|"handoff"){anyhow::ensure!(live,"lease_expired");}
+        let changed=tx.execute("INSERT INTO task_segments VALUES(?1,?2,?3,?4,?5,?6,
+            (SELECT COALESCE(MAX(server_seq),0) FROM session_inputs WHERE run_id=?3 AND session_id=?4 AND state IN ('consumed','completed')),?7,?8,?9,?10)
+            ON CONFLICT(session_id,run_id,segment_no) DO UPDATE SET checkpoint_revision=excluded.checkpoint_revision,
+            phase=excluded.phase,usage_json=excluded.usage_json,input_seq=excluded.input_seq,updated_at_ms=excluded.updated_at_ms
+            WHERE task_segments.checkpoint_revision<excluded.checkpoint_revision AND task_segments.lease_epoch=excluded.lease_epoch AND task_segments.business_task_id=excluded.business_task_id",
+            rusqlite::params![record.task,record.root,rid,sid,record.budget.segment,record.revision,epoch,record.phase,serde_json::to_string(record.budget)?,now])?;
+        anyhow::ensure!(changed==1,"stale_checkpoint");
+        for (action,receipt) in record.receipts {
+            let changed=tx.execute("INSERT INTO task_action_receipts VALUES(?,?,?,?,?,?)
+                ON CONFLICT(session_id,business_task_id,action_key) DO UPDATE SET receipt_digest=COALESCE(task_action_receipts.receipt_digest,excluded.receipt_digest),updated_at_ms=excluded.updated_at_ms
+                WHERE task_action_receipts.run_id=excluded.run_id",rusqlite::params![sid,record.task,action,rid,receipt,now])?;
+            anyhow::ensure!(changed==1,"effect_needs_review");
+        }
+        tx.commit()?;
+        Ok(())
+    }
     fn subscribe_generation(&self) -> watch::Receiver<u64> {
         self.hub.subscribe()
     }
@@ -159,6 +211,7 @@ impl SessionInputFeed for GatewaySessionInputFeed {
         if principal.is_empty() {
             return Ok(ClaimedInputBatch::default());
         }
+        self.revalidate(&state,&principal)?;
         state
             .executions
             .claim_unconsumed_inputs(&self.session_id, &principal, run_id, step, skip_client_message_id)
@@ -182,27 +235,7 @@ impl SessionInputFeed for GatewaySessionInputFeed {
             .is_some_and(|reg| !reg.explicit_stopped && !reg.legacy_mode);
 
         if allow_continue && reg_allows && !principal.is_empty() {
-            let still_authorized = state
-                .sessions
-                .get(&self.session_id)
-                .map(|h| h.meta.lock().clone())
-                .or_else(|| state.session_store.get(&self.session_id).ok().flatten())
-                .is_some_and(|meta| {
-                    let workspace_ok = meta.department_id.is_none() || WorkspaceResolver(&state).check(&meta);
-                    let dept_ok = state.department_access(&meta, &principal);
-                    let agent_ok = meta.agent_id.as_deref().is_none_or(|aid| {
-                        let caller = state.agent_store.resolve_principal(&principal);
-                        state
-                            .agent_store
-                            .get(aid)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|a| a.is_visible_to_principal(&caller))
-                    });
-                    workspace_ok && dept_ok && agent_ok
-                });
-
-            anyhow::ensure!(still_authorized,"access_revoked");
+            self.revalidate(&state,&principal)?;
             let batch = state.executions.claim_unconsumed_inputs(
                     &self.session_id,
                     &principal,

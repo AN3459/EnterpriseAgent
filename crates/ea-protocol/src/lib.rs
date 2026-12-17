@@ -169,6 +169,7 @@ impl Default for EnterpriseConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InferenceConfig {
+    pub max_task_segments:u32,
     pub max_in_flight: u32,
     pub max_heavy_tasks_per_user: u32,
     pub max_subagents_per_task: u32,
@@ -186,6 +187,7 @@ pub struct InferenceConfig {
 impl Default for InferenceConfig {
     fn default() -> Self {
         Self {
+            max_task_segments:1,
             max_in_flight: 1,
             max_heavy_tasks_per_user: 1,
             max_subagents_per_task: 1,
@@ -670,6 +672,8 @@ pub struct StepUsage {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnUsage {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub budget:Option<BudgetSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_step: Option<StepUsage>,
     #[serde(default)]
@@ -3004,4 +3008,14 @@ pub struct SharedReadResponse {
     pub commit_sha: Option<String>,
     pub content: String,
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetSnapshot {
+    pub segment:u32,
+    pub segment_limit:u32,
+    pub calls:u32,
+    pub generated:u64,
+    pub unresolved:u64,
+    pub compression:u64,
 }

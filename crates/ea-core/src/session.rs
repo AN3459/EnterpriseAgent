@@ -81,7 +81,17 @@ impl ClaimedInputBatch {
     }
 }
 
+pub struct SegmentRecord<'a>{
+    pub task:&'a str,
+    pub root:String,
+    pub run:String,
+    pub revision:u64,
+    pub phase:&'a str,
+    pub budget:&'a ea_protocol::BudgetSnapshot,
+    pub receipts:&'a std::collections::BTreeMap<String,Option<String>>,
+}
 pub trait SessionInputFeed: Send + Sync {
+    fn record_segment(&self,_record:SegmentRecord<'_>)->anyhow::Result<()>{Ok(())}
     fn subscribe_generation(&self) -> tokio::sync::watch::Receiver<u64>;
     fn has_pending(&self) -> bool;
     fn claim_pending(
@@ -1595,8 +1605,41 @@ async fn run_session_actor(
 
                 let direct=matches!(initiator.as_deref(),None|Some("user")) && turn_caller_id.is_some();
                 let mut source_text=if direct{prompt.as_str().to_owned()}else{String::new()};
+                let limit=llm.max_task_segments();
+                run.configure_segments(limit);
+                let task_path=crate::task_checkpoint::path(&session_dir,turn_caller_id.as_deref().unwrap_or(""),initial_client_turn_id.as_deref().unwrap_or(&sub.id));
+                let opened=crate::task_checkpoint::Progress::open(&task_path,&prompt);
+                let unavailable=opened.is_err();
+                let mut progress=opened.unwrap_or_default();
+                let persist=|progress:&mut crate::task_checkpoint::Progress,phase:&str|->anyhow::Result<()>{
+                    progress.save(&task_path,&run,phase)?;
+                    if let Some(feed)=&input_feed {
+                        feed.record_segment(SegmentRecord{
+                            task:task_path.file_name().unwrap().to_str().unwrap(),root:run.context.root_run_id.to_string(),
+                            run:run.context.run_id.to_string(),revision:progress.revision,phase,budget:&progress.budget,receipts:&progress.intents
+                        })?;
+                    }
+                    Ok(())
+                };
+                let mut segment_start=0;
+                let mut continuations=0;
                 let mut max_steps = 32usize;
                 'steps: for step in 0..128usize {
+                    if unavailable {end_status=TurnEndStatus::Failed{error:"task_needs_review".into()};break;}
+                    progress.step=step;
+                    if (step-segment_start>=28 || run.nearing_limit()) && progress.segment_progress && !progress.blocked()
+                        && run.snapshot().segment<limit.min(llm.max_task_segments()) {
+                        if save_session_history(&history_path,&history).is_err() || persist(&mut progress,"handoff").is_err(){
+                            end_status=TurnEndStatus::Failed{error:"checkpoint_failed".into()};break;
+                        }
+                        if run.advance_segment(llm.max_task_segments()){
+                            segment_start=step;
+                            progress.segment_progress=false;
+                            max_steps=max_steps.max(step+32).min(128);
+                            tracing::info!(segment=run.snapshot().segment,step,"task continued");
+                            tokio::task::yield_now().await;
+                        }
+                    }
                     if step >= max_steps {
                         let error = ea_llm::LlmError::Budget("steps").to_string();
                         (emit)(EventMsg::Error { message: error.clone() });
@@ -1651,6 +1694,9 @@ async fn run_session_actor(
                     }
                     sync_history_state(&history, &live_history, &chat_state);
 
+                    if save_session_history(&history_path,&history).is_err() || persist(&mut progress,"planning").is_err(){
+                        end_status=TurnEndStatus::Failed{error:"checkpoint_failed".into()};break;
+                    }
                     let input_limits=run.enter(||llm.effective_provider(&provider,&history,&tools_schema));
                     let mut prepared=history.clone();
                     if let Err(error)=run.scope(crate::context_planner::prepare_long_input(
@@ -1860,7 +1906,7 @@ async fn run_session_actor(
                             let partial = std::mem::take(&mut *partial_text.lock());
                             if !partial.trim().is_empty() {
                                 history.push(LlmMessage::Assistant {
-                                    content: partial,
+                                    content: format!("[superseded partial] {partial}"),
                                     reasoning_content: None,
                                     tool_calls: Vec::new(),
                                 });
@@ -1875,7 +1921,12 @@ async fn run_session_actor(
                         Err(e) => {
                             let partial=std::mem::take(&mut *partial_text.lock());
                             if !partial.is_empty(){
-                                history.push(LlmMessage::Assistant{content:partial,reasoning_content:None,tool_calls:vec![]});
+                                history.push(LlmMessage::Assistant{content:format!("[incomplete draft] {partial}"),reasoning_content:None,tool_calls:vec![]});
+                                if matches!(&e,LlmError::Protocol(reason) if reason=="output_truncated") && continuations<2 && !cancel.is_cancelled(){
+                                    continuations+=1;
+                                    history.push(LlmMessage::user("Continue only the missing text after the incomplete draft. Do not repeat any actions or previous text."));
+                                    continue;
+                                }
                                 sync_history_state(&history,&live_history,&chat_state);
                             }
                             if matches!(&e,LlmError::Protocol(reason) if reason.ends_with("truncated")){run.mark_truncated();}
@@ -1890,6 +1941,10 @@ async fn run_session_actor(
                     };
 
                     let calls = resp.tool_calls.clone();
+                    if calls.is_empty() && (resp.content.trim().is_empty() || progress.blocked()){
+                        end_status=TurnEndStatus::Failed{error:if progress.blocked(){"tool_verification_failed"}else{"empty_response"}.into()};
+                        break;
+                    }
                     if capture_evidence
                         && calls.is_empty()
                         && provider.max_output_tokens > 0
@@ -2002,6 +2057,14 @@ async fn run_session_actor(
                         cancel: cancel.clone(),
                     });
 
+                    if progress.begin(&calls).is_err(){
+                        history.pop();
+                        end_status=TurnEndStatus::Failed{error:"duplicate_effect_needs_review".into()};break;
+                    }
+                    if persist(&mut progress,"dispatch").is_err(){
+                        history.pop();
+                        end_status=TurnEndStatus::Failed{error:"checkpoint_failed".into()};break;
+                    }
                     let tool_start = std::time::Instant::now();
                     for call in &calls {
                         event_writer.emit(SessionEvent::ToolStarted {
@@ -2013,10 +2076,8 @@ async fn run_session_actor(
                     let mut frames = Vec::new();
                     for result in results {
                         workspace_touched |= result.modified_files;
-                        let is_err = result.output.starts_with("BLOCKED") ||
-                            result.computer_status.is_some_and(|s|s!=ea_computer::Status::Verified) ||
-                            result.output.starts_with("Error:")
-                            || result.output.starts_with("error:");
+                        let is_err=result.failed();
+                        progress.observe(&result.call,&result.output,is_err);
                         if capture_evidence {
                             run.record_tool(ea_protocol::ToolEvidence {
                                 tool: result.call.name.clone(),
@@ -2062,12 +2123,18 @@ async fn run_session_actor(
                         ));
                     }
                     sync_history_state(&history, &live_history, &chat_state);
-                    if step + 1 >= max_steps {
-                        let error=ea_llm::LlmError::Budget("steps").to_string();
-                        (emit)(EventMsg::Error{message:error.clone()});
-                        end_status=TurnEndStatus::Failed{error};
-                        break;
+                    if save_session_history(&history_path,&history).is_err() || persist(&mut progress,"returned").is_err(){
+                        end_status=TurnEndStatus::Failed{error:"checkpoint_failed".into()};break;
                     }
+                    if progress.repeats()==3{
+                        history.push(LlmMessage::user("No progress after three identical observations. Change strategy or report the blocker."));
+                    }else if progress.repeats()>3{
+                        end_status=TurnEndStatus::Failed{error:"no_progress".into()};break;
+                    }
+                }
+                if !unavailable{
+                    let state=match end_status{TurnEndStatus::Completed=>"completed",TurnEndStatus::Interrupted=>"stopped",_=>"paused"};
+                    if persist(&mut progress,state).is_err(){end_status=TurnEndStatus::Failed{error:"checkpoint_failed".into()};}
                 }
                 if !matches!(end_status, TurnEndStatus::Completed)
                     && let Some(feed) = &input_feed
@@ -2128,13 +2195,14 @@ async fn run_session_actor(
                     });
                     let _ = h.run_event_hooks(HookEvent::Stop, None, &payload, &cwd).await;
                 }
-                if title_snap.starts_with("[Routine]")
+                if matches!(initiator.as_deref(),Some("routine"|"proactive_routine"))
                     && let Some(url) = &notification_webhook_url
                 {
                     let u = url.clone();
                     let sid_copy = session_id.clone();
                     let title_for_hook = title_snap.clone();
-                    let summary_body = format!("Routine `{title_snap}` finished (session `{sid_copy}`).");
+                    let outcome=match end_status {TurnEndStatus::Completed=>"completed",TurnEndStatus::Interrupted=>"cancelled",_=>"needs attention"};
+                    let summary_body = format!("Routine `{title_snap}` {outcome} (session `{sid_copy}`).");
                     tokio::spawn(async move {
                         send_outbound_notification(&u, &title_for_hook, &summary_body).await;
                     });
@@ -2210,7 +2278,7 @@ async fn run_session_actor(
                 }
                 (emit)(EventMsg::TurnCompleted {
                     turn_id,
-                    usage: TurnUsage { effective_window:window, estimated_input:input_cost,reserved_output:output_reserve,estimated_context_pct: context_pct, ..run.usage() },
+                    usage: TurnUsage { budget:Some(run.snapshot()),effective_window:window, estimated_input:input_cost,reserved_output:output_reserve,estimated_context_pct: context_pct, ..run.usage() },
                     end: end_status.clone(),
                     speaker: default_speaker.clone(),
                 });
@@ -2342,24 +2410,43 @@ pub fn read_rollout_events_after(path: &Path, after_seq: u64) -> Vec<Event> {
     out
 }
 
-fn load_session_history(path: &Path) -> anyhow::Result<Vec<LlmMessage>> {
-    match std::fs::read(path) {
-        Ok(raw)=>Ok(serde_json::from_slice(&raw)?),
-        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(Vec::new()),
-        Err(e)=>Err(e.into()),
-    }
+fn load_session_history(path:&Path)->anyhow::Result<Vec<LlmMessage>>{
+    let backup=path.with_extension("previous");
+    let raw=match std::fs::read(path){
+        Ok(raw)=>raw,
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound && !backup.exists()=>return Ok(vec![]),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>vec![],
+        Err(e)=>return Err(e.into())
+    };
+    let version=std::fs::read(&backup).map(|bytes|serde_json::from_slice::<(String,String,String)>(&bytes)).ok().transpose()?;
+    if let Ok(history)=serde_json::from_slice(&raw)
+        && version.as_ref().is_none_or(|(previous,current,_)|{
+            let hash=blake3::hash(&raw).to_hex();
+            hash.as_str()==current||hash.as_str()==previous
+        }){return Ok(history)}
+    let (checksum,_,saved)=version.ok_or_else(||anyhow::anyhow!("history_corrupt"))?;
+    let prior=saved.into_bytes();
+    anyhow::ensure!(blake3::hash(&prior).to_hex().as_str()==checksum,"backup_corrupt");
+    let restored=serde_json::from_slice(&prior)?;
+    crate::task_checkpoint::atomic(&path.with_extension(format!("corrupt-{}",Uuid::new_v4())),&raw)?;
+    crate::task_checkpoint::atomic(path,&prior)?;
+    tracing::warn!("restored previous session snapshot");
+    Ok(restored)
 }
 
-fn save_session_history(path: &Path, history: &[LlmMessage]) -> anyhow::Result<()> {
-    let parent=path.parent().ok_or_else(||anyhow::anyhow!("history_directory"))?;
-    std::fs::create_dir_all(parent)?;
-    let mut tmp=tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(&mut tmp,history)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path)?;
-    #[cfg(unix)]
-    std::fs::File::open(parent)?.sync_all()?;
-    Ok(())
+fn save_session_history(path:&Path,history:&[LlmMessage])->anyhow::Result<()>{
+    let data=serde_json::to_vec(history)?;
+    match std::fs::read(path){
+        Ok(raw) if raw==data=>return Ok(()),
+        Ok(raw)=>{
+            let _:Vec<LlmMessage>=serde_json::from_slice(&raw)?;
+            let checkpoint=(blake3::hash(&raw).to_hex().to_string(),blake3::hash(&data).to_hex().to_string(),String::from_utf8(raw)?);
+            crate::task_checkpoint::atomic(&path.with_extension("previous"),&serde_json::to_vec(&checkpoint)?)?;
+        }
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e.into())
+    }
+    crate::task_checkpoint::atomic(path,&data)
 }
 
 fn extended_steps(old:usize,step:usize)->usize {old.max(step.saturating_add(16)).min(128)}
@@ -2372,6 +2459,16 @@ mod reliability_tests {
         for (step,expected) in [(0,32),(2,32),(31,47),(127,128)]{
             assert_eq!(extended_steps(32,step),expected);
         }
+    }
+    #[test]
+    fn checksummed_rollback_preserves_corruption(){
+        let d=tempfile::tempdir().unwrap();
+        let p=d.path().join("history.json");
+        save_session_history(&p,&[LlmMessage::user("one")]).unwrap();
+        save_session_history(&p,&[LlmMessage::user("two")]).unwrap();
+        std::fs::write(&p,"[]").unwrap();
+        assert!(serde_json::to_string(&load_session_history(&p).unwrap()).unwrap().contains("one"));
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(),3);
     }
     #[test]
     fn corrupt_history_is_not_empty_history(){

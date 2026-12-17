@@ -120,3 +120,20 @@ CREATE TABLE IF NOT EXISTS session_input_attachments(
  updated_at_ms INTEGER NOT NULL,
  PRIMARY KEY(principal_id, session_id, client_message_id, attachment_id)
 );
+
+CREATE TABLE IF NOT EXISTS input_file_digests(
+ session_id TEXT NOT NULL, principal_id TEXT NOT NULL, client_message_id TEXT NOT NULL,
+ digest TEXT NOT NULL, PRIMARY KEY(session_id,principal_id,client_message_id)
+);
+
+CREATE TABLE IF NOT EXISTS task_segments(
+ business_task_id TEXT NOT NULL, root_run_id TEXT NOT NULL, run_id TEXT NOT NULL, session_id TEXT NOT NULL,
+ segment_no INTEGER NOT NULL, checkpoint_revision INTEGER NOT NULL, input_seq INTEGER NOT NULL,
+ lease_epoch INTEGER NOT NULL, phase TEXT NOT NULL, usage_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL,
+ PRIMARY KEY(session_id,run_id,segment_no)
+);
+CREATE TABLE IF NOT EXISTS task_action_receipts(
+ session_id TEXT NOT NULL, business_task_id TEXT NOT NULL, action_key TEXT NOT NULL,
+ run_id TEXT NOT NULL, receipt_digest TEXT, updated_at_ms INTEGER NOT NULL,
+ PRIMARY KEY(session_id,business_task_id,action_key)
+);

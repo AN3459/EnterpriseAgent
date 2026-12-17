@@ -49,15 +49,14 @@ impl GatewayState {
                             let _ = self.executions.cancel_unconsumed_inputs_for_session(&sid, &pid);
                             continue;
                         }
-                        let has_attachments = !serde_json::from_str::<Vec<ea_protocol::AttachmentRef>>(&atts_json)
-                            .is_ok_and(|v| v.is_empty());
-                        if has_attachments {
+                        let Some(attachments)=serde_json::from_str::<Vec<ea_protocol::AttachmentRef>>(&atts_json).ok()
+                            .and_then(|items|crate::attachments::resolve_turn_attachments(&self.data_dir,&sid,&items).ok()) else{
                             self.executions.db.lock().execute(
                                 "UPDATE session_inputs SET state='rejected', reason_code='attachment_revalidation_required', updated_at_ms=? WHERE session_id=? AND principal_id=? AND client_message_id=? AND state IN ('received','attached')",
                                 rusqlite::params![ea_protocol::now_ms(),sid,pid,mid])?;
                             seen_pairs.remove(&(sid.clone(),pid.clone()));
                             continue;
-                        }
+                        };
                         if let Some(handle) = self.ensure_session_loaded(&sid).await {
                             let recovery_sub = Submission {
                                 id: format!("rec_{}", uuid::Uuid::new_v4().simple()),
@@ -71,7 +70,7 @@ impl GatewayState {
                                     author: Some(ea_protocol::MessageAuthor::from_principal(&caller)),
                                     mentioned_agent_ids: payload.mentioned_agent_ids,
                                     reply_to_seq: payload.reply_to_seq,
-                                    attachments: Vec::new(),
+                                    attachments,
                                     client_turn_id: Some(mid),
                                     display_text: payload.display_text,
                                     initiator: payload.initiator,

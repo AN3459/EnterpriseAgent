@@ -1318,3 +1318,26 @@ impl PipeDeser for Value {
         serde_json::from_value(self).unwrap()
     }
 }
+
+#[tokio::test]
+async fn corrections_and_stop_during_chunk_summarization(){
+    for stop in [true,false]{
+        let entered=Arc::new(Notify::new());
+        let gate=Arc::new(Notify::new());
+        let h=TestHarness::start(vec![ScriptStep::StreamHold{partial:"notes".into(),entered:entered.clone(),gate:gate.clone()}]).await;
+        let sid=h.create_session(ALICE,None).await.session_id;
+        let (status,_)=h.submit_http(&sid,ALICE,json!({"id":"first","session_id":sid,"op":{"type":"user_turn","prompt":"x".repeat(120000),"client_turn_id":"first"}})).await;
+        assert_eq!(status,StatusCode::OK);
+        tokio::time::timeout(Duration::from_secs(10),entered.notified()).await.unwrap();
+        assert!(h.llm.wait_calls(1).await[0].all_messages[0].contains("source chunk"));
+        let op=if stop{json!({"type":"interrupt"})}else{json!({"type":"user_turn","prompt":"CORRECTION","client_turn_id":"next"})};
+        let (status,_)=h.submit_http(&sid,ALICE,json!({"id":"next","session_id":sid,"op":op})).await;
+        assert_eq!(status,StatusCode::OK);
+        if !stop{gate.notify_one();}
+        h.wait_event(&sid,|events|events.iter().any(|e|matches!(e.msg,EventMsg::TurnCompleted{..}))).await;
+        let calls=h.llm.recorded.lock().await;
+        if stop{assert_eq!(calls.len(),1)}else{
+            assert!(calls.last().unwrap().user_messages.iter().any(|m|m.contains("CORRECTION")));
+        }
+    }
+}

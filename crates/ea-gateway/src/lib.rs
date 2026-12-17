@@ -2873,7 +2873,7 @@ pub(crate) fn validate_policy(cfg: &DaemonConfig) -> anyhow::Result<()> {
     anyhow::ensure!(!cfg.browser.enabled || !cfg.desktop.host_pool.trim().is_empty(), "Missing browser host");
     let limits = &cfg.inference;
     anyhow::ensure!(
-        limits.max_in_flight > 0
+        (1..=4).contains(&limits.max_task_segments) && limits.max_in_flight > 0
             && limits.max_pending > 0
             && limits.max_heavy_tasks_per_user > 0
             && limits.task_context_tokens > limits.task_output_tokens

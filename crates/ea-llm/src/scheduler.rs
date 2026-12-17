@@ -292,6 +292,7 @@ fn resolve_limits(config:&ProviderConfig,limits:&InferenceConfig,run:&Run,resume
 
 #[async_trait::async_trait]
 impl LlmClient for ScheduledLlmClient {
+    fn max_task_segments(&self)->u32{self.pool.lock().unwrap().limits.max_task_segments.clamp(1,4)}
     fn effective_provider(&self,provider:&ProviderConfig,messages:&[LlmMessage],tools:&[ToolDefinition])->ProviderConfig {
         let run=Run::current().unwrap_or_else(||Run::new(Purpose::Main));
         let limits=self.pool.lock().unwrap().limits.clone();

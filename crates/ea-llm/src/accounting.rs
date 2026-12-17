@@ -73,6 +73,10 @@ impl Ledger {
 
 #[derive(Default)]
 struct Budget {
+    segment:u32,
+    segment_limit:u32,
+    previous_calls:u32,
+    previous_generated:u64,
     calls: u32,
     generated: u64,
     compression: u64,
@@ -183,6 +187,29 @@ tokio::task_local! {
 }
 
 impl Run {
+    pub fn snapshot(&self)->ea_protocol::BudgetSnapshot{
+        let b=self.root.budget.lock().unwrap();
+        ea_protocol::BudgetSnapshot{segment:b.segment+1,segment_limit:b.segment_limit.max(1),calls:b.calls,generated:b.generated,unresolved:b.unresolved,compression:b.compression}
+    }
+    pub fn configure_segments(&self,limit:u32){
+        let mut b=self.root.budget.lock().unwrap();
+        if self.depth==0 && b.segment_limit==0 {
+            b.segment_limit=limit.clamp(1,4);
+        }
+    }
+    pub fn nearing_limit(&self)->bool{
+        let b=self.root.budget.lock().unwrap();
+        b.generated.saturating_sub(b.previous_generated)>=52429 || b.calls.saturating_sub(b.previous_calls)>=52
+    }
+    pub fn advance_segment(&self,limit:u32)->bool{
+        let mut b=self.root.budget.lock().unwrap();
+        if self.depth!=0 || self.cancellation().is_cancelled() || b.segment+1>=b.segment_limit.min(limit) {return false}
+        b.segment+=1;
+        b.previous_calls=b.calls;
+        b.previous_generated=b.generated;
+        true
+    }
+
     pub fn new(purpose: Purpose) -> Self {
         let id = Uuid::new_v4();
         Self {
@@ -288,7 +315,9 @@ impl Run {
                 8192u64.saturating_sub(b.compression).min(1024),
             )
         } else {
-            (b.calls, 64, 65536u64.saturating_sub(b.generated))
+            (b.calls.saturating_sub(b.previous_calls), 64,
+                65536u64.saturating_sub(b.generated.saturating_sub(b.previous_generated))
+                  .min((65536*u64::from(b.segment_limit.max(1))).saturating_sub(b.generated)))
         };
         if calls >= cap {
             return Err(LlmError::Budget("calls"));

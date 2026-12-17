@@ -121,7 +121,19 @@ pub(crate) fn request_key(sub: &Submission) -> Option<String> {
             .to_owned(),
     )
 }
+fn attachment_hashes(sid:&str,items:&[AttachmentRef])->anyhow::Result<String>{
+    let mut hash=blake3::Hasher::new();
+    for item in items{
+        let p=std::path::Path::new(&item.storage_path);
+        let meta=std::fs::symlink_metadata(p)?;
+        anyhow::ensure!(sid==item.session_id && meta.is_file() && meta.len()==item.byte_size,"attachment_invalid");
+        hash.update(item.attachment_id.as_bytes());
+        hash.update_reader(std::fs::File::open(p)?)?;
+    }
+    Ok(hash.finalize().to_hex().to_string())
+}
 impl ExecutionStore {
+
     pub fn open(path: &std::path::Path) -> anyhow::Result<Self> {
         let mut db = xai_sqlite_journal::JournalMode::for_db_path(path).open(path)?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -144,7 +156,20 @@ impl ExecutionStore {
         // Classify the entire restart batch before a text turn can claim later
         // attachments. Never invalidate unrelated messages in the same session.
         tx.execute("UPDATE session_inputs SET state='rejected',reason_code='attachment_revalidation_required',updated_at_ms=? WHERE state IN ('received','attached')
-            AND (attachments_json!='[]' OR pending_attachment_count>0 OR EXISTS(SELECT 1 FROM session_input_attachments a WHERE a.session_id=session_inputs.session_id AND a.principal_id=session_inputs.principal_id AND a.client_message_id=session_inputs.client_message_id AND a.state IN ('ready','uploading')))",[now_ms()])?;
+            AND (pending_attachment_count>0 OR EXISTS(SELECT 1 FROM session_input_attachments a WHERE a.session_id=session_inputs.session_id AND a.principal_id=session_inputs.principal_id AND a.client_message_id=session_inputs.client_message_id AND a.state IN ('ready','uploading')))",[now_ms()])?;
+        let mut query=tx.prepare("SELECT i.session_id,i.principal_id,i.client_message_id,i.attachments_json,d.digest FROM session_inputs i LEFT JOIN input_file_digests d USING(session_id,principal_id,client_message_id) WHERE i.state IN ('received','attached') AND i.attachments_json!='[]'")?;
+        let rows=query.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(query);
+        for (sid,pid,mid,json,expected) in rows {
+            let valid=serde_json::from_str::<Vec<AttachmentRef>>(&json).ok().and_then(|items|{
+                let resolved=crate::attachments::resolve_turn_attachments(path.parent()?,&sid,&items).ok()?;
+                if resolved!=items{return None;}
+                attachment_hashes(&sid,&resolved).ok()
+            });
+            if valid.is_none() || valid!=expected{
+                tx.execute("UPDATE session_inputs SET state='rejected',reason_code='attachment_revalidation_required',updated_at_ms=? WHERE session_id=? AND principal_id=? AND client_message_id=?",params![now_ms(),sid,pid,mid])?;
+            }
+        }
         // Only never-started inputs are safe to replay. An interrupted write or a
         // lost approval channel needs reconciliation before any further execution.
         tx.execute("UPDATE task_runs SET state='needs_review', revision=revision+1, updated_at_ms=? WHERE state IN ('accepted','running','waiting_approval','waiting_child','verifying') OR (state='queued' AND deadline<=?)",params![now_ms(),now_ms()])?;
@@ -368,6 +393,11 @@ impl ExecutionStore {
             TurnEndStatus::Failed { error } if error.starts_with("budget_exceeded:") => {
                 (RunState::BudgetExceeded, Some(RunFailure::BudgetExceeded))
             }
+            TurnEndStatus::Failed { error } if matches!(error.as_str(),"tool_verification_failed"|"duplicate_effect_needs_review"|"task_needs_review") || evidence.truncated => {
+                evidence.verification=crate::run_verifiers::evaluate_run_verification(&evidence,cwd,artifact_version,audience_scope);
+                evidence.verified=false;
+                (RunState::NeedsReview,Some(if evidence.truncated {RunFailure::OutputTruncated}else{RunFailure::ToolError}))
+            }
             TurnEndStatus::Failed { .. } => (RunState::Failed, Some(RunFailure::TurnFailed)),
             TurnEndStatus::Completed => {
                 evidence.turn_finished = true;
@@ -517,6 +547,7 @@ impl ExecutionStore {
     ) -> anyhow::Result<SessionInputRecordOutcome> {
         let payload_json = serde_json::to_string(payload)?;
         let attachments_json = serde_json::to_string(attachments)?;
+        let file_digest=if attachments.is_empty(){None}else{Some(attachment_hashes(session_id,attachments)?)};
         let digest_bytes = serde_json::to_vec(&(payload, attachments, pending_attachments))?;
         let digest = blake3::hash(&digest_bytes).to_hex().to_string();
         let now = now_ms();
@@ -586,6 +617,9 @@ impl ExecutionStore {
                 now,
             ],
         )?;
+        if let Some(d)=file_digest{
+            tx.execute("INSERT INTO input_file_digests(session_id,principal_id,client_message_id,digest) VALUES(?,?,?,?)",params![session_id,principal_id,client_message_id,d])?;
+        }
         for spec in pending_attachments {
             tx.execute(
                 "INSERT INTO session_input_attachments(
