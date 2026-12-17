@@ -2,6 +2,21 @@
 
 2026-12-16 至 2026-12-17，依据 [P0 至 P6 指南](MAC_MINI_COMPUTER_USE_AND_BOT_PERMISSIONS_DEV_GUIDE.md)，起点 c879f6f。默认关闭。开发机上的自动化结果不得用于生产开通。
 
+## 当前结论（第二轮）
+
+**尚未满足整份指南的退出条件，保持默认关闭。** 本轮以 5064928 至 ab0ff87 的增量覆盖下表。下方 P0 至首轮交付表是历史时间点，冲突处以本节和文末复验结果为准。常规交付包不能控制桌面。签名试验包只允许指定标准用户环境中的自有测试窗口。未改动参考仓库，未授予系统权限，未对开发者桌面投递输入。
+
+| 阶段 | 已落实的路径 | 退出标准尚缺的证据或功能 |
+| --- | --- | --- |
+| P1 5064928 | 六层上限与任务约束、旧会话零新增权限、受限管理员、实时复核和版本审计 | 目标设备上任意 Shell、MCP 和第三方进程的系统级隔离未证明，不能同用户混部 |
+| P2 0efb859 | 租约、确认、轮转、补发撤销、未知转复核，20 Bot 及千段故障测试 | 跨实际进程和机器故障的独占、清理以及人机归还后的连续恢复仍需验证 |
+| P3 279e713 | 受限签名 XPC、单窗口 AX、自检时的取图及键鼠、隔离 Chrome、限定报表下载 | 企业受管登录、站点表单及上传、通用应用控制和多窗口定位还没有完整实现。真实签名与设备授权未验 |
+| P4 985f43b | 会话和已发布工作流、绑定例程、单跳同项目委派、CSV 和测试 PDF 可走版本化共享交付 | 自有程序的固定内容 PDF 不代表 Keynote。任意办公副本编辑、视觉脱敏推理、完整 Skill 和多跳协作、人工归还后自动重排、对外发送对账以及整个周报案例未完成 |
+| P5 1a6fea0 | 设备、模板、授权收窄、历史审计、复核、会话操作与审批，Electron 12 组截图 | 全角色从新装到删 Bot 的连续验收、通用应用和账号配置、真实菜单键盘操作与系统通知送达未验 |
+| P6 8aeebbd、ffad069、ab0ff87 | 独立健康探测、监听失效隔离、回执人工复核、版本预检、分位数、备份与还原 | 签名链、TCC、Mac Studio 实测、30 次接管及至少一个完整工作日混合试点未验。存在固定授权会话时自动回退仍阻断 |
+
+现场验收先做签名和授权核查，再验证可逆自检、暂停、接管、重启、权限撤销和故障隔离。模拟决策、浏览器、观察和副本编辑逐级放行。真实业务案例依赖的功能未完成前，不进行外发或扩大试点。发现双操作者、越权、跨任务泄露、关闭后新输入或重复副作用，立即在本机暂停、关闭对应通道并保留证据。
+
 ## P0 基线
 
 - 只读对照 Codex 4e3df45 的 computer_use、browser_computer_use_requirements、MCP 确认策略、ComputerActivityCell 的调用 ID 去重和中断测试。未修改参考库。
@@ -162,3 +177,16 @@ P5 已推送 1a6fea0。本轮发现 reserve 到 ACK 之间的注册检查漏掉 
 ffad069 包含本机接管与人工复核。部署测试包时，在指定机器上设置 EA_TEAM_ID、EA_DESIGNATED_TEST_MACHINE、EA_PILOT_HOST、EA_PILOT_DEPARTMENT 和 EA_DAEMON_HOME，使用同一团队签名、公证并安装各组件。在系统权限授权前运行 `deploy/mac-bridge.sh verify-pilot "/已安装的测试程序路径/EAFixture.app"`。检查已安装的 daemon、Bridge、固定路径 Controller 和指定测试程序，核对机器、主机、部门、团队、可执行文件与应用协议。此命令不启动组件，不请求授权。通过后仍须实测 XPC 握手及运行时权限。未指定机器、机器不匹配和缺少二进制时拒绝，未写入临时用户目录。bash -n 通过，脚本测试 6/6。无真实证书，未验证正向签名链。
 
 包含预检的常规关闭版交付包 ea-daemon-mac-mini-bundle.tar.gz，SHA-256 为 7230a99624e4b68f48f6b2f40273e0a1de2389fbb1f21de464b7a8572b214580。重新解包后再次运行 scripts/test_mac_pilot_restore.py，私有实例、备份恢复与二次启动通过。该包不具备试验桌面控制准入。
+
+### 第二轮交付前回归
+
+2026-12-17 晚，macOS arm64。Rust 和 Electron 的代码基线为 8aeebbd，运行工作区回归期间只补了独立 Swift 组件和部署脚本及其测试，分别在 ffad069、ab0ff87 重验。未使用生产权限或真实输入。开发机本地附件 MacMini-Second-Pass 收录组件摘要、通知状态、常规关闭版归档及校验文件，UI 原图单列于 MacMini-P5-m8.zip。
+
+- `cargo build --locked --jobs 4 -p ea-daemon` 通过，最终增量 16.01 秒。桌面 `npm test` 包含 typecheck、Node 65 项、Vitest 22 文件 142 项和 build。Vitest 5.89 秒。部分无界面用例输出 WebGL 上下文警告。随后 `npm run smoke` 返回 ELECTRON_SMOKE_OK，有 336 条 GL_INVALID_VALUE 警告，未定位渲染原因。另用两个 Electron 窗口验证可见但失焦时仅一次原生 IPC 请求，无站内提示，未标已读。
+- `swift test --package-path apps/mac-bridge` 15 项通过，XCTest 用时 0.039 秒。另执行 Swift release 编译。workers/browser 锁定依赖安装禁用安装脚本，`npm test` 5 项通过，6.67 秒，含两个真实 Chrome 无头进程使用合成站点的并行隔离。浏览器结果不证明企业身份登录或生产网络策略。
+- `python3 scripts/rust-test.py --scope workspace --jobs 4 --no-fail-fast --timeout 1200` 使用 standard 完整执行 cargo test --workspace，550.71 秒，退出 0，未重试。153 个测试程序、66 组 doctest。脚本汇总 220 条结果，4362 项通过，0 失败，12 项原有忽略。stderr_redirect_roundtrip_body 在子进程中另输出 1 条通过和 62 条过滤的汇总，外层也记录该项。扣除重复后 4361 项通过，含 doctest 8 项通过，12 项忽略中有 7 项为 doctest。未删减用例。构建与例程测试期间 watchdog 记录慢进程，未超时。
+- rust-cache-report.py --deep 显示 target 59.67 GiB，debug 55.27 GiB，deps 139823 项，磁盘余 101.68 GiB。两项预警。--preview-clean 判定可预览，未清理或删除缓存。git diff --check 通过，参考库 HEAD 为 4e3df4509be64b0a549ad16947a1ee2636c601d7，状态干净。
+
+### 现场顺序及可复制的后续实施说明
+
+> 在 EnterpriseAgent 当前工作分支读取 AGENTS.md、DEVELOPMENT_CONVENTIONS.md、Mac mini 开发指南和验收文档顶部状态表。按 P1 至 P6 复核，保护现有修改，按阶段验证并推送。先完成受管执行身份隔离、应用与站点权限和账号配置，补全浏览器登录、受控表单上传、应用窗口和文档副本绑定、脱敏视觉预算、Keynote 真实交付。补充技能与多跳委派、接管重排、外发审批与唯一回执、角色全生命周期及旧会话封存回退。在指定测试机器由操作员配合验证团队签名、公证、系统授权、XPC、异常清理、慢推理时释放桌面、设备状态变化、30 次接管、真实周报及至少一工作日混合负载。先关闭能力做基线，分步启用，记录原始计数、性能与回退证据。不得把固定 PDF、模拟输入或合成站点当作业务通过。每阶段只跑相关测试，开发完成再全量回归。
