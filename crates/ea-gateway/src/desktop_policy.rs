@@ -156,6 +156,20 @@ pub(crate) fn decide(
     steps: u32,
     pinned: bool,
 ) -> Result<Decision> {
+    let parent = crate::desktop_origin::authority(s, run, host, target, op)?;
+    decide_inner(s, m, host, target, op, run, steps, pinned, parent)
+}
+pub(super) fn decide_inner(
+    s: &GatewayState,
+    m: &SessionMeta,
+    host: &str,
+    target: &str,
+    op: &str,
+    run: &str,
+    steps: u32,
+    pinned: bool,
+    parent: Option<Decision>,
+) -> Result<Decision> {
     let agent = m
         .agent_id
         .as_deref()
@@ -195,12 +209,12 @@ pub(crate) fn decide(
     ];
     let browser = matches!(op, "read" | "download");
     let cfg = s.config.read().clone();
-    let ready = !browser
-        || (cfg.browser.enabled
-            && cfg.browser.slots > 0
-            && cfg.desktop.host_pool == host
-            && crate::desktop_tools::registered(s, m, host)
-            && !s.is_draining());
+    let native = matches!(op, "inspect" | "edit_copy" | "export");
+    let ready = ((browser && cfg.browser.enabled && cfg.browser.slots > 0)
+        || (native && cfg.desktop.enabled && ea_computer::pilot::compiled()))
+        && cfg.desktop.host_pool == host
+        && crate::desktop_tools::registered(s, m, host)
+        && !s.is_draining();
     let (live, _, _) =
         crate::tool_profiles::resolve_live_allowed_tools(s, Some(agent), Some(dept), Some(&job));
     let permits = |tool: &str| {
@@ -211,8 +225,11 @@ pub(crate) fn decide(
                     .as_ref()
                     .is_some_and(|ids| ids.iter().any(|id| id == tool)))
     };
-    let tool_ok =
-        !browser || (permits("web_fetch") && (op != "download" || permits("shared_publish")));
+    let tool_ok = if browser {
+        permits("web_fetch") && (op != "download" || permits("shared_publish"))
+    } else {
+        permits("read_file") && (op != "export" || permits("shared_publish"))
+    };
     let mut db = s.executions.db.lock();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let task = format!("task:{run}");
@@ -224,10 +241,27 @@ pub(crate) fn decide(
         keys.push(task)
     }
     let mut d = resolve(&tx, &keys, target, op, auth, steps)?;
-    if browser && matches!(d.verdict, Verdict::Allow | Verdict::Ask) {
+    if let Some(origin) = parent {
+        if origin.verdict == Verdict::Ask && d.verdict == Verdict::Allow {
+            d.verdict = Verdict::Ask;
+            d.reason_code = "delegated_confirmation";
+        }
+        d.effective_revision = blake3::hash(&serde_json::to_vec(&(
+            &d.effective_revision,
+            &origin.effective_revision,
+        ))?)
+        .to_hex()
+        .to_string();
+    }
+    if (browser || native) && matches!(d.verdict, Verdict::Allow | Verdict::Ask) {
+        let tool = match op {
+            "inspect" => "computer_observe",
+            "export" | "edit_copy" => "computer_act",
+            _ => "browser_task",
+        };
         let current_pin = !pinned || tx.query_row(
-          "SELECT EXISTS(SELECT 1 FROM desktop_pins WHERE session_id=? AND revision=? AND tools='browser_task')",
-          params![m.session_id,revision(&tx)?], |r|r.get::<_,bool>(0))?;
+          "SELECT EXISTS(SELECT 1 FROM desktop_pins WHERE session_id=? AND revision=? AND instr(','||tools||',',','||?||',')>0)",
+          params![m.session_id,revision(&tx)?,tool], |r|r.get::<_,bool>(0))?;
         let body: String = tx.query_row(
             "SELECT rule FROM computer_policy_bindings WHERE scope='enterprise' AND target=?",
             [target],
@@ -240,6 +274,9 @@ pub(crate) fn decide(
             Some("tool_scope_denied")
         } else if !ready {
             Some("device_unavailable")
+        } else if native {
+            (rule.resource != "com.enterpriseagent.fixture" || rule.identity != "fixture")
+                .then_some("adapter_unavailable")
         } else if rule.identity != "anonymous"
             || !cfg
                 .allowed_egress_hosts

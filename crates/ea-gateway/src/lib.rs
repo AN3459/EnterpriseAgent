@@ -1,6 +1,8 @@
 mod desktop_routes;
 pub mod desktop_artifacts;
 mod desktop_tools;
+mod desktop_native;
+mod desktop_origin;
 pub mod desktop_scheduler;
 pub mod desktop_policy;
 pub mod agents;
@@ -2862,7 +2864,7 @@ fn inherit_endpoint_key(provider: &mut ProviderConfig, previous: &ProviderConfig
 
 pub(crate) fn validate_policy(cfg: &DaemonConfig) -> anyhow::Result<()> {
     anyhow::ensure!((1..=2).contains(&cfg.browser.slots), "Invalid browser slot limit");
-    anyhow::ensure!(!cfg.desktop.enabled, "Native input requires signed pilot admission");
+    anyhow::ensure!(!cfg.desktop.enabled || (ea_computer::pilot::compiled() && !cfg.desktop.host_pool.trim().is_empty()), "Native input requires signed pilot admission");
     anyhow::ensure!(!cfg.browser.enabled || !cfg.desktop.host_pool.trim().is_empty(), "Missing browser host");
     let limits = &cfg.inference;
     anyhow::ensure!(

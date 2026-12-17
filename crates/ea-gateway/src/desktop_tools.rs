@@ -16,31 +16,48 @@ pub(crate) fn registered(s: &GatewayState, m: &SessionMeta, host: &str) -> bool 
     s.executions.db.lock().query_row("SELECT EXISTS(SELECT 1 FROM desktop_hosts h WHERE h.host_id=?1 AND trust_domain=?2 AND state IN ('offline','ready','busy') AND NOT EXISTS(SELECT 1 FROM desktop_commands WHERE subject=h.host_id AND command IN ('disable','isolate','drain')))",params![host,m.department_id],|r|r.get(0)).unwrap_or(false)
 }
 
-fn eligible(s: &GatewayState, m: &SessionMeta, host: &str, rev: i64, require_pin: bool) -> bool {
+pub(crate) fn projected(s: &GatewayState, m: &SessionMeta, pinned: bool) -> Vec<String> {
+    let cfg = s.config.read().clone();
+    let host = &cfg.desktop.host_pool;
+    if !(cfg.browser.enabled || cfg.desktop.enabled)
+        || host.is_empty()
+        || !registered(s, m, host)
+        || m.mode != ea_protocol::AgentMode::Execute
+        || m.project_id.is_none()
+    {
+        return vec![];
+    }
     let aliases = (|| -> rusqlite::Result<Vec<String>> {
         let db=s.executions.db.lock();
-        if require_pin && !db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM desktop_pins WHERE session_id=? AND revision=? AND tools='browser_task')",
-            params![m.session_id,rev],|r|r.get::<_,bool>(0),
-        )? {return Ok(vec![])}
         let mut stmt=db.prepare("SELECT target FROM computer_policy_bindings WHERE scope='enterprise' ORDER BY target LIMIT 128")?;
         stmt.query_map([],|r|r.get(0))?.collect()
     })().unwrap_or_default();
-    aliases.iter().any(|alias| {
-        ["read", "download"].iter().any(|op| {
-            desktop_policy::decide(s, m, host, alias, op, "", 0, require_pin)
-                .is_ok_and(|d| matches!(d.verdict, Verdict::Allow | Verdict::Ask))
-        })
-    })
-}
-
-pub(crate) fn pinned_browser_live(s: &GatewayState, m: &SessionMeta) -> bool {
-    let cfg = s.config.read().clone();
-    if !cfg.browser.enabled || !registered(s, m, &cfg.desktop.host_pool) {
-        return false;
+    let mut tools = vec![];
+    for (name, ops, enabled) in [
+        (
+            "browser_task",
+            &["read", "download"][..],
+            cfg.browser.enabled,
+        ),
+        ("computer_observe", &["inspect"][..], cfg.desktop.enabled),
+        (
+            "computer_act",
+            &["edit_copy", "export"][..],
+            cfg.desktop.enabled,
+        ),
+    ] {
+        if enabled
+            && aliases.iter().any(|alias| {
+                ops.iter().any(|op| {
+                    desktop_policy::decide(s, m, host, alias, op, "", 0, pinned)
+                        .is_ok_and(|d| matches!(d.verdict, Verdict::Allow | Verdict::Ask))
+                })
+            })
+        {
+            tools.push(name.to_owned())
+        }
     }
-    let rev = desktop_policy::revision(&s.executions.db.lock());
-    rev.is_ok_and(|r| eligible(s, m, &cfg.desktop.host_pool, r, true))
+    tools
 }
 
 pub fn bind(
@@ -49,22 +66,21 @@ pub fn bind(
     tools: &mut ResolvedSessionTools,
     new: bool,
 ) -> Option<ComputerFn> {
-    let cfg = s.config.read().clone();
-    if !cfg.browser.enabled
-        || cfg.desktop.host_pool.is_empty()
-        || m.mode != ea_protocol::AgentMode::Execute
-        || m.project_id.is_none()
-        || !registered(s, m, &cfg.desktop.host_pool)
-    {
-        return None;
-    }
     let mut ids = tools.pinned_tool_ids.clone()?;
-    if !ids.iter().any(|id| id == "web_fetch") {
-        return None;
-    }
     let sid = m.session_id.clone();
     let rev = desktop_policy::revision(&s.executions.db.lock()).ok()?;
-    if !eligible(s, m, &cfg.desktop.host_pool, rev, !new) {
+    let extra = projected(s, m, !new)
+        .into_iter()
+        .filter(|name| {
+            let base = if name == "browser_task" {
+                "web_fetch"
+            } else {
+                "read_file"
+            };
+            ids.iter().any(|id| id == base) && (new || ids.contains(name))
+        })
+        .collect::<Vec<_>>();
+    if extra.is_empty() {
         return None;
     }
     if new {
@@ -73,12 +89,14 @@ pub fn bind(
             .lock()
             .execute(
                 "INSERT INTO desktop_pins VALUES(?,?,?)",
-                params![sid, rev, "browser_task"],
+                params![sid, rev, extra.join(",")],
             )
             .ok()?;
     }
-    if !ids.iter().any(|i| i == "browser_task") {
-        ids.push("browser_task".into())
+    for name in extra {
+        if !ids.contains(&name) {
+            ids.push(name)
+        }
     }
     tools.pinned_tool_ids = Some(ids);
     let weak = s.self_weak.clone();
@@ -92,19 +110,30 @@ pub fn bind(
             let result = execute(&state, &sid, &run, &intent, apr, rev)
                 .await
                 .unwrap_or_else(|_| json!({"status":"denied"}));
-            let _ = event(&state, &run, result["status"].as_str().unwrap_or("failed"));
+            let _ = event(
+                &state,
+                &run,
+                result["status"].as_str().unwrap_or("failed"),
+                &intent.op,
+            );
             result
         })
     }))
 }
-fn event(s: &GatewayState, run: &str, status: &str) -> Result<()> {
-    s.executions.db.lock().execute("INSERT INTO desktop_events SELECT ?1,?2,coalesce(max(event_seq),0)+1,NULL,?3,'','browser_task',?4 FROM desktop_events WHERE run_id=?2",params![Uuid::new_v4().to_string(),run,status,now_ms()])?;
+pub(super) fn event(s: &GatewayState, run: &str, status: &str, op: &str) -> Result<()> {
+    let tool = match op {
+        "read" | "download" => "browser_task",
+        "inspect" => "computer_observe",
+        "edit_copy" | "export" => "computer_act",
+        _ => anyhow::bail!("invalid_operation"),
+    };
+    s.executions.db.lock().execute("INSERT INTO desktop_events SELECT ?1,?2,coalesce(max(event_seq),0)+1,NULL,?3,'',?5,?4 FROM desktop_events WHERE run_id=?2",params![Uuid::new_v4().to_string(),run,status,now_ms(),tool])?;
     Ok(())
 }
-fn live(s: &GatewayState, m: &SessionMeta, run: &str, rev: i64) -> Result<(i64, i64)> {
+pub(super) fn live(s: &GatewayState, m: &SessionMeta, run: &str, rev: i64) -> Result<(i64, i64)> {
     let db = s.executions.db.lock();
     ensure!(desktop_policy::revision(&db)? == rev && !s.is_draining());
-    Ok(db.query_row("SELECT lease_epoch,(SELECT coalesce(max(server_seq),0) FROM session_inputs WHERE session_id=r.session_id) FROM task_runs r JOIN queue_entries q USING(run_id) WHERE r.run_id=?1 AND r.session_id=?2 AND r.agent_id=?3 AND r.requester_id=?4 AND r.department_id=?5 AND r.project_id=?6 AND NOT EXISTS(SELECT 1 FROM desktop_commands WHERE subject=r.run_id AND command IN ('stop','handoff')) AND r.source='human' AND r.state='running' AND q.lease_owner=?7 AND q.lease_until>?8 AND r.deadline>?8",params![run,m.session_id,m.agent_id,m.caller_id,m.department_id,m.project_id,s.executions.owner,now_ms()],|r|Ok((r.get(0)?,r.get(1)?)))?)
+    Ok(db.query_row("SELECT lease_epoch,(SELECT coalesce(max(server_seq),0) FROM session_inputs WHERE session_id=r.session_id) FROM task_runs r JOIN queue_entries q USING(run_id) WHERE r.run_id=?1 AND r.session_id=?2 AND r.agent_id=?3 AND r.requester_id=?4 AND r.department_id=?5 AND r.project_id=?6 AND NOT EXISTS(SELECT 1 FROM desktop_commands WHERE subject=r.run_id AND command IN ('stop','handoff')) AND r.source IN ('human','delegation') AND r.state='running' AND q.lease_owner=?7 AND q.lease_until>?8 AND r.deadline>?8",params![run,m.session_id,m.agent_id,m.caller_id,m.department_id,m.project_id,s.executions.owner,now_ms()],|r|Ok((r.get(0)?,r.get(1)?)))?)
 }
 async fn execute(
     s: &Arc<GatewayState>,
@@ -114,6 +143,9 @@ async fn execute(
     apr: ApprovalWaiterFn,
     rev: i64,
 ) -> Result<Value> {
+    if !matches!(i.op.as_str(), "read" | "download") {
+        return crate::desktop_native::execute(s, sid, run, i, apr, rev).await;
+    }
     i.validate("browser_task")?;
     let m = s
         .session_store
@@ -130,7 +162,7 @@ async fn execute(
             |r| r.get(0),
         )?;
         let count = db.query_row(
-            "SELECT count(*) FROM browser_steps WHERE run_id=?",
+            "SELECT (SELECT count(*) FROM browser_steps WHERE run_id=?1)+(SELECT count(*) FROM desktop_actions WHERE run_id=?1)",
             [run],
             |r| r.get::<_, u32>(0),
         )?;
@@ -177,7 +209,7 @@ async fn execute(
         .to_hex()
         .to_string();
     if check()? == Verdict::Ask {
-        event(s, run, "approval_required")?;
+        event(s, run, "approval_required", &i.op)?;
         let decision = apr(
             format!("apr_{}", Uuid::new_v4()),
             ApprovalCategory::ComputerAction,
@@ -210,7 +242,7 @@ async fn execute(
         "INSERT INTO browser_steps VALUES(?,?,'started',NULL)",
         params![run, effect],
     )?;
-    event(s, run, "active")?;
+    event(s, run, "active", &i.op)?;
     let mut child = tokio::process::Command::new("node")
         .arg(path)
         .env_clear()

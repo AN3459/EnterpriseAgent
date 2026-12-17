@@ -124,3 +124,9 @@ rust-test.py --scope case -p ea-gateway --test desktop_recovery --test desktop_s
 
 P2 已推送 0efb859。仅指定试验包可通过本机签名控制器调用 probe、reserve、execute。daemon 构建时显式设置 EA_PILOT_SIGNING_TEAM，与 EA_TEAM_ID 一致，另设 EA_SIGN_IDENTITY。pack-daemon-bundle.sh 签名暂存的 com.enterpriseagent.daemon。IT 验证并将 package-controller 的签名产物部署到 /Applications/EA Controller.app。package-test-bridge 须同时设置 EA_DESIGNATED_TEST_MACHINE、EA_PILOT_HOST、EA_PILOT_DEPARTMENT。单独打包并公证 EAFixture。授权、签名及机器就绪后本机人员显式归还才可接收。默认编译无原生准入。对端验证签名、父进程、挑战和命令、响应 MAC。只接受固定应用，编辑为可逆测试，导出为固定合成内容的单页 PDF，读回校验后归还，不支持任意文件、屏幕数据或用户提供的命令。
 首次 Swift 编译因主线程隔离声明失败，调整为只在主线程运行动作。SwiftPM 12/12 和 release 构建通过，含 PDF 生成读回、错误机器/代次/时限。Cargo 初次锁检查报告同名多版本，离线按现有锁解析，仅增加本 crate 的三条依赖引用。rust-test.py --scope case -p ea-computer --jobs 4 1/1 通过；cargo check --locked -p ea-computer --target x86_64-pc-windows-msvc --jobs 4 通过。浏览器 npm test 5/5，新增同名下载的专用目录、独占句柄、回读和清理。未进行签名 XPC、真实 AX 操作、企业登录或宿主环境隔离验证。回退切换无签名团队绑定的默认构建，先暂停和复核，保留本机回执。
+
+### P4 原生会话路径和委派
+
+P3 为 279e713。新增签名试点构建的 computer_observe、computer_act 绑定，明确 read_file、导出另需 shared_publish，固定 com.enterpriseagent.fixture 与 fixture 身份。服务端按冻结工具、角色、实时策略、任务和输入版本执行审批，再排队、签名探测和保留、ACK、单次派发、核验、清理。每个模型调用单独排队，返回模型及共享发布前释放。请求取消时撤销未结束租约。PDF 和周报只发布固定前缀下的摘要命名版本。
+工作流由已发布定义的 budget.desktop_project_id、desktop_targets 数组、allowed_tools 和岗位共同约束。绑定工作流的例程使用同一路径，不接受纯提示词直接委派。项目收件箱只接受可回溯的单跳 delegation，核对原始人类任务、有效投递、同项目及交集，保留原方审批。Skill 仍由会话工具最终授权。无有效业务上下文的来源拒绝。旧版客户端仍只看脱敏状态。
+ea-gateway --lib 24/24，55.30 秒。desktop_policy、desktop_recovery、desktop_scheduler、tool_profile_enforcement、stage_f_workflow_pilot_e2e、bot_conversations_shared_artifacts、routine_main_chat_and_os_notification 共 30/30，104.69 秒。事件调整后 continuous_chat 与 tool_profile_enforcement 15/15，29.99 秒。此处为协议和既有入口回归，未用模型脚本冒充签名真机交付。未开放通用应用操作、登录、对外发送或视觉端点。回退先停用试点并等待未结任务核对，再恢复普通构建和会话。

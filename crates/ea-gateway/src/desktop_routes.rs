@@ -79,10 +79,10 @@ struct Cursor {
 fn read(s: &GatewayState, h: &HeaderMap, sid: &str, run: Option<String>, after: i64) -> Reply {
     let actor = access(s, h, sid)?;
     let db = s.executions.db.lock();
-    let rows=db.prepare("SELECT event_id,run_id,event_seq,kind,at_ms,r.revision,r.state FROM desktop_events e JOIN task_runs r USING(run_id)
+    let rows=db.prepare("SELECT event_id,run_id,event_seq,kind,at_ms,r.revision,r.state,CASE WHEN safe_payload IN ('browser_task','computer_act','computer_observe') THEN safe_payload END FROM desktop_events e JOIN task_runs r USING(run_id)
  WHERE r.session_id=?1 AND r.requester_id=?2 AND (?3 IS NULL OR run_id=?3) AND event_seq>?4 ORDER BY e.rowid DESC LIMIT 100").map_err(fail)?.query_map(params![sid,actor,run,after],|r|{
  let state:String=r.get(6)?;
- Ok(json!({"event_id":r.get::<_,String>(0)?,"run_id":r.get::<_,String>(1)?,"event_seq":r.get::<_,i64>(2)?,"phase":r.get::<_,String>(3)?,"at":r.get::<_,i64>(4)?,"revision":r.get::<_,i64>(5)?,"allowed_commands":if matches!(state.as_str(),"running"|"waiting_approval"){vec!["stop","handoff"]}else{vec![]}}))
+ Ok(json!({"event_id":r.get::<_,String>(0)?,"run_id":r.get::<_,String>(1)?,"event_seq":r.get::<_,i64>(2)?,"phase":r.get::<_,String>(3)?,"tool":r.get::<_,Option<String>>(7)?,"at":r.get::<_,i64>(4)?,"revision":r.get::<_,i64>(5)?,"allowed_commands":if matches!(state.as_str(),"running"|"waiting_approval"){vec!["stop","handoff"]}else{vec![]}}))
  }).map_err(fail)?.collect::<Result<Vec<_>,_>>().map_err(fail)?;
     Ok(Json(json!(rows)))
 }

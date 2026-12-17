@@ -1545,11 +1545,9 @@ async fn get_session_effective_tools(
     let mut live_allowed_tools: Vec<String> = live_opt
         .clone()
         .unwrap_or_else(|| catalog.iter().map(|c| c.id.clone()).collect());
-    if pinned_tools.iter().any(|t|t=="browser_task")
-        && live_allowed_tools.iter().any(|t|t=="web_fetch")
-        && crate::desktop_tools::pinned_browser_live(&state,&meta)
-    {
-        live_allowed_tools.push("browser_task".to_string());
+    if pinned_tools.iter().any(|t|ea_core::context::requires_explicit_capability(t)) {
+        live_allowed_tools.extend(crate::desktop_tools::projected(&state,&meta,true)
+            .into_iter().filter(|t|pinned_tools.contains(t)));
     }
     let live_set: HashSet<String> = live_allowed_tools.iter().cloned().collect();
     let pinned_set: HashSet<String> = pinned_tools.iter().cloned().collect();

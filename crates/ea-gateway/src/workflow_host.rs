@@ -671,7 +671,8 @@ impl GatewayWorkflowHost {
                 Some(self.requester_id.clone()),
                 None,
                 Some("wfs_"),
-                None,
+                if readonly || self.definition.approved_by.is_none() { None }
+                else { crate::desktop_origin::project(&self.definition.budget,&self.definition.allowed_tools) },
             )
             .await
             .map_err(|e| HostError::Failed(e.to_string()))?;
