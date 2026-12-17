@@ -68,7 +68,7 @@ Rust 定向 11 项通过，含非管理员拒绝、重复登记和强制启用�
 2. macOS 14 以上、Swift 及有效 Developer ID 证书环境设置 EA_TEAM_ID 和 EA_SIGN_IDENTITY。源码根目录分别执行 `deploy/mac-bridge.sh package "/新目录/EA Desktop Bridge.app"`、`deploy/mac-bridge.sh package-controller "/新目录/EA Controller.app"`。IT 完成公证和装订，保存验证日志。仅指定测试机可另设 EA_DESIGNATED_TEST_MACHINE，使用 package-test-bridge 和 package-fixture 生成测试专用包。测试包不可替换生产包。
 3. 在指定图形会话使用 `./mac-bridge.sh install "/已公证路径/EA Desktop Bridge.app"`、status、doctor。执行已签名 EA Controller.app/Contents/MacOS/EAController 查询 XPC 健康，加 --pause 暂停。授权由现场人员按最小范围单独处理。缺签名、锁屏状态不确定、无活动用户、显示或监听异常都应停用。对未知回执保留原目录并隔离设备，不得删除回执以通过检查。
 4. 安装 Node、Python 3.11 以上及受管 Google Chrome。先停用两项能力，执行 `./mac-mini-daemon.sh stop`，依次执行 `./browser-worker.sh stage`、activate、doctor，再执行 `./mac-mini-daemon.sh restart`。必须先确认任意代码和 MCP 子进程无法触达工作机资料及控制服务。试点未完成前只做离线策略预览。
-5. 设置 → 组织与权限 → 执行设备，系统管理员登记主机与对应部门，选择主机和浏览器槽位。按 enterprise、host:<设备>、department:<部门>、job:<部门>:<岗位代码>、bot:<Bot>、project:<项目> 逐层保存规则，可追加 task:<run> 限制。各层统一主机、别名、HTTPS origin、anonymous，设置到期和步数，先选 observe 的 read。confirm 要求审批，dedicated_auto 仍需所有层允许。服务出站列表须包含相同主机。保存每次变更原因，预览后仅在通过隔离验收的试点机开启浏览器。角色须显式具备 web_fetch，新建执行模式项目会话。只读检查站点根路径的单个可见 main[data-ea-report="weekly"]。下载还需 shared_publish 和 download，固定 /report.csv，最多 1 MiB，表头 week,quality，例 2026-W01,98。策略变化后重建会话。原生 desktop.enabled=true 由服务端拒绝。
+5. 设置 → 组织与权限 → 执行设备，系统管理员登记主机与对应部门，选择主机和浏览器槽位。按 enterprise、host:<设备>、department:<部门>、job:<部门>:<岗位代码>、bot:<Bot>、project:<项目> 逐层保存规则，可追加 task:<run> 限制。各层统一主机、别名、HTTPS origin、anonymous，设置到期和步数，先选 observe 的 read。confirm 要求审批，dedicated_auto 仍需所有层允许。服务出站列表须包含相同主机。保存每次变更原因，预览后仅在通过隔离验收的试点机开启浏览器。角色须显式具备 web_fetch，新建执行模式项目会话。只读检查站点根路径的单个可见 main[data-ea-report="weekly"]。下载还需 shared_publish 和 download，固定 /report.csv，最多 1 MiB，表头 week,quality，例 2026-W01,98。策略变化后重建会话。常规构建拒绝 desktop.enabled=true。指定签名试验构建仅允许自有测试程序，详见第二轮 P3。
 6. 观测用 `python3 deploy/desktop-pilot.py "$EA_DAEMON_HOME/data"`，未设目录时改用 ~/.enterprise-agent/data。输出队列、前台含清理耗时、未结审批、隔离、在途和未知结果。可传 --samples 本地 JSONL，每行仅 phase、metric、value 三项，phase 取 baseline 或 pilot，value 为非负整数。支持 chat_first_ms、background_per_hour、takeover_ms、approval_foreground_ms、model_ms、visual_tokens、cost_micros 等白名单。外部样本须同负载同口径，未采集显示缺项，统计结果不授予权限。
 7. 回退先暂停、撤权、关闭浏览器，停止新派发。对照主机、业务回执与共享版本，隔离未确认效果，停服并做完整 backup。对新目录运行 `python3 deploy/desktop-pilot.py "$EA_DAEMON_HOME/data" --rehearse "/安全目录/新副本"`。存在会话 pin 等待处理状态会阻断。仅复制数据库和配置，副本关闭能力并将主机离线，不可替代完整恢复。受控环境用 mac-mini-daemon.sh restore 加备份归档演练。浏览器用 rollback，Bridge 用 drain 后 rollback 到已核验前版，或 uninstall 并人工撤销系统权限。保留数据、审计及交付物。复核旧会话、Git、Office、审批和共享目录后再恢复兼容服务。
 
@@ -88,7 +88,7 @@ Rust 定向 11 项通过，含非管理员拒绝、重复登记和强制启用�
 
 `python3 scripts/rust-cache-report.py --deep` 实测 target 48.52 GiB，debug 44.31 GiB，deps 118152 项，磁盘可用 115.43 GiB。超过 30 GiB 和 100000 项预警线。--preview-clean 在构建期间阻断，完成后只读检查 Safe=True。未执行清理。
 
-### 阶段交付和未通过的退出条件
+### 首轮阶段交付和未通过的退出条件（后续变化见第二轮）
 
 | 阶段和提交 | 本次已验证范围 | 仍需实施或验收 |
 | --- | --- | --- |
@@ -102,7 +102,7 @@ Rust 定向 11 项通过，含非管理员拒绝、重复登记和强制启用�
 
 **放行决定为保持关闭。** 尚未证明终端、MCP、第三方脚本和同用户进程在目标镜像下的完整隔离。未实测 30 次本机接管 p95 ≤ 250 ms、断网期间零新增输入、双占用为零、未知效果零重放、跨任务敏感信息零泄露、等待审批零占屏、聊天首字 p95 增幅 ≤ 10%。未在真机进行锁屏、注销、快速切换、睡眠唤醒、外接屏变化、模态框、应用崩溃和运行期撤销 TCC 验证。模拟调度、合成网页与本地备份不构成真实业务验收。
 
-### 可复制的后续实施说明
+### 首轮后续实施说明（历史记录）
 
 ```text
 在 EnterpriseAgent 当前分支，先读 AGENTS.md、DEVELOPMENT_CONVENTIONS.md、MAC_MINI_COMPUTER_USE_AND_BOT_PERMISSIONS_DEV_GUIDE.md 和同目录 MAC_MINI_COMPUTER_USE_ACCEPTANCE.md，保护未提交修改，只读参考 OSS/codex。按 P0 到 P6 逐项补足验收表最后一列。保持新权限默认关闭，完成分层委派、真实任务调度和签名原生动作通道、应用适配与受控浏览器身份、等待模型释放及重观察、接管归还和未知回执对账、三工具与全部业务入口、视觉预算、共享与 QA 发送证据、分角色管理台和聊天恢复。仅在指定测试机上经人工批准测试真实输入，不可开启生产权限或自动重放不明效果。完成三语两主题两尺寸、分层及完整回归、签名部署、并发故障、备份恢复、30 次人工接管和一个工作日试点。保留每项证据和未通过门槛，按阶段独立提交并推送。
@@ -140,3 +140,11 @@ ea-gateway --lib 24/24，55.30 秒。desktop_policy、desktop_recovery、desktop
 - 初测发现普通 enable 可使离线设备越过限制，改为单独的 end_maintenance 并保留原拒绝断言。补齐英日文提示及 Rust 复核摘要类型后，case 模式 desktop_recovery、desktop_scheduler、tool_profile_enforcement 共 16/16，23.24 秒。桌面 typecheck 通过，desktop-controls 和 stage-c-tool-skill-governance 共 9/9，2.61 秒。
 - Electron AppShell 合成数据，三语、明暗、1400×900 和 1080×700，每组检查设备、模板、历史及复核、Bot 收权、例程、聊天、两种侧栏通知。96 张原图，控制项横向溢出检查为零，按截图区域拼图目检未见遮挡乱码。聚焦本会话已读无提示，其他会话一个提示，隐藏时一次原生通知 IPC。未测试系统实际弹窗。开发机归档 MacMini-P5-m8.zip，SHA-256 为 73acebee31482d8ac7eb8af3a1acb1b9b33645357a6e8132c033b029aa1480bb。
 - 截图不能证明实际装机、全角色联调、签名菜单键盘操作或真实设备权限撤销通过。
+
+### 第二轮 P6 试点检查和恢复
+
+P5 已推送 1a6fea0。本轮发现 reserve 到 ACK 之间的注册检查漏掉 reserving。修复后用实际队列验证有效部门能够在握手期间复核，其他部门仍被拒绝。仅签名试验构建且已开启指定主机时，每四秒独立发一次只读健康探测。更换实例必须代次递增、清理已证实、无活动请求或未知操作，不能越过管理员隔离。浏览器等待槽位期间若同 run 出现新的未结操作，数据库触发器会阻止第二个效果。
+
+- 按隔离环境部署步骤采样。运行 `python3 deploy/desktop-pilot.py "$EA_DAEMON_HOME/data" --samples "$SAMPLES" --check`。只读一致性快照，按主机和操作类型列出队列与占屏含清理的分位数，旧记录归 legacy。缺指标、未完成的任务处置、时间倒置、未测基线、未达到阈值或无完成片段时返回 2。通过只表示数据检查通过，不能替代完整工作日或授权。旧版数据库先用同版本工具备份，升级启动后才运行本版诊断。
+- 回退副本创建即写 REHEARSAL_ONLY，检查全部完成才写 CHECKS_COMPLETE。缺少任一标志均不能认定演练通过。仍有桌面会话固定授权时保持阻断，不能直接删账本降级。保留原服务目录和离线备份，人工处理相关会话。
+- 分层 case 模式 desktop_recovery、desktop_scheduler、tool_profile_enforcement 共 17/17，28.96 秒。试点脚本和 Rust 测试入口各 4/4。临时独立目录 browser-worker stage 5/5，开关开启时激活被拒，关闭后激活、doctor 和回退均成功，未安装生产服务。

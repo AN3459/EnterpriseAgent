@@ -21,6 +21,7 @@ class Pilot(unittest.TestCase):
                 for schema in ["execution.sql","desktop.sql","desktop.sql"]:
                     db.executescript((root/"crates/ea-gateway/src"/schema).read_text())
                 pilot.rehearse(db,folder,folder/"copy")
+                self.assertTrue((folder/"copy"/"CHECKS_COMPLETE").is_file())
                 self.assertEqual((folder/"config.toml").read_text(),config)
                 self.assertNotIn("true",(folder/"copy/config.toml").read_text())
                 db.execute("INSERT INTO desktop_actions VALUES('a','e','r','q','h',1,1,'digest','pre','unknown',NULL,1,NULL)")
@@ -50,6 +51,28 @@ class Pilot(unittest.TestCase):
                         '{"metric":"model_ms","phase":"pilot","value":2,"user":"x"}'):
             with self.assertRaises(ValueError):
                 pilot.pilot_series([invalid])
+
+    def test_segment_measurements_are_scoped_and_missing_evidence_fails_check(self):
+        with sqlite3.connect(":memory:") as db:
+            for schema in ["execution.sql","desktop.sql","desktop.sql"]:
+                db.executescript((root/"crates/ea-gateway/src"/schema).read_text())
+            self.assertFalse(pilot.measurements_complete(pilot.metrics(db)))
+            db.execute("INSERT INTO task_runs VALUES('r','r',NULL,'s','u','b','d',NULL,'human','k','','{}','completed',1,100,0,0,NULL)")
+            db.execute("INSERT INTO desktop_requests VALUES('q','r',1,'seg','b','u','mini',1,10,100,'completed',NULL,'',1)")
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("INSERT INTO desktop_operation_metrics VALUES('q','private text')")
+            db.execute("INSERT INTO desktop_operation_metrics VALUES('q','export')")
+            for seq,kind,at in [(1,'active',15),(2,'completed',39)]:
+                db.execute("INSERT INTO desktop_events VALUES(?,'r',?,NULL,?,'','seg',?)",(str(seq),seq,kind,at))
+            snap = pilot.metrics(db)
+            op = snap["operations"]["mini"]["export"]
+            self.assertEqual(op["queue"]["p95_ms"],5)
+            self.assertEqual(op["foreground_including_cleanup"]["p95_ms"],24)
+            self.assertFalse(pilot.measurements_complete(snap))
+            db.execute("UPDATE desktop_events SET at_ms=2 WHERE kind='completed'")
+            self.assertEqual(pilot.metrics(db)["invalid_intervals"],1)
+            db.execute("INSERT INTO browser_steps VALUES('r','eff','unknown',NULL)")
+            self.assertTrue(pilot.metrics(db)["review_required"])
 
     def test_distribution_and_layout(self):
         self.assertEqual(pilot.distribution(range(1,101))["p95_ms"],95)

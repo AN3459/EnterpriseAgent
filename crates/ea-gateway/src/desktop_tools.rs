@@ -1,11 +1,11 @@
-use crate::{GatewayState, desktop_policy, tool_profiles::ResolvedSessionTools};
-use anyhow::{Result, ensure};
+use crate::{desktop_policy, tool_profiles::ResolvedSessionTools, GatewayState};
+use anyhow::{ensure, Result};
 use ea_computer::Intent;
-use ea_core::tools::{ApprovalWaiterFn, computer::ComputerFn};
+use ea_core::tools::{computer::ComputerFn, ApprovalWaiterFn};
 use ea_policy::computer::{Rule, Verdict};
-use ea_protocol::{ApprovalCategory, DecisionKind, SessionMeta, now_ms};
+use ea_protocol::{now_ms, ApprovalCategory, DecisionKind, SessionMeta};
 use rusqlite::params;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
@@ -13,7 +13,11 @@ use uuid::Uuid;
 // Registration is independent from GUI availability. A drained, isolated or disabled
 // machine cannot start browser work either. Offline here means no signed GUI heartbeat.
 pub(crate) fn registered(s: &GatewayState, m: &SessionMeta, host: &str) -> bool {
-    s.executions.db.lock().query_row("SELECT EXISTS(SELECT 1 FROM desktop_hosts h WHERE h.host_id=?1 AND trust_domain=?2 AND state IN ('offline','ready','busy') AND NOT EXISTS(SELECT 1 FROM desktop_commands WHERE subject=h.host_id AND command IN ('disable','isolate','drain') AND rowid>(SELECT coalesce(max(rowid),0) FROM desktop_commands WHERE subject=h.host_id AND command='end_maintenance')))",params![host,m.department_id],|r|r.get(0)).unwrap_or(false)
+    crate::desktop_scheduler::registered_host(
+        &s.executions.db.lock(),
+        host,
+        m.department_id.as_deref(),
+    )
 }
 
 pub(crate) fn projected(s: &GatewayState, m: &SessionMeta, pinned: bool) -> Vec<String> {

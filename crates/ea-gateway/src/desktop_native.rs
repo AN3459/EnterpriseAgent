@@ -1,16 +1,17 @@
 //! A single bounded segment per model call. No foreground lease spans a
 //! confirmation, model request, artifact publication or another bot's work.
 use crate::{
-    GatewayState, desktop_policy, desktop_scheduler as queue,
+    desktop_policy, desktop_scheduler as queue,
     desktop_tools::{event, live},
+    GatewayState,
 };
-use anyhow::{Result, ensure};
-use ea_computer::{Intent, pilot::Request};
+use anyhow::{ensure, Result};
+use ea_computer::{pilot::Request, Intent};
 use ea_core::tools::ApprovalWaiterFn;
 use ea_policy::computer::Verdict;
-use ea_protocol::{ApprovalCategory, DecisionKind, now_ms};
+use ea_protocol::{now_ms, ApprovalCategory, DecisionKind};
 use rusqlite::params;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
@@ -39,7 +40,11 @@ async fn probe(s: &GatewayState, host: &str, department: &str) -> Result<()> {
         params![host, department],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    if state == "offline" {
+    if state == "ready" && db.execute("UPDATE desktop_hosts SET last_seen_ms=? WHERE host_id=? AND bridge_instance=? AND console_generation=? AND state='ready'",
+            params![now_ms(),host,response.instance,response.generation])?==1 {
+        return Ok(());
+    }
+    if matches!(state.as_str(), "offline" | "ready" | "quarantined") {
         queue::reconnect(
             &mut db,
             host,
@@ -50,8 +55,7 @@ async fn probe(s: &GatewayState, host: &str, department: &str) -> Result<()> {
             now_ms(),
         )?;
     } else {
-        ensure!(db.execute("UPDATE desktop_hosts SET last_seen_ms=? WHERE host_id=? AND bridge_instance=? AND console_generation=? AND state='ready'",
-            params![now_ms(),host,response.instance,response.generation])?==1);
+        anyhow::bail!("host_not_ready");
     }
     Ok(())
 }
@@ -130,6 +134,10 @@ pub(super) async fn execute(
         now_ms(),
     )?;
     let pending = Pending(s, request);
+    s.executions.db.lock().execute(
+        "INSERT INTO desktop_operation_metrics(request_id,operation) VALUES(?,?)",
+        params![pending.1, i.op],
+    )?;
     event(s, run, "queued", &i.op)?;
     let grant = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
@@ -225,4 +233,35 @@ pub(super) async fn execute(
         output["artifact"] = json!(reference);
     }
     Ok(output)
+}
+
+/// Keep a separate timer so slow diagnostics never delay sweeping or message delivery.
+/// Only a signed probe can attest a fresh console. An administrative isolation
+/// or an unreviewed action cannot be cleared by this loop.
+pub(super) fn start_health_loop(state: &Arc<GatewayState>) {
+    if !ea_computer::pilot::compiled() {
+        return;
+    }
+    let weak = Arc::downgrade(state);
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(Duration::from_secs(4));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            let Some(s) = weak.upgrade() else { break };
+            let desktop = s.config.read().desktop.clone();
+            if !desktop.enabled || s.is_draining() {
+                continue;
+            }
+            let host = desktop.host_pool;
+            let department = s.executions.db.lock().query_row(
+                "SELECT trust_domain FROM desktop_hosts WHERE host_id=?1 AND state IN ('offline','ready','quarantined')
+                 AND NOT EXISTS(SELECT 1 FROM desktop_commands WHERE subject=?1 AND command IN ('disable','drain','isolate')
+                 AND rowid>(SELECT coalesce(max(rowid),0) FROM desktop_commands WHERE subject=?1 AND command='end_maintenance'))",
+                [&host],|r| r.get::<_,String>(0));
+            if let Ok(dept) = department {
+                let _ = tokio::time::timeout(Duration::from_secs(3), probe(&s, &host, &dept)).await;
+            }
+        }
+    });
 }

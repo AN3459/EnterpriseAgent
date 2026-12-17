@@ -283,7 +283,8 @@ pub fn reconnect(
     ensure!(clean && !instance.is_empty() && !registration.is_empty());
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM desktop_hosts WHERE host_id=?1 AND registration_id=?2
-      AND bridge_instance!=?3 AND console_generation<?4 AND state IN ('offline','quarantined')
+      AND bridge_instance!=?3 AND console_generation<?4 AND state IN ('offline','quarantined','ready')
+      AND NOT EXISTS(SELECT 1 FROM desktop_requests WHERE host_pool=?1 AND state IN ('queued','reserving','active','releasing'))
       AND NOT EXISTS(SELECT 1 FROM desktop_actions WHERE host_id=?1 AND state IN ('dispatching','unknown'))
       AND NOT EXISTS(SELECT 1 FROM desktop_commands WHERE subject=?1 AND command IN ('isolate','disable','drain') AND rowid>(SELECT coalesce(max(rowid),0) FROM desktop_commands WHERE subject=?1 AND command='end_maintenance')))",
       params![host,registration,instance,generation],|r|r.get::<_,bool>(0))?);
@@ -294,4 +295,10 @@ pub fn reconnect(
     ensure!(tx.execute("UPDATE desktop_hosts SET state='ready',epoch=epoch+1,revision=revision+1,bridge_instance=?1,console_generation=?2,last_seen_ms=?3 WHERE host_id=?4 AND NOT EXISTS(SELECT 1 FROM desktop_leases WHERE host_id=?4)",params![instance,generation,now,host])?==1);
     tx.commit()?;
     Ok(())
+}
+
+/// Registration permits revalidation during the handshake. Input still needs
+/// the exact acknowledged lease, epoch and sequence in dispatch().
+pub fn registered_host(db: &Connection, host: &str, department: Option<&str>) -> bool {
+    db.query_row("SELECT EXISTS(SELECT 1 FROM desktop_hosts h WHERE h.host_id=?1 AND trust_domain=?2 AND state IN ('offline','ready','reserving','busy','cleaning') AND NOT EXISTS(SELECT 1 FROM desktop_commands WHERE subject=h.host_id AND command IN ('disable','isolate','drain') AND rowid>(SELECT coalesce(max(rowid),0) FROM desktop_commands WHERE subject=h.host_id AND command='end_maintenance')))",params![host,department],|r|r.get(0)).unwrap_or(false)
 }

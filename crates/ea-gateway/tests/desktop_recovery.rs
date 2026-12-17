@@ -207,3 +207,37 @@ fn browser_review_requires_stopped_run_and_preserves_the_original_effect() {
     assert!(db.execute("DELETE FROM browser_steps", []).is_err());
     assert!(enqueue(&db, "1", "owner", "h", 0, "r", 105).is_err());
 }
+
+#[test]
+fn clean_bridge_restart_must_not_replace_a_queued_or_active_epoch() {
+    let mut db = Connection::open_in_memory().unwrap();
+    desktop_support::setup(&db);
+    reconnect(&mut db, "h", "h", "boot2", 2, true, 10).unwrap();
+    assert!(reconnect(&mut db, "h", "h", "boot1", 1, true, 11).is_err());
+    enqueue(&db, "1", "owner", "h", 0, "r", 12).unwrap();
+    assert!(reconnect(&mut db, "h", "h", "boot3", 3, true, 13).is_err());
+    assert!(registered_host(&db, "h", Some("d")));
+    let g = reserve(&mut db, "h", 14).unwrap().unwrap();
+    assert!(registered_host(&db, "h", Some("d")));
+    assert!(!registered_host(&db, "h", Some("other")));
+    ack(&mut db, &g, 15).unwrap();
+    assert!(registered_host(&db, "h", Some("d")));
+    assert!(reconnect(&mut db, "h", "h", "boot3", 3, true, 16).is_err());
+    assert!(db
+        .execute(
+            "INSERT INTO browser_steps VALUES('1','b','started',NULL)",
+            []
+        )
+        .is_err());
+    db.execute(
+        "INSERT INTO browser_steps VALUES('2','b','started',NULL)",
+        [],
+    )
+    .unwrap();
+    assert!(db
+        .execute(
+            "INSERT INTO browser_steps VALUES('2','c','started',NULL)",
+            []
+        )
+        .is_err());
+}

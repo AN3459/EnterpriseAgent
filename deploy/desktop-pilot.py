@@ -57,7 +57,7 @@ def pilot_series(lines):
 def metrics(db):
     fields = {
         "unknown": "SELECT count(*) FROM desktop_actions WHERE state IN ('unknown','dispatching')",
-        "open_browser": "SELECT count(*) FROM browser_steps WHERE state='started'",
+        "open_browser": "SELECT count(*) FROM browser_steps WHERE state IN ('started','unknown')",
         "live_leases": "SELECT count(*) FROM desktop_leases",
         "pending": "SELECT count(*) FROM desktop_requests WHERE state IN ('queued','reserving','active','releasing')",
         "quarantined": "SELECT count(*) FROM desktop_hosts WHERE state='quarantined'",
@@ -66,18 +66,32 @@ def metrics(db):
     }
     result = {k: db.execute(sql).fetchone()[0] for k, sql in fields.items()}
     times = {}
-    for host, queued, start, end in db.execute("""
-        SELECT d.host_pool,d.queued_ms,min(CASE WHEN e.kind='active' THEN e.at_ms END),
+    operations = {}
+    invalid = 0
+    for host, op, queued, start, end in db.execute("""
+        SELECT d.host_pool,coalesce(m.operation,'legacy'),d.queued_ms,min(CASE WHEN e.kind='active' THEN e.at_ms END),
                max(CASE WHEN e.kind='completed' THEN e.at_ms END)
         FROM desktop_requests d JOIN desktop_events e ON e.run_id=d.run_id AND e.safe_payload=d.segment_id
+        LEFT JOIN desktop_operation_metrics m USING(request_id)
         GROUP BY d.request_id"""):
-        wait, use = times.setdefault(host, ([], []))
-        if start is not None:
+        if start is None:
+            continue
+        if start < queued or (end is not None and end < start):
+            invalid += 1
+            continue
+        if op not in ("inspect","edit_copy","export","legacy"):
+            raise ValueError("unknown metric label")
+        for target in (times,operations.setdefault(host,{})):
+            wait, use = target.setdefault(host if target is times else op, ([], []))
             wait.append(start-queued)
             if end is not None:
                 use.append(end-start)
-    result["host_timings"] = {h: {"queue":distribution(q),"foreground_including_cleanup":distribution(u)}
-                              for h,(q,u) in times.items()}
+    def summarize(groups):
+        return {key: {"queue":distribution(q),"foreground_including_cleanup":distribution(u)}
+                for key,(q,u) in groups.items()}
+    result["invalid_intervals"] = invalid
+    result["host_timings"] = summarize(times)
+    result["operations"] = {host:summarize(group) for host,group in operations.items()}
     result["review_required"] = any(result[key] for key in fields)
     return result
 
@@ -101,8 +115,12 @@ def disabled_config(raw):
 def rehearse(source, data, target):
     if metrics(source)["review_required"]:
         raise ValueError("resolve leases, effects, approvals and pinned sessions first")
+    config = data/"config.toml"
+    if config.is_symlink() or not config.is_file():
+        raise ValueError("missing configuration or alias")
+    cfg = disabled_config(config.read_text())
     target.mkdir(mode=0o700, exist_ok=False)
-    cfg = disabled_config((data/"config.toml").read_text())
+    (target/"REHEARSAL_ONLY").write_text("Not a full data restore. Keep the service stopped.\n")
     (target/"config.toml").write_text(cfg)
     with sqlite3.connect(target/"enterprise_agent.db") as clone:
         source.backup(clone)
@@ -112,7 +130,18 @@ def rehearse(source, data, target):
         clone.commit()
         if clone.execute("PRAGMA integrity_check").fetchall() != [('ok',)] or clone.execute("PRAGMA foreign_key_check").fetchall():
             raise ValueError("backup validation failed")
-    (target/"REHEARSAL_ONLY").write_text("Not a full data restore. Keep the service stopped.\n")
+    (target/"CHECKS_COMPLETE").touch(exist_ok=False)
+
+
+
+def measurements_complete(snapshot):
+    return (not snapshot["review_required"] and not snapshot["invalid_intervals"]
+            and snapshot.get("missing_pilot_metrics") == []
+            and bool(snapshot.get("thresholds_only"))
+            and all(value is True for value in snapshot["thresholds_only"].values())
+            and "background_per_hour" in snapshot["series"].get("baseline",{})
+            and any(row["foreground_including_cleanup"]["n"]
+                    for row in snapshot["host_timings"].values()))
 
 
 def main():
@@ -120,6 +149,8 @@ def main():
     parser.add_argument("data", type=Path)
     parser.add_argument("--rehearse", type=Path)
     parser.add_argument("--samples", type=Path)
+    parser.add_argument("--check", action="store_true",
+                        help="Return 2 for failed or incomplete measurements. Never enables a channel.")
     args = parser.parse_args()
     os.umask(0o077)
     db = args.data/"enterprise_agent.db"
@@ -127,11 +158,15 @@ def main():
         raise ValueError("missing database or alias")
     with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as source:
         source.execute("PRAGMA query_only=ON")
+        source.execute("BEGIN")
         snapshot = metrics(source)
         if args.samples:
             with args.samples.open(encoding="utf8") as lines:
                 snapshot.update(pilot_series(lines))
         print(json.dumps(snapshot,sort_keys=True))
+        source.rollback()
+        if args.check and not measurements_complete(snapshot):
+            raise SystemExit(2)
         if args.rehearse:
             rehearse(source,args.data,args.rehearse)
 

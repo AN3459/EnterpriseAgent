@@ -311,6 +311,7 @@ impl GatewayState {
                 let _ = outbox_recovery.drain_delivery_outbox_once().await;
             }
         });
+        desktop_native::start_health_loop(self);
         let bot_inbox = self.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));

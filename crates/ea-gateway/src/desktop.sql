@@ -91,3 +91,16 @@ CREATE TRIGGER IF NOT EXISTS browser_reviews_immutable BEFORE UPDATE ON browser_
  WHEN OLD.state='reviewed' BEGIN SELECT RAISE(ABORT,'immutable browser review'); END;
 CREATE TRIGGER IF NOT EXISTS browser_reviews_keep BEFORE DELETE ON browser_steps
  WHEN OLD.state='reviewed' BEGIN SELECT RAISE(ABORT,'immutable browser review'); END;
+CREATE TABLE IF NOT EXISTS desktop_operation_metrics(
+ request_id TEXT PRIMARY KEY REFERENCES desktop_requests(request_id),
+ operation TEXT NOT NULL CHECK(operation IN ('inspect','edit_copy','export')));
+CREATE INDEX IF NOT EXISTS desktop_segment_events ON desktop_events(run_id,safe_payload,kind,at_ms);
+-- A browser call waiting for a slot must not overtake another effect or
+-- continue on a manually closed run, even when the intents differ.
+CREATE TRIGGER IF NOT EXISTS browser_exclusive_effect BEFORE INSERT ON browser_steps
+ WHEN NEW.state='started' AND (
+ EXISTS(SELECT 1 FROM unresolved_computer_runs WHERE run_id=NEW.run_id)
+ OR EXISTS(SELECT 1 FROM browser_steps WHERE run_id=NEW.run_id AND state='reviewed')
+ OR EXISTS(SELECT 1 FROM desktop_actions WHERE run_id=NEW.run_id AND state='reviewed')
+ OR EXISTS(SELECT 1 FROM desktop_requests WHERE run_id=NEW.run_id AND state IN ('queued','reserving','active','releasing')))
+ BEGIN SELECT RAISE(ABORT,'computer_effect_pending'); END;
