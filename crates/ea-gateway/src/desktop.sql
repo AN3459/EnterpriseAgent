@@ -87,3 +87,7 @@ BEGIN
  UPDATE desktop_requests SET state='quarantined' WHERE host_pool=NEW.host_id AND state IN ('active','reserving','releasing');
  UPDATE desktop_requests SET state='cancelled' WHERE host_pool=NEW.host_id AND state='queued';
 END;
+CREATE TRIGGER IF NOT EXISTS browser_reviews_immutable BEFORE UPDATE ON browser_steps
+ WHEN OLD.state='reviewed' BEGIN SELECT RAISE(ABORT,'immutable browser review'); END;
+CREATE TRIGGER IF NOT EXISTS browser_reviews_keep BEFORE DELETE ON browser_steps
+ WHEN OLD.state='reviewed' BEGIN SELECT RAISE(ABORT,'immutable browser review'); END;

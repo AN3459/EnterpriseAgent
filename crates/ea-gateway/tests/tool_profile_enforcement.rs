@@ -1063,7 +1063,7 @@ async fn desktop_admin_host_access_and_replay() {
     let member = signed_client(&state, "usr_bob");
     let body = json!({"command":"register","expected_revision":0,"operation":"one","reason":"test","department":"demo"});
     let cmd = format!("{base}/api/desktop/hosts/mini/commands");
-    for endpoint in ["hosts", "policy", "queue", "hosts/mini/health"] {
+    for endpoint in ["hosts", "policy", "queue", "reviews", "hosts/mini/health"] {
         assert_eq!(
             member
                 .get(format!("{base}/api/desktop/{endpoint}"))
@@ -1226,6 +1226,14 @@ async fn desktop_pins_require_registration_correct_job_and_new_session() {
     state.config.write().browser.enabled=false;
     assert_eq!(check().await["reason_code"],"device_unavailable");
     state.config.write().browser.enabled=true;
+    for (rev,command,expected) in [(1,"drain","deny"),(2,"end_maintenance","allow")] {
+        post("desktop/hosts/mini/commands".into(),json!({"command":command,"expected_revision":rev,"operation":command,"reason":"maintenance"})).await;
+        assert_eq!(check().await["verdict"],expected);
+    }
+    let overview:Value=a.get(format!("{base}/api/desktop/hosts")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(overview["audit"][0]["revision"],1);
+    assert_eq!(overview["audit"][0]["rules"],json!(rules));
+    assert_eq!(overview["native_ready"],false);
     rules[3]["enabled"] = json!(false);
     post(
         "desktop/policy".into(),

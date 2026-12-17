@@ -683,17 +683,20 @@ export function createBotMethods() {
       commit_sha: nonBlankString,
       diff_summary: nonBlankString,
     }),
+    desktopRules:rpcMethod<Pick<DesktopOverview,'revision'|'rules'>>().noArgs,
+    desktopReview:rpcMethod<{status:string}>().args({id:nonBlankString,operation:nonBlankString,
+      disposition:rpcEnum('DesktopDisposition',['observed','not_observed'] as const),proof_digest:nonBlankString}),
     desktopOverview: rpcMethod<DesktopOverview>().noArgs,
     desktopEvents: rpcMethod<DesktopEvent[]>().args({sessionId:nonBlankString}),
     desktopCommand: rpcMethod<{ok:boolean}>().args({
       target:rpcEnum('DesktopTarget',['hosts','runs'] as const), id:nonBlankString,
-      command:rpcEnum('DesktopCommand',['register','disable','isolate','drain','stop','handoff'] as const),
+      command:rpcEnum('DesktopCommand',['register','end_maintenance','disable','isolate','drain','stop','handoff'] as const),
       operation:nonBlankString, expected_revision:rpcNumber(),reason:nonBlankString,department:rpcOptional(nonBlankString)
     }),
     desktopPublish:rpcMethod<{revision:number}>().args({operation:nonBlankString,expected_revision:rpcNumber(),reason:nonBlankString,
       rules:rpcArray(rpcObject({scope:nonBlankString,host:nonBlankString,target:nonBlankString,resource:nonBlankString,identity:nonBlankString,
         enabled:rpcBoolean(),mode:rpcEnum('DesktopMode',['observe','confirm','dedicated_auto'] as const),actions:rpcArray(nonBlankString),expires_ms:rpcNumber(),max_steps:rpcNumber()}))}),
-    desktopPreview:rpcMethod<{verdict:string;matched_rule_ids:string[]}>().args({session_id:nonBlankString,host:nonBlankString,target:nonBlankString,op:nonBlankString}),
+    desktopPreview:rpcMethod<{verdict:string;matched_rule_ids:string[];reason_code?:string}>().args({session_id:nonBlankString,host:nonBlankString,target:nonBlankString,op:nonBlankString}),
     listGitRemoteApprovals: rpcMethod<GitRemoteApprovalView[]>().args({
       sessionId: nonBlankString,
     }),

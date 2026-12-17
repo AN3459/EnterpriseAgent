@@ -130,3 +130,13 @@ P2 已推送 0efb859。仅指定试验包可通过本机签名控制器调用 pr
 P3 为 279e713。新增签名试点构建的 computer_observe、computer_act 绑定，明确 read_file、导出另需 shared_publish，固定 com.enterpriseagent.fixture 与 fixture 身份。服务端按冻结工具、角色、实时策略、任务和输入版本执行审批，再排队、签名探测和保留、ACK、单次派发、核验、清理。每个模型调用单独排队，返回模型及共享发布前释放。请求取消时撤销未结束租约。PDF 和周报只发布固定前缀下的摘要命名版本。
 工作流由已发布定义的 budget.desktop_project_id、desktop_targets 数组、allowed_tools 和岗位共同约束。绑定工作流的例程使用同一路径，不接受纯提示词直接委派。项目收件箱只接受可回溯的单跳 delegation，核对原始人类任务、有效投递、同项目及交集，保留原方审批。Skill 仍由会话工具最终授权。无有效业务上下文的来源拒绝。旧版客户端仍只看脱敏状态。
 ea-gateway --lib 24/24，55.30 秒。desktop_policy、desktop_recovery、desktop_scheduler、tool_profile_enforcement、stage_f_workflow_pilot_e2e、bot_conversations_shared_artifacts、routine_main_chat_and_os_notification 共 30/30，104.69 秒。事件调整后 continuous_chat 与 tool_profile_enforcement 15/15，29.99 秒。此处为协议和既有入口回归，未用模型脚本冒充签名真机交付。未开放通用应用操作、登录、对外发送或视觉端点。回退先停用试点并等待未结任务核对，再恢复普通构建和会话。
+
+### 第二轮 P5 管控与复核
+
+前序提交依次为 5064928、0efb859、279e713、985f43b。系统管理的执行设备页可登记主机、配置浏览器槽位和测试适配器、按岗位生成六层授权、查看变更及历史版本、撤回和重新发布。部门与 Bot 管理员从部门或工具权限页收窄已有授权。例程预览提示发布范围。聊天保持原发送入口。
+
+排障时先检查构建能力和最近心跳。排空或停用后仅当没有租约和未结桌面动作时才允许结束维护，仍需可信端重新连接。隔离设备不能强制启用。管理员在待核对列表核对原始证据并录入 SHA-256。浏览器任务必须先停止，复核与事件同事务落库，重复同一请求不产生第二条，禁止改写、删除或恢复原任务。升级时自动安装幂等触发器。回退前停用两条通道并保留账本。
+
+- 初测发现普通 enable 可使离线设备越过限制，改为单独的 end_maintenance 并保留原拒绝断言。补齐英日文提示及 Rust 复核摘要类型后，case 模式 desktop_recovery、desktop_scheduler、tool_profile_enforcement 共 16/16，23.24 秒。桌面 typecheck 通过，desktop-controls 和 stage-c-tool-skill-governance 共 9/9，2.61 秒。
+- Electron AppShell 合成数据，三语、明暗、1400×900 和 1080×700，每组检查设备、模板、历史及复核、Bot 收权、例程、聊天、两种侧栏通知。96 张原图，控制项横向溢出检查为零，按截图区域拼图目检未见遮挡乱码。聚焦本会话已读无提示，其他会话一个提示，隐藏时一次原生通知 IPC。未测试系统实际弹窗。开发机归档 MacMini-P5-m8.zip，SHA-256 为 73acebee31482d8ac7eb8af3a1acb1b9b33645357a6e8132c033b029aa1480bb。
+- 截图不能证明实际装机、全角色联调、签名菜单键盘操作或真实设备权限撤销通过。

@@ -1,3 +1,4 @@
+import { RestrictedRules } from '../../components/desktop-controls.js';
 import React, { useCallback, useEffect, useState } from 'react';
 import type { AgentProfile, AgentToolBindingView } from '../../../shared/ea-types.js';
 import { useAppRuntime, useAppState } from '../../app-runtime/index.js';
@@ -47,6 +48,7 @@ export const ToolsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => {
 
   return (
     <div className="sand-tools-tab" data-testid="bot-tools-tab">
+      {editable && view.department_id && <RestrictedRules key={agent.id} bot={agent.id} />}
       <ToolPolicyEditor
         agentId={agent.id}
         departmentId={view.department_id ?? null}

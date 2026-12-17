@@ -1,7 +1,7 @@
 //! No transaction spans a driver call. Timeouts fence the host until cleanup is proven.
-use anyhow::{Result, ensure};
+use anyhow::{ensure, Result};
 use ea_computer::Grant;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
 fn id() -> String {
     Uuid::new_v4().to_string()
@@ -21,7 +21,7 @@ pub fn enqueue(
  (SELECT coalesce(max(server_seq),0) FROM session_inputs WHERE session_id=r.session_id)
  FROM task_runs r JOIN queue_entries q USING(run_id) JOIN desktop_hosts h ON h.host_id=?5 AND h.trust_domain=r.department_id
  WHERE r.run_id=?6 AND r.state='running' AND q.lease_owner=?7 AND q.lease_until>?3 AND r.deadline>?3 AND h.state IN ('ready','busy','reserving','cleaning') AND ?2 BETWEEN 0 AND 2
- AND NOT EXISTS(SELECT 1 FROM unresolved_computer_runs WHERE run_id=?6) AND NOT EXISTS(SELECT 1 FROM desktop_actions WHERE run_id=?6 AND state='reviewed')",params![request,priority,now,digest,host,run,owner])?==1,"not_eligible");
+ AND NOT EXISTS(SELECT 1 FROM unresolved_computer_runs WHERE run_id=?6) AND NOT EXISTS(SELECT 1 FROM desktop_actions WHERE run_id=?6 AND state='reviewed') AND NOT EXISTS(SELECT 1 FROM browser_steps WHERE run_id=?6 AND state='reviewed')",params![request,priority,now,digest,host,run,owner])?==1,"not_eligible");
     Ok(request)
 }
 pub fn sweep(db: &Connection, now: i64) -> Result<()> {
@@ -72,9 +72,7 @@ pub fn reserve_for(
     )?;
     tx.execute(
         "INSERT INTO desktop_leases VALUES(?,?,?,?,?,?,?,?,?,'reserving',?)",
-        params![
-            host, epoch, request, instance, generation, nonce, input, digest, expires, now
-        ],
+        params![host, epoch, request, instance, generation, nonce, input, digest, expires, now],
     )?;
     tx.commit()?;
     Ok(Some(Grant {
@@ -227,6 +225,33 @@ pub fn review(
             && input.proof_digest.bytes().all(|b| b.is_ascii_hexdigit())
     );
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(effect) = action.strip_prefix("browser-") {
+        ensure!(effect.len() == 64 && effect.bytes().all(|b| b.is_ascii_hexdigit()));
+        // Only stopped runs can be reconciled. The effect binds the original run.
+        let mut stmt = tx.prepare("SELECT b.run_id,b.state,b.receipt FROM browser_steps b JOIN task_runs t USING(run_id)
+            WHERE b.effect=? AND t.state IN ('needs_review','failed','interrupted','budget_exceeded','cancelled')")?;
+        let rows = stmt
+            .query_map([effect], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        ensure!(rows.len() == 1);
+        let (run, state, receipt) = &rows[0];
+        let proof = serde_json::json!({"actor":actor,"operation":input.operation,"disposition":input.disposition,"proof_digest":input.proof_digest}).to_string();
+        if state == "reviewed" {
+            ensure!(receipt.as_deref() == Some(proof.as_str()));
+        } else {
+            ensure!(tx.execute("UPDATE browser_steps SET state='reviewed',receipt=? WHERE run_id=? AND effect=? AND state IN ('started','unknown') AND receipt IS NULL",params![proof,run,effect])? == 1);
+            tx.execute("INSERT INTO desktop_events SELECT ?1,?2,coalesce(max(event_seq),0)+1,?3,'reviewed',?4,'',?5 FROM desktop_events WHERE run_id=?2",params![id(),run,action,input.disposition,now])?;
+        }
+        tx.commit()?;
+        return Ok(());
+    }
     let inserted=tx.execute("INSERT OR IGNORE INTO desktop_reviews SELECT action_id,?1,?2,?3,?4,?5 FROM desktop_actions WHERE action_id=?6 AND state='unknown'",
         params![actor,input.operation,input.disposition,input.proof_digest,now,action])?;
     if inserted == 0 {
@@ -260,7 +285,7 @@ pub fn reconnect(
     ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM desktop_hosts WHERE host_id=?1 AND registration_id=?2
       AND bridge_instance!=?3 AND console_generation<?4 AND state IN ('offline','quarantined')
       AND NOT EXISTS(SELECT 1 FROM desktop_actions WHERE host_id=?1 AND state IN ('dispatching','unknown'))
-      AND NOT EXISTS(SELECT 1 FROM desktop_commands WHERE subject=?1 AND command IN ('isolate','disable','drain')))",
+      AND NOT EXISTS(SELECT 1 FROM desktop_commands WHERE subject=?1 AND command IN ('isolate','disable','drain') AND rowid>(SELECT coalesce(max(rowid),0) FROM desktop_commands WHERE subject=?1 AND command='end_maintenance')))",
       params![host,registration,instance,generation],|r|r.get::<_,bool>(0))?);
     tx.execute(
         "DELETE FROM desktop_leases WHERE host_id=? AND phase='revoked'",

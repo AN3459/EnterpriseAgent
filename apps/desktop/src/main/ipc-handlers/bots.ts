@@ -662,12 +662,15 @@ export function createBotHandlers(host: MainHandlerHost) {
         `/api/sessions/${encodeURIComponent(sessionId)}/git-remote-approvals`, body,
       ),
 
+    desktopRules:async()=>http.get<Pick<DesktopOverview,'revision'|'rules'>>('/api/desktop/policy'),
+    desktopReview:async({id,...body}:MainArguments<'desktopReview'>)=>http.post<{status:string}>(`/api/desktop/reviews/${encodeURIComponent(id)}`,body),
     desktopOverview:async()=>{
-      const [hosts,policy,queue]=await Promise.all([
+      const [hosts,policy,queue,reviews]=await Promise.all([
         http.get<Pick<DesktopOverview,'hosts'|'browser'|'desktop'>>('/api/desktop/hosts'),
         http.get<Pick<DesktopOverview,'revision'|'rules'>>('/api/desktop/policy'),
-        http.get<DesktopOverview['queue']>('/api/desktop/queue')]);
-      return {...hosts,...policy,queue};
+        http.get<DesktopOverview['queue']>('/api/desktop/queue'),
+        http.get<DesktopOverview['reviews']>('/api/desktop/reviews')]);
+      return {...hosts,...policy,queue,reviews};
     },
     desktopEvents:async({sessionId}:MainArguments<'desktopEvents'>)=>http.get<DesktopEvent[]>(`/api/sessions/${encodeURIComponent(sessionId)}/desktop-events`),
     desktopCommand:async({target,id,...body}:MainArguments<'desktopCommand'>)=>http.post<{ok:boolean}>(target==='hosts'?`/api/desktop/hosts/${encodeURIComponent(id)}/commands`:`/api/runs/${encodeURIComponent(id)}/desktop-commands`,body),

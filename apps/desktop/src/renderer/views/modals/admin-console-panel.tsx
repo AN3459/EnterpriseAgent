@@ -1,5 +1,5 @@
 import React from 'react';
-import { DesktopPanel } from '../../components/desktop-controls.js';
+import { DesktopPanel, RestrictedRules } from '../../components/desktop-controls.js';
 import type {
   AdminOpsOverview,
   AdminSystemOverview,
@@ -132,7 +132,7 @@ export const AdminConsolePanel: React.FC = () => {
   const tab: Tab = systemAdmin
     ? selectedTab
     : isDeptAdmin
-      ? selectedTab === 'ops' || selectedTab === 'bots' || selectedTab === 'departments'
+      ? selectedTab === 'devices' || selectedTab === 'ops' || selectedTab === 'bots' || selectedTab === 'departments'
         ? selectedTab
         : 'departments'
       : 'bots';
@@ -764,6 +764,7 @@ export const AdminConsolePanel: React.FC = () => {
                   { value: 'ops', label: t('adminConsole.adminOps') },
                 ]
               : [
+                  { value: 'devices', label: t('machine.rules') },
                   { value: 'departments', label: t('adminConsole.adminDepartments') },
                   { value: 'ops', label: t('adminConsole.adminOps') },
                   { value: 'bots', label: t('adminConsole.adminBots') },
@@ -2674,7 +2675,7 @@ export const AdminConsolePanel: React.FC = () => {
         </div>
       )}
 
-      {systemAdmin && tab === 'devices' && <DesktopPanel />}
+      {tab === 'devices' && (systemAdmin ? <DesktopPanel key={principal?.id}/> : isDeptAdmin ? <RestrictedRules key={principal?.id}/> : null)}
       {tab === 'ops' && (
         <div className="sand-admin-list" data-testid="admin-ops-panel">
           {!opsOverview ? (

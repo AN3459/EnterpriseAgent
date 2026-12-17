@@ -170,3 +170,40 @@ fn waiting_for_approval_holds_no_foreground_and_timeout_cannot_restore_grant() {
     assert!(dispatch(&mut db, &g, 1, "late", "r", 102).is_err());
     assert!(dispatch(&mut db, &next, 1, "current", "r", 103).is_ok());
 }
+
+#[test]
+fn browser_review_requires_stopped_run_and_preserves_the_original_effect() {
+    let mut db = Connection::open_in_memory().unwrap();
+    desktop_support::setup(&db);
+    let effect = "a".repeat(64);
+    let action = format!("browser-{effect}");
+    db.execute(
+        "INSERT INTO browser_steps VALUES('1',?,'started',NULL)",
+        [effect],
+    )
+    .unwrap();
+    let input = Review {
+        operation: "op".into(),
+        disposition: "not_observed".into(),
+        proof_digest: "b".repeat(64),
+    };
+    assert!(review(&mut db, "admin", &action, &input, 100).is_err());
+    db.execute("UPDATE task_runs SET state='needs_review',revision=revision+1,updated_at_ms=101 WHERE run_id='1'",[]).unwrap();
+    review(&mut db, "admin", &action, &input, 102).unwrap();
+    review(&mut db, "admin", &action, &input, 103).unwrap();
+    assert!(review(&mut db, "other", &action, &input, 104).is_err());
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM desktop_events WHERE kind='reviewed'",
+            [],
+            |r| r.get::<_, u32>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert!(db
+        .execute("UPDATE browser_steps SET state='verified'", [])
+        .is_err());
+    assert!(db.execute("DELETE FROM browser_steps", []).is_err());
+    assert!(enqueue(&db, "1", "owner", "h", 0, "r", 105).is_err());
+}

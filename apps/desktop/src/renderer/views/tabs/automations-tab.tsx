@@ -180,6 +180,7 @@ export const AutomationsTab: React.FC<{ agent: AgentProfile }> = ({ agent }) => 
                   context: routine.budget?.context_tokens.toLocaleString(locale) ?? '—',
                   output: routine.budget?.output_tokens.toLocaleString(locale) ?? '—',
                 })}</span>
+                <span>{t(routine.dry_run?.workflow ? 'machine.boundRoutine' : 'machine.plainRoutine')}</span>
                 <details data-testid={`dry-run-${routine.id}`}>
                   <summary>{t('stageF.preview')}</summary>
                   <div>{t('stageF.next', { date: routine.enabled && routine.next_run_ms

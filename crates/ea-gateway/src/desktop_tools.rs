@@ -13,7 +13,7 @@ use uuid::Uuid;
 // Registration is independent from GUI availability. A drained, isolated or disabled
 // machine cannot start browser work either. Offline here means no signed GUI heartbeat.
 pub(crate) fn registered(s: &GatewayState, m: &SessionMeta, host: &str) -> bool {
-    s.executions.db.lock().query_row("SELECT EXISTS(SELECT 1 FROM desktop_hosts h WHERE h.host_id=?1 AND trust_domain=?2 AND state IN ('offline','ready','busy') AND NOT EXISTS(SELECT 1 FROM desktop_commands WHERE subject=h.host_id AND command IN ('disable','isolate','drain')))",params![host,m.department_id],|r|r.get(0)).unwrap_or(false)
+    s.executions.db.lock().query_row("SELECT EXISTS(SELECT 1 FROM desktop_hosts h WHERE h.host_id=?1 AND trust_domain=?2 AND state IN ('offline','ready','busy') AND NOT EXISTS(SELECT 1 FROM desktop_commands WHERE subject=h.host_id AND command IN ('disable','isolate','drain') AND rowid>(SELECT coalesce(max(rowid),0) FROM desktop_commands WHERE subject=h.host_id AND command='end_maintenance')))",params![host,m.department_id],|r|r.get(0)).unwrap_or(false)
 }
 
 pub(crate) fn projected(s: &GatewayState, m: &SessionMeta, pinned: bool) -> Vec<String> {

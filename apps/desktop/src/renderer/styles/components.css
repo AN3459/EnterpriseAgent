@@ -6543,3 +6543,15 @@ code,
   bottom: 276px;
   bottom: max(120px, calc(anchor(--computer-history top, 264px) + 12px));
 }
+.ea-machine .ea-review, .ea-machine.ea-review {
+  border: 1px solid var(--border, currentColor);
+  border-radius: 8px;
+  padding: 10px 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ea-machine .ea-review > * + * { margin-top: 8px; }
+.ea-machine .ea-review summary { cursor: pointer; font-weight: 500; }
+.ea-machine .ea-review .sand-btn { white-space: normal; max-width: 100%; height: auto; overflow-wrap:anywhere; }
+.ea-machine .ea-review .sand-input { width: 100%; box-sizing: border-box; }
+.ea-machine .ea-line > * { min-width:0; max-width:100%; }

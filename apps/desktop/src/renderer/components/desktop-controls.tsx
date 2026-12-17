@@ -20,6 +20,9 @@ const phases = [
   'cleaning',
   'cancelled',
   'unknown_effect',
+  'reviewed',
+  'handoff_required',
+  'quarantined',
   'failed',
   'allow',
   'ask',
@@ -83,6 +86,11 @@ export function DesktopHistory({ sessionId }: { sessionId: string }) {
           </summary>
           {events.map((e) => (
             <div key={e.event_id}>
+              {e.tool === 'computer_act' ||
+              e.tool === 'computer_observe' ||
+              e.tool === 'browser_task'
+                ? t(`machine.${e.tool}`)
+                : null}{' '}
               {new Date(e.at).toLocaleTimeString(locale)} · {t(`machine.${phaseKey(e.phase)}`)}
             </div>
           ))}
@@ -103,8 +111,13 @@ export function DesktopHistory({ sessionId }: { sessionId: string }) {
 const actions = ['read', 'download', 'inspect', 'edit_copy', 'export'] as const;
 type Mode = 'observe' | 'confirm' | 'dedicated_auto';
 export function DesktopPanel() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const rpc = useAppRuntime().mainRpc;
+  const [job, J] = useState(''),
+    [bot, Bot] = useState(''),
+    [project, P] = useState('');
+  const [proof, Proof] = useState(''),
+    [reviewId, Review] = useState('');
   const [slots, setSlots] = useState(2);
   const [kind, setKind] = useState('enterprise');
   const [data, set] = useState<DesktopOverview>();
@@ -129,11 +142,12 @@ export function DesktopPanel() {
       setSlots(d.browser.slots);
       H((old) => old || d.desktop.host_pool);
     } catch {
-      msg(t('machine.failed'));
+      set(undefined);
+      throw Error();
     }
   }
   useEffect(() => {
-    void refresh();
+    void refresh().catch(() => msg(t('machine.failed')));
   }, [rpc]);
   const operation = () => ({ reason, operation: crypto.randomUUID() });
   async function save(fn: () => Promise<unknown>) {
@@ -160,6 +174,45 @@ export function DesktopPanel() {
     );
   }
   const blocked = busy || !reason.trim();
+  const publishBatch = (rows: DesktopRule[]) => {
+    if (data)
+      void save(() =>
+        rpc.desktopPublish({
+          ...operation(),
+          expected_revision: data.revision,
+          rules: rows.map((r) => ({ ...r, mode: r.mode as Mode })),
+        }),
+      );
+  };
+  const rows = jobTemplate(
+    {
+      host,
+      target,
+      identity,
+      resource,
+      mode,
+      actions: selected,
+      expires_ms: Date.parse(expiry),
+      scope: 'enterprise',
+      enabled: true,
+      max_steps: steps,
+    },
+    department,
+    job,
+    bot,
+    project,
+  );
+  const validBatch = Boolean(
+    rows.length &&
+    target &&
+    resource &&
+    identity &&
+    selected.length &&
+    Number.isInteger(steps) &&
+    steps > 0 &&
+    steps <= 40 &&
+    Date.parse(expiry) > Date.now(),
+  );
   const field = (
     key:
       'host' | 'department' | 'scopeId' | 'target' | 'resource' | 'identity' | 'reason' | 'session',
@@ -181,12 +234,15 @@ export function DesktopPanel() {
     <div className="sand-admin-list ea-machine" data-testid="computer-panel">
       <div className="ea-line">
         <strong>{t('machine.title')}</strong>
-        <button className="sand-btn" onClick={() => void refresh()}>
+        <button
+          className="sand-btn"
+          onClick={() => void refresh().catch(() => msg(t('machine.failed')))}
+        >
           {t('machine.refresh')}
         </button>
         <span role="status">{message}</span>
       </div>
-      <small>{t('machine.unpaired')}</small>
+
       {data && (
         <>
           <div className="ea-line">
@@ -195,6 +251,67 @@ export function DesktopPanel() {
             </span>
             <span>{t('machine.limit', { count: data.browser.slots })}</span>
             <span>{t('machine.policy', { count: data.revision })}</span>
+            <span>
+              {t('machine.native')} ·{' '}
+              {t(
+                data.native_ready
+                  ? 'machine.ready'
+                  : data.desktop.enabled
+                    ? 'machine.unavailable'
+                    : 'machine.off',
+              )}
+            </span>
+          </div>
+          <div className="ea-line">
+            <small>
+              {t(
+                data.desktop.enabled
+                  ? 'machine.pilotOnly'
+                  : data.native_capable
+                    ? 'machine.unpaired'
+                    : 'machine.disabledBuild',
+              )}
+            </small>
+            {(data.native_capable || data.desktop.enabled) && (
+              <button
+                className="sand-btn"
+                disabled={
+                  busy ||
+                  (!data.desktop.enabled &&
+                    (!host ||
+                      !data.hosts.some(
+                        (h) =>
+                          h.id === host && h.department === department && h.state !== 'quarantined',
+                      )))
+                }
+                onClick={() =>
+                  void save(async () => {
+                    const cfg = await rpc.getDaemonConfig();
+                    if (
+                      !cfg.desktop ||
+                      cfg.desktop.enabled !== data.desktop.enabled ||
+                      cfg.desktop.host_pool !== data.desktop.host_pool
+                    )
+                      throw Error();
+                    if (
+                      !cfg.desktop.enabled &&
+                      data.browser.enabled &&
+                      host !== cfg.desktop.host_pool
+                    )
+                      throw Error();
+                    await rpc.updateDaemonConfig({
+                      ...cfg,
+                      desktop: {
+                        enabled: !cfg.desktop.enabled,
+                        host_pool: cfg.desktop.enabled ? cfg.desktop.host_pool : host,
+                      },
+                    });
+                  })
+                }
+              >
+                {t(data.desktop.enabled ? 'machine.deactivate' : 'machine.activate')}
+              </button>
+            )}
           </div>
           <div className="ea-line">
             <select
@@ -215,7 +332,14 @@ export function DesktopPanel() {
               onClick={() =>
                 void save(async () => {
                   const cfg = await rpc.getDaemonConfig();
-                  if (!cfg.browser || !cfg.desktop || cfg.browser.enabled !== data.browser.enabled)
+                  if (
+                    !cfg.browser ||
+                    !cfg.desktop ||
+                    cfg.browser.enabled !== data.browser.enabled ||
+                    cfg.browser.slots !== data.browser.slots ||
+                    cfg.desktop.host_pool !== data.desktop.host_pool ||
+                    (!cfg.browser.enabled && cfg.desktop.enabled && host !== cfg.desktop.host_pool)
+                  )
                     throw Error();
                   await rpc.updateDaemonConfig({
                     ...cfg,
@@ -262,11 +386,20 @@ export function DesktopPanel() {
                 {d.id} · {d.department}
               </strong>
               {t(`machine.${phaseKey(d.state)}`)}
-              {(['drain', 'isolate', 'disable'] as const).map((command) => (
+              {d.seen > 0 && (
+                <small>
+                  {t('machine.lastSeen')} {new Date(d.seen).toLocaleString(locale)}
+                </small>
+              )}
+              {(['drain', 'isolate', 'disable', 'end_maintenance'] as const).map((command) => (
                 <button
                   className="sand-btn"
                   key={command}
-                  disabled={blocked || d.state === 'quarantined'}
+                  disabled={
+                    blocked ||
+                    d.state === 'quarantined' ||
+                    (command === 'end_maintenance' && !d.maintenance)
+                  }
                   onClick={() =>
                     void save(() =>
                       rpc.desktopCommand({
@@ -279,12 +412,38 @@ export function DesktopPanel() {
                     )
                   }
                 >
-                  {t(`machine.${command}`)}
+                  {t(command === 'end_maintenance' ? 'machine.enable' : `machine.${command}`)}
                 </button>
               ))}
             </div>
           ))}
           <strong>{t('machine.rules')}</strong>
+          <div className="ea-line">
+            <button
+              className="sand-btn"
+              onClick={() => {
+                T('weekly');
+                U(data.egress?.length ? 'https://' + data.egress[0] : '');
+                I('anonymous');
+                A(['read']);
+                M('observe');
+              }}
+            >
+              {t('machine.weekly')}
+            </button>
+            <button
+              className="sand-btn"
+              onClick={() => {
+                T('fixture');
+                U('com.enterpriseagent.fixture');
+                I('fixture');
+                A(['inspect']);
+                M('observe');
+              }}
+            >
+              {t('machine.fixture')}
+            </button>
+          </div>
           <div className="ea-fields">
             <label>
               {t('machine.scope')}
@@ -417,7 +576,22 @@ export function DesktopPanel() {
                     host,
                     op: selected[0],
                   });
-                  msg([t(`machine.${phaseKey(r.verdict)}`), ...r.matched_rule_ids].join(' · '));
+                  const cause = (
+                    [
+                      'session_rebuild_required',
+                      'device_unavailable',
+                      'adapter_unavailable',
+                      'origin_unavailable',
+                      'tool_scope_denied',
+                    ] as const
+                  ).find((key) => key === r.reason_code);
+                  msg(
+                    [
+                      t(`machine.${phaseKey(r.verdict)}`),
+                      ...r.matched_rule_ids,
+                      ...(cause ? [t(`machine.${cause}`)] : []),
+                    ].join(' · '),
+                  );
                 } catch {
                   msg(t('machine.failed'));
                 }
@@ -426,6 +600,32 @@ export function DesktopPanel() {
               {t('machine.preview')}
             </button>
           </div>
+          <details className="ea-review" data-testid="computer-template">
+            <summary>{t('machine.template')}</summary>
+            <p>{t('machine.templateHint')}</p>
+            <div className="ea-fields">
+              <label>
+                {t('machine.job')}
+                <input className="sand-input" value={job} onChange={(e) => J(e.target.value)} />
+              </label>
+              <label>
+                {t('machine.bot')}
+                <input className="sand-input" value={bot} onChange={(e) => Bot(e.target.value)} />
+              </label>
+              <label>
+                {t('machine.project')}
+                <input className="sand-input" value={project} onChange={(e) => P(e.target.value)} />
+              </label>
+            </div>
+            {validBatch && (
+              <GrantBatch
+                rules={rows}
+                data={data}
+                disabled={blocked}
+                onSave={() => publishBatch(rows)}
+              />
+            )}
+          </details>
           {data.rules.map((r) => (
             <div key={JSON.stringify([r.scope, r.target])} className="ea-line">
               {r.scope} · {r.target} · {r.resource} · {t(r.enabled ? 'machine.on' : 'machine.off')}
@@ -438,7 +638,77 @@ export function DesktopPanel() {
               </button>
             </div>
           ))}
+          <details className="ea-review" data-testid="computer-audit">
+            <summary>{t('machine.audit')}</summary>
+            {(data.audit ?? []).map((row) => (
+              <details key={row.revision}>
+                <summary>
+                  {t('machine.policy', { count: row.revision })} ·{' '}
+                  {new Date(row.at).toLocaleString(locale)} · {row.actor}
+                </summary>
+                <p>{row.reason}</p>
+                {row.rules && (
+                  <GrantBatch
+                    rules={row.rules}
+                    data={data}
+                    disabled={blocked}
+                    onSave={() => publishBatch(row.rules ?? [])}
+                  />
+                )}
+              </details>
+            ))}
+          </details>
+          <strong>{t('machine.recover')}</strong>
+          {!data.reviews?.length && <small>{t('machine.noReview')}</small>}
+          {data.reviews?.map((row) => (
+            <div className="ea-review" key={row.action_id}>
+              <button
+                className="sand-btn"
+                onClick={() => {
+                  Review(row.action_id);
+                  Proof('');
+                }}
+              >
+                {row.host_id} · {row.action_id} · {new Date(row.updated_ms).toLocaleString(locale)}
+              </button>
+              {reviewId === row.action_id && (
+                <>
+                  <small>{t('machine.reviewAck')}</small>
+                  <label>
+                    {t('machine.proof')}
+                    <input
+                      className="sand-input"
+                      value={proof}
+                      onChange={(e) => Proof(e.target.value.trim())}
+                    />
+                  </label>
+                  <div className="ea-line">
+                    {(['observed', 'not_observed'] as const).map((disposition) => (
+                      <button
+                        key={disposition}
+                        className="sand-btn"
+                        disabled={busy || !/^[0-9a-f]{64}$/i.test(proof)}
+                        onClick={() =>
+                          void save(() =>
+                            rpc.desktopReview({
+                              id: row.action_id,
+                              operation: crypto.randomUUID(),
+                              disposition,
+                              proof_digest: proof,
+                            }),
+                          )
+                        }
+                      >
+                        {t(`machine.${disposition}`)}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+          ))}
           <strong>{t('machine.queue')}</strong>
+          {!data.queue.length && <small>{t('machine.noQueue')}</small>}
           {data.queue.map((q, i) => (
             <div key={i}>
               {q.host} · {q.run} · {t(`machine.${phaseKey(q.phase)}`)}
@@ -447,5 +717,248 @@ export function DesktopPanel() {
         </>
       )}
     </div>
+  );
+}
+
+// Apply a complete set in one CAS transaction. No intermediate wider grant.
+export function jobTemplate(
+  base: DesktopRule,
+  department: string,
+  job: string,
+  bot: string,
+  project: string,
+) {
+  if (
+    ![base.host, department, job, bot, project].every(
+      (s) => s.trim() === s && s.length > 0 && !s.includes(':'),
+    )
+  )
+    return [];
+  return [
+    'enterprise',
+    `host:${base.host}`,
+    `department:${department}`,
+    `job:${department}:${job}`,
+    `bot:${bot}`,
+    `project:${project}`,
+  ].map((scope) => ({ ...base, scope }));
+}
+
+export function changeKind(old: DesktopRule | undefined, next: DesktopRule) {
+  if (!old) return 'newRule';
+  return old.enabled === next.enabled &&
+    old.host === next.host &&
+    old.resource === next.resource &&
+    old.identity === next.identity &&
+    old.mode === next.mode &&
+    old.expires_ms === next.expires_ms &&
+    old.max_steps === next.max_steps &&
+    JSON.stringify([...old.actions].sort()) === JSON.stringify([...next.actions].sort())
+    ? 'same'
+    : 'changed';
+}
+
+function GrantBatch({
+  rules,
+  data,
+  disabled,
+  onSave,
+}: {
+  rules: DesktopRule[];
+  data: DesktopOverview;
+  disabled: boolean;
+  onSave: () => void;
+}) {
+  const { t, locale } = useI18n();
+  const [accepted, accept] = useState('');
+  const digest = JSON.stringify([data.revision, rules]);
+  if (!rules.length) return null;
+  return (
+    <div className="ea-review">
+      {rules.map((r) => {
+        const prev = data.rules.find((old) => r.scope === old.scope && r.target === old.target);
+        const details = (row: DesktopRule) => (
+          <span>
+            {row.host} · {row.resource} · {row.identity} ·{' '}
+            {row.mode === 'dedicated_auto'
+              ? t('machine.dedicated_auto')
+              : row.mode === 'confirm'
+                ? t('machine.confirm')
+                : t('machine.observe')}{' '}
+            ·{' '}
+            {actions
+              .filter((op) => row.actions.includes(op))
+              .map((op) => t(`machine.${op}`))
+              .join(' / ')}{' '}
+            · {t('machine.steps')} {row.max_steps} ·{' '}
+            {new Date(row.expires_ms).toLocaleString(locale)} ·{' '}
+            {t(row.enabled ? 'machine.on' : 'machine.off')}
+          </span>
+        );
+        return (
+          <details key={JSON.stringify([r.scope, r.target])}>
+            <summary>
+              {r.scope} · {r.target} · {t(`machine.${changeKind(prev, r)}`)}
+            </summary>
+            {prev && (
+              <div>
+                <del>{details(prev)}</del>
+              </div>
+            )}
+            <div>{details(r)}</div>
+          </details>
+        );
+      })}
+      <label>
+        <input
+          type="checkbox"
+          checked={accepted === digest}
+          onChange={(e) => accept(e.target.checked ? digest : '')}
+        />
+        {t('machine.confirmRestore')}
+      </label>
+      <button
+        className="sand-btn"
+        disabled={
+          disabled ||
+          accepted !== digest ||
+          rules.some((r) => r.enabled && r.expires_ms <= Date.now())
+        }
+        onClick={() => {
+          accept('');
+          onSave();
+        }}
+      >
+        {t('machine.restoreRules')}
+      </button>
+    </div>
+  );
+}
+
+export function RestrictedRules({ bot }: { bot?: string }) {
+  const { t } = useI18n();
+  const rpc = useAppRuntime().mainRpc;
+  const [data, set] = useState<Pick<DesktopOverview, 'rules' | 'revision'>>();
+  const [reason, R] = useState('');
+  const [message, M] = useState('');
+  const [busy, B] = useState(false);
+  const [rule, select] = useState<DesktopRule>();
+  const [limit, L] = useState(0);
+  const [ops, O] = useState<string[]>([]);
+  const load = async () => {
+    B(true);
+    select(undefined);
+    set(undefined);
+    try {
+      set(await rpc.desktopRules());
+      M('');
+    } catch {
+      M(t('machine.noGrants'));
+    } finally {
+      B(false);
+    }
+  };
+  const rows = data?.rules.filter((r) => r.enabled && (!bot || r.scope === 'bot:' + bot)) ?? [];
+  const submit = async (disable: boolean) => {
+    if (!data || !rule || !reason.trim()) return;
+    B(true);
+    try {
+      await rpc.desktopPublish({
+        expected_revision: data.revision,
+        operation: crypto.randomUUID(),
+        reason,
+        rules: [
+          { ...rule, mode: rule.mode as Mode, enabled: !disable, actions: ops, max_steps: limit },
+        ],
+      });
+      await load();
+      R('');
+      M(t('machine.stored'));
+    } catch {
+      M(t('machine.failed'));
+    } finally {
+      B(false);
+    }
+  };
+  return (
+    <section className="ea-machine ea-review" data-testid="limited-device-rules">
+      <div className="ea-line">
+        <strong>{t('machine.narrow')}</strong>
+        <button className="sand-btn" disabled={busy} onClick={() => void load()}>
+          {t('machine.refresh')}
+        </button>
+      </div>
+      <small>{t('machine.onlyReduce')}</small>
+      <span role="status">{message}</span>
+      {data && !rows.length && <span>{t('machine.noGrants')}</span>}
+      {rows.map((r) => (
+        <button
+          className="sand-btn"
+          key={JSON.stringify([r.scope, r.target])}
+          onClick={() => {
+            select(r);
+            L(r.max_steps);
+            O(r.actions);
+          }}
+        >
+          {r.scope} · {r.target} · {r.resource}
+        </button>
+      ))}
+      {rule && (
+        <>
+          <div className="ea-fields">
+            <label>
+              {t('machine.reason')}
+              <input className="sand-input" value={reason} onChange={(e) => R(e.target.value)} />
+            </label>
+            <label>
+              {t('machine.steps')}
+              <input
+                className="sand-input"
+                type="number"
+                min={1}
+                max={rule.max_steps}
+                value={limit}
+                onChange={(e) => L(Number(e.target.value))}
+              />
+            </label>
+          </div>
+          <div className="ea-line">
+            {actions
+              .filter((op) => rule.actions.includes(op))
+              .map((op) => (
+                <label key={op}>
+                  <input
+                    type="checkbox"
+                    checked={ops.includes(op)}
+                    onChange={(e) =>
+                      O(e.target.checked ? [...ops, op] : ops.filter((x) => x !== op))
+                    }
+                  />
+                  {t(`machine.${op}`)}
+                </label>
+              ))}
+          </div>
+          <div className="ea-line">
+            {[false, true].map((disable) => (
+              <button
+                key={String(disable)}
+                className="sand-btn"
+                disabled={
+                  busy ||
+                  !reason.trim() ||
+                  limit > rule.max_steps ||
+                  limit < 1 ||
+                  !Number.isInteger(limit)
+                }
+                onClick={() => void submit(disable)}
+              >
+                {t(disable ? 'machine.revoke' : 'machine.save')}
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+    </section>
   );
 }

@@ -29,9 +29,21 @@ pub fn routes() -> Router<Arc<GatewayState>> {
 fn devices(s: &GatewayState, id: Option<String>) -> Reply {
     let cfg = s.config.read().clone();
     let db = s.executions.db.lock();
-    let rows=db.prepare("SELECT host_id,state,last_seen_ms,revision,trust_domain FROM desktop_hosts WHERE ?1 IS NULL OR host_id=?1 ORDER BY host_id").map_err(fail)?.query_map([id],|r|Ok(json!({"id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,"seen":r.get::<_,i64>(2)?,"revision":r.get::<_,i64>(3)?,"department":r.get::<_,String>(4)?}))).map_err(fail)?.collect::<Result<Vec<_>,_>>().map_err(fail)?;
+    let rows=db.prepare("SELECT host_id,state,last_seen_ms,revision,trust_domain,COALESCE((SELECT command FROM desktop_commands WHERE subject=h.host_id AND command IN ('drain','disable','end_maintenance') ORDER BY rowid DESC LIMIT 1) IN ('drain','disable'),0) FROM desktop_hosts h WHERE ?1 IS NULL OR host_id=?1 ORDER BY host_id").map_err(fail)?.query_map([id],|r|Ok(json!({"id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,"seen":r.get::<_,i64>(2)?,"revision":r.get::<_,i64>(3)?,"department":r.get::<_,String>(4)?,"maintenance":r.get::<_,bool>(5)?}))).map_err(fail)?.collect::<Result<Vec<_>,_>>().map_err(fail)?;
+    let audit=db.prepare("SELECT revision,actor,at_ms,reason,rules FROM computer_policy_revisions ORDER BY revision DESC LIMIT 20")
+        .map_err(fail)?.query_map([],|r|Ok(json!({"revision":r.get::<_,i64>(0)?,"actor":r.get::<_,String>(1)?,"at":r.get::<_,i64>(2)?,"reason":r.get::<_,String>(3)?,"rules":serde_json::from_str::<Value>(&r.get::<_,String>(4)?).unwrap_or(Value::Null)})))
+        .map_err(fail)?.collect::<rusqlite::Result<Vec<_>>>().map_err(fail)?;
+    let ready = cfg.desktop.enabled
+        && rows.iter().any(|row| {
+            row["id"] == cfg.desktop.host_pool
+                && row["state"] == "ready"
+                && row["seen"].as_i64().is_some_and(|seen| {
+                    (0..8000).contains(&(ea_protocol::now_ms().saturating_sub(seen)))
+                })
+        });
     Ok(Json(
-        json!({"hosts":rows,"browser":cfg.browser,"desktop":cfg.desktop,"native_ready":false}),
+        json!({"hosts":rows,"browser":cfg.browser,"desktop":cfg.desktop,"native_ready":ready,
+            "native_capable":ea_computer::pilot::compiled(),"audit":audit,"egress":cfg.allowed_egress_hosts}),
     ))
 }
 async fn hosts(State(s): State<Arc<GatewayState>>, h: HeaderMap) -> Reply {
@@ -155,6 +167,13 @@ fn apply(s: &GatewayState, actor: String, id: String, v: Command, host: bool) ->
             let state = match v.command.as_str() {
                 "drain" => "draining",
                 "disable" => "offline",
+                "end_maintenance" => {
+                    let permitted=tx.query_row("SELECT EXISTS(SELECT 1 FROM desktop_hosts WHERE host_id=?1 AND state IN ('offline','draining') AND (SELECT command FROM desktop_commands WHERE subject=?1 AND command IN ('drain','disable','end_maintenance') AND rowid<last_insert_rowid() ORDER BY rowid DESC LIMIT 1) IN ('drain','disable') AND NOT EXISTS(SELECT 1 FROM desktop_leases WHERE host_id=?1) AND NOT EXISTS(SELECT 1 FROM desktop_actions WHERE host_id=?1 AND state IN ('unknown','dispatching')))",[&id],|r|r.get::<_,bool>(0)).map_err(fail)?;
+                    if !permitted {
+                        return Err(conflict());
+                    }
+                    "offline"
+                }
                 "isolate" => "quarantined",
                 _ => return Err(conflict()),
             };
@@ -204,7 +223,10 @@ async fn run_command(
 async fn pending_reviews(State(s): State<Arc<GatewayState>>, h: HeaderMap) -> Reply {
     admin(&s, &h)?;
     let db = s.executions.db.lock();
-    let mut stmt=db.prepare("SELECT action_id,host_id,run_id,updated_ms FROM desktop_actions WHERE state='unknown' ORDER BY updated_ms,action_id LIMIT 100").map_err(fail)?;
+    let mut stmt=db.prepare("SELECT action_id,host_id,run_id,updated_ms FROM desktop_actions WHERE state='unknown'
+ UNION ALL SELECT 'browser-'||b.effect,'browser',b.run_id,t.updated_at_ms FROM browser_steps b JOIN task_runs t USING(run_id)
+ WHERE b.state IN ('started','unknown') AND t.state IN ('needs_review','failed','interrupted','budget_exceeded','cancelled')
+ ORDER BY updated_ms,action_id LIMIT 100").map_err(fail)?;
     let rows=stmt.query_map([],|r|Ok(json!({"action_id":r.get::<_,String>(0)?,"host_id":r.get::<_,String>(1)?,"run_id":r.get::<_,String>(2)?,"updated_ms":r.get::<_,i64>(3)?}))).map_err(fail)?.collect::<rusqlite::Result<Vec<_>>>().map_err(fail)?;
     Ok(Json(json!(rows)))
 }

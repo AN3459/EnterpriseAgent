@@ -2151,7 +2151,10 @@ export interface KnowledgeProposalReceipt {
   digest: string;
 }
 
-export type DesktopEvent = { event_id:string; run_id:string; event_seq:number; phase:string; at:number; revision:number; allowed_commands:string[] };
-export type DesktopDevice = {id:string; state:string; department:string; revision:number;seen:number};
+export type DesktopEvent = { tool?:string|null; event_id:string; run_id:string; event_seq:number; phase:string; at:number; revision:number; allowed_commands:string[] };
+export type DesktopDevice = {maintenance?:boolean;id:string; state:string; department:string; revision:number;seen:number};
 export type DesktopRule = {scope:string;host:string;target:string;resource:string;identity:string;enabled:boolean;mode:string;actions:string[];expires_ms:number;max_steps:number};
-export type DesktopOverview = {hosts:DesktopDevice[];browser:{enabled:boolean;slots:number};desktop:{enabled:boolean;host_pool:string};revision:number;rules:DesktopRule[];queue:{run:string;host:string;phase:string;at:number}[]};
+export type DesktopReview = { action_id:string; host_id:string; run_id:string; updated_ms:number };
+export type DesktopOverview = {native_capable?:boolean;native_ready?:boolean;egress?:string[];
+  reviews?:DesktopReview[];audit?:{actor:string;at:number;revision:number;reason:string;rules:DesktopRule[]|null}[];
+  hosts:DesktopDevice[];browser:{enabled:boolean;slots:number};desktop:{enabled:boolean;host_pool:string};revision:number;rules:DesktopRule[];queue:{run:string;host:string;phase:string;at:number}[]};
