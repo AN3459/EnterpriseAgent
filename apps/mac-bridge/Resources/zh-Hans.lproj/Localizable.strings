@@ -27,3 +27,11 @@
 "quarantined" = "已隔离";
 "busy" = "执行中";
 "testReady" = "测试就绪";
+"chromeTitle" = "EA Bridge · Chrome 独立测试";
+"closePilot" = "关闭";
+"chromeExplain" = "在独立 Chrome 窗口用 Google 搜索 OpenAI？仅在已授权时截取一次结果窗口，文件只保存在本机。测试结束时关闭专用进程。";
+"chromeSearch" = "打开并搜索";
+"chromePermission" = "已打开独立 Chrome。截图需要为 EA Chrome Pilot 授予屏幕录制权限。请在系统设置中手动授权，退出后重新打开本应用。";
+"chromeRequest" = "请求屏幕录制权限";
+"chromeSaved" = "已截取结果窗口。关闭此提示后在访达中显示图片并结束专用 Chrome。";
+"chromeNotVerified" = "未能核实结果窗口。请检查网络、Google 验证页、窗口焦点及录屏权限。未保存截图。";

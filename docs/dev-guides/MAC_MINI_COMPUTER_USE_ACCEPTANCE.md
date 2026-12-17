@@ -196,3 +196,14 @@ ffad069 包含本机接管与人工复核。部署测试包时，在指定机器
 用户指定当前 MacBook Pro 为独立测试窗口的验收机，系统权限由用户手动授予。只读检查确认原请求属于无项目及部门绑定的执行会话，主机、策略、会话固定授权均为空，两个开关默认关闭，未发生受管浏览器或桌面操作。旧的 browser_task 只支持指定周报站点。没有给旧会话增加能力。
 
 实测 codesign 的 -R 后直接传内联规则会被当成路径。daemon 打包校验、部署联检和运行时 Controller 校验改为 -R= 内联要求，保留 strict、应用标识与团队约束。系统签名程序真实正反测试通过，ea-computer 2/2（3.57 秒），部署脚本测试 6/6。历史 daemon 包不含本次修复，不能用于本机签名试验。
+
+#### 独立 Chrome 窗口专项结果
+
+签名校验修复已推送 5f7bbc8。使用用户明确指定的 MacBook Pro、Personal Team 和本机 Apple Development 身份，独立构建 EA Chrome Pilot，签名后通过 codesign 严格校验。用户手动批准系统录屏。开发签名不等同于 Developer ID 或公证。该应用与常规 Bridge 使用不同 bundle ID，不注册服务，不接受网络、模型或 IPC 命令，不能启用生产能力。
+
+复验时仅在指定电脑设置 EA_DESIGNATED_TEST_MACHINE 为已确认的 LocalHostName，执行 deploy/mac-chrome-pilot.sh。安装目标已存在时不覆盖。启动 ~/Applications/EA Chrome Pilot.app 后手动点“打开并搜索”。直接操作只发起固定公开查询，无自动键鼠输入。独立进程持有同一控制台文件锁，通过 NSWorkspace 启动安装的 Google Chrome，使用新的专用用户目录，关闭同步、扩展和默认应用。未使用个人浏览器会话。Chrome 应用身份和团队校验通过，额外的 codesign --strict 对已有 Chrome 框架的 FinderInfo 扩展属性报错，未改动已安装浏览器。未向终端或 Electron 申请权限。此构建只做交互式单次打开和取图，不推断未知锁屏状态为可无人值守。
+
+- 首轮用户看到了 Google 结果并手动授权。第二次没有产出图片。增加仅含阶段枚举的 pilot-status.txt 后重新签名，第三次点击后记录 prompt、launching、attached、windowCount、titleMismatch、saved。取图以新 PID、签名、唯一可见前台窗口、标题和前后窗口标识及几何为条件，ScreenCaptureKit 限单窗。未抓取全屏，未将图片写进仓库或模型历史。
+- 2026-12-17 19:39 CST，核实真实结果 PNG 1200×905，SHA-256 为 1f869864a9db28f5826d741bcc821e0aee2d1a11d7286ee2c12fae383819ee83。画面可读 OpenAI 官网、API Platform、ChatGPT 条目，右侧 AI 概览部分仍在加载。Swift 17/17，release 构建、三语资源检查和错误机器拒绝均通过。
+- 图片按随机文件名保存在 ~/Library/Application Support/com.enterpriseagent.bridge.chromepilot/，需用户按需删除。本机测试停用时退出应用，在系统设置的屏幕录制权限中撤回 EA Chrome Pilot，删除独立测试应用即可。保留其他服务配置。
+- 此证据只覆盖本机签名应用、独立 Chrome 搜索和截图。没有经由 DeepSeek、daemon、XPC 或正式租约发起，也未验证通用键鼠控制。原会话继续禁止新增权限。后续需要通过已授权项目会话、受限适配器和回执路径打通模型调用，禁止从 Shell 直接调用此应用代替授权。

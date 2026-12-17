@@ -27,3 +27,11 @@
 "quarantined" = "Isolated";
 "busy" = "Running";
 "testReady" = "Ready for test";
+"chromeTitle" = "EA Bridge · Chrome test";
+"closePilot" = "Close";
+"chromeExplain" = "Search Google for OpenAI in a new Chrome profile? Capture only the result window once if authorized. Save locally and close the test process when done.";
+"chromeSearch" = "Open and search";
+"chromePermission" = "Chrome opened. Grant Screen Recording to EA Chrome Pilot manually in System Settings, then quit and reopen this app.";
+"chromeRequest" = "Request Screen Recording";
+"chromeSaved" = "Result captured. Close to reveal the file in Finder and end the test Chrome process.";
+"chromeNotVerified" = "No verified result window. Check network, Google challenges, focus and Screen Recording. No screenshot saved.";

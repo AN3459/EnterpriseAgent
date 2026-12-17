@@ -27,3 +27,11 @@
 "quarantined" = "隔離中";
 "busy" = "実行中";
 "testReady" = "テスト準備完了";
+"chromeTitle" = "EA Bridge · Chrome テスト";
+"closePilot" = "閉じる";
+"chromeExplain" = "専用の Chrome で OpenAI を Google 検索しますか？許可があれば結果画面を一度だけ端末に保存し、終了時に専用プロセスを閉じます。";
+"chromeSearch" = "開いて検索";
+"chromePermission" = "Chrome を開きました。システム設定で EA Chrome Pilot の画面収録を許可し、終了して再度開いてください。";
+"chromeRequest" = "画面収録を申請";
+"chromeSaved" = "検索結果を保存しました。閉じると Finder に表示し、専用 Chrome を終了します。";
+"chromeNotVerified" = "結果を確認できません。接続、Google の確認画面、フォーカス、画面収録を確認してください。画像は保存していません。";
