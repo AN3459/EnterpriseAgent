@@ -102,6 +102,11 @@ async fn exchange(_: &[u8]) -> Result<Vec<u8>> {
     anyhow::bail!("unsupported_platform")
 }
 #[cfg(target_os = "macos")]
+fn inline_requirement(rule: &str) -> String {
+    // Without the leading = codesign interprets the requirement as a file path.
+    format!("-R={rule}")
+}
+#[cfg(target_os = "macos")]
 async fn exchange(input: &[u8]) -> Result<Vec<u8>> {
     use std::process::Stdio;
     use tokio::{io::AsyncWriteExt, process::Command};
@@ -114,7 +119,12 @@ async fn exchange(input: &[u8]) -> Result<Vec<u8>> {
     );
     let status = Command::new("/usr/bin/codesign")
         .env_clear()
-        .args(["--verify", "--strict", "-R", &requirement, APP])
+        .args([
+            "--verify",
+            "--strict",
+            &inline_requirement(&requirement),
+            APP,
+        ])
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -139,6 +149,27 @@ async fn exchange(input: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn codesign_parses_inline_rules_and_rejects_other_identifiers() {
+        for (identifier, permitted) in [
+            ("com.apple.ls", true),
+            ("com.enterpriseagent.controller", false),
+        ] {
+            let rule = format!("anchor apple generic and identifier \"{identifier}\"");
+            let output = std::process::Command::new("/usr/bin/codesign")
+                .args([
+                    "--verify",
+                    "--strict",
+                    &inline_requirement(&rule),
+                    "/bin/ls",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.success(), permitted, "{:?}", output.stderr);
+        }
+    }
+
     #[test]
     fn responses_are_bound_to_the_reserved_device_and_effect() {
         assert!(!valid_team("123456789!"));

@@ -43,7 +43,7 @@ verify-pilot)
  [[ "$(plutil -extract EADepartment raw "$info")" == "$EA_PILOT_DEPARTMENT" ]]
  verify "/Applications/EA Controller.app" com.enterpriseagent.controller EAController
  verify "$fixture" com.enterpriseagent.fixture EAFixture
- codesign --verify --strict -R "anchor apple generic and identifier \"com.enterpriseagent.daemon\" and certificate leaf[subject.OU] = \"$EA_TEAM_ID\"" "$daemon"
+ codesign --verify --strict -R="anchor apple generic and identifier \"com.enterpriseagent.daemon\" and certificate leaf[subject.OU] = \"$EA_TEAM_ID\"" "$daemon"
  printf 'desktop_v1 signed components verified. Runtime and permissions still require separate checks.\n' ;;
 doctor)
  if [[ -d "$app" ]];then verify "$app"; exec "$app/Contents/MacOS/EABridge" --doctor; fi
