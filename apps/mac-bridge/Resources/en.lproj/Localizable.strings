@@ -18,3 +18,12 @@
 "verifyCapture" = "Capture only the signed test window once? The image stays in memory and is discarded.";
 "input" = "Check mouse and keyboard";
 "verifyInput" = "Send one click and one test key to the signed test window on this designated Mac?";
+"reviewLocal" = "Review local action";
+"reviewProof" = "Check the effect and cleanup with the administrator. Enter the evidence SHA-256. Recording this leaves control paused and never repeats the action.";
+"recordReview" = "Record review";
+"nothingPending" = "No pending local actions";
+"takeoverStats" = "Takeover response";
+"human_owned" = "Under human control";
+"quarantined" = "Isolated";
+"busy" = "Running";
+"testReady" = "Ready for test";

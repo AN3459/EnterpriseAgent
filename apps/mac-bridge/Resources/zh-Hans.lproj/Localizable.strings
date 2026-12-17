@@ -18,3 +18,12 @@
 "verifyCapture" = "仅截取一次已签名的测试窗口？图像只在内存中检查，随即丢弃。";
 "input" = "测试键鼠输入";
 "verifyInput" = "仅向这台指定测试机上的签名测试窗口发送一次点击和一个测试按键？";
+"reviewLocal" = "复核本机操作";
+"reviewProof" = "与管理员核实操作结果和清理情况，输入证据的 SHA-256。登记后保持暂停，不会重放操作。";
+"recordReview" = "登记复核";
+"nothingPending" = "本机没有待复核操作";
+"takeoverStats" = "接管响应";
+"human_owned" = "人工控制中";
+"quarantined" = "已隔离";
+"busy" = "执行中";
+"testReady" = "测试就绪";

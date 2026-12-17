@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sqlite3
 import tomllib
+import uuid
 
 
 def distribution(samples):
@@ -144,6 +145,18 @@ def measurements_complete(snapshot):
                     for row in snapshot["host_timings"].values()))
 
 
+def reviewed_effect(db, action):
+    """Explicit offline operator lookup. Never emit identifiers in the metrics stream."""
+    key = str(uuid.UUID(action))
+    row = db.execute("""
+        SELECT a.intent_digest,r.proof_digest FROM desktop_actions a
+        JOIN desktop_reviews r USING(action_id) WHERE a.action_id=? AND a.state='reviewed'
+    """, (key,)).fetchone()
+    if not row or not re.fullmatch("[a-fA-F0-9]{64}",row[1]):
+        raise ValueError("no matching reviewed action")
+    return {"local_effect":str(uuid.UUID(row[0])).upper(),"proof_sha256":row[1].lower()}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("data", type=Path)
@@ -151,7 +164,11 @@ def main():
     parser.add_argument("--samples", type=Path)
     parser.add_argument("--check", action="store_true",
                         help="Return 2 for failed or incomplete measurements. Never enables a channel.")
+    parser.add_argument("--review-action", metavar="UUID",
+                        help="Map a reviewed native gateway action to the local journal")
     args = parser.parse_args()
+    if args.review_action is not None and (args.samples or args.check or args.rehearse):
+        parser.error("review lookup must be separate from metrics and rollback")
     os.umask(0o077)
     db = args.data/"enterprise_agent.db"
     if not db.is_file() or db.is_symlink():
@@ -159,6 +176,9 @@ def main():
     with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as source:
         source.execute("PRAGMA query_only=ON")
         source.execute("BEGIN")
+        if args.review_action is not None:
+            print(json.dumps(reviewed_effect(source,args.review_action)))
+            return
         snapshot = metrics(source)
         if args.samples:
             with args.samples.open(encoding="utf8") as lines:

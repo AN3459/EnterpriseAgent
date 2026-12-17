@@ -105,6 +105,8 @@ extension OwnerTests {
         PropertyListSerialization.propertyList(from: data, format: nil) as? [String: String])
       XCTAssertTrue(map.values.allSatisfy { !$0.isEmpty })
       for required in [
+        "takeoverStats", "human_owned", "quarantined", "busy", "testReady",
+        "reviewLocal", "reviewProof", "recordReview", "nothingPending",
         "take", "pause", "return", "review", "input", "verifyInput", "verifyCapture", "verify",
         "capture",
       ] {
@@ -188,5 +190,78 @@ extension OwnerTests {
     XCTAssertThrowsError(try owner.accept(11, seq: 7))
     owner.stop()
     XCTAssertFalse(owner.permits(11))
+  }
+}
+
+extension OwnerTests {
+  func testLocalReviewNeverReplaysOrConfirmsAnEffect() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let id = UUID()
+    let proof = String(repeating: "a", count: 64)
+    let journal = try ReceiptStore(dir)
+    var calls = 0
+    do {
+      try journal.perform(id) {
+        calls += 1
+        do { try journal.review(id, proof: proof); XCTFail("in flight") } catch {}
+        return false
+      }
+      XCTFail("unverified effect")
+    } catch {}
+    XCTAssertEqual(try journal.unresolved(), [id])
+    XCTAssertThrowsError(try journal.review(id, proof: "wrong"))
+    try journal.review(id, proof: proof)
+    let restarted = try ReceiptStore(dir)
+    XCTAssertEqual(restarted.state(id), .reviewed)
+    XCTAssertTrue(try restarted.ready())
+    XCTAssertThrowsError(try restarted.review(id, proof: proof))
+    XCTAssertThrowsError(try restarted.perform(id) { calls += 1; return true })
+    XCTAssertEqual(calls, 1)
+    let bad = UUID()
+    try Data("malformed".utf8).write(to: dir.appendingPathComponent(bad.uuidString))
+    XCTAssertThrowsError(try restarted.review(bad, proof: proof))
+    XCTAssertFalse(try restarted.ready())
+  }
+}
+
+extension OwnerTests {
+  func testJournalRejectsAliasOrAccessibleDirectory() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let alias = dir.appendingPathExtension("link")
+    defer {
+      try? FileManager.default.removeItem(at: alias)
+      try? FileManager.default.removeItem(at: dir)
+    }
+    _ = try ReceiptStore(dir)
+    try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: dir)
+    XCTAssertThrowsError(try ReceiptStore(alias))
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+    XCTAssertThrowsError(try ReceiptStore(dir))
+  }
+}
+
+extension OwnerTests {
+  func testMonitorLossAndRepeatedPhysicalActivity() throws {
+    let owner = ConsoleOwner()
+    XCTAssertNil(owner.takeoverSummary().p95)
+    owner.detectedInput(at: .now)
+    XCTAssertEqual(owner.takeoverSummary().count, 0)
+    for epoch in 1...32 {
+      owner.giveBack(clean: true)
+      try owner.grant(UInt64(epoch), ms: 2000)
+      owner.detectedInput(at: .now)
+      owner.detectedInput(at: .now)
+      XCTAssertFalse(owner.permits(UInt64(epoch)))
+      XCTAssertThrowsError(try owner.accept(UInt64(epoch), seq: 1))
+    }
+    XCTAssertEqual(owner.takeoverSummary().count, 32)
+    XCTAssertNotNil(owner.takeoverSummary().p95)
+    owner.giveBack(clean: true)
+    try owner.grant(33, ms: 2000)
+    owner.lostMonitor()
+    owner.giveBack(clean: true)
+    XCTAssertEqual(owner.status, "quarantined")
+    XCTAssertThrowsError(try owner.grant(34, ms: 2000))
   }
 }

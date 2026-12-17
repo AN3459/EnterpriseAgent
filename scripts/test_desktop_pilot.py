@@ -74,6 +74,18 @@ class Pilot(unittest.TestCase):
             db.execute("INSERT INTO browser_steps VALUES('r','eff','unknown',NULL)")
             self.assertTrue(pilot.metrics(db)["review_required"])
 
+    def test_local_lookup_requires_completed_review(self):
+        action, effect = str(pilot.uuid.uuid4()),str(pilot.uuid.uuid4())
+        with sqlite3.connect(":memory:") as db:
+            db.executescript((root/"crates/ea-gateway/src/execution.sql").read_text())
+            db.executescript((root/"crates/ea-gateway/src/desktop.sql").read_text())
+            db.execute("INSERT INTO desktop_actions VALUES(?,'e','r','q','h',1,1,?,'pre','unknown',NULL,1,NULL)",(action,effect))
+            with self.assertRaises(ValueError):
+                pilot.reviewed_effect(db,action)
+            db.execute("UPDATE desktop_actions SET state='reviewed'")
+            db.execute("INSERT INTO desktop_reviews VALUES(?,'admin','op','observed',?,2)",(action,'A'*64))
+            self.assertEqual(pilot.reviewed_effect(db,action),{"local_effect":effect.upper(),"proof_sha256":'a'*64})
+
     def test_distribution_and_layout(self):
         self.assertEqual(pilot.distribution(range(1,101))["p95_ms"],95)
         self.assertIsNone(pilot.distribution([])["p50_ms"])

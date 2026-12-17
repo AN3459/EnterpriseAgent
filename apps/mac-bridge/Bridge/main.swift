@@ -92,7 +92,38 @@ final class Menu: NSObject {
   @objc func check() {
     let a = NSAlert()
     a.messageText = label(Health.probe().status)
+    if monitoring {
+      let stats = owner.takeoverSummary()
+      let latency = stats.p95.map { String($0) + " ms" } ?? "—"
+      a.informativeText = label(monitoring && owner.status == "unpaired" ? "testReady" : owner.status) + "\n" + label("takeoverStats") + " (n=\(stats.count)) p95 " + latency
+    }
     a.runModal()
+  }
+  @objc func reconcile() {
+    stop()
+    guard Bundle.main.infoDictionary?["EAFixturePilot"] as? Bool == true else { return }
+    do {
+      let root = try FileManager.default.url(
+        for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
+      ).appendingPathComponent("com.enterpriseagent.bridge/receipts")
+      let journal = try ReceiptStore(root)
+      let alert = NSAlert()
+      guard let id = try journal.unresolved().first else {
+        alert.messageText = label("nothingPending")
+        alert.runModal()
+        return
+      }
+      alert.messageText = label("reviewLocal")
+      alert.informativeText = id.uuidString + "\n" + label("reviewProof")
+      let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 350, height: 26))
+      field.placeholderString = "SHA-256"
+      alert.accessoryView = field
+      alert.addButton(withTitle: label("cancel"))
+      alert.addButton(withTitle: label("recordReview"))
+      guard alert.runModal() == .alertSecondButtonReturn else { return }
+      try journal.review(id, proof: field.stringValue.lowercased())
+      item.button?.title = try journal.ready() ? label("paused") : label("review")
+    } catch { item.button?.title = label("review") }
   }
   @objc func releaseConsole() {
     guard Health.probe().status == "unpaired" else {
@@ -104,8 +135,19 @@ final class Menu: NSObject {
     a.addButton(withTitle: label("return"))
     a.addButton(withTitle: label("cancel"))
     if a.runModal() == .alertFirstButtonReturn {
+      if Bundle.main.infoDictionary?["EAFixturePilot"] as? Bool == true {
+        guard let root = try? FileManager.default.url(
+          for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
+        ).appendingPathComponent("com.enterpriseagent.bridge/receipts"),
+          (try? ReceiptStore(root).ready()) == true
+        else {
+          stop()
+          item.button?.title = label("review")
+          return
+        }
+      }
       owner.giveBack(clean: true)
-      item.button?.title = label("unpaired")
+      item.button?.title = label(monitoring && owner.status == "unpaired" ? "testReady" : owner.status)
     }
   }
 }
@@ -119,6 +161,7 @@ for (key, action, shortcut) in [
   entry.target = delegate
 }
 if Bundle.main.infoDictionary?["EAFixturePilot"] as? Bool == true {
+  menu.addItem(withTitle: label("reviewLocal"), action: #selector(Menu.reconcile), keyEquivalent: "u").target = delegate
   menu.addItem(withTitle: label("input"), action: #selector(Menu.checkInput), keyEquivalent: "")
     .target = delegate
   menu.addItem(withTitle: label("capture"), action: #selector(Menu.checkCapture), keyEquivalent: "")
