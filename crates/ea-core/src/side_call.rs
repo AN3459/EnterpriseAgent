@@ -113,7 +113,19 @@ pub fn archive_compacted_segment(
     let ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let md = render_segment_md(&items, summary, next_idx, CompactionDetail::Balanced, &ts);
     let seg_path = dir.join(segment_filename(next_idx));
-    std::fs::write(&seg_path, &md)?;
+    // Store a reversible snapshot separately from the lossy human-readable index.
+    let mut raw=tempfile::NamedTempFile::new_in(&dir)?;
+    let mut safe=compacted_messages.to_vec();
+    for message in &mut safe {
+        if let LlmMessage::Assistant{reasoning_content,..}=message {*reasoning_content=None;}
+    }
+    serde_json::to_writer(&mut raw,&safe)?;
+    raw.as_file().sync_all()?;
+    let mut rendered=tempfile::NamedTempFile::new_in(&dir)?;
+    rendered.write_all(md.as_bytes())?;
+    rendered.as_file().sync_all()?;
+    rendered.persist_noclobber(&seg_path)?;
+    raw.persist_noclobber(seg_path.with_extension("json"))?;
 
     let index_path = dir.join(INDEX_FILE);
     let needs_header = !index_path.exists()
@@ -130,6 +142,7 @@ pub fn archive_compacted_segment(
         f.write_all(INDEX_HEADER.as_bytes())?;
     }
     f.write_all(row.as_bytes())?;
+    f.sync_all()?;
     Ok(seg_path)
 }
 

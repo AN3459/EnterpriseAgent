@@ -245,53 +245,11 @@ fn fit<'a>(
     if estimate(config, messages, tools) <= config.context_window {
         return Ok(messages.into());
     }
-    let mut copy = messages.to_vec();
-    let last = copy
-        .iter()
-        .rposition(|m| matches!(m, LlmMessage::User { .. }))
-        .unwrap_or(0);
-    for m in &mut copy[..last] {
-        if let LlmMessage::Tool { content, .. } = m
-            && content.len() > 1024
-        {
-            *content = format!(
-                "{}\n[earlier tool output clipped]\n{}",
-                content.chars().take(256).collect::<String>(),
-                &content[content.ceil_char_boundary(content.len() - 256)..]
-            );
-        }
-    }
-    if estimate(config, &copy, tools) > config.context_window {
-        return Err(LlmError::Budget("context"));
-    }
-    Ok(copy.into())
+    // All lossy transforms require an archive and must happen before admission.
+    Err(LlmError::Budget("context"))
 }
 
-#[async_trait::async_trait]
-impl LlmClient for ScheduledLlmClient {
-    fn context_limit(&self, provider: &ProviderConfig) -> u64 {
-        let pool = self.pool.lock().unwrap();
-        let limits = &pool.limits;
-        provider
-            .context_window
-            .min(limits.task_context_tokens.into())
-            .saturating_sub(
-                provider
-                    .max_output_tokens
-                    .min(limits.task_output_tokens)
-                    .into(),
-            )
-    }
-    async fn complete_streaming(
-        &self,
-        config: &ProviderConfig,
-        messages: &[LlmMessage],
-        tools: &[ToolDefinition],
-        tx: mpsc::UnboundedSender<StreamChunk>,
-        cancel: CancellationToken,
-    ) -> Result<LlmResponse, LlmError> {
-        let run = Run::current().unwrap_or_else(|| Run::new(Purpose::Main));
-        let limits = self.pool.lock().unwrap().limits.clone();
+fn resolve_limits(config:&ProviderConfig,limits:&InferenceConfig,run:&Run,resume:bool,messages:&[LlmMessage],tools:&[ToolDefinition])->(ProviderConfig,u8){
         let mut provider = config.clone();
         let source = if run.context.purpose == Purpose::Compression {
             run.compression_source.unwrap_or(Purpose::Compression)
@@ -301,7 +259,7 @@ impl LlmClient for ScheduledLlmClient {
         let class = match source {
             Purpose::Main
                 if run.context.purpose == Purpose::Main
-                    && (run.take_resume()
+                    && (resume
                         || tools.is_empty()
                             && messages.len() <= 3
                             && estimate(config, messages, tools)
@@ -328,6 +286,33 @@ impl LlmClient for ScheduledLlmClient {
                 limits.task_context_tokens
             },
         ));
+    if run.context.purpose==Purpose::Compression {provider.max_output_tokens=provider.max_output_tokens.min(1024);}
+    (provider,class)
+}
+
+#[async_trait::async_trait]
+impl LlmClient for ScheduledLlmClient {
+    fn effective_provider(&self,provider:&ProviderConfig,messages:&[LlmMessage],tools:&[ToolDefinition])->ProviderConfig {
+        let run=Run::current().unwrap_or_else(||Run::new(Purpose::Main));
+        let limits=self.pool.lock().unwrap().limits.clone();
+        resolve_limits(provider,&limits,&run,run.resume_pending(),messages,tools).0
+    }
+    fn context_limit(&self, provider: &ProviderConfig) -> u64 {
+        let p=self.effective_provider(provider,&[],&[]);
+        p.context_window.saturating_sub(p.max_output_tokens.into())
+    }
+    async fn complete_streaming(
+        &self,
+        config: &ProviderConfig,
+        messages: &[LlmMessage],
+        tools: &[ToolDefinition],
+        tx: mpsc::UnboundedSender<StreamChunk>,
+        cancel: CancellationToken,
+    ) -> Result<LlmResponse, LlmError> {
+        let run = Run::current().unwrap_or_else(|| Run::new(Purpose::Main));
+        let limits = self.pool.lock().unwrap().limits.clone();
+        let (provider,class)=resolve_limits(config,&limits,&run,run.context.purpose==Purpose::Main && run.take_resume(),messages,tools);
+        let mut provider=provider;
         let root_cancel = run.cancellation();
         let deadline = run.deadline();
         let stream_cancel = cancel.child_token();

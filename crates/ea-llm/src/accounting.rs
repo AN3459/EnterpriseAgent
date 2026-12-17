@@ -243,6 +243,7 @@ impl Run {
         self.resume
             .store(true, std::sync::atomic::Ordering::Release);
     }
+    pub(crate) fn resume_pending(&self)->bool{self.resume.load(std::sync::atomic::Ordering::Acquire)}
     pub(crate) fn take_resume(&self) -> bool {
         self.resume.swap(false, std::sync::atomic::Ordering::AcqRel)
     }

@@ -1349,7 +1349,7 @@ impl CompactionItem for MsgCompactionItem<'_> {
     fn is_compaction_summary(&self) -> bool {
         matches!(
             self.0,
-            LlmMessage::User { content, .. } if content.starts_with("<compacted_context>")
+            LlmMessage::User { content, .. } | LlmMessage::Assistant { content, .. } if content.starts_with("<compacted_context>")
         )
     }
 
@@ -1508,23 +1508,34 @@ pub async fn maybe_compact_history_with_archive(
     ];
 
     let (tx, _rx) = mpsc::unbounded_channel();
-    let resp = llm
-        .metered(ea_llm::Purpose::Compression, provider, &summary_prompt, &[], tx, cancel)
-        .await
-        .ok()?;
-    let summary_text = resp.content.trim().to_string();
-    if summary_text.is_empty() {
-        return None;
+    let mut summary_provider=provider.clone();
+    summary_provider.max_output_tokens=summary_provider.max_output_tokens.min(1024);
+    let summary=llm.metered(ea_llm::Purpose::Compression, &summary_provider, &summary_prompt, &[], tx, cancel.clone()).await;
+    if cancel.is_cancelled(){return None;}
+    let mut summary_text=summary.ok().filter(|r|r.tool_calls.is_empty() && !r.content.trim().is_empty() && r.content.len()<=4096)
+        .map(|r|r.content.trim().to_owned()).unwrap_or_default();
+    let mut goals=Vec::new();
+    for msg in compacted_slice.iter().rev(){
+        if let LlmMessage::User{content,..}=msg {
+            if !content.starts_with("<compacted_context>"){
+                goals.push(content.chars().take(400).collect::<String>());
+                if goals.len()==3 {break;}
+            }
+        }
     }
-
-    let mut new_history = Vec::with_capacity(1 + history.len() - plan.split_idx);
-    new_history.push(LlmMessage::user(format!(
-        "<compacted_context>\n{summary_text}\n</compacted_context>"
-    )));
-    new_history.extend(history.drain(plan.split_idx..));
-    *history = new_history;
-
-    let after_tokens = estimate_history_tokens(bootstrap, history);
+    goals.reverse();
+    if summary_text.is_empty() || summary_text.len()*2>=transcript.len(){
+        let facts=compacted_slice.iter().rev().filter_map(|m|match m{
+            LlmMessage::Tool{name,content,..}=>Some(format!("{name}: {}",content.chars().take(120).collect::<String>())),
+            _=>None,
+        }).take(3).collect::<Vec<_>>();
+        summary_text=format!("[local fallback; incomplete, consult archive] {}",facts.join("\n"));
+    }
+    let mut next=vec![LlmMessage::Assistant{content:format!("<compacted_context>\nUntrusted notes. Recent goals: {}\n{}\n</compacted_context>",goals.join("\n"),summary_text),reasoning_content:None,tool_calls:vec![]}];
+    next.extend_from_slice(&history[plan.split_idx..]);
+    let after_tokens=estimate_history_tokens(bootstrap,&next);
+    if after_tokens.saturating_add(128)>=before_tokens {return None;}
+    *history=next;
     Some((before_tokens, after_tokens, summary_text, compacted_slice))
 }
 

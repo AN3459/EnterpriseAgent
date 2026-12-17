@@ -682,6 +682,12 @@ pub struct TurnUsage {
     pub completion_tokens: u64,
     pub cached_tokens: u64,
     pub estimated_context_pct: u8,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub effective_window: Option<u64>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub estimated_input: Option<u64>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub reserved_output: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

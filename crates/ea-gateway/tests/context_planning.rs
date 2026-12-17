@@ -13,6 +13,14 @@ async fn probe(
     file_size: usize,
     script: impl Fn(usize, &Value) -> String + Send + Sync + 'static,
 ) -> (TurnEndStatus, Vec<Value>) {
+    series(prompt, file_size, 1, script).await
+}
+async fn series(
+    prompt: &str,
+    file_size: usize,
+    turns: usize,
+    script: impl Fn(usize, &Value) -> String + Send + Sync + 'static,
+) -> (TurnEndStatus, Vec<Value>) {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let observed = requests.clone();
     let script = Arc::new(script);
@@ -49,14 +57,28 @@ async fn probe(
         .await
         .unwrap();
     let h = state.sessions.get(&m.session_id).unwrap().clone();
-    let sub = serde_json::from_value(
-        json!({"id":"test","session_id":m.session_id,"op":{"type":"user_turn","prompt":prompt}}),
+    let mut outcome = TurnEndStatus::Completed;
+    for i in 0..turns {
+        let prompt = if turns == 1 {
+            prompt.to_owned()
+        } else {
+            format!("turn-{i:03} {prompt}")
+        };
+        let sub = serde_json::from_value(
+        json!({"id":format!("test-{i}"),"session_id":m.session_id,"op":{"type":"user_turn","prompt":prompt}}),
     )
     .unwrap();
-    let end = tokio::time::timeout(Duration::from_secs(60), h.submit_tracked_turn(sub).unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+        let end =
+            tokio::time::timeout(Duration::from_secs(60), h.submit_tracked_turn(sub).unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+        outcome = end;
+        if outcome != TurnEndStatus::Completed {
+            break;
+        }
+    }
+    let end = outcome;
     h.shutdown();
     server.abort();
     (end, std::mem::take(&mut *requests.lock().unwrap()))
@@ -109,13 +131,27 @@ async fn budget_boundaries() {
 #[tokio::test]
 async fn context_boundary() {
     for (text, size) in [("x".repeat(120000), 0), ("read status".into(), 110000)] {
-        let (end, requests) = probe(&text, size, |n, _| read(n, true)).await;
-        assert!(
-            matches!(end,TurnEndStatus::Failed{ref error} if error.contains("context")),
-            "{end:?} {}",
-            requests.len()
-        );
-        assert_eq!(requests.len(), usize::from(size > 0));
+        let (end, requests) = probe(&text, size, move |n, _| {
+            if size > 0 && n == 0 {
+                read(n, true)
+            } else {
+                frame(json!({"content":"complete"}), Some("stop"), true)
+            }
+        })
+        .await;
+        assert_eq!(end, TurnEndStatus::Completed);
+        let last = requests.last().unwrap().to_string();
+        assert!(last.contains("context://"));
+        if size > 0 {
+            assert!(last.contains("partial tool output"));
+            assert_eq!(requests.len(), 2);
+        } else {
+            let parts = requests[..requests.len() - 1]
+                .iter()
+                .map(|v| v["messages"][1]["content"].as_str().unwrap())
+                .collect::<String>();
+            assert_eq!(parts, text);
+        }
     }
 }
 
@@ -147,13 +183,44 @@ async fn summary_endpoint_matrix() {
             })
             .count();
         assert!(summaries > 0 && summaries <= 8, "{end:?}, {summaries}");
+        assert_eq!(end, TurnEndStatus::Completed);
         if empty {
             assert!(
-                matches!(end,TurnEndStatus::Failed{ref error} if error.contains("context")),
-                "{end:?}"
+                requests
+                    .last()
+                    .unwrap()
+                    .to_string()
+                    .contains("local fallback")
             );
-        } else {
-            assert_eq!(end, TurnEndStatus::Completed);
         }
+    }
+}
+
+#[tokio::test]
+async fn hundred_turns_in_one_session() {
+    let (end, requests) = series(&"测试日本語".repeat(32), 0, 100, |_, _| {
+        frame(json!({"content":"ok"}), Some("stop"), true)
+    })
+    .await;
+    assert_eq!(end, TurnEndStatus::Completed);
+    let replies = requests
+        .iter()
+        .filter(|v| {
+            !v["messages"][0]["content"]
+                .to_string()
+                .contains("Summarize the ongoing")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(replies.len(), 100);
+    for (i, r) in replies.iter().enumerate() {
+        assert!(
+            r["messages"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .to_string()
+                .contains(&format!("turn-{i:03}"))
+        );
     }
 }

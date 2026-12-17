@@ -56,6 +56,10 @@ pub(crate) async fn execute_deliver_file(env: &ToolExecEnv, args: &Value) -> (St
 
 pub(crate) async fn execute_read_file(env: &ToolExecEnv, args: &Value) -> (String, bool) {
     let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    if let Some(key)=path.strip_prefix("context://"){
+        let dir=env.data_dir.join("sessions").join(&env.session_id);
+        return (crate::context_planner::page(&dir,key).unwrap_or_else(|_|"Error: context_page_unavailable".into()),false)
+    }
     let start = args
         .get("start_line")
         .and_then(|v| v.as_u64())

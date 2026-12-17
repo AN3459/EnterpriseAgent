@@ -289,6 +289,11 @@ fn build_payload(
                         remaining_bytes -= bytes;
                     }
                 }
+                let annotated;
+                let content = if include_vision && index+1==messages.len() && !parts.is_empty() && parts.len()<images.len(){
+                    annotated=format!("{content}\n<image_notice>Only {} of {} images available. Do not claim verification of omitted attachments.</image_notice>",parts.len(),images.len());
+                    &annotated
+                }else{content};
                 let content = if !parts.is_empty() {
                     parts.push(json!({ "type": "text", "text": content }));
                     parts.reverse();
