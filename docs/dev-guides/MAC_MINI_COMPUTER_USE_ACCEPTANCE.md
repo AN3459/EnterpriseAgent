@@ -155,4 +155,10 @@ P5 已推送 1a6fea0。本轮发现 reserve 到 ACK 之间的注册检查漏掉 
 
 - 复核仅追加 reviewed，不能变成 observed。执行中独占文件锁，重启后原效果仍不可重复。目录非私有、别名、文件破损和未结记录阻断归还。完成后仍需操作员单独归还，受隔离的旧实例需重新启动已签名 Bridge 并重新确认，管理员主动隔离不会自动解除。
 - 监听仅限指定试验包且已具备系统授权，使用独立线程的只读事件端口，忽略本进程带标记的成对测试事件。未采集键值和坐标。监听丢失后实例永久隔离。诊断显示本实例最近最多 512 次有效租约内从检测到关闭输入的样本数和 p95，按毫秒向上取整。重复移动不计入同一次接管，尚未实测系统投递、在途输入和按键释放。
-- Swift XCTest 15/15，release 构建 5.14 秒，三语 strings 均通过 plutil。32 轮直接调用状态机只验证撤销与去重，不能计入现场 30 次。试点脚本测试初次漏载 execution.sql，补齐实际迁移顺序后 5/5。最终无试验签名的 daemon 包校验通过，SHA-256 为 d2f2fcc2715a6393c5c5d51ac4c8850ffef7deaccbbcf9f57e046ff13bc5c156。私有服务 readiness、演练副本、停服备份、校验还原、数据库摘要和二次启动全部通过。Bridge 独立打包，不含在此 daemon 压缩包内。
+- Swift XCTest 15/15，release 构建 5.14 秒，三语 strings 均通过 plutil。32 轮直接调用状态机只验证撤销与去重，不能计入现场 30 次。试点脚本测试初次漏载 execution.sql，补齐实际迁移顺序后 5/5。加入签名预检前的无试验签名 daemon 包校验通过，SHA-256 为 d2f2fcc2715a6393c5c5d51ac4c8850ffef7deaccbbcf9f57e046ff13bc5c156。私有服务 readiness、演练副本、停服备份、校验还原、数据库摘要和二次启动全部通过。Bridge 独立打包，不含在此 daemon 压缩包内。
+
+### 第二轮 P6 签名组件联检
+
+ffad069 包含本机接管与人工复核。部署测试包时，在指定机器上设置 EA_TEAM_ID、EA_DESIGNATED_TEST_MACHINE、EA_PILOT_HOST、EA_PILOT_DEPARTMENT 和 EA_DAEMON_HOME，使用同一团队签名、公证并安装各组件。在系统权限授权前运行 `deploy/mac-bridge.sh verify-pilot "/已安装的测试程序路径/EAFixture.app"`。检查已安装的 daemon、Bridge、固定路径 Controller 和指定测试程序，核对机器、主机、部门、团队、可执行文件与应用协议。此命令不启动组件，不请求授权。通过后仍须实测 XPC 握手及运行时权限。未指定机器、机器不匹配和缺少二进制时拒绝，未写入临时用户目录。bash -n 通过，脚本测试 6/6。无真实证书，未验证正向签名链。
+
+包含预检的常规关闭版交付包 ea-daemon-mac-mini-bundle.tar.gz，SHA-256 为 7230a99624e4b68f48f6b2f40273e0a1de2389fbb1f21de464b7a8572b214580。重新解包后再次运行 scripts/test_mac_pilot_restore.py，私有实例、备份恢复与二次启动通过。该包不具备试验桌面控制准入。

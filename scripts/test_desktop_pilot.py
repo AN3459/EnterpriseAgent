@@ -2,6 +2,8 @@ import importlib.util
 import sqlite3
 import json
 import tempfile
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -85,6 +87,22 @@ class Pilot(unittest.TestCase):
             db.execute("UPDATE desktop_actions SET state='reviewed'")
             db.execute("INSERT INTO desktop_reviews VALUES(?,'admin','op','observed',?,2)",(action,'A'*64))
             self.assertEqual(pilot.reviewed_effect(db,action),{"local_effect":effect.upper(),"proof_sha256":'a'*64})
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS deployment")
+    def test_signed_preflight_rejects_missing_designation_and_missing_binary(self):
+        tool = root/"deploy/mac-bridge.sh"
+        with tempfile.TemporaryDirectory() as temp:
+            env = {"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","HOME":temp,"EA_DAEMON_HOME":temp}
+            def check():
+                return subprocess.run([tool,"verify-pilot",temp+"/test.app"],
+                                      env=env, capture_output=True).returncode
+            self.assertEqual(check(),77)
+            env["EA_DESIGNATED_TEST_MACHINE"] = "wrong-machine-!invalid"
+            self.assertEqual(check(),77)
+            env["EA_DESIGNATED_TEST_MACHINE"] = subprocess.check_output(
+                ["scutil","--get","LocalHostName"],env=env,text=True).strip()
+            self.assertNotEqual(check(),0)
+            self.assertEqual(list(Path(temp).iterdir()),[])
 
     def test_distribution_and_layout(self):
         self.assertEqual(pilot.distribution(range(1,101))["p95_ms"],95)
