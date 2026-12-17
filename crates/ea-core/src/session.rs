@@ -91,6 +91,7 @@ pub struct SegmentRecord<'a>{
     pub receipts:&'a std::collections::BTreeMap<String,Option<String>>,
 }
 pub trait SessionInputFeed: Send + Sync {
+    fn can_teach(&self,_agent:&str,_caller:&str)->bool{false}
     fn record_segment(&self,_record:SegmentRecord<'_>)->anyhow::Result<()>{Ok(())}
     fn subscribe_generation(&self) -> tokio::sync::watch::Receiver<u64>;
     fn has_pending(&self) -> bool;
@@ -1297,7 +1298,8 @@ async fn run_session_actor(
                     ))
                     .await
                 {
-                    if archive_compacted_segment(&session_dir,&compacted,&summary).is_err()
+                    if crate::context_planner::link_sources(&session_dir,&compacted,&mut next).is_err()
+                        || archive_compacted_segment(&session_dir,&compacted,&summary).is_err()
                         || save_session_history(&history_path,&next).is_err() {
                         (emit)(EventMsg::Error{message:"context_archive_failed".into()});
                         continue;
@@ -1457,6 +1459,7 @@ async fn run_session_actor(
                 }
 
                 let run_id_str = Some(run.context.run_id.to_string());
+                let human_source=matches!(&author,None|Some(MessageAuthor::Human{..}));
                 let initial_client_turn_id = client_turn_id.clone();
                 (emit)(EventMsg::TurnStarted {
                     turn_id: turn_id.clone(),
@@ -1603,12 +1606,27 @@ async fn run_session_actor(
                     })
                 };
 
-                let direct=matches!(initiator.as_deref(),None|Some("user")) && turn_caller_id.is_some();
+                let direct=human_source && matches!(initiator.as_deref(),None|Some("user")) && turn_caller_id.is_some();
+                let mut sources=Vec::new();
+                if direct{sources.push((initial_client_turn_id.clone().unwrap_or_else(||sub.id.clone()),prompt.clone()));}
+                let authorized_intent=||llm.conversation_memory_writes() && match &memory_write_policy{
+                    ea_protocol::MemoryWritePolicy::TeamBotAdminCoaching{agent_id}=>input_feed.as_ref().is_some_and(|feed|feed.can_teach(agent_id,turn_caller_id.as_deref().unwrap_or(""))),
+                    ea_protocol::MemoryWritePolicy::PersonalOwner=>direct,
+                    _=>false,
+                };
                 let mut source_text=if direct{prompt.as_str().to_owned()}else{String::new()};
+                let report_progress=|role:&str,status:&str|{
+                    (emit)(EventMsg::SubagentUpdate{subagent_id:turn_id.clone(),role:role.to_string(),status:status.to_string(),summary:None});
+                };
                 let limit=llm.max_task_segments();
                 run.configure_segments(limit);
                 let task_path=crate::task_checkpoint::path(&session_dir,turn_caller_id.as_deref().unwrap_or(""),initial_client_turn_id.as_deref().unwrap_or(&sub.id));
-                let opened=crate::task_checkpoint::Progress::open(&task_path,&prompt);
+                let opened=if run.recovery_revision().is_some(){
+                    // The original message and verified tool result are already present.
+                    history.pop();
+                    sync_history_state(&history,&live_history,&chat_state);
+                    crate::task_checkpoint::Progress::recover(&task_path,&prompt,&run,&history)
+                }else{crate::task_checkpoint::Progress::open(&task_path,&prompt)};
                 let unavailable=opened.is_err();
                 let mut progress=opened.unwrap_or_default();
                 let persist=|progress:&mut crate::task_checkpoint::Progress,phase:&str|->anyhow::Result<()>{
@@ -1621,10 +1639,11 @@ async fn run_session_actor(
                     }
                     Ok(())
                 };
-                let mut segment_start=0;
+                let mut segment_start=progress.segment_start;
                 let mut continuations=0;
-                let mut max_steps = 32usize;
-                'steps: for step in 0..128usize {
+                let mut max_steps = (segment_start + 32).min(128);
+                let start=if run.recovery_revision().is_some(){progress.step+1}else{0};
+                'steps: for step in start..128usize {
                     if unavailable {end_status=TurnEndStatus::Failed{error:"task_needs_review".into()};break;}
                     progress.step=step;
                     if (step-segment_start>=28 || run.nearing_limit()) && progress.segment_progress && !progress.blocked()
@@ -1633,7 +1652,9 @@ async fn run_session_actor(
                             end_status=TurnEndStatus::Failed{error:"checkpoint_failed".into()};break;
                         }
                         if run.advance_segment(llm.max_task_segments()){
+                            report_progress("task_segment",&run.snapshot().segment.to_string());
                             segment_start=step;
+                            progress.segment_start=step;
                             progress.segment_progress=false;
                             max_steps=max_steps.max(step+32).min(128);
                             tracing::info!(segment=run.snapshot().segment,step,"task continued");
@@ -1670,7 +1691,7 @@ async fn run_session_actor(
                         history.push(LlmMessage::user_with_images(formatted, imgs));
                     }
                     if let Some(feed) = &input_feed {
-                        let skip_id = (step == 0)
+                        let skip_id = (step == start)
                             .then_some(initial_client_turn_id.as_deref())
                             .flatten();
                         let Ok(batch) = feed.claim_pending(run_id_str.as_deref(), step as u32, skip_id) else {
@@ -1678,7 +1699,15 @@ async fn run_session_actor(
                         };
                         if !batch.is_empty() {
                             if !batch.inputs.is_empty() {
-                                if direct && let Some(last)=batch.inputs.last(){source_text=last.prompt.clone();}
+                                if direct{
+                                    source_text.clear();
+                                    for input in &batch.inputs{
+                                        if input.author.as_ref().is_none_or(|a|matches!(a,MessageAuthor::Human{principal_id,..} if Some(principal_id)==turn_caller_id.as_ref())){
+                                            sources.push((input.client_message_id.clone(),input.prompt.clone()));
+                                            source_text=input.prompt.clone();
+                                        }
+                                    }
+                                }
                                 max_steps = extended_steps(max_steps,step);
                             }
                             apply_claimed_batch(
@@ -1694,10 +1723,12 @@ async fn run_session_actor(
                     }
                     sync_history_state(&history, &live_history, &chat_state);
 
-                    if save_session_history(&history_path,&history).is_err() || persist(&mut progress,"planning").is_err(){
+                    if persist(&mut progress,"planning").is_err() || save_session_history(&history_path,&history).is_err(){
                         end_status=TurnEndStatus::Failed{error:"checkpoint_failed".into()};break;
                     }
                     let input_limits=run.enter(||llm.effective_provider(&provider,&history,&tools_schema));
+                    let chunking=history.iter().any(|m|matches!(m,LlmMessage::User{content,..} if content.len() as u64>input_limits.context_window.saturating_sub(input_limits.max_output_tokens.into())*2));
+                    if chunking {report_progress("context_planner","running");}
                     let mut prepared=history.clone();
                     if let Err(error)=run.scope(crate::context_planner::prepare_long_input(
                         &session_dir,&mut prepared,&input_limits,llm.as_ref(),cancel.clone())).await {
@@ -1706,6 +1737,7 @@ async fn run_session_actor(
                         };
                         break;
                     }
+                    if chunking {report_progress("context_planner","finished");}
                     history=prepared;
                     let current_mode = meta.lock().mode;
                     let peer_reminder = repo_ledger.as_ref().and_then(|ledger| {
@@ -1804,16 +1836,23 @@ async fn run_session_actor(
                     if fixed>=available {
                         end_status=TurnEndStatus::Failed{error:"context_fixed_prefix_exceeded".into()};break;
                     }
-                    if before*100>available*72 && (step>=compact_after || before>available) {
+                    if llm.automatic_compaction() && before*100>available*72 && (step>=compact_after || before>available) {
                         let mut next=history.clone();
+                        report_progress("context_planner","running");
                         let plan=run.scope(maybe_compact_history_with_archive(true,&bootstrap,&mut next,&limits,llm.as_ref(),cancel.clone())).await;
                         if cancel.is_cancelled(){end_status=TurnEndStatus::Interrupted;break;}
+                        report_progress("context_planner","finished");
                         compact_after=step+3;
                         if let Some((_,_,summary,compacted))=plan{
+                            if crate::context_planner::link_sources(&session_dir,&compacted,&mut next).is_err(){
+                                end_status=TurnEndStatus::Failed{error:"context_archive_failed".into()};break;
+                            }
                             let mut proposal=assembled.clone();
                             proposal.splice(2..2+compacted.len(),next[..1].iter().cloned());
                             let after=crate::context_planner::cost(&limits,&proposal,&tools_schema);
-                            if after+128<before {
+                            let gain=before.saturating_sub(after);
+                            tracing::info!(before,after,gain,"context proposal");
+                            if (gain>=512 && gain*20>=before) || (before>available && after<=available) {
                                 if archive_compacted_segment(&session_dir,&compacted,&summary).is_err()
                                   ||save_session_history(&history_path,&next).is_err(){
                                     end_status=TurnEndStatus::Failed{error:"context_archive_failed".into()};break;
@@ -1977,7 +2016,15 @@ async fn run_session_actor(
                             })
                         {
                             if !batch.inputs.is_empty() {
-                                if direct && let Some(last)=batch.inputs.last(){source_text=last.prompt.clone();}
+                                if direct{
+                                    source_text.clear();
+                                    for input in &batch.inputs{
+                                        if input.author.as_ref().is_none_or(|a|matches!(a,MessageAuthor::Human{principal_id,..} if Some(principal_id)==turn_caller_id.as_ref())){
+                                            sources.push((input.client_message_id.clone(),input.prompt.clone()));
+                                            source_text=input.prompt.clone();
+                                        }
+                                    }
+                                }
                                 max_steps = extended_steps(max_steps,step);
                             }
                             apply_claimed_batch(
@@ -2003,7 +2050,7 @@ async fn run_session_actor(
                         .map(|a| a.effective_mcp_inheritance())
                         .unwrap_or_default();
                     let exec_env = Arc::new(ToolExecEnv {
-                        memory_intent:crate::context::memory_intent(&source_text),
+                        memory_intent:crate::context::memory_intent(&source_text).filter(|_|authorized_intent()),
                         session_id: session_id.clone(),
                         turn_id: turn_id.clone(),
                         agent_id,
@@ -2123,6 +2170,9 @@ async fn run_session_actor(
                         ));
                     }
                     sync_history_state(&history, &live_history, &chat_state);
+                    if progress.intents.is_empty() && let Ok(data)=serde_json::to_vec(&history){
+                        progress.history_digest=blake3::hash(&data).to_hex().to_string();
+                    }
                     if save_session_history(&history_path,&history).is_err() || persist(&mut progress,"returned").is_err(){
                         end_status=TurnEndStatus::Failed{error:"checkpoint_failed".into()};break;
                     }
@@ -2207,7 +2257,18 @@ async fn run_session_actor(
                         send_outbound_notification(&u, &title_for_hook, &summary_body).await;
                     });
                 }
-                if matches!(end_status,TurnEndStatus::Completed) && let ea_protocol::MemoryWritePolicy::TeamBotAdminCoaching { agent_id } =
+                if matches!(end_status,TurnEndStatus::Completed) && authorized_intent() && matches!(memory_write_policy,ea_protocol::MemoryWritePolicy::PersonalOwner)
+                    && let (Some(mem),Some(principal))=(&memory_store,&turn_caller_id) {
+                    let agent=memory_agent_id.as_deref().or(agent_id_snap.as_deref()).unwrap_or("");
+                    for (mid,text) in sources {
+                        match mem.apply_private_preference(agent,principal,&session_id,&mid,&text){
+                            Ok(true)=>if let Some(notify)=&state_change_notifier{notify(agent,&["memoryFacts"]);},
+                            Err(_)=>(emit)(EventMsg::Error{message:"memory_write_failed".into()}),
+                            _=>{}
+                        }
+                    }
+                }
+                if matches!(end_status,TurnEndStatus::Completed) && authorized_intent() && let ea_protocol::MemoryWritePolicy::TeamBotAdminCoaching { agent_id } =
                     &memory_write_policy
                     && let Some(mem) = &memory_store
                     && crate::context::memory_intent(&source_text)==Some("save")

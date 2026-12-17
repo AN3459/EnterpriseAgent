@@ -58,6 +58,22 @@ impl GatewayState {
                             continue;
                         };
                         if let Some(handle) = self.ensure_session_loaded(&sid).await {
+                            let resume=self.executions.db.lock().query_row(
+                                "SELECT s.run_id,s.checkpoint_revision,i.created_at_ms FROM session_inputs i JOIN task_segments s USING(session_id,run_id)
+                                 WHERE i.session_id=? AND i.principal_id=? AND i.client_message_id=? AND i.reason_code='recover_read_only' AND s.phase='returned' ORDER BY s.segment_no DESC LIMIT 1",
+                                rusqlite::params![sid,pid,mid],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?,r.get::<_,i64>(2)?)));
+                            let resume=match resume{
+                                Ok((id,revision,born))=>{
+                                    let remaining=(born+3_600_000).saturating_sub(ea_protocol::now_ms());
+                                    if remaining<=0 || meta.department_id.is_some() || meta.project_id.is_some() || meta.agent_id.as_ref().is_some_and(|id|self.agent_store.get(id).ok().flatten().is_none_or(|a|a.kind!=ea_protocol::AgentKind::Personal)){
+                                        self.executions.db.lock().execute("UPDATE session_inputs SET state='rejected',reason_code='claimed_needs_review' WHERE session_id=? AND principal_id=? AND client_message_id=?",rusqlite::params![sid,pid,mid])?;
+                                        continue;
+                                    }
+                                    Some(ea_llm::Run::recovering(id.parse()?,revision,std::time::Duration::from_millis(remaining as u64)))
+                                }
+                                Err(rusqlite::Error::QueryReturnedNoRows)=>None,
+                                Err(e)=>return Err(e.into()),
+                            };
                             let recovery_sub = Submission {
                                 id: format!("rec_{}", uuid::Uuid::new_v4().simple()),
                                 session_id: sid.clone(),
@@ -108,7 +124,7 @@ impl GatewayState {
                                     });
                                 }
                             } else {
-                                let run = ea_llm::Run::new(ea_llm::Purpose::Main);
+                                let run = resume.unwrap_or_else(||ea_llm::Run::new(ea_llm::Purpose::Main));
                                 let rid = run.context.run_id.to_string();
                                 if run.enter(|| handle.submit(recovery_sub)).is_ok() {
                                     *guard = Some(crate::continuous_chat::ActiveTurnRegistration {

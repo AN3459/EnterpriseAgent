@@ -124,6 +124,10 @@ impl Drop for Reservation {
         } else {
             0
         };
+        // A later response cannot settle the cost of earlier transport attempts.
+        let pending = pending.saturating_add(
+            self.amount.saturating_mul(u64::from(sent.saturating_sub(1))),
+        );
         let mut b = self
             .run
             .root
@@ -173,6 +177,7 @@ impl Drop for Root {
 
 #[derive(Clone)]
 pub struct Run {
+    recovery_revision:Option<u64>,
     root: Arc<Root>,
     resume: Arc<std::sync::atomic::AtomicBool>,
     depth: u32,
@@ -187,9 +192,48 @@ tokio::task_local! {
 }
 
 impl Run {
+    pub fn recovering(id:Uuid,revision:u64,remaining:std::time::Duration)->Self{
+        let mut run=Self::new(Purpose::Main);
+        run.context.root_run_id=id;
+        run.context.run_id=id;
+        run.context.deadline=Some(Instant::now()+remaining.min(std::time::Duration::from_secs(3600)));
+        Arc::get_mut(&mut run.root).unwrap().id=id;
+        run.recovery_revision=Some(revision);
+        run
+    }
+    pub fn recovery_revision(&self)->Option<u64>{self.recovery_revision}
+    pub fn restore_usage(&self,usage:&ea_protocol::BudgetSnapshot)->bool{
+        let mut b=self.root.budget.lock().unwrap();
+        let cap = b.segment_limit.min(usage.segment_limit);
+        let prior = usage.segment.saturating_sub(1);
+        if self.recovery_revision.is_none() || b.generated != 0 || b.calls != 0
+            || !(1..=cap).contains(&usage.segment)
+            || usage.previous_calls > 64 * prior
+            || usage.previous_generated > 65536 * u64::from(prior)
+            || usage.calls.checked_sub(usage.previous_calls).is_none_or(|calls| calls >= 64)
+            || usage.generated.checked_sub(usage.previous_generated).is_none_or(|tokens| tokens >= 65536)
+            || usage.summary_calls > 8 || usage.compression > 1024 * u64::from(usage.summary_calls)
+        {
+            return false;
+        }
+        b.segment = prior;
+        b.previous_calls = usage.previous_calls;
+        b.previous_generated = usage.previous_generated;
+        b.summary_calls = usage.summary_calls;
+        b.compression = usage.compression;
+        b.calls=usage.calls;
+        b.generated=usage.generated;
+        b.unresolved=usage.unresolved;
+        b.segment_limit=b.segment_limit.min(usage.segment_limit);
+        // No retry allowance is minted by a restart.
+        b.retries=8;
+        true
+    }
     pub fn snapshot(&self)->ea_protocol::BudgetSnapshot{
         let b=self.root.budget.lock().unwrap();
-        ea_protocol::BudgetSnapshot{segment:b.segment+1,segment_limit:b.segment_limit.max(1),calls:b.calls,generated:b.generated,unresolved:b.unresolved,compression:b.compression}
+        ea_protocol::BudgetSnapshot{
+            previous_calls: b.previous_calls, previous_generated: b.previous_generated,
+            summary_calls: b.summary_calls, segment:b.segment+1,segment_limit:b.segment_limit.max(1),calls:b.calls,generated:b.generated,unresolved:b.unresolved,compression:b.compression}
     }
     pub fn configure_segments(&self,limit:u32){
         let mut b=self.root.budget.lock().unwrap();
@@ -213,6 +257,7 @@ impl Run {
     pub fn new(purpose: Purpose) -> Self {
         let id = Uuid::new_v4();
         Self {
+            recovery_revision:None,
             depth: 0,
             compression_source: None,
             resume: Arc::default(),
@@ -248,6 +293,7 @@ impl Run {
         let Some(mut run) = Self::current() else {
             return Self::new(purpose);
         };
+        run.recovery_revision=None;
         run.local = Arc::default();
         run.resume = Arc::default();
         if matches!(purpose, Purpose::Subagent | Purpose::Delegation) {
@@ -590,6 +636,29 @@ mod tests {
 mod reservation_tests {
     use super::*;
     #[test]
+    fn restart_preserves_segment_offsets_and_summary_budget() {
+        let snapshot = ea_protocol::BudgetSnapshot {
+            segment: 2, segment_limit: 3, calls: 66, previous_calls: 32,
+            previous_generated: 54000, generated: 71000, unresolved: 6,
+            summary_calls: 8, compression: 1000,
+        };
+        let run = Run::recovering(Uuid::new_v4(), 42, std::time::Duration::from_secs(1));
+        run.configure_segments(3);
+        let mut bad = snapshot.clone();
+        bad.previous_calls = 0;
+        assert!(!run.restore_usage(&bad));
+        assert!(run.restore_usage(&snapshot));
+        assert_eq!(run.snapshot(), snapshot);
+        assert!(!run.nearing_limit());
+        let mut summary = run.clone();
+        summary.context.purpose = Purpose::Compression;
+        assert!(summary.reserve(&mut 1, 4).is_err());
+        let mut tokens = 65536;
+        let _hold = run.reserve(&mut tokens, 4).unwrap();
+        assert_eq!(tokens, 65536 - 17000);
+    }
+
+    #[test]
     fn generation_boundary_drop_and_compression_are_independent() {
         let r = Run::new(Purpose::Main);
         let mut n = 65535;
@@ -612,6 +681,21 @@ mod reservation_tests {
         let b = r.root.budget.lock().unwrap();
         assert_eq!((b.generated, b.calls, b.compression), (17, 1, 1024));
     }
+    #[tokio::test]
+    async fn retried_transport_keeps_unknown_cost_separate() {
+        let r = Run::new(Purpose::Main);
+        let result = r.scope(measure(Purpose::Main, &[], async {
+            let _hold = Run::current().unwrap().reserve(&mut 4096, 4)?;
+            sent()?;
+            sent()?;
+            reported(&serde_json::json!({"prompt_tokens":8,"completion_tokens":12}));
+            Err(LlmError::Cancelled)
+        })).await;
+        assert!(result.is_err());
+        let b = r.root.budget.lock().unwrap();
+        assert_eq!((b.generated, b.unresolved), (12, 4096));
+    }
+
     #[tokio::test]
     async fn cancellation_with_repeated_usage_settles_once() {
         let r = Run::new(Purpose::Main);

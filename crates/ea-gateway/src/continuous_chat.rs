@@ -153,6 +153,13 @@ impl GatewaySessionInputFeed {
 }
 
 impl SessionInputFeed for GatewaySessionInputFeed {
+    fn can_teach(&self,agent:&str,caller:&str)->bool{
+        let Some(state)=self.state.upgrade()else{return false};
+        self.revalidate(&state,caller).is_ok() && state.agent_store.get(agent).ok().flatten().is_some_and(|a|{
+            let principal=state.agent_store.resolve_principal(caller);
+            a.is_visible_to_principal(&principal)&&a.can_manage_by(&principal)
+        })
+    }
     fn record_segment(&self,record:ea_core::session::SegmentRecord<'_>)->anyhow::Result<()>{
         let state=self.state.upgrade().ok_or_else(||anyhow::anyhow!("gateway_closed"))?;
         let mut db=state.executions.db.lock();

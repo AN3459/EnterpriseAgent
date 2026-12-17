@@ -1,5 +1,5 @@
 import React from 'react';
-import type { AgentProfile, BotMarkdownDocView } from '../../shared/ea-types.js';
+import type { MemoryCandidate, AgentProfile, BotMarkdownDocView } from '../../shared/ea-types.js';
 import { useAppRuntime, useAppState, useSessionTranscript } from '../app-runtime/index.js';
 import { useI18n } from '../i18n/index.js';
 import { CardDialog } from './card-field.js';
@@ -195,7 +195,30 @@ export const SoulMemoryDocModal: React.FC<{
   const [importNotice, setImportNotice] = React.useState<{ facts: number; skipped: number }>();
   const dirty = draft !== doc?.markdown;
   const editable = doc?.can_edit === true;
-  const working = saving || dreaming;
+  const [reviewing,setReviewing]=React.useState(false);
+  const [rows,setRows]=React.useState<MemoryCandidate[]>();
+  const working = saving || dreaming || reviewing;
+  async function review(row?:MemoryCandidate){
+    if (!editable || dirty || working) return;
+    setReviewing(true);
+    setError(null);
+    try {
+      const next=await runtime.mainRpc.manageMemoryIsolation({
+        agentId:agent.id, action:row ? row.isolated ? 'restore':'isolate':'preview',
+        ...(row && {id:row.id,revision:row.revision}),
+      });
+      setRows(next);
+      if(row){
+        runtime.handleAgentStateChanged(agent.id,['memoryDoc','memoryFacts','teamSummary']);
+        const fresh=await runtime.mainRpc.getBotMemoryDoc({agentId:agent.id});
+        setDoc(fresh);
+        setDraft(fresh.markdown);
+      }
+    } catch {
+      setRows(undefined);
+      setError(t('brainDocs.reviewError'));
+    } finally {setReviewing(false);}
+  }
 
   React.useEffect(() => {
     if (initialDoc) return;
@@ -374,6 +397,20 @@ export const SoulMemoryDocModal: React.FC<{
           )}
         </div>
 
+        {kind==='memory' && editable && agent.kind!=='group' && !importOpen && mode==='preview' && (
+          <details className="sand-reliability" data-testid="memory-review">
+            <summary>{t('brainDocs.review')}</summary>
+            <p>{t('brainDocs.reviewHint')}</p>
+            <button type="button" className="sand-btn" data-size="sm" disabled={working || dirty}
+              onClick={()=>void review()}>{t('brainDocs.scan')}</button>
+            {rows?.length===0 && <span>{t('brainDocs.noCandidates')}</span>}
+            {rows?.map((row,index)=><div key={row.id} className="sand-review-row">
+              <span>{t(row.reason==='legacy_flush'?'brainDocs.legacy':'brainDocs.summaryCandidate')} · {new Date(row.updated_at_ms).toLocaleString(locale)} · {formatNumber(index+1)}</span>
+              <button type="button" className="sand-btn" data-size="sm" disabled={working || dirty}
+                onClick={()=>void review(row)}>{t(row.isolated?'brainDocs.restore':'brainDocs.isolate')}</button>
+            </div>)}
+          </details>
+        )}
         {importOpen && (
           <MemoryImportPanel agentId={agent.id} onCancel={() => setImportOpen(false)}
             onImported={({ doc: updated, imported_fact_count, skipped_credential_count }) => {

@@ -21,6 +21,8 @@ pub use types::{
 /// Provider-agnostic streaming completion interface.
 #[async_trait]
 pub trait LlmClient: Send + Sync {
+    fn automatic_compaction(&self) -> bool { true }
+    fn conversation_memory_writes(&self) -> bool { true }
     fn max_task_segments(&self)->u32{1}
     fn effective_provider(&self, provider:&ProviderConfig, _messages:&[LlmMessage], _tools:&[ToolDefinition])->ProviderConfig {provider.clone()}
     fn context_limit(&self,provider:&ProviderConfig)->u64 { provider.context_window }

@@ -699,7 +699,7 @@ impl LlmClient for OpenAiCompatClient {
             None=>return Err(LlmError::Protocol("incomplete_stream".into())),
             _=>return Err(LlmError::Protocol("generation_blocked".into())),
         }
-        if doom_loop.triggered || tool_calls.values().any(|tc|tc.name.is_empty() || (!tc.arguments.trim().is_empty() && !serde_json::from_str::<Value>(&tc.arguments).is_ok_and(|args|args.is_object()))) {
+        if doom_loop.triggered || tool_calls.values().any(|tc|tc.name.is_empty() || !serde_json::from_str::<Value>(&tc.arguments).is_ok_and(|args|args.is_object())) {
             return Err(LlmError::Protocol("invalid_generation".into()));
         }
         let finalized_calls: Vec<ToolCallSpec> = tool_calls
@@ -712,11 +712,7 @@ impl LlmClient for OpenAiCompatClient {
                     tc.id
                 },
                 name: tc.name,
-                arguments: if tc.arguments.trim().is_empty() {
-                    "{}".to_string()
-                } else {
-                    tc.arguments
-                },
+                arguments: tc.arguments,
             })
             .collect();
 

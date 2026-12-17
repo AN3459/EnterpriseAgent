@@ -19,6 +19,7 @@ import type {
   BotMarkdownDocView,
   ImportedPersonalMemoryDoc,
   ImportMemoryResponse,
+  MemoryCandidate,
   MemoryFolderView,
   TeamContextSummaryView,
   ChannelIdentityLink,
@@ -240,6 +241,9 @@ export function createBotHandlers(host: MainHandlerHost) {
         fact_ids: factIds,
         target_agent_id: targetAgentId,
       }),
+
+    manageMemoryIsolation: async ({agentId,...request}: MainArguments<'manageMemoryIsolation'>) =>
+      http.post<MemoryCandidate[]>(`/api/agents/${encodeURIComponent(agentId)}/memory-isolation`,request),
 
     getGrokBotMemorySummary: async ({ agentId }: MainArguments<'getGrokBotMemorySummary'>) =>
       http.get<TeamContextSummaryView>(

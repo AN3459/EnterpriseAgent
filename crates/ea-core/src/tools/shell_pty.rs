@@ -261,7 +261,8 @@ pub(crate) async fn execute_run_shell(
     let _ = pump.await;
 
     match res {
-        Ok(r) => (r.llm_output, env.mode != AgentMode::Plan && r.exit_code == 0),
+        Ok(r) if r.exit_code!=0 => (format!("run_shell error: exit {}\n{}",r.exit_code,r.llm_output),false),
+        Ok(r) => (r.llm_output, env.mode != AgentMode::Plan),
         Err(e) => (format!("run_shell sandbox failure: {e}"), false),
     }
 }

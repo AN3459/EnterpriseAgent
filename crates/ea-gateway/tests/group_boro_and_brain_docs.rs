@@ -180,6 +180,18 @@ async fn group_boro_persona_and_isolated_memory_scope_e2e() {
         .list_agent_scoped_only("agt_team_sec_fixer", 50)
         .unwrap();
     let principal = state.agent_store.resolve_principal("usr_alice");
+    let original = ea_protocol::InferenceConfig::default();
+    state.inference_scheduler.configure(ea_protocol::InferenceConfig {
+        conversation_memory_writes: false,
+        ..original.clone()
+    });
+    let scope = ea_gateway::group_room::group_boro_scope_id(&group.id);
+    let before = state.memory_store.fact_revision(&scope).unwrap();
+    ea_gateway::group_room::evolve_group_boro_memory_after_turn(
+        &state, &group.id, &principal, "决定：禁止在暂停写入期间新增群规范。", &[],
+    );
+    assert_eq!(state.memory_store.fact_revision(&scope).unwrap(), before);
+    state.inference_scheduler.configure(original);
     ea_gateway::group_room::evolve_group_boro_memory_after_turn(
         &state,
         &group.id,

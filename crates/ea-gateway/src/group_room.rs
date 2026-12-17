@@ -546,6 +546,9 @@ pub fn evolve_group_boro_memory_after_turn(
     human_prompt: &str,
     _bot_replies: &[(String, String)],
 ) {
+    if !ea_llm::LlmClient::conversation_memory_writes(state.inference_scheduler.as_ref()) {
+        return;
+    }
     let prompt = human_prompt.trim();
     if prompt.chars().count() < 8
         || ea_extensions::memory::contains_credential_pattern(prompt)

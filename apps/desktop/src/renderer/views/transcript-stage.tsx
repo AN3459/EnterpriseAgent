@@ -204,6 +204,22 @@ export const TranscriptStage: React.FC = () => {
   }, [state.selectedSessionId]);
 
   const isRunning = Boolean(transcript?.turnActive);
+  const explainFailure = (reason: string) => {
+    if (/budget_exceeded|context_fixed_prefix_exceeded|input_chunk_limit/.test(reason)) return t('chat.limitReached');
+    if (/needs_review|tool_verification_failed/.test(reason)) return t('chat.checkResult');
+    if (/memory_write_failed/.test(reason)) return t('chat.memoryNotSaved');
+    if (/history_write_failed|checkpoint_failed|context_archive_failed|input_(claim|commit)_failed/.test(reason)) return t('chat.storageFailed');
+    if (/truncated|incomplete_stream|no_progress|empty_response|invalid_generation|missing_tool_call|generation_blocked|conflicting_finish/.test(reason)) return t('chat.interruptedWork');
+    return reason;
+  };
+  const since=transcript?.organizingSince;
+  const [organizing,setOrganizing]=useState(false);
+  useEffect(()=>{
+    setOrganizing(false);
+    if(since===undefined)return;
+    const timer=setTimeout(()=>setOrganizing(true),Math.max(0,2000-(Date.now()-since)));
+    return ()=>clearTimeout(timer);
+  },[since]);
   const lastItem = transcript?.items.at(-1);
   const hasStreamingText = Boolean(
     isRunning && lastItem?.kind === 'assistant-turn' && lastItem.text.trim().length > 0,
@@ -1336,7 +1352,17 @@ export const TranscriptStage: React.FC = () => {
                           </div>
                         )}
 
-                        {item.error && <div className="sand-error-strip">{item.error}</div>}
+                        {item.status==='running' && item.turnId===transcript?.activeTurnId && (
+                          <small role="status">{organizing?t('chat.organizing'):(transcript?.segment??1)>1?t('chat.continuing',{n:String(transcript?.segment)}):null}</small>
+                        )}
+                        {item.usage?.effective_window && (
+                          <details className="sand-reliability" data-testid="task-usage">
+                            <summary>{t('chat.usageTitle',{pct:String(item.usage.estimated_context_pct)})}</summary>
+                            <div>{t('chat.usageWindow',{window:String(item.usage.effective_window),input:String(item.usage.estimated_input??'—'),output:String(item.usage.reserved_output??'—')})}</div>
+                            {item.usage.budget && <div>{t('chat.usageTask',{n:String(item.usage.budget.segment),cap:String(item.usage.budget.segment_limit),calls:String(item.usage.budget.calls),generated:String(item.usage.budget.generated),summary:String(item.usage.budget.compression),unknown:String(item.usage.budget.unresolved)})}</div>}
+                          </details>
+                        )}
+                        {item.error && <div className="sand-error-strip">{explainFailure(item.error)}</div>}
                       </div>
                     </div>
                   );
@@ -1453,7 +1479,7 @@ export const TranscriptStage: React.FC = () => {
                     <div className="sand-error-strip">
                       {item.message === 'An attachment was not uploaded to this session.'
                         ? t('composer.attachmentUnavailable')
-                        : item.message}
+                        : explainFailure(item.message)}
                     </div>
                   );
                   break;

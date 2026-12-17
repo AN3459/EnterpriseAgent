@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 pub(super) fn migrate(c: &Connection) -> anyhow::Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS memory_isolation AS SELECT * FROM memories WHERE 0;
  CREATE UNIQUE INDEX IF NOT EXISTS isolated_id ON memory_isolation(id);
+ CREATE TABLE IF NOT EXISTS memory_sources(scope TEXT,source_kind TEXT,principal_id TEXT,session_id TEXT,client_message_id TEXT,source_revision INTEGER,fact_key TEXT,content_digest TEXT,state TEXT,at_ms INTEGER,PRIMARY KEY(scope,session_id,client_message_id,source_revision,fact_key));
  CREATE TABLE IF NOT EXISTS memory_events(seq INTEGER PRIMARY KEY, fact_id TEXT,actor TEXT,action TEXT,revision TEXT,at_ms INTEGER);
  CREATE TABLE IF NOT EXISTS memory_dirty(agent_id TEXT PRIMARY KEY);
  CREATE TRIGGER IF NOT EXISTS memory_added AFTER INSERT ON memories WHEN new.scope='agent' BEGIN
@@ -178,4 +179,115 @@ impl MemoryStore {
         tx.commit()?;
         Ok(changed)
     }
+}
+
+impl MemoryStore {
+    /// Only explicit private preferences from authenticated, unformatted inputs.
+    /// Keep the source key after deletion to suppress delayed/replayed writes.
+    pub fn apply_private_preference(
+        &self,
+        agent: &str,
+        principal: &str,
+        session: &str,
+        message: &str,
+        text: &str,
+    ) -> anyhow::Result<bool> {
+        let input = text.trim().trim_end_matches(['。', '.']);
+        let Some((key, content)) = language_preference(input) else {
+            return Ok(false);
+        };
+        anyhow::ensure!([principal, session, message].iter().all(|s| !s.is_empty()));
+        let scope = format!(
+            "user:{principal}:{}",
+            if agent.is_empty() { "*" } else { agent }
+        );
+        let mut c = self.conn.lock();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = now_ms();
+        let revision = blake3::hash(input.as_bytes()).to_hex().to_string();
+        if tx.execute("INSERT OR IGNORE INTO memory_sources(scope,source_kind,principal_id,session_id,client_message_id,source_revision,fact_key,content_digest,state,at_ms)
+            VALUES(?1,'human',?2,?3,?4,1,?5,?6,?7,?8)", params![scope,principal,session,message,key,revision,if content.is_some(){"active"}else{"deleted"},now])?==0{return Ok(false)}
+        tx.execute("UPDATE memory_sources SET state='superseded' WHERE scope=? AND fact_key=? AND state='active' AND NOT(session_id=? AND client_message_id=?)",params![scope,key,session,message])?;
+        let changed = if let Some(value) = content {
+            tx.execute("INSERT INTO memories(id,scope,workspace_cwd,agent_id,author_id,key,content,tags_json,updated_at_ms,tier,learned_at_ms)
+              VALUES(?1,'user',?2,?3,?4,?5,?6,'[]',?7,'profile',?7) ON CONFLICT(scope,workspace_cwd,key) DO UPDATE SET
+              content=excluded.content,updated_at_ms=excluded.updated_at_ms,learned_at_ms=excluded.learned_at_ms
+              WHERE memories.author_id=excluded.author_id AND memories.content<>excluded.content",
+              params![format!("mem_{}",Uuid::new_v4()),scope,agent,principal,key,value,now])?
+        } else {
+            tx.execute("DELETE FROM memories WHERE scope='user' AND workspace_cwd=? AND author_id=? AND key=?",params![scope,principal,key])?
+        };
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+}
+#[test]
+fn private_preference_source_and_tombstone() {
+    let d = tempfile::tempdir().unwrap();
+    let m = MemoryStore::open(&d.path().join("test.db")).unwrap();
+    let apply = |mid, text| {
+        m.apply_private_preference("a", "alice", "s", mid, text)
+            .unwrap()
+    };
+    let list = |who| {
+        m.list_for_context_scoped(None, Some("a"), Some(who), 20)
+            .unwrap()
+    };
+    for text in [
+        "这次先用日语回复",
+        "为什么有必须就会保存？",
+        "不要记住这段内容",
+        "## 以后给我的周报请用日语",
+    ] {
+        assert!(!apply("1", text));
+    }
+    assert!(apply("2", "以后给我的周报请用日语"));
+    assert!(list("bob").is_empty());
+    assert_eq!(list("alice").len(), 1);
+    assert!(apply("3", "以后给我的周报请用中文"));
+    assert_eq!(list("alice").len(), 1);
+    assert!(list("alice")[0].content.ends_with("Chinese"));
+    assert!(apply("4", "忘记我的周报语言偏好"));
+    assert!(!apply("2", "以后给我的周报请用日语"));
+    assert!(list("alice").is_empty());
+}
+
+/// High precision grammar for durable language preferences. No inference from
+/// quoted documents, temporary instructions, code, negations or free text.
+fn language_preference(input: &str) -> Option<(String, Option<String>)> {
+    let lower = input.to_lowercase();
+    for (key, zh, en, ja) in [
+        ("weekly_report", "周报", "weekly reports", "週報"),
+        ("daily_report", "日报", "daily reports", "日報"),
+        ("monthly_report", "月报", "monthly reports", "月報"),
+        ("reply", "回复", "replies", "返信"),
+        ("meeting_notes", "会议纪要", "meeting notes", "議事録"),
+    ] {
+        let key = format!("{key}_language");
+        if input == format!("忘记我的{zh}语言偏好")
+            || lower == format!("forget my {} language preference", en.trim_end_matches('s'))
+            || input == format!("{ja}の言語設定を忘れてください")
+        {
+            return Some((key, None));
+        }
+        let language = lower
+            .strip_prefix(&format!("以后给我的{zh}请用"))
+            .or_else(|| lower.strip_prefix(&format!("以后我的{zh}请用")))
+            .or_else(|| lower.strip_prefix(&format!("always write my {en} in ")))
+            .or_else(|| {
+                input
+                    .strip_prefix(&format!("今後、私の{ja}は"))
+                    .and_then(|v| v.strip_suffix("で書いてください"))
+            });
+        if let Some(value) = language {
+            let lang = match value {
+                "日语" | "日文" | "日本語" | "japanese" => "Japanese",
+                "中文" | "汉语" | "中国語" | "chinese" => "Chinese",
+                "英语" | "英文" | "英語" | "english" => "English",
+                _ => return None,
+            };
+            return Some((key, Some(format!("Preferred language for {en}: {lang}"))));
+        }
+    }
+    None
 }

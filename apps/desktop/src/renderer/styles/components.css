@@ -6555,3 +6555,27 @@ code,
 .ea-machine .ea-review .sand-btn { white-space: normal; max-width: 100%; height: auto; overflow-wrap:anywhere; }
 .ea-machine .ea-review .sand-input { width: 100%; box-sizing: border-box; }
 .ea-machine .ea-line > * { min-width:0; max-width:100%; }
+
+.sand-reliability {
+  margin-block: 6px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--sand-text-secondary, inherit);
+  overflow-wrap: anywhere;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.sand-reliability summary { cursor: pointer; width: fit-content; }
+.sand-review-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-block: 4px;
+}
+.sand-brain-modal-body > .sand-reliability { flex: none; }
+.sand-brain-modal-body:has(.sand-reliability[open]) .sand-brain-preview {
+  min-height: 110px;
+  flex: 1 1 auto;
+}

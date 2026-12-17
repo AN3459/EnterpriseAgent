@@ -125,6 +125,11 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
     cfg?.enterprise?.cloud_fallback_enabled ?? true,
   );
   const [maxInFlight, setMaxInFlight] = useState(String(cfg?.inference?.max_in_flight ?? 2));
+  const [autoCompact, setAutoCompact] = useState(cfg?.inference?.automatic_compaction ?? true);
+  const [conversationWrites, setConversationWrites] = useState(
+    cfg?.inference?.conversation_memory_writes ?? true,
+  );
+  const [segments,setSegments] = useState(cfg?.inference?.max_task_segments ?? 1);
   const [maxPending, setMaxPending] = useState(String(cfg?.inference?.max_pending ?? 16));
   const [backgroundIdleOnly, setBackgroundIdleOnly] = useState(
     cfg?.inference?.background_idle_only ?? true,
@@ -227,6 +232,9 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
           task_context_tokens: cfg?.inference?.task_context_tokens ?? 12288,
           interactive_output_tokens: cfg?.inference?.interactive_output_tokens ?? 2048,
           task_output_tokens: cfg?.inference?.task_output_tokens ?? 2048,
+          automatic_compaction: autoCompact,
+          conversation_memory_writes: conversationWrites,
+          max_task_segments: segments,
           max_pending: Math.max(1, Number(maxPending) || 16),
           background_idle_only: backgroundIdleOnly,
           ...(studio ? { mac_studio_preset: studio } : {}),
@@ -806,6 +814,23 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                       />
                     </CardField>
                   </div>
+                  <div data-testid="conversation-controls">
+                    <label className="sand-checkbox-row">
+                      <input type="checkbox" checked={autoCompact}
+                        onChange={(e) => setAutoCompact(e.target.checked)} />
+                      <span>{t('settings.security.automaticCompaction')}</span>
+                    </label>
+                    <label className="sand-checkbox-row">
+                      <input type="checkbox" checked={conversationWrites}
+                        onChange={(e) => setConversationWrites(e.target.checked)} />
+                      <span>{t('settings.security.conversationWrites')}</span>
+                    </label>
+                  </div>
+                  <CardField label={t('settings.security.segments')}>
+                    <select data-testid="segment-limit" value={segments} onChange={e=>setSegments(Number(e.target.value))}>
+                      {[1,2,3,4].map(n=><option key={n} value={n}>{t('settings.security.segmentLimit',{n:String(n),tokens:(n*65536).toLocaleString(locale)})}</option>)}
+                    </select>
+                  </CardField>
                   <div className="sand-row-2">
                     <CardField label={t('settings.security.maxPending')}>
                       <input

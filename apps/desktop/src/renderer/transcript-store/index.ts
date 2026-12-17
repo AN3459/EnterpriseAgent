@@ -145,6 +145,8 @@ export interface SessionTranscriptState {
   maxSeq: number;
   turnActive: boolean;
   activeTurnId: string | null;
+  organizingSince?: number;
+  segment?: number;
   silentCompactionCount: number;
   items: TranscriptItem[];
   latestUsage: TurnUsage | null;
@@ -533,7 +535,7 @@ export function reduceSessionEvent(
       return {
         ...prev,
         maxSeq,
-        ...(!msg.duplicate_task && { turnActive: true, activeTurnId: msg.turn_id }),
+        ...(!msg.duplicate_task && { turnActive: true, activeTurnId: msg.turn_id, segment: 1, organizingSince: undefined }),
         items: [
           ...updatedItems,
           {
@@ -789,6 +791,7 @@ export function reduceSessionEvent(
         ...prev,
         maxSeq,
         ...(!scopedDuplicate && {
+          organizingSince: undefined,
           turnActive: false,
           activeTurnId: null,
           groupActiveMembers: [],
@@ -824,6 +827,10 @@ export function reduceSessionEvent(
       };
 
     case 'subagent_update':
+      if(prev.turnActive && prev.activeTurnId===msg.subagent_id){
+        if(msg.role==='context_planner')return {...prev,maxSeq,organizingSince:msg.status==='running'?ev.timestamp_ms:undefined};
+        if(msg.role==='task_segment' && /^[1-4]$/.test(msg.status))return {...prev,maxSeq,segment:Number(msg.status)};
+      }
       return { ...prev, maxSeq };
 
     case 'repo_peer_activity':

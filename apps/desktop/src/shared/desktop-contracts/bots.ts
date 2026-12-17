@@ -26,6 +26,7 @@ import type {
   BotTemplateRecipe,
   ImportedPersonalMemoryDoc,
   ImportMemoryResponse,
+  MemoryCandidate,
   MemoryFolderView,
   MemoryRecord,
   NotificationInbox,
@@ -316,6 +317,12 @@ export function createBotMethods() {
     promoteGrokBotMemoriesBatch: rpcMethod<BatchPromoteMemoriesResponse>().args({
       factIds: rpcArray(nonBlankString),
       targetAgentId: agentIdField,
+    }),
+    manageMemoryIsolation: rpcMethod<MemoryCandidate[]>().args({
+      agentId: agentIdField,
+      action: rpcEnum('MemoryAction', ['preview','isolate','restore'] as const),
+      id: rpcOptional(nonBlankString),
+      revision: rpcOptional(nonBlankString),
     }),
     getGrokBotMemorySummary: rpcMethod<TeamContextSummaryView>().args({
       agentId: agentIdField,

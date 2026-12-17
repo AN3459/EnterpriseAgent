@@ -12,7 +12,10 @@ fn digest(s: &str) -> String {
 }
 fn key(call: &ToolCallSpec) -> String {
     let args = serde_json::from_str::<serde_json::Value>(&call.arguments)
-        .map(|mut v| {v.sort_all_objects();v.to_string()})
+        .map(|mut v| {
+            v.sort_all_objects();
+            v.to_string()
+        })
         .unwrap_or_else(|_| call.arguments.clone());
     digest(&format!("{}\0{}", call.name, args))
 }
@@ -22,6 +25,8 @@ fn effect(name: &str) -> bool {
             name,
             "read_file"
                 | "search_files"
+                | "list_dir"
+                | "code_graph_search"
                 | "list_files"
                 | "memory_search"
                 | "web_fetch"
@@ -35,7 +40,11 @@ fn effect(name: &str) -> bool {
 }
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Progress {
+    #[serde(default)]
+    pub history_digest: String,
     pub revision: u64,
+    #[serde(default)]
+    pub segment_start: usize,
     pub step: usize,
     pub goal: String,
     pub state: String,
@@ -66,6 +75,31 @@ pub(crate) fn path(dir: &Path, caller: &str, id: &str) -> std::path::PathBuf {
         .join(digest(&format!("{caller}\0{id}")))
 }
 impl Progress {
+    pub fn recover(
+        path: &Path,
+        prompt: &str,
+        run: &Run,
+        history: &[ea_llm::LlmMessage],
+    ) -> anyhow::Result<Self> {
+        let saved: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        let checksum = blake3::hash(&serde_json::to_vec(history)?).to_hex();
+        anyhow::ensure!(
+            saved.goal == digest(prompt)
+                && saved.state == "returned"
+                && saved.intents.is_empty()
+                && !saved.blocked()
+                && saved.segment_start <= saved.step
+                && saved.step < 127
+                && saved.step - saved.segment_start < 31
+                && ((saved.segment_start == 0) == (saved.budget.segment == 1))
+                && saved.repeats < 3
+                && Some(saved.revision) == run.recovery_revision()
+                && checksum.as_str() == saved.history_digest
+                && run.restore_usage(&saved.budget),
+            "task_needs_review"
+        );
+        Ok(saved)
+    }
     pub fn open(path: &Path, prompt: &str) -> anyhow::Result<Self> {
         let goal = digest(prompt);
         match std::fs::read(path) {
@@ -158,4 +192,40 @@ fn durable_intent_is_not_replayed() {
     progress.save(&p, &run, "returned").unwrap();
     assert!(Progress::open(&p, "goal").is_err());
     assert!(!std::fs::read_to_string(p).unwrap().contains("body"));
+}
+
+#[test]
+fn read_only_restart_matches_goal_history_and_revision() {
+    let d = tempfile::tempdir().unwrap();
+    let p = path(d.path(), "user", "msg");
+    let mut progress = Progress::open(&p, "goal").unwrap();
+    let history = [ea_llm::LlmMessage::user("goal")];
+    progress.history_digest = blake3::hash(&serde_json::to_vec(&history).unwrap())
+        .to_hex()
+        .to_string();
+    let first = Run::new(ea_llm::Purpose::Main);
+    first.configure_segments(3);
+    progress.save(&p, &first, "returned").unwrap();
+    let run = Run::recovering(
+        first.context.run_id,
+        progress.revision,
+        std::time::Duration::from_secs(10),
+    );
+    run.configure_segments(2);
+    assert!(Progress::recover(&p, "other", &run, &history).is_err());
+    assert!(Progress::recover(&p, "goal", &run, &[]).is_err());
+    assert!(Progress::recover(&p, "goal", &run, &history).is_ok());
+    assert_eq!(run.snapshot().segment_limit, 2);
+    assert!(first.advance_segment(3));
+    progress.segment_start = 28;
+    progress.step = 43;
+    progress.save(&p, &first, "returned").unwrap();
+    let resume = Run::recovering(first.context.run_id, progress.revision, std::time::Duration::from_secs(10));
+    resume.configure_segments(2);
+    let recovered = Progress::recover(&p, "goal", &resume, &history).unwrap();
+    assert_eq!(recovered.step, 43);
+    assert_eq!(resume.snapshot().segment, 2);
+    assert!(!resume.advance_segment(3));
+    progress.save(&p, &first, "stopped").unwrap();
+    assert!(Progress::recover(&p, "goal", &run, &history).is_err());
 }

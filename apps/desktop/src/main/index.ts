@@ -112,6 +112,13 @@ async function bootstrap(): Promise<void> {
   });
 
   const diag = await supervisor.ensureStarted();
+  if (isSmokeTest) {
+    // Only report the supervisor's timing fields. Raw daemon logs may contain user data.
+    const startup = diag.logs.at(-1)?.match(
+      /^daemon (?:ready in|startup failed after) (\d+)ms \(.*?last_phase=([a-z0-9_]+)[,)]/i,
+    );
+    if (startup) console.info(`[smoke] startup_ms=${startup[1]} phase=${startup[2]}`);
+  }
   if (isSmokeTest && !diag.reachable) {
     console.error('ELECTRON_SMOKE_FAILED', diag.lastError ?? 'ea-daemon unreachable');
     supervisor.stop();

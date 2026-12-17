@@ -292,6 +292,12 @@ fn resolve_limits(config:&ProviderConfig,limits:&InferenceConfig,run:&Run,resume
 
 #[async_trait::async_trait]
 impl LlmClient for ScheduledLlmClient {
+    fn automatic_compaction(&self) -> bool {
+        self.pool.lock().unwrap().limits.automatic_compaction
+    }
+    fn conversation_memory_writes(&self) -> bool {
+        self.pool.lock().unwrap().limits.conversation_memory_writes
+    }
     fn max_task_segments(&self)->u32{self.pool.lock().unwrap().limits.max_task_segments.clamp(1,4)}
     fn effective_provider(&self,provider:&ProviderConfig,messages:&[LlmMessage],tools:&[ToolDefinition])->ProviderConfig {
         let run=Run::current().unwrap_or_else(||Run::new(Purpose::Main));

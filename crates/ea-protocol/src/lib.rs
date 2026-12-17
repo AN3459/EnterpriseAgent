@@ -169,6 +169,8 @@ impl Default for EnterpriseConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InferenceConfig {
+    pub automatic_compaction: bool,
+    pub conversation_memory_writes: bool,
     pub max_task_segments:u32,
     pub max_in_flight: u32,
     pub max_heavy_tasks_per_user: u32,
@@ -187,6 +189,8 @@ pub struct InferenceConfig {
 impl Default for InferenceConfig {
     fn default() -> Self {
         Self {
+            automatic_compaction: true,
+            conversation_memory_writes: true,
             max_task_segments:1,
             max_in_flight: 1,
             max_heavy_tasks_per_user: 1,
@@ -3012,6 +3016,12 @@ pub struct SharedReadResponse {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetSnapshot {
+    #[serde(default)]
+    pub previous_calls: u32,
+    #[serde(default)]
+    pub previous_generated: u64,
+    #[serde(default)]
+    pub summary_calls: u32,
     pub segment:u32,
     pub segment_limit:u32,
     pub calls:u32,

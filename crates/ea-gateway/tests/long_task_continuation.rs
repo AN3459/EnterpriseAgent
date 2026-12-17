@@ -53,3 +53,12 @@ async fn truncated_draft_continues_once() {
     assert_eq!(calls.len(), 2);
     assert!(calls[1].to_string().contains("incomplete draft"));
 }
+
+#[tokio::test]
+async fn malformed_action_never_executes() {
+    for args in ["", "{", "[]"] {
+        let (end,calls)=probe("inspect",1,move|_,_|frame(json!({"tool_calls":[{"index":0,"id":"half","type":"function","function":{"name":"read_file","arguments":args}}]}),Some("tool_calls"),true)).await;
+        assert!(matches!(end,TurnEndStatus::Failed{error} if error.contains("invalid_generation")));
+        assert_eq!(calls.len(), 1);
+    }
+}

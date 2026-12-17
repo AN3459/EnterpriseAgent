@@ -31,6 +31,19 @@ pub async fn run_series(
     segments: u32,
     script: impl Fn(usize, &Value) -> String + Send + Sync + 'static,
 ) -> (TurnEndStatus, Vec<Value>) {
+    with_policy(prompt, file_size, turns, ea_protocol::InferenceConfig {
+        max_task_segments: segments,
+        ..Default::default()
+    }, script).await
+}
+
+pub async fn with_policy(
+    prompt: &str,
+    file_size: usize,
+    turns: usize,
+    limits: ea_protocol::InferenceConfig,
+    script: impl Fn(usize, &Value) -> String + Send + Sync + 'static,
+) -> (TurnEndStatus, Vec<Value>) {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let observed = requests.clone();
     let script = Arc::new(script);
@@ -56,14 +69,8 @@ pub async fn run_series(
     let ws = tempfile::tempdir().unwrap();
     std::fs::write(ws.path().join("status.txt"), "v".repeat(file_size)).unwrap();
     let state = GatewayState::initialize(data.path().into(), None).unwrap();
-    if segments > 1 {
-        state
-            .inference_scheduler
-            .configure(ea_protocol::InferenceConfig {
-                max_task_segments: segments,
-                ..Default::default()
-            });
-    }
+    let segments = limits.max_task_segments;
+    state.inference_scheduler.configure(limits);
     if file_size <= 8000 {
         for n in 0..100 {
             std::fs::write(

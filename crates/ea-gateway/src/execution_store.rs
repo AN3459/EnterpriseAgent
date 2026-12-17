@@ -152,6 +152,24 @@ impl ExecutionStore {
         tx.execute("UPDATE desktop_requests SET state='quarantined' WHERE state IN ('reserving','active','releasing')",[])?;
         tx.execute("UPDATE desktop_hosts SET state='offline' WHERE state='ready'",[])?;
         tx.execute("UPDATE task_runs SET state='needs_review', revision=revision+1 WHERE state='queued' AND run_id IN (SELECT run_id FROM unresolved_computer_runs)",[])?;
+        // Only single, private, read-only tasks may resume automatically.
+        // Other lanes use their own fenced queue and reconciliation service.
+        tx.execute("UPDATE session_inputs AS i SET state='received',reason_code='recover_read_only'
+            WHERE state='consumed' AND consumed_step=0 AND run_id IS NOT NULL AND attachments_json='[]'
+              AND pending_attachment_count=0 AND created_at_ms>?1
+              AND NOT EXISTS(SELECT 1 FROM task_runs t WHERE t.run_id=i.run_id)
+              AND NOT EXISTS(SELECT 1 FROM session_input_attachments a WHERE a.session_id=i.session_id AND a.client_message_id=i.client_message_id)
+              AND NOT EXISTS(SELECT 1 FROM session_inputs j WHERE j.session_id=i.session_id AND j.server_seq<>i.server_seq AND (j.run_id=i.run_id OR j.server_seq>i.server_seq))
+              AND NOT EXISTS(SELECT 1 FROM task_action_receipts a WHERE a.run_id=i.run_id)
+              AND EXISTS(SELECT 1 FROM task_segments s WHERE s.session_id=i.session_id AND s.run_id=i.run_id AND s.root_run_id=i.run_id AND s.phase='returned' AND s.input_seq=i.server_seq
+                  AND s.segment_no BETWEEN 1 AND 4
+                  AND s.segment_no=(SELECT MAX(prev.segment_no) FROM task_segments prev WHERE prev.run_id=i.run_id)
+                  AND s.segment_no=(SELECT COUNT(*) FROM task_segments prev WHERE prev.run_id=i.run_id AND prev.session_id=i.session_id)
+                  AND NOT EXISTS(SELECT 1 FROM task_segments older WHERE older.run_id=i.run_id AND older.segment_no<s.segment_no AND older.phase<>'handoff'))",[now_ms()-3_600_000])?;
+        tx.execute("UPDATE session_inputs AS i SET state='received',reason_code='recover_unseen'
+            WHERE state='consumed' AND reason_code='claimed_before_snapshot' AND created_at_ms>?1
+              AND NOT EXISTS(SELECT 1 FROM task_runs t WHERE t.run_id=i.run_id)
+              AND NOT EXISTS(SELECT 1 FROM task_segments s WHERE s.run_id=i.run_id)",[now_ms()-3_600_000])?;
         tx.execute("UPDATE session_inputs SET reason_code='claimed_needs_review',state='rejected',updated_at_ms=? WHERE state='consumed' AND NOT EXISTS(SELECT 1 FROM task_runs t WHERE t.run_id=session_inputs.run_id AND t.state='queued')",[now_ms()])?;
         // Classify the entire restart batch before a text turn can claim later
         // attachments. Never invalidate unrelated messages in the same session.
@@ -774,7 +792,7 @@ impl ExecutionStore {
         for (client_message_id, server_seq, payload_json, attachments_json) in rows {
             tx.execute(
                 "UPDATE session_inputs
-                 SET state='consumed', consumed_step=?1, run_id=COALESCE(?2, run_id), updated_at_ms=?3
+                 SET state='consumed', reason_code=CASE WHEN ?1=0 AND ?2 IS NOT NULL THEN 'claimed_before_snapshot' ELSE reason_code END, consumed_step=?1, run_id=COALESCE(?2, run_id), updated_at_ms=?3
                  WHERE principal_id=?4 AND session_id=?5 AND client_message_id=?6",
                 params![step as i64, run_id, now, principal_id, session_id, client_message_id],
             )?;
@@ -1141,5 +1159,58 @@ impl ExecutionStore {
             params![event_key, next_attempt_ms],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod restart_contract {
+    use super::*;
+
+    #[tokio::test]
+    async fn restart_classifies_claims_and_checks_attachment_content() {
+        let dir=tempfile::tempdir().unwrap();
+        let state=crate::GatewayState::initialize(dir.path().into(),None).unwrap();
+        let actor="usr_alice";
+        let mut cases=Vec::new();
+        for (name,reason) in [("unseen","recover_unseen"),("read","recover_read_only"),("second","recover_read_only"),
+            ("dispatch","claimed_needs_review"),("file",""),("changed","attachment_revalidation_required")]{
+            let meta=state.create_session_for_agent(None,None,None,Some(ea_protocol::ProviderConfig::mock_default()),None,None,Some(actor.into()),None).await.unwrap();
+            let sid=&meta.session_id;
+            let files=if matches!(name,"file"|"changed"){
+                vec![ea_core::attachments::store(dir.path(),sid,"notes.txt",None,b"text").unwrap()]
+            }else{vec![]};
+            let run=ea_llm::Run::new(ea_llm::Purpose::Main);
+            let rid=run.context.run_id.to_string();
+            let payload=serde_json::from_value(json!({"prompt":name})).unwrap();
+            state.executions.record_session_input(actor,sid,name,None,None,&payload,&files,&[],SessionInputState::Received,Some(&rid),None).unwrap();
+            if name=="changed"{std::fs::write(&files[0].storage_path,b"fake").unwrap();}
+            if files.is_empty(){
+                let feed=state.build_input_feed(&meta);
+                feed.claim_pending(Some(&rid),0,Some(name)).unwrap();
+                if name=="second" {
+                    run.configure_segments(3);
+                    feed.record_segment(ea_core::session::SegmentRecord{
+                        task:name,root:rid.clone(),run:rid.clone(),revision:1,phase:"handoff",
+                        budget:&run.snapshot(),receipts:&Default::default(),
+                    }).unwrap();
+                    assert!(run.advance_segment(3));
+                }
+                if name!="unseen"{
+                    feed.record_segment(ea_core::session::SegmentRecord{
+                        task:name,root:rid.clone(),run:rid,revision:2,phase:if matches!(name,"read"|"second"){"returned"}else{"dispatch"},
+                        budget:&run.snapshot(),receipts:&Default::default(),
+                    }).unwrap();
+                }
+            }
+            cases.push((sid.clone(),name,reason));
+            state.sessions.get(sid).unwrap().shutdown();
+        }
+        drop(state);
+        let recovered=crate::GatewayState::initialize(dir.path().into(),None).unwrap();
+        for (sid,name,reason) in cases{
+            let record=recovered.executions.get_session_input(actor,&sid,name).unwrap().unwrap();
+            assert_eq!(record.reason_code.as_deref().unwrap_or(""),reason,"{name}");
+            assert_eq!(record.state,if matches!(name,"dispatch"|"changed"){SessionInputState::Rejected}else{SessionInputState::Received});
+        }
     }
 }

@@ -11,7 +11,7 @@ use std::time::Duration;
 use dashmap::DashMap;
 #[cfg(not(windows))]
 use ptyctl::pty::PtyConfig;
-use ptyctl::session::PtySession;
+use ptyctl::session::{PtySession,WaitCondition};
 #[cfg(not(windows))]
 use ptyctl::session::SessionConfig;
 use ptyctl::term::ScreenOpts;
@@ -82,8 +82,9 @@ impl PtySessionManager {
         {
             if let Some(cmd) = command.filter(|s| !s.trim().is_empty()) {
                 let line = format!("{cmd}\n");
+                let output=existing.subscribe();
                 existing.send_bytes(line.as_bytes()).await?;
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                await_screen_change(&existing,output).await?;
             }
             let snap = format_snapshot(id, &existing, 120).await;
             return Ok((id.to_string(), snap, false));
@@ -141,6 +142,7 @@ impl PtySessionManager {
             .get(pty_id)
             .map(|e| e.value().clone())
             .ok_or_else(|| anyhow::anyhow!("PTY session not found: {pty_id}"))?;
+        let output=sess.subscribe();
         if use_key_notation {
             sess.send_keys(input).await?;
         } else if append_newline && !input.ends_with('\n') && !input.ends_with('\r') {
@@ -148,7 +150,7 @@ impl PtySessionManager {
         } else {
             sess.send_bytes(input.as_bytes()).await?;
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        await_screen_change(&sess,output).await?;
         Ok(format_snapshot(pty_id, &sess, 120).await)
     }
 
@@ -177,6 +179,19 @@ impl PtySessionManager {
     pub fn kill(&self, pty_id: &str) -> bool {
         self.sessions.remove(pty_id).is_some()
     }
+}
+
+/// Subscribe before writing. The PTY broadcasts before the renderer feeds the
+/// grid, so a received frame alone is not a safe snapshot boundary.
+async fn await_screen_change(
+    session: &PtySession,
+    mut output: broadcast::Receiver<Vec<u8>>,
+) -> anyhow::Result<()> {
+    // Silent keys and applications with echo disabled still need a bounded return.
+    if tokio::time::timeout(Duration::from_secs(2), output.recv()).await.is_ok() {
+        session.wait_for(WaitCondition::StableMs(80), Duration::from_secs(1)).await?;
+    }
+    Ok(())
 }
 
 async fn format_snapshot(pty_id: &str, sess: &PtySession, max_lines: usize) -> String {

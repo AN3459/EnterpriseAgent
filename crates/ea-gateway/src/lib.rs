@@ -2983,7 +2983,7 @@ async fn capabilities_handler(
         "protocol_version": 2, "minimum_client_version": minimum,
         "negotiated_version": version.min(2),
         "continuous_chat_v1": true,
-        "protocol_features": ["continuous_chat_v1", "desktop_v1"],
+        "protocol_features": ["continuous_chat_v1", "desktop_v1", "task_progress_v1", "memory_isolation_v1"],
         "capabilities": state.agent_store.compute_capabilities(&caller),
         "features": cfg.enterprise,
         "primary_leader_agent_id":primary_leader,

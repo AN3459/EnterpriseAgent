@@ -58,6 +58,21 @@ async fn context_boundary() {
 }
 
 #[tokio::test]
+async fn disable_automatic_compaction_preserves_hard_window() {
+    let old: ea_protocol::InferenceConfig = serde_json::from_str("{}").unwrap();
+    assert!(old.automatic_compaction && old.conversation_memory_writes);
+    assert_eq!(old.max_task_segments, 1);
+    let (end, requests) = with_policy("read status", 8000, 1, ea_protocol::InferenceConfig {
+        automatic_compaction: false,
+        ..old
+    }, |n, _| next_file(n, true)).await;
+    assert!(matches!(end, TurnEndStatus::Failed {ref error} if error.contains("context")), "{end:?}");
+    assert!(!requests.is_empty() && requests.len() < 28);
+    assert!(requests.iter().all(|r| !r["messages"][0]["content"].to_string()
+        .contains("Summarize the ongoing")));
+}
+
+#[tokio::test]
 async fn summary_endpoint_matrix() {
     for summary in ["brief".to_owned(), String::new(), "x".repeat(8000)] {
         let empty = summary.is_empty();

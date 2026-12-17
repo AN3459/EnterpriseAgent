@@ -139,6 +139,7 @@ beforeEach(() => {
         patchUserRoleAndProfile: patchProfile,
         updateMyProfile,
         getBotMemoryDoc,
+        manageMemoryIsolation: vi.fn(),
         getBotSoulDoc: async () => ({ ...memory, doc_kind: 'soul', filename: 'SOUL.md' }),
         importPersonalMemoryDoc,
         listAgentConnectors: async () => ({ can_configure: true, connectors: [] }),
@@ -252,6 +253,16 @@ it('keeps notification preferences and admin lifecycle hooks without duplicate s
   expect(updateNotificationPreferences).toHaveBeenCalledTimes(1);
 
   await render(<SettingsModal key="security" initialSection="security" />);
+  const limit = get<HTMLSelectElement>('[data-testid="segment-limit"]');
+  expect(limit.value).toBe('1');
+  const controls = container.querySelectorAll<HTMLInputElement>('[data-testid="conversation-controls"] input');
+  expect([...controls].map(c => c.checked)).toEqual([true, true]);
+  await act(async () => controls[0]!.click());
+  expect([...controls].map(c => c.checked)).toEqual([false, true]);
+  await act(async () => controls[1]!.click());
+  expect([...controls].map(c => c.checked)).toEqual([false, false]);
+  expect(limit.value).toBe('1');
+  expect([...limit.options].map(o => o.value)).toEqual(['1','2','3','4']);
   expect(container.textContent).toContain(translate('zh-CN', 'settings.mcp.hooksTitle'));
   expect([...container.querySelectorAll('option')].map((option) => option.value)).toEqual(
     expect.arrayContaining(['PreToolUse', 'PostToolUse', 'SessionStart', 'Stop']),
@@ -677,6 +688,47 @@ it('renders missing usage separately from known tokens in each locale', async ()
     expect(container.textContent).toContain(text);
     for (const key of ['settings.models.studioUnavailable', 'settings.models.apiKeyHint', 'dialogs.upgradeClient'] as const) {
       expect(translate(locale, key)).not.toBe(key);
+    }
+  }
+});
+
+it('previews scoped candidates and sends only the selected revision for isolation and restore', async () => {
+  const call = vi.mocked(runtime.mainRpc.manageMemoryIsolation);
+  const entry = { id:'mem_example', isolated:false, reason:'legacy_flush' as const, updated_at_ms:1, revision:'v1' };
+  call.mockResolvedValueOnce([entry]).mockResolvedValueOnce([{...entry,isolated:true}]).mockResolvedValueOnce([entry]);
+  await render(<SoulMemoryDocModal agent={team} kind="memory" initialDoc={memory} onClose={()=>{}} />);
+  expect(call).not.toHaveBeenCalled();
+  await act(async()=>get<HTMLButtonElement>('[data-testid="memory-review"] button').click());
+  expect(call).toHaveBeenCalledWith({agentId:team.id,action:'preview'});
+  for (const action of ['isolate','restore']) {
+    await act(async()=>get<HTMLButtonElement>('.sand-review-row button').click());
+    expect(call).toHaveBeenLastCalledWith({agentId:team.id,action,id:entry.id,revision:entry.revision});
+  }
+  expect(container.textContent).not.toContain(entry.id);
+  await render(<SoulMemoryDocModal key="readonly" agent={team} kind="memory" initialDoc={{...memory,can_edit:false}} onClose={()=>{}} />);
+  expect(container.querySelector('[data-testid="memory-review"]')).toBeNull();
+});
+
+it('localizes budget, review, and operations details without leaving placeholder variables', () => {
+  for (const locale of SUPPORTED_LOCALES) {
+    for (const [key,args] of [
+      ['chat.usageWindow',{window:'32768',input:'1023',output:'4096'}],
+      ['chat.usageTitle',{pct:'43'}],
+      ['chat.continuing',{n:'3'}],
+      ['chat.usageTask',{n:'2',cap:'4',calls:'71',generated:'80001',summary:'351',unknown:'123'}],
+      ['settings.security.segmentLimit',{n:'2',tokens:'131072'}],
+      ['adminConsole.reliability',{continued:'14',paused:'23',pending:'39'}],
+    ] as const) {
+      const line=translate(locale,key,args);
+      expect(line).not.toMatch(/[{}]/);
+      for (const value of Object.values(args)) expect(line).toContain(value);
+    }
+    for(const key of ['chat.organizing','chat.checkResult','chat.limitReached','chat.interruptedWork',
+      'chat.memoryNotSaved','chat.storageFailed','brainDocs.review','brainDocs.reviewHint','brainDocs.restore',
+      'brainDocs.isolate','brainDocs.scan','brainDocs.reviewError','brainDocs.noCandidates','brainDocs.legacy',
+      'brainDocs.summaryCandidate','adminConsole.segmentCount','settings.security.segments',
+      'settings.security.automaticCompaction','settings.security.conversationWrites'] as const) {
+      expect(translate(locale,key)).not.toBe(key);
     }
   }
 });

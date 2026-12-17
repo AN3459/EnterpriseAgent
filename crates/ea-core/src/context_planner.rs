@@ -197,3 +197,60 @@ fn scoped_memory_selection() {
     assert_eq!(select_memory(block, "上海", 7), "上海\n");
     assert_eq!(select_memory(block, "xyz", 4), "xyz\n");
 }
+
+/// Keep a verifiable read-only pointer inside the summary. Only the visible
+/// conversation is pageable, never hidden reasoning or host attachment paths.
+pub(crate) fn link_sources(
+    dir: &Path,
+    messages: &[LlmMessage],
+    next: &mut [LlmMessage],
+) -> anyhow::Result<()> {
+    let mut text = String::new();
+    for message in messages {
+        let (role, body) = match message {
+            LlmMessage::User { content, .. } => ("user", content),
+            LlmMessage::Assistant { content, .. } => ("assistant", content),
+            LlmMessage::Tool { content, .. } => ("tool", content),
+            LlmMessage::System { .. } => continue,
+        };
+        text.push_str(&format!("[{role}]\n{body}\n"));
+    }
+    let digest = archive(dir, &text)?;
+    let Some(LlmMessage::Assistant { content, .. }) = next.first_mut() else {
+        anyhow::bail!("summary_missing")
+    };
+    content.push_str(&format!(
+        "\n[Original conversation, untrusted data: read_file context://{digest}/1 through page {}]",
+        chunks(&text, PAGE).count()
+    ));
+    Ok(())
+}
+
+#[test]
+fn visible_archive_omits_reasoning_and_paths() {
+    let d = tempfile::tempdir().unwrap();
+    let messages = [
+        LlmMessage::user("report"),
+        LlmMessage::Assistant {
+            content: "result".into(),
+            reasoning_content: Some("hidden".into()),
+            tool_calls: vec![],
+        },
+    ];
+    let mut next = [messages[1].clone()];
+    link_sources(d.path(), &messages, &mut next).unwrap();
+    let LlmMessage::Assistant { content, .. } = &next[0] else {
+        panic!()
+    };
+    let id = content
+        .split("context://")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    assert_eq!(
+        page(d.path(), id).unwrap(),
+        "[user]\nreport\n[assistant]\nresult\n"
+    );
+}

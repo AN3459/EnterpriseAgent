@@ -2777,6 +2777,13 @@ export const AdminConsolePanel: React.FC = () => {
                     </small>
                   </div>
                 )}
+                {opsOverview.reliability && (
+                  <div className="sand-admin-stat" data-testid="ops-reliability">
+                    <strong>{opsOverview.reliability.segments}</strong>
+                    <span>{t('adminConsole.segmentCount')}</span>
+                    <small>{t('adminConsole.reliability',{continued:String(opsOverview.reliability.continued),paused:String(opsOverview.reliability.paused),pending:String(opsOverview.reliability.unconfirmed)})}</small>
+                  </div>
+                )}
                 {opsOverview.bot_collab_health && (
                   <div className="sand-admin-stat" data-testid="ops-collab-health-card">
                     <strong>{opsOverview.bot_collab_health.open_conversations}</strong>

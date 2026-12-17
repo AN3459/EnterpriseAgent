@@ -542,7 +542,7 @@ async fn stage_c_tool_profiles_wire_enforcement_preview_rbac_and_restart() {
             .await
             .unwrap()
             .unwrap(),
-        TurnEndStatus::Completed
+        TurnEndStatus::Failed { error: "tool_verification_failed".into() }
     );
     let after_blocked = captures.lock().last().unwrap().clone();
     assert_eq!(after_blocked.raw_tools_bytes, first_cap.raw_tools_bytes);
@@ -866,7 +866,7 @@ async fn stage_c_tool_profiles_wire_enforcement_preview_rbac_and_restart() {
             .await
             .unwrap()
             .unwrap(),
-        TurnEndStatus::Completed
+        TurnEndStatus::Failed { error: "tool_verification_failed".into() }
     );
     let after_revoke = captures.lock().last().unwrap().clone();
     let revoked_reply = after_revoke

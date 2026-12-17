@@ -248,7 +248,7 @@ impl ToolExecOutcome{
         if let Some(s)=&self.computer_status{return *s!=ea_computer::Status::Verified;}
         let head=self.output.lines().next().unwrap_or("").to_ascii_lowercase();
         head.starts_with(&format!("{} error:",self.call.name)) ||
-            ["blocked","error:","memory_locked","invalid json arguments","file delivery failed:","office preview failed:","concurrent_modification:","permission denied","tool execution failed","memory store unavailable"].iter().any(|prefix|head.starts_with(prefix))
+            ["blocked","error:","memory_locked","invalid json arguments","file delivery failed:","office edit failed:","run_shell sandbox failure:","office preview failed:","concurrent_modification:","permission denied","tool execution failed","memory store unavailable"].iter().any(|prefix|head.starts_with(prefix))
     }
 }
 

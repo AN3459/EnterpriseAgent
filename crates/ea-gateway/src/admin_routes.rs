@@ -701,7 +701,17 @@ pub async fn get_admin_ops_overview(
         })
     };
 
+    let reliability=if caller.system_role.can_configure_system(){
+        Some(state.executions.db.lock().query_row(
+            "SELECT COUNT(*),COALESCE(SUM(segment_no>1),0),COALESCE(SUM(phase='paused'),0),
+              (SELECT COUNT(*) FROM task_action_receipts WHERE receipt_digest IS NULL)
+              FROM task_segments WHERE updated_at_ms>=?",[now-86_400_000],|r|Ok(serde_json::json!({
+                "segments":r.get::<_,i64>(0)?,"continued":r.get::<_,i64>(1)?,
+                "paused":r.get::<_,i64>(2)?,"unconfirmed":r.get::<_,i64>(3)?
+            }))).map_err(|_|(StatusCode::INTERNAL_SERVER_ERROR,"metrics unavailable".to_owned()))?)
+    }else{None};
     Ok(Json(serde_json::json!({
+        "reliability":reliability,
         "generated_at_ms": now,
         "draining": state.is_draining(),
         "inference_pool": {

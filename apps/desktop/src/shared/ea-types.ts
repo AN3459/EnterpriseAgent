@@ -35,6 +35,9 @@ export interface InferenceConfig {
   task_context_tokens: number;
   interactive_output_tokens: number;
   task_output_tokens: number;
+  automatic_compaction?: boolean;
+  conversation_memory_writes?: boolean;
+  max_task_segments?: number;
   max_pending: number;
   background_idle_only: boolean;
   mac_studio_preset?: ProviderConfig;
@@ -507,6 +510,7 @@ export interface AdminOpsOverview {
     needs_review: number;
     budget_exceeded: number;
   };
+  reliability?: {segments:number; continued:number; paused:number; unconfirmed:number} | null;
   bot_collab_health?: {
     open_conversations: number;
     escalated_conversations: number;
@@ -1063,7 +1067,19 @@ export interface Submission {
   op: Op;
 }
 
+export interface MemoryCandidate {
+  id: string;
+  revision: string;
+  updated_at_ms: number;
+  isolated: boolean;
+  reason: 'legacy_flush' | 'summary';
+}
+
 export interface TurnUsage {
+  effective_window?: number;
+  estimated_input?: number;
+  reserved_output?: number;
+  budget?: {segment:number; segment_limit:number; generated:number; calls:number; compression:number; unresolved:number};
   calls?: number;
   missing_usage_calls?: number;
   missing_cache_calls?: number;
