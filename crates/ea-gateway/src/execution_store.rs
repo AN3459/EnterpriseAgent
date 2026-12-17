@@ -140,6 +140,11 @@ impl ExecutionStore {
         tx.execute("UPDATE desktop_requests SET state='quarantined' WHERE state IN ('reserving','active','releasing')",[])?;
         tx.execute("UPDATE desktop_hosts SET state='offline' WHERE state='ready'",[])?;
         tx.execute("UPDATE task_runs SET state='needs_review', revision=revision+1 WHERE state='queued' AND run_id IN (SELECT run_id FROM unresolved_computer_runs)",[])?;
+        tx.execute("UPDATE session_inputs SET reason_code='claimed_needs_review',state='rejected',updated_at_ms=? WHERE state='consumed' AND NOT EXISTS(SELECT 1 FROM task_runs t WHERE t.run_id=session_inputs.run_id AND t.state='queued')",[now_ms()])?;
+        // Classify the entire restart batch before a text turn can claim later
+        // attachments. Never invalidate unrelated messages in the same session.
+        tx.execute("UPDATE session_inputs SET state='rejected',reason_code='attachment_revalidation_required',updated_at_ms=? WHERE state IN ('received','attached')
+            AND (attachments_json!='[]' OR pending_attachment_count>0 OR EXISTS(SELECT 1 FROM session_input_attachments a WHERE a.session_id=session_inputs.session_id AND a.principal_id=session_inputs.principal_id AND a.client_message_id=session_inputs.client_message_id AND a.state IN ('ready','uploading')))",[now_ms()])?;
         // Only never-started inputs are safe to replay. An interrupted write or a
         // lost approval channel needs reconciliation before any further execution.
         tx.execute("UPDATE task_runs SET state='needs_review', revision=revision+1, updated_at_ms=? WHERE state IN ('accepted','running','waiting_approval','waiting_child','verifying') OR (state='queued' AND deadline<=?)",params![now_ms(),now_ms()])?;

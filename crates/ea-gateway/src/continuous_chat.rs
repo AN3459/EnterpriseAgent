@@ -151,18 +151,18 @@ impl SessionInputFeed for GatewaySessionInputFeed {
         run_id: Option<&str>,
         step: u32,
         skip_client_message_id: Option<&str>,
-    ) -> ClaimedInputBatch {
+    ) -> anyhow::Result<ClaimedInputBatch> {
         let Some(state) = self.state.upgrade() else {
-            return ClaimedInputBatch::default();
+            return Ok(ClaimedInputBatch::default());
         };
         let principal = self.principal_id();
         if principal.is_empty() {
-            return ClaimedInputBatch::default();
+            return Ok(ClaimedInputBatch::default());
         }
         state
             .executions
             .claim_unconsumed_inputs(&self.session_id, &principal, run_id, step, skip_client_message_id)
-            .unwrap_or_default()
+
     }
 
     fn try_finish_or_claim(
@@ -170,8 +170,8 @@ impl SessionInputFeed for GatewaySessionInputFeed {
         run_id: Option<&str>,
         step: u32,
         allow_continue: bool,
-    ) -> Option<ClaimedInputBatch> {
-        let state = self.state.upgrade()?;
+    ) -> anyhow::Result<Option<ClaimedInputBatch>> {
+        let state = self.state.upgrade().ok_or_else(||anyhow::anyhow!("gateway_closed"))?;
         let mut guard = self.hub.lock.lock();
         let principal = guard
             .as_ref()
@@ -202,27 +202,27 @@ impl SessionInputFeed for GatewaySessionInputFeed {
                     workspace_ok && dept_ok && agent_ok
                 });
 
-            if still_authorized
-                && let Ok(batch) = state.executions.claim_unconsumed_inputs(
+            anyhow::ensure!(still_authorized,"access_revoked");
+            let batch = state.executions.claim_unconsumed_inputs(
                     &self.session_id,
                     &principal,
                     run_id,
                     step,
                     None,
-                )
-                && !batch.is_empty()
+                )?;
+            if !batch.is_empty()
             {
-                return Some(batch);
+                return Ok(Some(batch));
             }
         }
 
         if !principal.is_empty() {
-            let _ = state
+            state
                 .executions
-                .complete_session_inputs_for_run(&self.session_id, &principal, run_id);
+                .complete_session_inputs_for_run(&self.session_id, &principal, run_id)?;
         }
         *guard = None;
-        None
+        Ok(None)
     }
 
     fn invalidate_pending_approvals(&self, reason: &str) -> Vec<String> {
@@ -235,7 +235,7 @@ impl SessionInputFeed for GatewaySessionInputFeed {
             .unwrap_or_default()
     }
 
-    fn on_turn_aborted(&self, _run_id: Option<&str>, cancelled: bool) {
+    fn on_turn_aborted(&self, run_id: Option<&str>, cancelled: bool) {
         let Some(state) = self.state.upgrade() else {
             return;
         };
@@ -245,6 +245,15 @@ impl SessionInputFeed for GatewaySessionInputFeed {
             .map(|r| r.principal_id.clone())
             .unwrap_or_else(|| self.fallback_principal_id.clone());
         *guard = None;
+        if !principal.is_empty() && let Some(run)=run_id {
+            // The model may already have observed these messages. Keep the payload
+            // for review without silently dispatching the action a second time.
+            if let Err(err)=state.executions.db.lock().execute(
+                "UPDATE session_inputs SET state=?1,reason_code=?2,updated_at_ms=?3 WHERE session_id=?4 AND principal_id=?5 AND run_id=?6 AND state='consumed'",
+                rusqlite::params![if cancelled{"cancelled"}else{"rejected"},if cancelled{"stopped"}else{"claimed_needs_review"},ea_protocol::now_ms(),self.session_id,principal,run]){
+                tracing::error!(%err,"input disposition failed");
+            }
+        }
         if cancelled && !principal.is_empty() {
             let _ = state
                 .executions

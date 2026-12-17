@@ -75,9 +75,81 @@ impl Ledger {
 struct Budget {
     calls: u32,
     generated: u64,
+    compression: u64,
+    summary_calls: u32,
+    unresolved: u64,
     retries: u32,
     children: HashSet<Uuid>,
 }
+pub(crate) struct Reservation {
+    run: Run,
+    amount: u64,
+    observation: Option<Arc<Mutex<Observation>>>,
+    simulated: Option<u64>,
+}
+
+impl Reservation {
+    pub fn complete(&mut self, response: &LlmResponse) {
+        self.simulated = Some(response.usage.completion_tokens);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let obs = self
+            .observation
+            .as_ref()
+            .map(|o| o.lock().unwrap_or_else(|e| e.into_inner()));
+        let sent = obs.as_ref().map_or(0, |o| o.attempts);
+        let measured = obs.as_ref().and_then(|o| o.actual);
+        let bytes = obs.as_ref().map_or(0, |o| o.bytes);
+        let unreported = sent > 0 && measured.is_none();
+        let charge = if sent == 0 {
+            self.simulated.unwrap_or(0)
+        } else {
+            measured.unwrap_or_else(|| {
+                if bytes == 0 {
+                    self.amount
+                } else {
+                    bytes.min(self.amount)
+                }
+            })
+        };
+        let pending = if unreported {
+            self.amount.saturating_sub(charge)
+        } else {
+            0
+        };
+        let mut b = self
+            .run
+            .root
+            .budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        b.unresolved = b.unresolved.saturating_add(pending);
+        let refund_call = sent == 0 && self.simulated.is_none();
+        if self.run.context.purpose == Purpose::Compression {
+            b.compression = b
+                .compression
+                .saturating_sub(self.amount)
+                .saturating_add(charge);
+            if refund_call {
+                b.summary_calls = b.summary_calls.saturating_sub(1);
+            }
+        } else {
+            b.generated = b
+                .generated
+                .saturating_sub(self.amount)
+                .saturating_add(charge);
+            if refund_call {
+                b.calls = b.calls.saturating_sub(1);
+            }
+        }
+        tracing::info!(call_id=%self.run.context.call_id, sent, reserved=self.amount, charge, pending,
+            unreported, refund_call, "generation reservation closed");
+    }
+}
+
 struct Root {
     budget: Mutex<Budget>,
     cancel: tokio_util::sync::CancellationToken,
@@ -184,7 +256,12 @@ impl Run {
         let end = self.root.start + std::time::Duration::from_secs(3600);
         self.context.deadline.map_or(end, |d| d.min(end))
     }
-    pub(crate) fn reserve(&self, tokens: &mut u32, max_children: u32) -> Result<(), LlmError> {
+    pub(crate) fn reserve(
+        &self,
+        tokens: &mut u32,
+        max_children: u32,
+    ) -> Result<Reservation, LlmError> {
+        let observation = CALL.try_with(Arc::clone).ok();
         let mut b = self.root.budget.lock().unwrap();
         if self.depth > 4 {
             return Err(LlmError::Budget("depth"));
@@ -199,33 +276,40 @@ impl Run {
             }
             b.children.insert(self.context.run_id);
         }
-        if b.calls >= 64 {
+        let summary = self.context.purpose == Purpose::Compression;
+        if b.unresolved >= 262144 {
+            return Err(LlmError::Budget("unresolved_usage"));
+        }
+        let (calls, cap, remaining) = if summary {
+            (
+                b.summary_calls,
+                8,
+                8192u64.saturating_sub(b.compression).min(1024),
+            )
+        } else {
+            (b.calls, 64, 65536u64.saturating_sub(b.generated))
+        };
+        if calls >= cap {
             return Err(LlmError::Budget("calls"));
         }
-        *tokens = (*tokens).min(65536u64.saturating_sub(b.generated) as u32);
+        *tokens = (*tokens).min(remaining as u32);
         if *tokens == 0 {
             return Err(LlmError::Budget("generation"));
         }
-        b.calls += 1;
-        b.generated += u64::from(*tokens);
-        Ok(())
-    }
-    pub(crate) fn settle(&self, reserved: u32, actual: u64) {
-        // An interrupted or unreported stream retains its reservation.
-        if CALL
-            .try_with(|c| {
-                let o = c.lock().unwrap();
-                o.attempts > 0 && !o.reported
-            })
-            .unwrap_or(false)
-        {
-            return;
+        let amount = u64::from(*tokens);
+        if summary {
+            b.compression += amount;
+            b.summary_calls += 1;
+        } else {
+            b.generated += amount;
+            b.calls += 1;
         }
-        let mut b = self.root.budget.lock().unwrap();
-        b.generated = b
-            .generated
-            .saturating_sub(reserved.into())
-            .saturating_add(actual);
+        Ok(Reservation {
+            run: self.clone(),
+            amount,
+            observation,
+            simulated: None,
+        })
     }
     pub fn begin_evidence(&self, turn_id: &str, baseline: Option<String>) {
         self.local.lock().unwrap().evidence = ea_protocol::RunEvidence {
@@ -278,6 +362,9 @@ pub(crate) struct Observation {
     text: Option<i64>,
     tool: Option<i64>,
     reported: bool,
+    actual: Option<u64>,
+    bytes: u64,
+    prompt: u64,
     cached: bool,
 }
 
@@ -306,6 +393,10 @@ pub(crate) fn sent() -> Result<(), LlmError> {
 pub(crate) fn reported(usage: &serde_json::Value) {
     let _ = CALL.try_with(|cell| {
         let mut obs = cell.lock().unwrap();
+        if let Some(actual) = usage["completion_tokens"].as_u64() {
+            obs.actual = Some(actual.max(obs.actual.unwrap_or(0)));
+        }
+        obs.prompt = obs.prompt.max(usage["prompt_tokens"].as_u64().unwrap_or(0));
         obs.reported |= usage["prompt_tokens"].is_u64() && usage["completion_tokens"].is_u64();
         obs.cached |= usage["prompt_cache_hit_tokens"].is_u64()
             || usage["prompt_tokens_details"]["cached_tokens"].is_u64();
@@ -317,9 +408,10 @@ pub(crate) enum Fragment {
     Text,
     Tool,
 }
-pub(crate) fn fragment(kind: Fragment) {
+pub(crate) fn fragment(kind: Fragment, bytes: usize) {
     let _ = CALL.try_with(|cell| {
         let mut obs = cell.lock().unwrap();
+        obs.bytes = obs.bytes.saturating_add(bytes as u64);
         match kind {
             Fragment::Reasoning => &mut obs.reasoning,
             Fragment::Text => &mut obs.text,
@@ -348,6 +440,15 @@ impl Guard {
             completion_tokens: r.usage.completion_tokens,
             cached_tokens: r.usage.cached_tokens.min(r.usage.prompt_tokens),
         });
+        let step = if obs.reported {
+            Some(StepUsage {
+                prompt_tokens: obs.prompt,
+                completion_tokens: obs.actual.unwrap_or(0),
+                cached_tokens: step.map_or(0, |v| v.cached_tokens),
+            })
+        } else {
+            step
+        };
         let cached = step.is_some() && (obs.attempts == 0 || obs.cached);
         for ledger in [&self.run.root.ledger, self.run.local.as_ref()] {
             ledger
@@ -452,5 +553,50 @@ mod tests {
         }
         assert_eq!(ledger.usage.calls, 1);
         assert_eq!(ledger.usage.missing_usage_calls, 1);
+    }
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::*;
+    #[test]
+    fn generation_boundary_drop_and_compression_are_independent() {
+        let r = Run::new(Purpose::Main);
+        let mut n = 65535;
+        let mut first = r.reserve(&mut n, 4).unwrap();
+        let mut last = 4096;
+        let final_token = r.reserve(&mut last, 4).unwrap();
+        assert_eq!(last, 1);
+        assert!(matches!(
+            r.reserve(&mut 1, 4),
+            Err(LlmError::Budget("generation"))
+        ));
+        let mut summary = r.clone();
+        summary.context.purpose = Purpose::Compression;
+        let mut cap = 4096;
+        let _summary = summary.reserve(&mut cap, 4).unwrap();
+        assert_eq!(cap, 1024);
+        drop(final_token);
+        first.simulated = Some(17);
+        drop(first);
+        let b = r.root.budget.lock().unwrap();
+        assert_eq!((b.generated, b.calls, b.compression), (17, 1, 1024));
+    }
+    #[tokio::test]
+    async fn cancellation_with_repeated_usage_settles_once() {
+        let r = Run::new(Purpose::Main);
+        let result = r
+            .scope(measure(Purpose::Main, &[], async {
+                let _hold = Run::current().unwrap().reserve(&mut 4096, 4)?;
+                sent()?;
+                for _ in 0..2 {
+                    reported(&serde_json::json!({"prompt_tokens":8,"completion_tokens":12}));
+                }
+                Err(LlmError::Cancelled)
+            }))
+            .await;
+        assert!(result.is_err());
+        assert_eq!(r.total().completion_tokens, 12);
+        assert_eq!(r.root.budget.lock().unwrap().generated, 12);
     }
 }

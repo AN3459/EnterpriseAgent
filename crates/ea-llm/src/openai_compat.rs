@@ -562,6 +562,8 @@ impl LlmClient for OpenAiCompatClient {
         let mut think_splitter = ThinkTagSplitter::new();
         let mut doom_loop = LocalDoomLoopDetector::new();
 
+        let mut done=false;
+        let mut finish=None;
         loop {
             let next_event = tokio::select! {
                 _ = cancel.cancelled() => return Err(LlmError::Cancelled),
@@ -573,6 +575,7 @@ impl LlmClient for OpenAiCompatClient {
             let ev = ev.map_err(|e| LlmError::Transport(format!("SSE error: {e}")))?;
             let data = ev.data.trim();
             if data == "[DONE]" {
+                done=true;
                 break;
             }
             if data.is_empty() {
@@ -607,6 +610,10 @@ impl LlmClient for OpenAiCompatClient {
             let Some(choice) = val.get("choices").and_then(|c| c.get(0)) else {
                 continue;
             };
+            if let Some(reason)=choice.get("finish_reason").and_then(Value::as_str){
+                if finish.as_deref().is_some_and(|prior|prior!=reason){return Err(LlmError::Protocol("conflicting_finish".into()));}
+                finish=Some(reason.to_owned());
+            }
             let Some(delta) = choice.get("delta") else {
                 continue;
             };
@@ -616,7 +623,7 @@ impl LlmClient for OpenAiCompatClient {
                 .find(|value| !value.is_empty())
             {
                 full_reasoning.push_str(rc);
-                crate::accounting::fragment(crate::accounting::Fragment::Reasoning);
+                crate::accounting::fragment(crate::accounting::Fragment::Reasoning, rc.len());
                 let _ = chunk_tx.send(StreamChunk::Reasoning(rc.to_string()));
             }
 
@@ -626,12 +633,12 @@ impl LlmClient for OpenAiCompatClient {
                 let (r_parts, t_parts) = think_splitter.push(txt);
                 for r in r_parts {
                     full_reasoning.push_str(&r);
-                    crate::accounting::fragment(crate::accounting::Fragment::Reasoning);
+                    crate::accounting::fragment(crate::accounting::Fragment::Reasoning, r.len());
                     let _ = chunk_tx.send(StreamChunk::Reasoning(r));
                 }
                 for t in t_parts {
                     full_content.push_str(&t);
-                    crate::accounting::fragment(crate::accounting::Fragment::Text);
+                    crate::accounting::fragment(crate::accounting::Fragment::Text, t.len());
                     let _ = chunk_tx.send(StreamChunk::Text(t.clone()));
                     if doom_loop.push_delta(&t) {
                         let note = "\n\n[Generation stopped: repetitive output loop detected.]";
@@ -647,7 +654,7 @@ impl LlmClient for OpenAiCompatClient {
 
             if let Some(tc_arr) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                 for tc in tc_arr {
-                    crate::accounting::fragment(crate::accounting::Fragment::Tool);
+                    crate::accounting::fragment(crate::accounting::Fragment::Tool, tc.to_string().len());
                     let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                     let entry = tool_calls.entry(idx).or_default();
                     if let Some(id) = tc.get("id").and_then(|v| v.as_str())
@@ -670,15 +677,26 @@ impl LlmClient for OpenAiCompatClient {
         let (r_tail, t_tail) = think_splitter.finish();
         for r in r_tail {
             full_reasoning.push_str(&r);
-            crate::accounting::fragment(crate::accounting::Fragment::Reasoning);
+            crate::accounting::fragment(crate::accounting::Fragment::Reasoning, r.len());
             let _ = chunk_tx.send(StreamChunk::Reasoning(r));
         }
         for t in t_tail {
             full_content.push_str(&t);
-            crate::accounting::fragment(crate::accounting::Fragment::Text);
+            crate::accounting::fragment(crate::accounting::Fragment::Text, t.len());
             let _ = chunk_tx.send(StreamChunk::Text(t));
         }
 
+        match finish.as_deref() {
+            Some("length") => return Err(LlmError::Protocol(if tool_calls.is_empty() {"output_truncated"} else {"tool_arguments_truncated"}.into())),
+            Some("tool_calls") if tool_calls.is_empty()=>return Err(LlmError::Protocol("missing_tool_call".into())),
+            Some("stop" | "tool_calls")=>{},
+            None if done=>{},
+            None=>return Err(LlmError::Protocol("incomplete_stream".into())),
+            _=>return Err(LlmError::Protocol("generation_blocked".into())),
+        }
+        if doom_loop.triggered || tool_calls.values().any(|tc|tc.name.is_empty() || (!tc.arguments.trim().is_empty() && !serde_json::from_str::<Value>(&tc.arguments).is_ok_and(|args|args.is_object()))) {
+            return Err(LlmError::Protocol("invalid_generation".into()));
+        }
         let finalized_calls: Vec<ToolCallSpec> = tool_calls
             .into_values()
             .enumerate()

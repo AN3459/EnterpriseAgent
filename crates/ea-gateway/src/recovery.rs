@@ -49,10 +49,13 @@ impl GatewayState {
                             let _ = self.executions.cancel_unconsumed_inputs_for_session(&sid, &pid);
                             continue;
                         }
-                        let has_attachments = serde_json::from_str::<Vec<ea_protocol::AttachmentRef>>(&atts_json)
-                            .is_ok_and(|v| !v.is_empty());
+                        let has_attachments = !serde_json::from_str::<Vec<ea_protocol::AttachmentRef>>(&atts_json)
+                            .is_ok_and(|v| v.is_empty());
                         if has_attachments {
-                            let _ = self.executions.cancel_unconsumed_inputs_for_session(&sid, &pid);
+                            self.executions.db.lock().execute(
+                                "UPDATE session_inputs SET state='rejected', reason_code='attachment_revalidation_required', updated_at_ms=? WHERE session_id=? AND principal_id=? AND client_message_id=? AND state IN ('received','attached')",
+                                rusqlite::params![ea_protocol::now_ms(),sid,pid,mid])?;
+                            seen_pairs.remove(&(sid.clone(),pid.clone()));
                             continue;
                         }
                         if let Some(handle) = self.ensure_session_loaded(&sid).await {

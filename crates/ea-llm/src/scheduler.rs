@@ -340,10 +340,10 @@ impl LlmClient for ScheduledLlmClient {
             result=async {
                 let messages=fit(&provider,messages,tools)?;
                 let _permit=self.acquire(&run,class).await?;
-                run.reserve(&mut provider.max_output_tokens,limits.max_subagents_per_task)?;
+                let mut reservation=run.reserve(&mut provider.max_output_tokens,limits.max_subagents_per_task)?;
                 let result=self.inner.complete_streaming(&provider,&messages,tools,tx,stream_cancel).await;
                 if let Ok(response)=&result{
-                    run.settle(provider.max_output_tokens,response.usage.completion_tokens);
+                    reservation.complete(response);
                 }
                 result
             }=>result,

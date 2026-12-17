@@ -589,12 +589,12 @@ async fn user_scope_isolation_batch_promote_counters_and_team_migration_e2e() {
 }
 
 #[tokio::test]
-async fn pre_compaction_flush_dream_consolidation_and_watch_invalidation_e2e() {
+async fn compaction_without_implicit_writes_dream_consolidation_and_watch_invalidation_e2e() {
     let data = tempfile::tempdir().unwrap();
     let state = mock_state(data.path());
     let (client, base) = start_server(state.clone()).await;
 
-    // Pre-compaction flush writes a durable preference into the caller's User scope.
+    // Conversation text and summaries must not silently become durable facts.
     let session = session_for(&client, &base, "agt_team_sec_fixer", ALICE).await;
     let secret_fact = "Always verify migration rollback steps before deploy";
     submit(
@@ -602,7 +602,7 @@ async fn pre_compaction_flush_dream_consolidation_and_watch_invalidation_e2e() {
         &base,
         &session.session_id,
         ALICE,
-        json!({ "type": "user_turn", "prompt": format!("Decision: {secret_fact}") }),
+        json!({ "type": "user_turn", "prompt": format!("## Brief decision context\n{secret_fact}") }),
     )
     .await;
     wait_for_completion(data.path(), &session.session_id).await;
@@ -620,7 +620,7 @@ async fn pre_compaction_flush_dream_consolidation_and_watch_invalidation_e2e() {
         .memory_store
         .list_for_context_scoped(None, Some("agt_team_sec_fixer"), Some("usr_alice"), 100)
         .unwrap();
-    assert!(flushed.iter().any(|m| m.content.contains("Always verify migration")));
+    assert!(!flushed.iter().any(|m| m.content.contains("Always verify migration")));
 
     client
         .post(format!("{base}/api/memories"))
@@ -633,6 +633,8 @@ async fn pre_compaction_flush_dream_consolidation_and_watch_invalidation_e2e() {
         .await
         .unwrap();
 
+    let explicit=state.memory_store.list_for_context_scoped(None,Some("agt_team_sec_fixer"),Some("usr_alice"),100).unwrap();
+    assert_eq!(explicit.iter().filter(|m|m.content=="Team must run the release checklist").count(),1);
     let initial: Value = client
         .get(format!("{base}/api/agents/agt_team_sec_fixer/memory-summary"))
         .header(ALICE.0, ALICE.1)

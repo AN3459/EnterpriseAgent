@@ -1191,13 +1191,15 @@ async fn restart_recovery_resumes_only_unconsumed_session_inputs() {
             .unwrap();
         sess_id = meta.session_id.clone();
 
-        // Seed 3 session_inputs rows in DB: 1 consumed, 1 cancelled, 1 received (unconsumed)
+        // Mixed restart batch: only text with no previous claim is safe to resume.
         let db = Connection::open(tmp.path().join("enterprise_agent.db")).unwrap();
         let p_json = |txt: &str| json!({ "prompt": txt }).to_string();
         for (mid, seq, state_str, txt) in [
             ("c1", 1, "completed", "ALREADY_DONE"),
             ("c2", 2, "cancelled", "WAS_CANCELLED"),
             ("r3", 3, "received", "NEEDS_RECOVERY"),
+            ("r4", 4, "consumed", "CLAIMED_NO_RECEIPT"),
+            ("r5", 5, "attached", "PENDING_UPLOAD"),
         ] {
             db.execute(
                 "INSERT INTO session_inputs(
@@ -1209,6 +1211,7 @@ async fn restart_recovery_resumes_only_unconsumed_session_inputs() {
             )
             .unwrap();
         }
+        db.execute("UPDATE session_inputs SET pending_attachment_count=1 WHERE client_message_id='r5'",[]).unwrap();
     }
 
     // Boot fresh GatewayState on the same directory and start background recovery
@@ -1224,6 +1227,10 @@ async fn restart_recovery_resumes_only_unconsumed_session_inputs() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].user_messages, vec!["NEEDS_RECOVERY"]);
 
+    let db=Connection::open(tmp.path().join("enterprise_agent.db")).unwrap();
+    for (mid,reason) in [("r4","claimed_needs_review"),("r5","attachment_revalidation_required")] {
+        assert_eq!(db.query_row("SELECT reason_code FROM session_inputs WHERE client_message_id=? AND state='rejected'",[mid],|r|r.get::<_,String>(0)).unwrap(),reason);
+    }
     // Wait briefly to confirm completed/cancelled inputs were NOT replayed
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(llm2.recorded.lock().await.len(), 1);

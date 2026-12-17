@@ -150,6 +150,12 @@ def select_related_targets(repo_root: Path, meta: dict[str, Any]) -> dict[str, A
         if norm.startswith("scripts/"):
             continue
 
+        if norm.startswith(("crates/ea-llm/src/", "crates/ea-core/src/context", "crates/ea-core/src/session",
+                            "crates/ea-extensions/src/memory", "crates/ea-gateway/src/execution_store",
+                            "crates/ea-gateway/src/continuous_chat", "crates/ea-gateway/src/recovery")):
+            affected_pkgs.update(["ea-llm", "ea-core", "ea-gateway"])
+            gateway_tests.update(["context_planning", "inference_accounting", "continuous_chat",
+                                  "durable_run_recovery", "soul_memory", "group_boro_and_brain_docs"])
         if (norm.startswith(("apps/mac-bridge/", "workers/browser/", "deploy/mac-bridge", "deploy/browser-worker", "deploy/desktop-pilot",
                              "crates/ea-computer/", "crates/ea-gateway/src/desktop",
                              "crates/ea-gateway/tests/desktop", "crates/ea-policy/src/computer",

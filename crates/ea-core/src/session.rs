@@ -89,13 +89,13 @@ pub trait SessionInputFeed: Send + Sync {
         run_id: Option<&str>,
         step: u32,
         skip_client_message_id: Option<&str>,
-    ) -> ClaimedInputBatch;
+    ) -> anyhow::Result<ClaimedInputBatch>;
     fn try_finish_or_claim(
         &self,
         run_id: Option<&str>,
         step: u32,
         allow_continue: bool,
-    ) -> Option<ClaimedInputBatch>;
+    ) -> anyhow::Result<Option<ClaimedInputBatch>>;
     fn invalidate_pending_approvals(&self, reason: &str) -> Vec<String>;
     fn on_turn_aborted(&self, run_id: Option<&str>, cancelled: bool) {
         let _ = (run_id, cancelled);
@@ -469,7 +469,7 @@ impl SessionHandle {
         }
 
         let history_path = session_dir.join("history.json");
-        let initial_history = load_session_history(&history_path);
+        let initial_history = load_session_history(&history_path)?;
         let live_history = Arc::new(RwLock::new(initial_history.clone()));
         let (chat_ev_tx, mut chat_ev_rx) = mpsc::unbounded_channel();
         let chat_state = ChatStateActor::spawn(
@@ -1211,7 +1211,10 @@ async fn run_session_actor(
                     tool_calls: vec![],
                 });
                 sync_history_state(&history, &live_history, &chat_state);
-                save_session_history(&history_path, &history);
+                if save_session_history(&history_path,&history).is_err(){
+                    (emit)(EventMsg::Error{message:"history_write_failed".into()});
+                    continue;
+                }
                 continue;
             }
         };
@@ -1280,23 +1283,6 @@ async fn run_session_actor(
                 run.context.agent_id = snapshot.agent_id;
                 let prov = snapshot.provider;
                 let cancel = lifetime.child_token();
-                if let Some(memory) = &memory_store {
-                    let snapshot = meta.lock().clone();
-                    crate::context::flush_memories_before_compaction(
-                        &history,
-                        memory,
-                        &memory_workspace_cwd,
-                        snapshot.agent_id.as_deref(),
-                        snapshot.caller_id.as_deref(),
-                        review_store.as_deref(),
-                        caller_can_manage_agent,
-                        &snapshot.session_id,
-                        &memory_write_policy,
-                    );
-                    if let Some(notify) = &state_change_notifier {
-                        notify(snapshot.agent_id.as_deref().unwrap_or("*"), &["memoryFacts", "teamSummary", "memoryDoc"]);
-                    }
-                }
                 if let Some((before, after, summary, compacted)) =
                     run.scope(maybe_compact_history_with_archive(
                         true,
@@ -1312,7 +1298,10 @@ async fn run_session_actor(
                         tracing::debug!(error = %err, "failed to archive compacted segment");
                     }
                     sync_history_state(&history, &live_history, &chat_state);
-                    save_session_history(&history_path, &history);
+                    if save_session_history(&history_path,&history).is_err(){
+                    (emit)(EventMsg::Error{message:"history_write_failed".into()});
+                    continue;
+                }
                     (emit)(EventMsg::ContextCompacted {
                         before_tokens: before,
                         after_tokens: after,
@@ -1356,7 +1345,10 @@ async fn run_session_actor(
                     tool_calls: vec![],
                 });
                 sync_history_state(&history, &live_history, &chat_state);
-                save_session_history(&history_path, &history);
+                if save_session_history(&history_path,&history).is_err(){
+                    (emit)(EventMsg::Error{message:"history_write_failed".into()});
+                    continue;
+                }
                 (emit)(EventMsg::TurnCompleted {
                     turn_id,
                     usage: TurnUsage::default(),
@@ -1502,7 +1494,7 @@ async fn run_session_actor(
                 };
                 let mut context_pct = 0;
                 let mut workspace_touched = false;
-                let mut end_status = TurnEndStatus::Completed;
+                let mut end_status = TurnEndStatus::Failed{error:LlmError::Budget("steps").to_string()};
                 tracing::debug!(model=%provider.model,template_version=%template_version,schema_hash=%schema_hash_hex,"session tool prefix");
 
                 let request_approval: ApprovalWaiterFn = {
@@ -1639,10 +1631,12 @@ async fn run_session_actor(
                         let skip_id = (step == 0)
                             .then_some(initial_client_turn_id.as_deref())
                             .flatten();
-                        let batch = feed.claim_pending(run_id_str.as_deref(), step as u32, skip_id);
+                        let Ok(batch) = feed.claim_pending(run_id_str.as_deref(), step as u32, skip_id) else {
+                            end_status=TurnEndStatus::Failed{error:"input_claim_failed".into()};break;
+                        };
                         if !batch.is_empty() {
                             if !batch.inputs.is_empty() {
-                                max_steps = (step + 16).min(128);
+                                max_steps = extended_steps(max_steps,step);
                             }
                             apply_claimed_batch(
                                 &batch,
@@ -1657,20 +1651,6 @@ async fn run_session_actor(
                     }
                     sync_history_state(&history, &live_history, &chat_state);
 
-                    // Silently auto-compact when crossing 72% context window and persist right away.
-                    if let Some(memory) = &memory_store {
-                        crate::context::flush_memories_before_compaction(
-                            &history,
-                            memory,
-                            &memory_workspace_cwd,
-                            agent_id_snap.as_deref(),
-                            turn_caller_id.as_deref(),
-                            review_store.as_deref(),
-                            caller_can_manage_agent,
-                            &session_id,
-                            &memory_write_policy,
-                        );
-                    }
                     let mut input=provider.clone();
                     input.max_output_tokens=0;
                     let serialized=ea_llm::scheduler::estimate(&input,&history,&tools_schema)+bootstrap.len().div_ceil(3) as u64;
@@ -1689,7 +1669,10 @@ async fn run_session_actor(
                             tracing::debug!(error = %err, "failed to archive compacted segment");
                         }
                         sync_history_state(&history, &live_history, &chat_state);
-                        save_session_history(&history_path, &history);
+                        if save_session_history(&history_path,&history).is_err(){
+                    (emit)(EventMsg::Error{message:"history_write_failed".into()});
+                    continue;
+                }
                         (emit)(EventMsg::ContextCompacted {
                             before_tokens: before,
                             after_tokens: after,
@@ -1875,6 +1858,12 @@ async fn run_session_actor(
                             break;
                         }
                         Err(e) => {
+                            let partial=std::mem::take(&mut *partial_text.lock());
+                            if !partial.is_empty(){
+                                history.push(LlmMessage::Assistant{content:partial,reasoning_content:None,tool_calls:vec![]});
+                                sync_history_state(&history,&live_history,&chat_state);
+                            }
+                            if matches!(&e,LlmError::Protocol(reason) if reason.ends_with("truncated")){run.mark_truncated();}
                             end_status = TurnEndStatus::Failed {
                                 error: e.to_string(),
                             };
@@ -1906,16 +1895,23 @@ async fn run_session_actor(
                     sync_history_state(&history, &live_history, &chat_state);
 
                     if calls.is_empty() {
+                        if cancel.is_cancelled(){end_status=TurnEndStatus::Interrupted;break;}
+                        if save_session_history(&history_path,&history).is_err(){
+                            end_status=TurnEndStatus::Failed{error:"history_write_failed".into()};break;
+                        }
                         if !cancel.is_cancelled()
                             && let Some(feed) = &input_feed
-                            && let Some(batch) = feed.try_finish_or_claim(
+                            && let Some(batch) = (match feed.try_finish_or_claim(
                                 run_id_str.as_deref(),
                                 (step + 1) as u32,
                                 true,
-                            )
+                            ) {
+                                Ok(batch)=>batch,
+                                Err(_)=>{end_status=TurnEndStatus::Failed{error:"input_commit_failed".into()};break;}
+                            })
                         {
                             if !batch.inputs.is_empty() {
-                                max_steps = (step + 16).min(128);
+                                max_steps = extended_steps(max_steps,step);
                             }
                             apply_claimed_batch(
                                 &batch,
@@ -1929,6 +1925,7 @@ async fn run_session_actor(
                             sync_history_state(&history, &live_history, &chat_state);
                             continue;
                         }
+                        end_status=if cancel.is_cancelled(){TurnEndStatus::Interrupted}else{TurnEndStatus::Completed};
                         break;
                     }
 
@@ -2102,7 +2099,9 @@ async fn run_session_actor(
                 if let Some(ledger) = &repo_ledger {
                     ledger.finish_turn(&canonical_repo_cwd, &session_id, is_isolated_worktree);
                 }
-                save_session_history(&history_path, &history);
+                if save_session_history(&history_path,&history).is_err(){
+                    end_status=TurnEndStatus::Failed{error:"history_write_failed".into()};
+                }
                 let title_snap = meta.lock().title.clone();
                 if let Some(h) = &hooks {
                     let payload = json!({
@@ -2124,7 +2123,7 @@ async fn run_session_actor(
                         send_outbound_notification(&u, &title_for_hook, &summary_body).await;
                     });
                 }
-                if let ea_protocol::MemoryWritePolicy::TeamBotAdminCoaching { agent_id } =
+                if matches!(end_status,TurnEndStatus::Completed) && let ea_protocol::MemoryWritePolicy::TeamBotAdminCoaching { agent_id } =
                     &memory_write_policy
                     && let Some(mem) = &memory_store
                     && crate::context::capture_admin_coaching_directives(
@@ -2326,23 +2325,46 @@ pub fn read_rollout_events_after(path: &Path, after_seq: u64) -> Vec<Event> {
     out
 }
 
-fn load_session_history(path: &Path) -> Vec<LlmMessage> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Vec<LlmMessage>>(&raw).ok())
-        .unwrap_or_default()
+fn load_session_history(path: &Path) -> anyhow::Result<Vec<LlmMessage>> {
+    match std::fs::read(path) {
+        Ok(raw)=>Ok(serde_json::from_slice(&raw)?),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(Vec::new()),
+        Err(e)=>Err(e.into()),
+    }
 }
 
-fn save_session_history(path: &Path, history: &[LlmMessage]) {
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    let _ = std::fs::create_dir_all(parent);
-    if let Ok(json) = serde_json::to_string(history) {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+fn save_session_history(path: &Path, history: &[LlmMessage]) -> anyhow::Result<()> {
+    let parent=path.parent().ok_or_else(||anyhow::anyhow!("history_directory"))?;
+    std::fs::create_dir_all(parent)?;
+    let mut tmp=tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(&mut tmp,history)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+fn extended_steps(old:usize,step:usize)->usize {old.max(step.saturating_add(16)).min(128)}
+
+#[cfg(test)]
+mod reliability_tests {
+    use super::*;
+    #[test]
+    fn steer_never_reduces_steps(){
+        for (step,expected) in [(0,32),(2,32),(31,47),(127,128)]{
+            assert_eq!(extended_steps(32,step),expected);
         }
+    }
+    #[test]
+    fn corrupt_history_is_not_empty_history(){
+        let d=tempfile::tempdir().unwrap();
+        let path=d.path().join("history.json");
+        assert!(load_session_history(&path).unwrap().is_empty());
+        save_session_history(&path,&[]).unwrap();
+        std::fs::write(&path,"[").unwrap();
+        assert!(load_session_history(&path).is_err());
+        assert!(save_session_history(d.path(),&[]).is_err());
     }
 }
 
