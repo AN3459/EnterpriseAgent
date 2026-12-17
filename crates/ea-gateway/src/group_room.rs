@@ -544,7 +544,7 @@ pub fn evolve_group_boro_memory_after_turn(
     group_id: &str,
     speaker: &ea_protocol::PrincipalRecord,
     human_prompt: &str,
-    bot_replies: &[(String, String)],
+    _bot_replies: &[(String, String)],
 ) {
     let prompt = human_prompt.trim();
     if prompt.chars().count() < 8
@@ -554,19 +554,10 @@ pub fn evolve_group_boro_memory_after_turn(
     }
     let scope = group_boro_scope_id(group_id);
     let lower = prompt.to_ascii_lowercase();
-    let is_rule = [
-        "决定", "约定", "统一", "规范", "必须", "禁止", "记住", "切换为", "改为",
-        "decision", "agreed", "convention", "must", "switch to", "use ",
-    ]
-    .iter()
-    .any(|keyword| lower.contains(keyword));
-    let mut content = format!("{}: {}", speaker.display_name, prompt);
-    if let Some((_, reply)) = bot_replies.iter().find(|(_, reply)| !reply.trim().is_empty()) {
-        content.push_str(&format!(
-            "\n群回复摘要: {}",
-            reply.chars().take(500).collect::<String>()
-        ));
-    }
+    let is_rule=["决定：","约定：","记住：","decision:","remember:","決定："].iter().any(|prefix|lower.starts_with(prefix));
+    if !is_rule || prompt.contains(['?','？','\n','`']) || prompt.len()>2048 ||
+        !state.agent_store.get(group_id).ok().flatten().is_some_and(|group|group.owner_id==speaker.id||group.can_manage_by(speaker)) {return;}
+    let content=format!("{}: {}",speaker.display_name,prompt);
     let learned_at = ea_protocol::now_ms();
     let key = group_evolution_key(if is_rule { "group_rule" } else { "group_topic" }, prompt);
     if state
@@ -588,15 +579,6 @@ pub fn evolve_group_boro_memory_after_turn(
         )
         .is_ok()
     {
-        if let Ok(records) = state.memory_store.list_agent_scoped_only(&scope, 200) {
-            for rec in records
-                .iter()
-                .filter(|r| r.tier != ea_protocol::MemoryTier::Profile)
-                .skip(20)
-            {
-                let _ = state.memory_store.delete_agent_memory_key(&scope, &rec.key);
-            }
-        }
         let prose = state
             .memory_store
             .render_deterministic_summary(&scope)

@@ -28,6 +28,7 @@ pub(crate) async fn execute_spawn_subagent(env: &ToolExecEnv, args: &Value) -> (
 }
 
 pub(crate) fn execute_memory_delete(env: &ToolExecEnv, args: &Value) -> (String, bool) {
+    if env.memory_intent!=Some("delete"){return ("MEMORY_LOCKED: explicit human request required".into(),false);}
     let Some(mem) = &env.memory_store else {
         return ("Memory store unavailable.".to_string(), false);
     };
@@ -59,9 +60,10 @@ pub(crate) fn execute_memory_delete(env: &ToolExecEnv, args: &Value) -> (String,
             false,
         );
     };
-    let records = mem
-        .list_agent_scoped_only(&scope_agent, 500)
-        .unwrap_or_default();
+    let records = if matches!(env.memory_write_policy,MemoryWritePolicy::PersonalOwner) {
+        mem.list_for_context_scoped(Some(&env.memory_workspace_cwd),Some(&scope_agent),env.caller_id.as_deref(),500)
+            .unwrap_or_default().into_iter().filter(|r|matches!(r.scope,MemoryScope::Agent|MemoryScope::User)).collect()
+    }else{mem.list_agent_scoped_only(&scope_agent,500).unwrap_or_default()};
     let Some(record) = records
         .into_iter()
         .find(|r| r.id == target || r.key == target)
@@ -94,6 +96,7 @@ pub(crate) fn execute_memory_delete(env: &ToolExecEnv, args: &Value) -> (String,
 }
 
 pub(crate) fn execute_memory_save(env: &ToolExecEnv, args: &Value) -> (String, bool) {
+    if env.memory_intent!=Some("save"){return ("MEMORY_LOCKED: explicit human request required".into(),false);}
     let Some(mem) = &env.memory_store else {
         return ("Memory store unavailable.".to_string(), false);
     };
@@ -245,7 +248,8 @@ pub(crate) fn execute_memory_save(env: &ToolExecEnv, args: &Value) -> (String, b
         MemoryWritePolicy::PersonalOwner => {}
     }
     let scope = match args.get("scope").and_then(|v| v.as_str()) {
-        Some("global") => MemoryScope::Global,
+        Some("global") => return ("MEMORY_LOCKED: global changes require administration".into(),false),
+        None if env.caller_id.is_some()=>MemoryScope::User,
         Some("agent") => MemoryScope::Agent,
         Some("user") => MemoryScope::User,
         _ => MemoryScope::Workspace,

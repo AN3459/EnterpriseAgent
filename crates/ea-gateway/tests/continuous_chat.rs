@@ -539,6 +539,7 @@ async fn mutating_tool_pauses_before_execution_when_new_user_input_is_pending() 
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("target.txt"), "original").unwrap();
     let mut env = ea_core::tools::ToolExecEnv {
+        memory_intent: None,
         session_id: "s1".into(),
         turn_id: "t1".into(),
         agent_id: None,

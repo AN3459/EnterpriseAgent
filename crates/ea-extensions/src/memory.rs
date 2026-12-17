@@ -110,6 +110,8 @@ pub fn is_placeholder_summary(text: &str) -> bool {
         ))
 }
 
+use rusqlite::OptionalExtension;
+mod governance;
 pub struct MemoryStore {
     conn: Mutex<Connection>,
 }
@@ -149,6 +151,7 @@ impl MemoryStore {
         let _ = conn.execute("ALTER TABLE memories ADD COLUMN author_id TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE memories ADD COLUMN tier TEXT NOT NULL DEFAULT 'log'", []);
         let _ = conn.execute("ALTER TABLE memories ADD COLUMN learned_at_ms INTEGER NOT NULL DEFAULT 0", []);
+        governance::migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -246,6 +249,12 @@ impl MemoryStore {
         let tags_json = serde_json::to_string(&tags)?;
 
         let conn = self.conn.lock();
+        if let Some(existing) = conn.query_row(
+            &format!("SELECT {MEMORY_COLUMNS} FROM memories WHERE scope=? AND workspace_cwd=? AND key=?"),
+            params![scope_str(scope),ws_canon,key],map_mem_row
+        ).optional()? && existing.content==content && existing.tags==tags && existing.tier==tier {
+            return Ok(existing)
+        }
         conn.execute(
             "INSERT INTO memories (id, scope, workspace_cwd, agent_id, author_id, key, content, tags_json, updated_at_ms, tier, learned_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -583,7 +592,7 @@ impl MemoryStore {
                     .join("\n")
             ));
         }
-        if let Ok(summary) = self.get_team_context_summary(agent_id, 0)
+        if records.is_empty() && let Ok(summary) = self.get_team_context_summary(agent_id, 0)
             && !summary.prose.trim().is_empty()
         {
             sections.push(format!(
@@ -756,7 +765,7 @@ impl MemoryStore {
         let approved_fact_count = self.approved_fact_count(agent_id)?;
         let had_existing = existing.is_some();
         let (version, generated_at_ms, prose, summary_model) = if let Some(row) = existing {
-            if !row.2.trim().is_empty() && is_placeholder_summary(&row.2) {
+            if row.3=="invalidated" || (!row.2.trim().is_empty() && is_placeholder_summary(&row.2)) {
                 (row.0, row.1, self.render_deterministic_summary(agent_id)?, "deterministic-v1".to_string())
             } else {
                 row
@@ -814,6 +823,7 @@ impl MemoryStore {
         summary_model: &str,
         now: i64,
     ) -> anyhow::Result<i64> {
+        if let Some(v)=conn.query_row("SELECT memory_version FROM agent_memory_summaries WHERE agent_id=? AND prose=? AND summary_model=? AND NOT EXISTS(SELECT 1 FROM memory_dirty WHERE agent_id=?1)",params![agent_id,prose,summary_model],|r|r.get::<_,i64>(0)).optional()? {return Ok(v);}
         let version = conn.query_row(
             "INSERT INTO agent_memory_summaries
                 (agent_id, memory_version, generated_at_ms, prose, summary_model)
@@ -979,7 +989,7 @@ impl MemoryStore {
                 profile_lines.join("\n")
             ));
         }
-        if let Some(aid) = agent_id {
+        if profile_lines.is_empty() && recent_lines.is_empty() && let Some(aid) = agent_id {
             if let Ok(summary) = self.get_team_context_summary(aid, 0)
                 && !summary.prose.trim().is_empty()
             {

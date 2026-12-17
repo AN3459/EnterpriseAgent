@@ -603,6 +603,7 @@ pub async fn dream(
         .clone();
     let _guard = lock.lock().await;
     let provider = state.config.read().provider.clone();
+    let revision=state.memory_store.fact_revision(&agent.id).map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?;
     let deterministic = state
         .memory_store
         .render_deterministic_summary(&agent.id)
@@ -651,9 +652,11 @@ pub async fn dream(
         }
     };
     let model = provider.model.clone();
+    let changed=state.memory_store.commit_dream(&agent.id,&revision,&prose,&model)
+        .map_err(|_|(StatusCode::CONFLICT,"memory changed or unsafe".into()))?;
     let mut summary = state
         .memory_store
-        .upsert_team_context_summary(&agent.id, &prose, &model)
+        .get_team_context_summary(&agent.id,0)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     summary.pending_review_count = state
         .reviews
@@ -661,9 +664,59 @@ pub async fn dream(
         .map(|rows| rows.len())
         .unwrap_or(0);
     let _ = req.kind;
+    if !changed{return Ok(Json(summary))}
     state.notify_agent_state_changed(
         &agent.id,
         &["memoryFacts", "teamSummary"],
     );
     Ok(Json(summary))
+}
+
+#[derive(Deserialize)]
+pub struct IsolationRequest {
+    action:String,
+    id:Option<String>,
+    revision:Option<String>,
+}
+pub async fn memory_isolation(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(agent_id): AxumPath<String>,
+    Json(req):Json<IsolationRequest>
+)->Result<Json<Vec<serde_json::Value>>,(StatusCode,String)>{
+    if !state.is_authorized(&headers, None) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    let caller = resolve_caller_principal(&state, &headers)?;
+    let agent = state
+        .agent_store
+        .get(&agent_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
+    if agent.kind == AgentKind::Group || !agent.is_visible_to_principal(&caller) {
+        return Err((StatusCode::FORBIDDEN, "no access to target agent".to_string()));
+    }
+    let allowed = match agent.kind {
+        AgentKind::Personal => agent.owner_id == caller.id,
+        AgentKind::TeamBot => agent.can_manage_by(&caller),
+        AgentKind::Group => false,
+    };
+    if !allowed {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Only the Personal Bot owner or Team Bot Owner/Manager may manage memory isolation".to_string(),
+        ));
+    }
+
+    match req.action.as_str(){
+        "preview"=>{},
+        "isolate"|"restore"=>{
+            let (Some(id),Some(revision))=(req.id,req.revision) else{return Err((StatusCode::BAD_REQUEST,"missing revision".into()))};
+            state.memory_store.isolate_fact(&agent_id,&caller.id,&id,&revision,req.action=="restore")
+                .map_err(|_|(StatusCode::CONFLICT,"memory changed or unavailable".into()))?;
+            state.notify_agent_state_changed(&agent_id,&["memoryFacts","teamSummary","memoryDoc"]);
+        },
+        _=>return Err((StatusCode::BAD_REQUEST,"invalid action".into()))
+    }
+    state.memory_store.isolation_preview(&agent_id).map(Json).map_err(|_|(StatusCode::INTERNAL_SERVER_ERROR,"preview unavailable".into()))
 }

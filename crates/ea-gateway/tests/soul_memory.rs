@@ -697,3 +697,23 @@ async fn compaction_without_implicit_writes_dream_consolidation_and_watch_invali
     }
     assert!(saw, "AgentStateChanged frame was not broadcast");
 }
+
+#[tokio::test]
+async fn isolation_requires_manager_and_exact_preview(){
+    let data=tempfile::tempdir().unwrap();
+    let state=mock_state(data.path());
+    let (client,base)=start_server(state.clone()).await;
+    let bot="agt_team_sec_fixer";
+    state.memory_store.upsert_detailed(MemoryScope::Agent,None,Some(bot),Some("usr_alice"),"flush_example","sensitive",vec![],MemoryTier::Log,1).unwrap();
+    let url=format!("{base}/api/agents/{bot}/memory-isolation");
+    let post=|who:(&str,&str),v:Value|client.post(&url).header(who.0,who.1).json(&v).send();
+    assert_eq!(post(BOB,json!({"action":"preview"})).await.unwrap().status(),403);
+    let rows:Value=post(ALICE,json!({"action":"preview"})).await.unwrap().json().await.unwrap();
+    assert!(!rows.to_string().contains("sensitive"));
+    for action in ["isolate","restore"]{
+        let response=post(ALICE,json!({"action":action,"id":rows[0]["id"],"revision":rows[0]["revision"]})).await.unwrap();
+        assert!(response.status().is_success());
+        let next:Value=response.json().await.unwrap();
+        assert_eq!(next[0]["isolated"],action=="isolate");
+    }
+}

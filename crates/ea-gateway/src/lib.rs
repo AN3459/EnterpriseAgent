@@ -2779,6 +2779,10 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             post(memory_routes::promote_batch),
         )
         .route(
+            "/api/agents/{id}/memory-isolation",
+            post(memory_routes::memory_isolation),
+        )
+        .route(
             "/api/agents/{id}/memory-summary",
             get(memory_routes::memory_summary),
         )

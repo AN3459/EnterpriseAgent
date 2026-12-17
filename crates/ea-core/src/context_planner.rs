@@ -158,3 +158,42 @@ mod tests {
         assert!(page(a.path(), &format!("{id}/1")).is_err());
     }
 }
+
+pub(crate) fn select_memory(block: &str, query: &str, limit: usize) -> String {
+    let query = query.to_lowercase();
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = block
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('<') && !s.starts_with('[') && seen.insert(*s))
+        .collect::<Vec<_>>();
+    rows.sort_by_cached_key(|line| {
+        let text = line.to_lowercase();
+        let hits = query
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() > 1 && text.contains(w))
+            .take(12)
+            .count();
+        let overlap = query
+            .chars()
+            .filter(|c| !c.is_ascii() && text.contains(*c))
+            .take(8)
+            .count();
+        (!text.contains("profile"), std::cmp::Reverse(hits + overlap))
+    });
+    let mut out = String::new();
+    for line in rows {
+        if out.len() + line.len() < limit {
+            out.push_str(line);
+            out.push('\n')
+        }
+    }
+    out
+}
+#[test]
+fn scoped_memory_selection() {
+    let block = "xyz\n東京\n東京\n上海\n北京";
+    assert_eq!(select_memory(block, "東京です", 7), "東京\n");
+    assert_eq!(select_memory(block, "上海", 7), "上海\n");
+    assert_eq!(select_memory(block, "xyz", 4), "xyz\n");
+}

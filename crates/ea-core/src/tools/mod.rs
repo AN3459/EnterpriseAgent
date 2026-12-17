@@ -125,6 +125,7 @@ pub type GitPushAuthzFn =
 
 pub mod computer;
 pub struct ToolExecEnv {
+    pub memory_intent: Option<&'static str>,
     pub computer: Option<computer::ComputerFn>,
     pub session_id: String,
     pub turn_id: String,
@@ -602,6 +603,7 @@ pub(crate) mod tests {
             rx
         });
         ToolExecEnv {
+            memory_intent: Some("save"),
             session_id: "sess_test".to_string(),
             turn_id: "turn_test".to_string(),
             agent_id: Some("agt_test".to_string()),
