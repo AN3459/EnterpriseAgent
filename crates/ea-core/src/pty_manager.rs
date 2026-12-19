@@ -23,8 +23,21 @@ use uuid::Uuid;
 pub(crate) const WINDOWS_PTY_UNAVAILABLE: &str =
     "Interactive PTY tools are unavailable on Windows. Use run_shell for non-interactive PowerShell commands.";
 
+struct ManagedPty {
+    session: PtySession,
+    #[cfg(not(windows))]
+    _scratch: Option<Arc<tempfile::TempDir>>,
+}
+
+impl std::ops::Deref for ManagedPty {
+    type Target = PtySession;
+    fn deref(&self) -> &PtySession {
+        &self.session
+    }
+}
+
 pub struct PtySessionManager {
-    sessions: DashMap<String, Arc<PtySession>>,
+    sessions: DashMap<String, Arc<ManagedPty>>,
 }
 
 impl Default for PtySessionManager {
@@ -118,12 +131,16 @@ impl PtySessionManager {
                 cols: cols.clamp(40, 240),
                 rows: rows.clamp(12, 120),
                 cwd: Some(cwd.to_path_buf()),
+                clear_env: sandbox.is_some(),
                 env,
             },
             timeout: None,
             linger: true,
         };
-        let session = Arc::new(PtySession::start(cfg).await?);
+        let session = Arc::new(ManagedPty {
+            session: PtySession::start(cfg).await?,
+            _scratch: sandbox.map(|launch| launch.scratch.clone()),
+        });
         self.sessions.insert(id.clone(), session.clone());
         tokio::time::sleep(Duration::from_millis(300)).await;
         let snap = format_snapshot(&id, &session, 120).await;
@@ -205,4 +222,39 @@ async fn format_snapshot(pty_id: &str, sess: &PtySession, max_lines: usize) -> S
         "[PTY {pty_id} | alive={} | pid={:?} | exit={:?} | size={}x{}]\n{}",
         status.alive, status.pid, status.exit_code, status.size.0, status.size.1, body
     )
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn sandbox_pty_keeps_only_its_own_scratch_and_environment() {
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let launch = ea_sandbox::prepare_pty_sandbox_launch(
+        Some("cat > note <<'END'\nready\nEND\nprint -r -- \"${CARGO_MANIFEST_DIR-unset}\" >> note"),
+        workspace.path(),
+        data.path(),
+        &[],
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    let scratch = launch.tmp_dir.clone();
+    let manager = PtySessionManager::new();
+    let (id, _, _) = manager
+        .exec_or_open(None, None, workspace.path(), 80, 24, Some(&launch), true)
+        .await
+        .unwrap();
+    drop(launch);
+    assert!(scratch.exists());
+    let note = workspace.path().join("note");
+    for _ in 0..50 {
+        if std::fs::read_to_string(&note).is_ok_and(|text| text.ends_with("unset\n")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(std::fs::read_to_string(note).unwrap(), "ready\nunset\n");
+    assert!(manager.kill(&id));
+    assert!(!scratch.exists());
 }

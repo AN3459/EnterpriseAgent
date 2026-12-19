@@ -24,6 +24,8 @@ pub struct PtySandboxLaunch {
     pub argv: Vec<String>,
     pub env: HashMap<String, String>,
     pub tmp_dir: PathBuf,
+    #[cfg(not(windows))]
+    pub scratch: std::sync::Arc<tempfile::TempDir>,
     pub sandbox_mode: String,
 }
 
@@ -62,9 +64,8 @@ pub async fn prepare_pty_sandbox_launch(
     let ws_canon = canon_or_self(workspace_cwd);
     let data_canon = canon_or_self(data_dir);
     let call_id = format!("pty_{}", uuid::Uuid::new_v4().simple());
-    let raw_tmp = std::env::temp_dir().join(format!("ea-pty-sbx-{}-{call_id}", std::process::id()));
-    std::fs::create_dir_all(&raw_tmp)?;
-    let tmp_canon = canon_or_self(&raw_tmp);
+    let tmp = tempfile::Builder::new().prefix("ea-pty-sbx-").tempdir()?;
+    let tmp_canon = tmp.path().canonicalize()?;
     let sandbox_home = tmp_canon.join("home");
     std::fs::create_dir_all(&sandbox_home)?;
     let host_home = std::env::var_os("HOME")
@@ -91,14 +92,13 @@ pub async fn prepare_pty_sandbox_launch(
     let sandbox_exec = PathBuf::from(xai_grok_sandbox::command::detect::SANDBOX_EXEC);
     let use_seatbelt = cfg!(target_os = "macos") && sandbox_exec.is_file();
     if require_sandbox && !use_seatbelt {
-        let _ = std::fs::remove_dir_all(&tmp_canon);
         return Err(SandboxError::Unavailable(
             "Mandatory OS sandbox is unavailable for PTY session".into(),
         ));
     }
 
     let inner = if let Some(cmd) = command.filter(|s| !s.trim().is_empty()) {
-        vec!["/bin/zsh".to_string(), "-lc".to_string(), cmd.to_string()]
+        vec!["/bin/zsh".to_string(), "-c".to_string(), cmd.to_string()]
     } else {
         vec!["/bin/zsh".to_string()]
     };
@@ -121,6 +121,7 @@ pub async fn prepare_pty_sandbox_launch(
         argv,
         env,
         tmp_dir: tmp_canon,
+        scratch: std::sync::Arc::new(tmp),
         sandbox_mode: if use_seatbelt {
             "macos-seatbelt".into()
         } else {
@@ -171,18 +172,9 @@ async fn run_unix_shell(
     };
     let ws_canon = canon_or_self(&req.workspace_cwd);
     let data_canon = canon_or_self(&req.data_dir);
-    let sanitized_call_id: String = req
-        .call_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
-    let raw_call_tmp = std::env::temp_dir().join(format!(
-        "ea-sbx-{}-{}",
-        std::process::id(),
-        sanitized_call_id
-    ));
-    std::fs::create_dir_all(&raw_call_tmp)?;
-    let tmp_canon = canon_or_self(&raw_call_tmp);
+    // Model-supplied call IDs can collide across concurrent sessions.
+    let tmp = tempfile::Builder::new().prefix("ea-sbx-").tempdir()?;
+    let tmp_canon = tmp.path().canonicalize()?;
     let sandbox_home = tmp_canon.join("home");
     std::fs::create_dir_all(&sandbox_home)?;
     let home_dir = std::env::var_os("HOME")
@@ -217,7 +209,6 @@ async fn run_unix_shell(
         .unwrap_or_else(|| PathBuf::from("/usr/bin/sandbox-exec"));
     let use_seatbelt = cfg!(target_os = "macos") && sandbox_bin.is_file();
     if req.require_sandbox && !use_seatbelt {
-        let _ = std::fs::remove_dir_all(&tmp_canon);
         return Err(SandboxError::Unavailable(format!(
             "Mandatory OS sandbox executable `{}` is unavailable; refusing unsandboxed execution",
             sandbox_bin.display()
@@ -225,11 +216,11 @@ async fn run_unix_shell(
     }
     let mut cmd = if use_seatbelt {
         let mut c = Command::new(&sandbox_bin);
-        c.arg("-p").arg(&sbpl).arg("/bin/zsh").arg("-lc").arg(&req.command);
+        c.arg("-p").arg(&sbpl).arg("/bin/zsh").arg("-c").arg(&req.command);
         c
     } else {
         let mut c = Command::new("/bin/zsh");
-        c.arg("-lc").arg(&req.command);
+        c.arg("-c").arg(&req.command);
         c
     };
 
@@ -288,7 +279,6 @@ async fn run_unix_shell(
 
     let out_buf = out_task.await.unwrap_or_default();
     let err_buf = err_task.await.unwrap_or_default();
-    let _ = std::fs::remove_dir_all(&tmp_canon);
 
     let exit_code = status.and_then(|s| s.code()).unwrap_or(if timed_out { 124 } else { 130 });
     let llm_output = format_dual_output(exit_code, timed_out, cancelled, &out_buf, &err_buf);
@@ -489,6 +479,8 @@ fn build_scrubbed_env_map(
     proxy: Option<(SocketAddr, String)>,
     git_relay: Option<(&str, &str)>,
 ) -> HashMap<String, String> {
+    // Commands run without a login profile. macOS path_helper would otherwise
+    // put /usr/bin shims ahead of the configured Python and Git toolchains.
     let inherited_path = std::env::var("PATH")
         .unwrap_or_else(|_| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string());
     let lang = std::env::var("LANG").unwrap_or_else(|_| "en_US.UTF-8".to_string());
@@ -497,6 +489,9 @@ fn build_scrubbed_env_map(
     env.insert("PATH".into(), inherited_path);
     env.insert("HOME".into(), sandbox_home.to_string_lossy().into_owned());
     env.insert("TMPDIR".into(), tmp_canon.to_string_lossy().into_owned());
+    // zsh uses TMPPREFIX for heredocs and process substitution even with
+    // TMPDIR set. Its default /tmp/zsh is outside this command's sandbox.
+    env.insert("TMPPREFIX".into(), tmp_canon.join("zsh").to_string_lossy().into_owned());
     env.insert("LANG".into(), lang);
     env.insert("TERM".into(), "xterm-256color".into());
     env.insert("CI".into(), "1".into());
@@ -681,6 +676,35 @@ mod tests {
             "another session's attachments must never be re-allowed"
         );
         assert!(sbpl.contains("(deny file-read*"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn heredocs_use_private_scratch_even_with_reused_call_ids() {
+        let ws = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let run = |file: &str| {
+            let mut req = ShellExecRequest::simple(
+                "same",
+                format!("cat > {file} <<'PY'\nprint(123)\nPY\nprint -r -- \"$TMPDIR\" > {file}.tmp"),
+                ws.path().to_owned(),
+                data.path().to_owned(),
+                std::time::Duration::from_secs(10),
+            );
+            req.require_sandbox = true;
+            run_sandboxed_shell(req, None, None, CancellationToken::new())
+        };
+        let (a, b) = tokio::join!(run("a"), run("b"));
+        let mut dirs = Vec::new();
+        for (file, result) in [("a", a), ("b", b)] {
+            let result = result.unwrap();
+            assert_eq!(result.exit_code, 0, "{}", result.llm_output);
+            assert_eq!(std::fs::read_to_string(ws.path().join(file)).unwrap(), "print(123)\n");
+            let dir = std::fs::read_to_string(ws.path().join(format!("{file}.tmp"))).unwrap();
+            assert!(!Path::new(dir.trim()).exists());
+            dirs.push(dir);
+        }
+        assert_ne!(dirs[0], dirs[1]);
     }
 
     #[tokio::test]

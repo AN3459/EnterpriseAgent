@@ -20,6 +20,8 @@ pub struct PtyConfig {
     pub rows: u16,
     /// Working directory.
     pub cwd: Option<PathBuf>,
+    /// Use only the supplied environment when a sandbox has scrubbed it.
+    pub clear_env: bool,
     /// Additional environment variables.
     pub env: HashMap<String, String>,
 }
@@ -104,9 +106,11 @@ impl PtyHandle {
         if let Some(ref cwd) = config.cwd {
             cmd.cwd(cwd);
         }
-        #[cfg(unix)]
-        {
+        if cfg!(unix) || config.clear_env {
             cmd.env_clear();
+        }
+        #[cfg(unix)]
+        if !config.clear_env {
             for (key, value) in std::env::vars_os() {
                 if key.as_bytes().contains(&0) || value.as_bytes().contains(&0) {
                     continue;

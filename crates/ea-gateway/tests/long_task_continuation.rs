@@ -268,3 +268,106 @@ async fn final_segment_warns_before_the_cap_and_guidance_is_not_persisted() {
     assert!(calls[53].to_string().contains("11 calls"));
     assert!(!calls[54].to_string().contains("Remaining in this segment"));
 }
+
+fn action(index: usize, id: &str, name: &str, args: Value) -> Value {
+    json!({"index":index,"id":id,"type":"function","function":{
+        "name":name,"arguments":args.to_string()
+    }})
+}
+
+#[tokio::test]
+async fn rejected_patch_can_be_retried_after_the_conflict_is_removed() {
+    let (end, requests) = probe("repair", 1, |n, _| {
+        let patch = "*** Begin Patch\n*** Add File: status.txt\n+restored\n*** End Patch";
+        let calls = match n {
+            0 | 2 => vec![action(
+                0,
+                &format!("add{n}"),
+                "apply_patch",
+                json!({"patch":patch}),
+            )],
+            1 => vec![action(
+                0,
+                "remove",
+                "apply_patch",
+                json!({
+                    "patch":"*** Begin Patch\n*** Delete File: status.txt\n*** End Patch"
+                }),
+            )],
+            3 => vec![
+                action(0, "duplicate", "apply_patch", json!({"patch":patch})),
+                action(1, "check", "read_file", json!({"path":"status.txt"})),
+            ],
+            _ => return frame(json!({"content":"verified"}), Some("stop"), true),
+        };
+        frame(json!({"tool_calls":calls}), Some("tool_calls"), true)
+    })
+    .await;
+    assert_eq!(end, TurnEndStatus::Completed);
+    assert_eq!(requests.len(), 5);
+    assert!(requests[1].to_string().contains("cannot add existing file"));
+    let tail = requests[4]["messages"].as_array().unwrap();
+    let replies = &tail[tail.len() - 2..];
+    assert_eq!(replies[0]["tool_call_id"], "duplicate");
+    assert!(replies[0].to_string().contains("Duplicate not executed"));
+    assert_eq!(replies[1]["tool_call_id"], "check");
+    assert!(replies[1].to_string().contains("restored"));
+}
+
+#[tokio::test]
+async fn repeated_write_in_one_batch_runs_once_and_cannot_loop_forever() {
+    let (end, requests) = probe("write", 1, |n, _| {
+        let args = json!({"path":"status.txt","old_str":"v","new_str":"vv"});
+        frame(
+            json!({"tool_calls":[
+                action(0,&format!("first{n}"),"edit_file",args.clone()),
+                action(1,&format!("second{n}"),"edit_file",args)
+            ]}),
+            Some("tool_calls"),
+            true,
+        )
+    })
+    .await;
+    assert!(matches!(end,TurnEndStatus::Failed{error} if error=="no_progress"));
+    assert_eq!(requests.len(), 9);
+    let first = requests[1]["messages"].as_array().unwrap();
+    assert!(
+        first[first.len() - 2]
+            .to_string()
+            .contains("Updated status.txt")
+    );
+    assert!(
+        first
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("Duplicate not executed")
+    );
+    assert!(
+        requests
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("Change strategy")
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn native_read_resolves_unsupported_cat_option_on_macos() {
+    let (end, requests) = probe("verify status", 1, |n, _| match n {
+        0 => frame(
+            json!({"tool_calls":[action(0, "display", "run_shell", json!({
+                "command":"/bin/cat -A status.txt"
+            }))]}),
+            Some("tool_calls"),
+            true,
+        ),
+        1 => read(n, true),
+        _ => frame(json!({"content":"verified"}), Some("stop"), true),
+    })
+    .await;
+    assert_eq!(end, TurnEndStatus::Completed);
+    assert!(requests[1].to_string().contains("A shell command failed"));
+    assert!(!requests[2].to_string().contains("A shell command failed"));
+}

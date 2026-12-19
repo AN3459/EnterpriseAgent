@@ -1,5 +1,6 @@
 //! One session actor owns a task. A durable intent is a fence even if the
 //! process dies between external dispatch and persistence of its receipt.
+use crate::tools::FailureReceipt;
 use ea_llm::{Run, ToolCallSpec};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -58,6 +59,9 @@ pub(crate) struct Progress {
     pub(crate) intents: BTreeMap<String, Option<String>>,
     #[serde(skip)]
     pub(crate) skipped: BTreeSet<String>,
+    // Only used within a live turn, never a basis for replay after a restart.
+    #[serde(skip)]
+    failed_display: Option<String>,
     errors: BTreeSet<String>,
     seen: BTreeSet<String>,
     last: String,
@@ -135,15 +139,45 @@ impl Progress {
         self.state = state.into();
         atomic(path, &serde_json::to_vec(self)?)
     }
-    pub fn begin(&mut self, calls: &[ToolCallSpec]) -> anyhow::Result<()> {
-        for c in calls.iter().filter(|c| effect(&c.name)) {
-            let k = key(c);
-            anyhow::ensure!(!self.intents.contains_key(&k), "duplicate_effect");
-            self.intents.insert(k, None);
+    /// Reserve the entire batch atomically. A duplicate with a known outcome
+    /// needs a tool reply for its own call ID, never a second dispatch.
+    pub fn begin(
+        &mut self,
+        calls: &[ToolCallSpec],
+    ) -> anyhow::Result<BTreeMap<usize, &'static str>> {
+        let mut pending = BTreeSet::new();
+        let mut suppressed = BTreeMap::new();
+        for (index, call) in calls.iter().enumerate().filter(|(_, c)| effect(&c.name)) {
+            let k = key(call);
+            let reply = match self.intents.get(&k) {
+                Some(None) => anyhow::bail!("unresolved_effect"),
+                Some(Some(receipt)) if self.seen.contains(&digest(&format!("{k}{receipt}"))) => {
+                    "Duplicate not executed. The earlier identical call returned successfully. This is not fresh evidence. Verify current state with a read-only tool if needed, then continue. Do not repeat the action."
+                }
+                Some(Some(_)) => {
+                    "Duplicate not executed. The earlier identical call returned a failure and may have had side effects. Inspect the current state and correct the cause. Do not replay it."
+                }
+                None if !pending.insert(k) => {
+                    "Duplicate not executed. Refer to the first identical call in this batch for its actual outcome."
+                }
+                None => continue,
+            };
+            suppressed.insert(index, reply);
         }
-        Ok(())
+        // Never turn a forbidden mixed computer batch into a single executable call.
+        anyhow::ensure!(
+            suppressed.is_empty()
+                || calls.len() == 1
+                || !calls
+                    .iter()
+                    .any(|c| crate::context::requires_explicit_capability(&c.name)),
+            "mixed_computer_batch"
+        );
+        self.intents.extend(pending.into_iter().map(|k| (k, None)));
+        Ok(suppressed)
     }
-    // Only called for actions the executor explicitly skipped before dispatch.
+
+    // Only for actions proven to have stopped before their first possible write.
     // A real failure with unknown effects must retain its replay fence.
     pub fn deferred(&mut self, c: &ToolCallSpec) {
         let k = key(c);
@@ -152,11 +186,22 @@ impl Progress {
             self.skipped.insert(k);
         }
     }
-    pub fn observe(&mut self, c: &ToolCallSpec, out: &str, failed: bool, confirmed_failure: bool) {
+    pub fn observe(
+        &mut self,
+        c: &ToolCallSpec,
+        out: &str,
+        failed: bool,
+        confirmed_failure: Option<FailureReceipt>,
+    ) {
+        if failed && confirmed_failure == Some(FailureReceipt::BeforeWrite) {
+            // Remove the pending reservation in both ledgers. Still record the
+            // error below so a rejected patch cannot count as completion.
+            self.deferred(c);
+        }
         let k = key(c);
         let receipt = digest(out);
         if let Some(item) = self.intents.get_mut(&k)
-            && (!failed || confirmed_failure)
+            && (!failed || confirmed_failure.is_some())
         {
             // Keep failed actions fenced too. This receipt proves a return,
             // never success. The verification ledger retains the failure.
@@ -166,6 +211,7 @@ impl Progress {
                 receipt.clone()
             });
         }
+        self.match_file_read(c, failed, confirmed_failure);
         if failed {
             self.errors.insert(c.name.clone());
         } else {
@@ -182,6 +228,58 @@ impl Progress {
             self.repeats = 1;
         }
     }
+    fn match_file_read(
+        &mut self,
+        call: &ToolCallSpec,
+        failed: bool,
+        failure: Option<FailureReceipt>,
+    ) {
+        if call.name == "run_shell" {
+            // A later read must never mask an earlier write failure or an
+            // ambiguous chain of failed commands. Keep every shell receipt.
+            self.failed_display = None;
+            if failed
+                && failure == Some(FailureReceipt::Returned)
+                && !self.errors.contains("run_shell")
+                && let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.arguments)
+                && let Some(cmd) = args["command"].as_str()
+                && let Some(path) = crate::tools::shell_pty::displayed_file(cmd)
+            {
+                self.failed_display = Some(digest(&path));
+            }
+        } else if !failed
+            && call.name == "read_file"
+            && let Some(expected) = &self.failed_display
+            && let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.arguments)
+            && args["start_line"].is_null()
+            && args["end_line"].is_null()
+            && let Some(path) = args["path"].as_str()
+            && !path.trim_start_matches("./").starts_with("shared/")
+            && !path.starts_with("context://")
+            && digest(path) == *expected
+        {
+            self.errors.remove("run_shell");
+            self.failed_display = None;
+        }
+    }
+
+    pub fn correction_hint(&self) -> Option<&'static str> {
+        if self.intents.values().any(Option::is_none) {
+            return None;
+        }
+        if self.errors.contains("run_shell") {
+            return Some(
+                "A shell command failed. Inspect its actual effects. Use a corrected command or a relevant read-only shell check to verify the result before finishing. Do not repeat side effects.",
+            );
+        }
+        if self.errors.contains("apply_patch") || self.errors.contains("edit_file") {
+            return Some(
+                "A file edit was rejected before writing. Inspect the target, resolve the conflict without discarding user changes, and correct the rejected edit before finishing.",
+            );
+        }
+        None
+    }
+
     pub fn new_input(&mut self) {
         // A correction can legitimately require revisiting earlier observations.
         // Preserve all action fences, errors and cumulative budget.
@@ -224,7 +322,7 @@ fn durable_intent_is_not_replayed() {
     progress.save(&p, &run, "dispatch").unwrap();
     assert!(Progress::open(&p, "goal").is_err());
     assert!(progress.blocked());
-    progress.observe(&c, "receipt", false, false);
+    progress.observe(&c, "receipt", false, None);
     assert!(!progress.blocked());
     assert!(
         progress
@@ -233,7 +331,8 @@ fn durable_intent_is_not_replayed() {
                 arguments: r#"{ "body":"hi","to":"a" }"#.into(),
                 ..c
             }])
-            .is_err()
+            .unwrap()
+            .contains_key(&0)
     );
     progress.save(&p, &run, "returned").unwrap();
     assert!(Progress::open(&p, "goal").is_err());
@@ -291,14 +390,14 @@ fn repeated_inspection_and_deferred_actions_do_not_block_the_task() {
     };
     for _ in 0..2 {
         progress.begin(std::slice::from_ref(&call)).unwrap();
-        progress.observe(&call, "report", false, false);
+        progress.observe(&call, "report", false, None);
     }
     call.name = "office_edit".into();
     progress.begin(std::slice::from_ref(&call)).unwrap();
     progress.deferred(&call);
     assert!(!progress.blocked());
     progress.begin(std::slice::from_ref(&call)).unwrap();
-    progress.observe(&call, "unknown", true, false);
+    progress.observe(&call, "unknown", true, None);
     assert!(progress.blocked());
     assert!(progress.begin(&[call]).is_err());
 }
@@ -312,18 +411,113 @@ fn confirmed_failure_can_be_corrected_but_never_replayed() {
         arguments: "{}".into(),
     };
     p.begin(std::slice::from_ref(&call)).unwrap();
-    p.observe(&call, "nonzero", true, true);
+    p.observe(&call, "nonzero", true, Some(FailureReceipt::Returned));
     assert!(p.blocked());
-    assert!(p.begin(std::slice::from_ref(&call)).is_err());
+    assert!(p.begin(std::slice::from_ref(&call)).unwrap()[&0].contains("failure"));
     call.arguments = r#"{"command":"different"}"#.into();
     p.begin(std::slice::from_ref(&call)).unwrap();
-    p.observe(&call, "ok", false, false);
+    p.observe(&call, "ok", false, None);
     assert!(!p.blocked());
     call.arguments = r#"{"command":"uncertain"}"#.into();
     p.begin(std::slice::from_ref(&call)).unwrap();
-    p.observe(&call, "uncertain", true, false);
+    p.observe(&call, "uncertain", true, None);
     call.arguments = r#"{"command":"unrelated"}"#.into();
     p.begin(std::slice::from_ref(&call)).unwrap();
-    p.observe(&call, "ok", false, false);
+    p.observe(&call, "ok", false, None);
     assert!(p.blocked());
+}
+
+#[test]
+fn unknown_effect_refuses_whole_batch_without_reserving_siblings() {
+    let mut p = Progress::default();
+    let call = ToolCallSpec {
+        id: "a".into(),
+        name: "apply_patch".into(),
+        arguments: "{}".into(),
+    };
+    let other = ToolCallSpec {
+        id: "b".into(),
+        name: "deliver_file".into(),
+        ..call.clone()
+    };
+    p.begin(std::slice::from_ref(&call)).unwrap();
+    p.observe(&call, "possibly partial IO", true, None);
+    assert!(p.begin(&[other.clone(), call]).is_err());
+    assert!(p.blocked());
+    assert_eq!(p.intents.len(), 1);
+    assert!(!p.intents.contains_key(&key(&other)));
+}
+
+#[test]
+fn pre_write_rejection_releases_only_the_rejected_intent() {
+    let mut p = Progress::default();
+    let call = ToolCallSpec {
+        id: "a".into(),
+        name: "apply_patch".into(),
+        arguments: "{}".into(),
+    };
+    let other = ToolCallSpec {
+        id: "b".into(),
+        name: "notify_user".into(),
+        ..call.clone()
+    };
+    p.begin(&[call.clone(), other.clone()]).unwrap();
+    p.observe(&other, "sent", false, None);
+    p.observe(&call, "rejected", true, Some(FailureReceipt::BeforeWrite));
+    assert!(p.blocked());
+    assert_eq!(p.skipped, BTreeSet::from([key(&call)]));
+    p.skipped.clear();
+    let suppressed = p.begin(&[other, call.clone(), call.clone()]).unwrap();
+    assert!(suppressed[&0].contains("successfully"));
+    assert!(!suppressed.contains_key(&1));
+    assert!(suppressed[&2].contains("first identical"));
+    p.observe(&call, "applied", false, None);
+    assert!(!p.blocked());
+    assert!(p.begin(&[call]).unwrap().contains_key(&0));
+}
+
+#[test]
+fn only_equivalent_reads_can_resolve_a_failed_file_display() {
+    let shell = |command: &str| ToolCallSpec {
+        id: "a".into(),
+        name: "run_shell".into(),
+        arguments: serde_json::json!({"command": command}).to_string(),
+    };
+    let verify = ToolCallSpec {
+        id: "b".into(),
+        name: "read_file".into(),
+        arguments: r#"{"path":"note.txt"}"#.into(),
+    };
+    for cmd in [
+        "cat -A other.txt",
+        "cat -A a note.txt",
+        "cat -A note.txt > out",
+        "echo a; cat -A note.txt",
+        "cat $(touch x) note.txt",
+        "cat -A note.txt\ntrue",
+        "python3 note.txt",
+        "cat -A shared/note.txt",
+    ] {
+        let mut p = Progress::default();
+        let call = shell(cmd);
+        p.begin(std::slice::from_ref(&call)).unwrap();
+        p.observe(&call, "exit 1", true, Some(FailureReceipt::Returned));
+        p.observe(&verify, "text", false, None);
+        assert!(p.blocked(), "{cmd}");
+    }
+    let mut p = Progress::default();
+    let cat = shell("cat -A 'note.txt'");
+    p.begin(std::slice::from_ref(&cat)).unwrap();
+    p.observe(&cat, "exit 1", true, Some(FailureReceipt::Returned));
+    assert!(p.correction_hint().is_some());
+    let range = ToolCallSpec {
+        arguments: r#"{"path":"note.txt","end_line":1}"#.into(),
+        ..verify.clone()
+    };
+    p.observe(&range, "one line", false, None);
+    assert!(p.blocked());
+    p.observe(&verify, "text", false, None);
+    assert!(!p.blocked());
+    assert!(p.correction_hint().is_none());
+    assert!(p.begin(&[cat]).unwrap()[&0].contains("failure"));
 }

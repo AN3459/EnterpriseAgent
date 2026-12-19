@@ -340,6 +340,7 @@ pub(crate) mod tests {
                 cols: 80,
                 rows: 24,
                 cwd: None,
+                clear_env: false,
                 env: HashMap::new(),
             },
             timeout: None,

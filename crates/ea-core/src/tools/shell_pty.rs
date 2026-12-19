@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use super::fs::acquire_raw_dir_guard;
-use super::{ApprovalWaiterFn, ToolExecEnv};
+use super::{ApprovalWaiterFn, FailureReceipt, ToolExecEnv};
 
 /// Strictly permits read-only `git` inspection queries in Plan / Viewer mode
 /// (paired with OS sandbox `read_only = true` kernel write denial).
@@ -100,6 +100,30 @@ pub fn is_read_only_git_query(command: &str) -> bool {
     }
 }
 
+/// Recognize a single file display for matching a later read_file receipt.
+/// This never changes the shell policy, sandbox or replay protection.
+pub(crate) fn displayed_file(command: &str) -> Option<String> {
+    if !command.chars().all(|c| {
+        c.is_alphanumeric() || matches!(c, ' ' | '\t' | '.' | '/' | '-' | '_' | '\'' | '"')
+    }) {
+        return None;
+    }
+    let tokens = split_simple_shell_tokens(command)?;
+    let (program, args) = tokens.split_first()?;
+    if !matches!(program.as_str(), "cat" | "/bin/cat") {
+        return None;
+    }
+    let (file, flags) = args.split_last()?;
+    if file.is_empty() || file.starts_with('-') || !flags.iter().all(|f| {
+        f == "--" || f.strip_prefix('-').is_some_and(|s| {
+            !s.is_empty() && s.chars().all(|c| "AbEenstTuv".contains(c))
+        })
+    }) {
+        return None;
+    }
+    Some(file.clone())
+}
+
 fn split_simple_shell_tokens(input: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -145,7 +169,7 @@ pub(crate) async fn execute_run_shell(
     env: &ToolExecEnv,
     call: &ToolCallSpec,
     args: &Value,
-    confirmed_failure: &mut bool,
+    confirmed_failure: &mut Option<FailureReceipt>,
 ) -> (String, bool) {
     let command = args
         .get("command")
@@ -264,7 +288,9 @@ pub(crate) async fn execute_run_shell(
     match res {
         Ok(r) if r.exit_code != 0 || r.timed_out || r.cancelled => {
             // A normal exit gives us a receipt, not permission to replay the command.
-            *confirmed_failure = !r.timed_out && !r.cancelled && (1..128).contains(&r.exit_code);
+            if !r.timed_out && !r.cancelled && (1..128).contains(&r.exit_code) {
+                *confirmed_failure = Some(FailureReceipt::Returned);
+            }
             (format!("run_shell error: exit {}\n{}", r.exit_code, r.llm_output), false)
         }
         Ok(r) => (r.llm_output, env.mode != AgentMode::Plan),

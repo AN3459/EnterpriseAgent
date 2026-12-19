@@ -235,10 +235,18 @@ pub fn summarize_args(args: &Value) -> String {
     String::new()
 }
 
+/// Only a typed validation rejection proves no write was attempted.
+/// A subprocess can modify files before returning a nonzero exit code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FailureReceipt {
+    BeforeWrite,
+    Returned,
+}
+
 pub struct ToolExecOutcome {
     pub(crate) deferred: bool,
     /// An explicit failure receipt, never inferred from user-controlled text.
-    pub(crate) confirmed_failure: bool,
+    pub(crate) confirmed_failure: Option<FailureReceipt>,
     pub computer_status: Option<ea_computer::Status>,
     pub call: ToolCallSpec,
     pub output: String,
@@ -249,7 +257,7 @@ pub struct ToolExecOutcome {
 impl ToolExecOutcome{
     pub fn failed(&self)->bool{
         if let Some(s)=&self.computer_status{return *s!=ea_computer::Status::Verified;}
-        if self.deferred || self.confirmed_failure { return true; }
+        if self.deferred || self.confirmed_failure.is_some() { return true; }
         let head=self.output.lines().next().unwrap_or("").to_ascii_lowercase();
         head.starts_with(&format!("{} error:",self.call.name)) ||
             ["blocked","error:","denied by sentinel policy:","shell command rejected by user:",
@@ -267,7 +275,7 @@ pub async fn execute_tool_batch(
                     else { json!({"status":"denied","reason_code":"split_batch"}) };
         return computer::safe_calls(&calls).into_iter().map(|call|ToolExecOutcome{
             deferred: false,
-            confirmed_failure: false,
+            confirmed_failure: None,
             computer_status: Some(serde_json::from_value(reply["status"].clone()).unwrap_or(ea_computer::Status::Failed)),
             call, output:reply.to_string(), modified_files:false, images:Vec::new()
         }).collect();
@@ -310,7 +318,7 @@ pub async fn execute_tool_batch(
                 });
                 return ToolExecOutcome {
                     deferred: true,
-                    confirmed_failure: false,
+                    confirmed_failure: None,
                     computer_status: None,
                     call,
                     output: paused_msg,
@@ -320,7 +328,7 @@ pub async fn execute_tool_batch(
             }
             let mut images = Vec::new();
             let started = std::time::Instant::now();
-            let mut confirmed_failure = false;
+            let mut confirmed_failure = None;
             let (output, modified_files) =
                 execute_single_tool_with_images(&env, &call, &mut images, &mut confirmed_failure).await;
             if let Some(run) = ea_llm::Run::current() {
@@ -344,14 +352,14 @@ pub async fn execute_tool_batch(
 
 #[cfg(test)]
 async fn execute_single_tool(env: &ToolExecEnv, call: &ToolCallSpec) -> (String, bool) {
-    execute_single_tool_with_images(env, call, &mut Vec::new(), &mut false).await
+    execute_single_tool_with_images(env, call, &mut Vec::new(), &mut None).await
 }
 
 async fn execute_single_tool_with_images(
     env: &ToolExecEnv,
     call: &ToolCallSpec,
     images: &mut Vec<LlmImageRef>,
-    confirmed_failure: &mut bool,
+    confirmed_failure: &mut Option<FailureReceipt>,
 ) -> (String, bool) {
     let raw_args: Value = match serde_json::from_str(&call.arguments) {
         Ok(v) => v,
@@ -510,14 +518,14 @@ pub(crate) async fn execute_tool_dispatch(
     call: &ToolCallSpec,
     args: &Value,
 ) -> (String, bool) {
-    dispatch_with_receipt(env, call, args, &mut false).await
+    dispatch_with_receipt(env, call, args, &mut None).await
 }
 
 async fn dispatch_with_receipt(
     env: &ToolExecEnv,
     call: &ToolCallSpec,
     args: &Value,
-    confirmed_failure: &mut bool,
+    confirmed_failure: &mut Option<FailureReceipt>,
 ) -> (String, bool) {
     if crate::context::requires_explicit_capability(&call.name) {
         return ("BLOCKED: explicit session dispatch required".into(),false)
@@ -536,7 +544,7 @@ async fn dispatch_with_receipt(
         "search_files" => fs::execute_search_files(env, args),
         "code_graph_search" => fs::execute_code_graph_search(env, args),
         "render_mermaid" => fs::execute_render_mermaid(env, args),
-        "edit_file" => fs::execute_edit_file(env, call, args).await,
+        "edit_file" => fs::execute_edit_file(env, call, args, confirmed_failure).await,
         "apply_patch" => fs::execute_apply_patch(env, call, args, confirmed_failure).await,
         "run_shell" => shell_pty::execute_run_shell(env, call, args, confirmed_failure).await,
         "spawn_subagent" => enterprise::execute_spawn_subagent(env, args).await,
@@ -700,7 +708,7 @@ pub(crate) mod tests {
         }];
         let results = execute_tool_batch(env, calls).await;
         assert!(results[0].failed());
-        assert!(results[0].confirmed_failure, "{}", results[0].output);
+        assert_eq!(results[0].confirmed_failure, Some(FailureReceipt::Returned));
     }
 
     #[tokio::test]

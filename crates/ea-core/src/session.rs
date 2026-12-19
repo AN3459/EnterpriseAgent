@@ -1853,6 +1853,9 @@ async fn run_session_actor(
                     // Request-local guidance belongs on the retained tail, never
                     // in user history, a future summary, or a tool call's arguments.
                     if let Some(LlmMessage::Tool { content, .. } | LlmMessage::User { content, .. }) = assembled.last_mut() {
+                        if let Some(hint) = progress.correction_hint() {
+                            content.push_str(&format!("\n<system-reminder>{hint}</system-reminder>"));
+                        }
                         if progress.repeats() == 3 || progress.stale_batches >= 4 {
                             content.push_str("\n<system-reminder>No new evidence. Change strategy or explain the blocker. Do not repeat completed actions.</system-reminder>");
                         }
@@ -2165,31 +2168,49 @@ async fn run_session_actor(
                         cancel: cancel.clone(),
                     });
 
-                    if progress.begin(&calls).is_err(){
+                    let Ok(suppressed) = progress.begin(&calls) else {
                         history.pop();
                         end_status=TurnEndStatus::Failed{error:"duplicate_effect_needs_review".into()};break;
-                    }
+                    };
                     if persist(&mut progress,"dispatch").is_err(){
                         history.pop();
                         end_status=TurnEndStatus::Failed{error:"checkpoint_failed".into()};break;
                     }
                     let tool_start = std::time::Instant::now();
-                    for call in &calls {
+                    let dispatched = calls.iter().enumerate()
+                        .filter(|(index, _)| !suppressed.contains_key(index))
+                        .map(|(_, call)| call.clone())
+                        .collect::<Vec<_>>();
+                    for call in &dispatched {
                         event_writer.emit(SessionEvent::ToolStarted {
                             tool_name: call.name.clone(),
                         });
                     }
-                    let results = run.scope(execute_tool_batch(exec_env, calls)).await;
+                    let mut results = run.scope(execute_tool_batch(exec_env, dispatched)).await.into_iter();
                     let tool_elapsed_ms = tool_start.elapsed().as_millis() as u64;
                     let mut frames = Vec::new();
                     let evidence_before = progress.evidence_count();
-                    for result in results {
+                    // Preserve provider call ordering and IDs. A suppressed call
+                    // has no new execution, output event or verification evidence.
+                    for (index, call) in calls.into_iter().enumerate() {
+                        if let Some(reply) = suppressed.get(&index) {
+                            history.push(LlmMessage::Tool {
+                                tool_call_id: call.id,
+                                name: call.name,
+                                content: (*reply).into(),
+                            });
+                            continue;
+                        }
+                        let Some(result) = results.next() else {
+                            end_status=TurnEndStatus::Failed{error:"tool_verification_failed".into()};
+                            break 'steps;
+                        };
                         workspace_touched |= result.modified_files;
                         let is_err=result.failed();
                         if result.deferred {
-                            progress.deferred(&result.call);
+                            progress.deferred(&call);
                         } else {
-                            progress.observe(&result.call, &result.output, is_err, result.confirmed_failure);
+                            progress.observe(&call, &result.output, is_err, result.confirmed_failure);
                         }
                         if capture_evidence && !result.deferred {
                             run.record_tool(ea_protocol::ToolEvidence {

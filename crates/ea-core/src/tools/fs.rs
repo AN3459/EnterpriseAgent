@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::repo_ledger::RepoTaskLedger;
 
-use super::ToolExecEnv;
+use super::{FailureReceipt, ToolExecEnv};
 
 pub(crate) async fn execute_deliver_file(env: &ToolExecEnv, args: &Value) -> (String, bool) {
     let result = async {
@@ -244,6 +244,7 @@ pub(crate) async fn execute_edit_file(
     env: &ToolExecEnv,
     call: &ToolCallSpec,
     args: &Value,
+    confirmed_failure: &mut Option<FailureReceipt>,
 ) -> (String, bool) {
     let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let old_str = args.get("old_str").and_then(|v| v.as_str()).unwrap_or("");
@@ -258,6 +259,7 @@ pub(crate) async fn execute_edit_file(
     if let Ok(full) = ea_workspace::resolve_workspace_path(&env.workspace_cwd, path, true)
         && let Some(conflict_msg) = check_optimistic_hash(env, &full)
     {
+        *confirmed_failure = Some(FailureReceipt::BeforeWrite);
         return (conflict_msg, false);
     }
 
@@ -291,7 +293,12 @@ pub(crate) async fn execute_edit_file(
             record_touched_and_emit_overlap(env, std::slice::from_ref(&rel));
             (format!("Updated {rel} successfully."), true)
         }
-        Err(e) => (format!("edit_file error: {e}"), false),
+        Err(e) => {
+            if matches!(e, ea_workspace::WorkspaceError::Patch(_)) {
+                *confirmed_failure = Some(FailureReceipt::BeforeWrite);
+            }
+            (format!("edit_file error: {e}"), false)
+        }
     }
 }
 
@@ -299,7 +306,7 @@ pub(crate) async fn execute_apply_patch(
     env: &ToolExecEnv,
     call: &ToolCallSpec,
     args: &Value,
-    confirmed_failure: &mut bool,
+    confirmed_failure: &mut Option<FailureReceipt>,
 ) -> (String, bool) {
     let patch = args.get("patch").and_then(|v| v.as_str()).unwrap_or("");
     // Approval NEVER holds RawDirWriteLock (Core Iron Law #3).
@@ -311,6 +318,7 @@ pub(crate) async fn execute_apply_patch(
     if let Ok(targets) = ea_workspace::patch::patch_modified_paths(&env.workspace_cwd, patch) {
         for target in &targets {
             if let Some(conflict_msg) = check_optimistic_hash(env, target) {
+                *confirmed_failure = Some(FailureReceipt::BeforeWrite);
                 return (conflict_msg, false);
             }
         }
@@ -337,7 +345,9 @@ pub(crate) async fn execute_apply_patch(
         }
         Err(e) => {
             // Patch errors precede the commit loop. I/O failures can be partial.
-            *confirmed_failure = matches!(e, ea_workspace::WorkspaceError::Patch(_));
+            if matches!(e, ea_workspace::WorkspaceError::Patch(_)) {
+                *confirmed_failure = Some(FailureReceipt::BeforeWrite);
+            }
             (format!("apply_patch failed: {e}"), false)
         }
     }
