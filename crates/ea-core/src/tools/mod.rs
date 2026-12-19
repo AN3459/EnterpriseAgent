@@ -150,7 +150,8 @@ pub struct ToolExecEnv {
     pub pty_manager: Arc<PtySessionManager>,
     pub bot_router: Option<Arc<dyn BotRouter>>,
     pub repo_ledger: Option<Arc<RepoTaskLedger>>,
-    pub read_file_hashes: Arc<DashMap<PathBuf, u64>>,
+    /// A present key with no hash means a read confirmed the target absent.
+    pub read_file_hashes: Arc<DashMap<PathBuf, Option<u64>>>,
     pub memory_store: Option<Arc<MemoryStore>>,
     pub review_store: Option<Arc<ea_extensions::TeamReviewStore>>,
     pub caller_can_manage_agent: bool,
@@ -239,6 +240,7 @@ pub fn summarize_args(args: &Value) -> String {
 /// A subprocess can modify files before returning a nonzero exit code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FailureReceipt {
+    MissingFile,
     BeforeWrite,
     Returned,
 }
@@ -534,12 +536,12 @@ async fn dispatch_with_receipt(
     let args = &args;
     match call.name.as_str() {
         "office_inspect" => office_tools::execute_office_inspect(env, args).await,
-        "office_edit" => match office_tools::edit_office(env, &call.id, args).await {
+        "office_edit" => match office_tools::edit_office(env, &call.id, args, confirmed_failure).await {
             Ok(path) => (json!({"path": path, "modified": true}).to_string(), true),
             Err(e) => (format!("Office edit failed: {e}"), false),
         },
         "deliver_file" => fs::execute_deliver_file(env, args).await,
-        "read_file" => fs::execute_read_file(env, args).await,
+        "read_file" => fs::execute_read_file(env, args, confirmed_failure).await,
         "list_dir" => fs::execute_list_dir(env, call, args),
         "search_files" => fs::execute_search_files(env, args),
         "code_graph_search" => fs::execute_code_graph_search(env, args),
@@ -693,6 +695,27 @@ pub(crate) mod tests {
             pending_input_check: None,
             cancel: CancellationToken::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn missing_file_can_be_recreated_but_a_concurrent_replacement_is_protected() {
+        let data = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let env = Arc::new(make_test_env(data.path(), ws.path(), None, McpInheritance::None));
+        let path = ws.path().canonicalize().unwrap().join("report.pptx");
+        std::fs::write(&path, "original").unwrap();
+        fs::refresh_hash_for_rel(&env, "report.pptx");
+        std::fs::remove_file(&path).unwrap();
+        assert!(fs::check_optimistic_hash(&env, &path).is_some());
+        let result = execute_tool_batch(env.clone(), vec![ToolCallSpec {
+            id: "inspect_missing".into(),
+            name: "read_file".into(),
+            arguments: json!({"path":"report.pptx"}).to_string(),
+        }]).await;
+        assert_eq!(result[0].confirmed_failure, Some(FailureReceipt::MissingFile));
+        assert!(fs::check_optimistic_hash(&env, &path).is_none());
+        std::fs::write(&path, "other user's new file").unwrap();
+        assert!(fs::check_optimistic_hash(&env, &path).is_some());
     }
 
     #[cfg(unix)]

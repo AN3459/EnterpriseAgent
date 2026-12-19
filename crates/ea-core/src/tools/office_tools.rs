@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use ea_llm::LlmImageRef;
 use serde_json::{Value, json};
 
-use super::ToolExecEnv;
+use super::{FailureReceipt, ToolExecEnv};
 use super::fs::{
     acquire_raw_dir_guard, check_optimistic_hash, content_blake3_u64, ensure_write_permitted,
     record_touched_and_emit_overlap, refresh_hash_for_rel,
@@ -36,7 +36,7 @@ pub(crate) async fn execute_office_inspect(env: &ToolExecEnv, args: &Value) -> (
         })
         .await??;
         if let Some(hash) = hash {
-            env.read_file_hashes.insert(path, hash);
+            env.read_file_hashes.insert(path, Some(hash));
         }
         Ok::<_, anyhow::Error>(report)
     }
@@ -53,8 +53,12 @@ pub(crate) async fn edit_office(
     env: &ToolExecEnv,
     id: &str,
     args: &Value,
+    failure: &mut Option<FailureReceipt>,
 ) -> anyhow::Result<String> {
     use crate::office::{self, templates};
+    // Template, source and layout validation can reject a request without
+    // replacing the destination. Do not strand a corrected Office edit.
+    *failure = Some(FailureReceipt::BeforeWrite);
     let operation = args["operation"].as_str().unwrap_or_default();
     let compose = operation == "ppt_compose_from_template";
     let template = if compose {
@@ -87,11 +91,13 @@ pub(crate) async fn edit_office(
         "Invalid office_edit operation for this file type"
     );
     let rel = ea_workspace::relative_display(&env.workspace_cwd, &dest);
+    *failure = None;
     if let Some(denial) = ensure_write_permitted(env, id, &rel).await {
         anyhow::bail!("{denial}");
     }
     let _guard = acquire_raw_dir_guard(env).await;
     if let Some(conflict) = check_optimistic_hash(env, &dest) {
+        *failure = Some(FailureReceipt::BeforeWrite);
         anyhow::bail!("{conflict}");
     }
     anyhow::ensure!(!env.cancel.is_cancelled(), "Office edit cancelled");
@@ -100,7 +106,7 @@ pub(crate) async fn edit_office(
         .filter(|id| templates::is_builtin(id))
         .map(str::to_owned);
     let args = args.clone();
-    tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -111,7 +117,13 @@ pub(crate) async fn edit_office(
             _ => office::compose::compose(&source, &dest, &args, builtin.as_deref()),
         }
     })
-    .await??;
+    .await?;
+    // All four operations end with Package::save's atomic persist. A worker
+    // panic above still has an unknown outcome and must retain its fence.
+    if let Err(error) = result {
+        *failure = Some(FailureReceipt::BeforeWrite);
+        return Err(error);
+    }
     refresh_hash_for_rel(env, &rel);
     record_touched_and_emit_overlap(env, std::slice::from_ref(&rel));
     Ok(rel)

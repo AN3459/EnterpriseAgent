@@ -62,6 +62,8 @@ pub(crate) struct Progress {
     // Only used within a live turn, never a basis for replay after a restart.
     #[serde(skip)]
     failed_display: Option<String>,
+    #[serde(skip)]
+    missing_read: Option<String>,
     errors: BTreeSet<String>,
     seen: BTreeSet<String>,
     last: String,
@@ -234,6 +236,30 @@ impl Progress {
         failed: bool,
         failure: Option<FailureReceipt>,
     ) {
+        if call.name == "read_file" {
+            self.missing_read = None;
+            if failure == Some(FailureReceipt::MissingFile)
+                && !self.errors.contains("read_file")
+                && let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.arguments)
+                && let Some(path) = args["path"].as_str()
+            {
+                self.missing_read = Some(digest(path));
+            }
+        } else if !failed
+            && matches!(
+                call.name.as_str(),
+                "office_inspect" | "office_render_preview"
+            )
+            && let Some(expected) = &self.missing_read
+            && let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.arguments)
+            && let Some(path) = args["path"].as_str()
+            && digest(path) == *expected
+        {
+            // A successful independent inspection proves the same missing
+            // document can now be opened. A write alone is not verification.
+            self.errors.remove("read_file");
+            self.missing_read = None;
+        }
         if call.name == "run_shell" {
             // A later read must never mask an earlier write failure or an
             // ambiguous chain of failed commands. Keep every shell receipt.
@@ -270,6 +296,16 @@ impl Progress {
         if self.errors.contains("run_shell") {
             return Some(
                 "A shell command failed. Inspect its actual effects. Use a corrected command or a relevant read-only shell check to verify the result before finishing. Do not repeat side effects.",
+            );
+        }
+        if self.missing_read.is_some() {
+            return Some(
+                "A requested file was missing. Verify its path and re-read it after recovery. For an Office document use office_inspect on that same path.",
+            );
+        }
+        if self.errors.contains("office_edit") {
+            return Some(
+                "The Office edit was rejected before the output was saved. Fix the invalid parameters using the error details and verify the corrected file before delivery.",
             );
         }
         if self.errors.contains("apply_patch") || self.errors.contains("edit_file") {

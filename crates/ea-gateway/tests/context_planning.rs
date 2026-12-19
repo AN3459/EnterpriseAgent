@@ -142,3 +142,116 @@ async fn hundred_turns_in_one_session() {
         );
     }
 }
+
+#[tokio::test]
+async fn revision_keeps_verified_source_after_summary_budget_exhaustion() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let step = AtomicUsize::new(0);
+    let (end, requests) = series("换一个模板重新做", 8000, 2, move |_, body| {
+        if body["messages"][0]["content"].as_str().unwrap().contains("Summarize the ongoing") {
+            // A fluent summary can omit the target and surface an unrelated example.
+            return frame(json!({"content":"Example in directory: PineDisk.pptx"}), Some("stop"), true);
+        }
+        let n = step.fetch_add(1, Ordering::Relaxed);
+        let tool = |name: &str, args: Value| {
+            frame(json!({"tool_calls":[{"index":0,"id":format!("tool{n}"),"type":"function",
+                "function":{"name":name,"arguments":args.to_string()}}]}), Some("tool_calls"), true)
+        };
+        match n {
+            0 | 1 => tool("office_edit", json!({
+                "operation":"ppt_compose_from_template","template_id":"corporate_cobalt",
+                "output_path":"reports/capacity.pptx",
+                "slides":[{"layout":if n == 0 {"invalid"} else {"cover"},"title":"Enterprise capacity"}]
+            })),
+            2 => tool("deliver_file", json!({"path":"reports/capacity.pptx","label":"算力平台建设方案"})),
+            3 => frame(json!({"content":"delivered"}), Some("stop"), true),
+            4..=39 => next_file(n, true),
+            _ => frame(json!({"content":"verified"}), Some("stop"), true),
+        }
+    }).await;
+    assert_eq!(end, TurnEndStatus::Completed);
+    let main: Vec<_> = requests
+        .iter()
+        .filter(|r| r.get("tools").is_some())
+        .collect();
+    assert_eq!(main.len(), 41);
+    assert!(main[1].to_string().contains("Office edit failed"));
+    let mut projected = 0;
+    for request in &main[4..] {
+        let messages = request["messages"].as_array().unwrap();
+        if !messages[2]["content"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("<compacted_context>"))
+        {
+            continue;
+        }
+        projected += 1;
+        let reference = messages[3]["content"].as_str().unwrap();
+        assert_eq!(messages[3]["role"], "user");
+        for text in [
+            "turn-001 换一个模板重新做",
+            "reports/capacity.pptx",
+            "算力平台建设方案",
+        ] {
+            assert!(reference.contains(text), "{reference}");
+        }
+        assert!(!reference.contains("PineDisk"));
+        assert_eq!(
+            request
+                .to_string()
+                .matches("<conversation_reference>")
+                .count(),
+            1
+        );
+        assert_eq!(messages.last().unwrap()["role"], "tool");
+    }
+    assert!(projected > 20);
+    assert!(main.last().unwrap().to_string().contains("local fallback"));
+}
+
+#[tokio::test]
+async fn missing_document_needs_inspection_of_the_same_recreated_path() {
+    for same in [true, false] {
+        let (end, _) = probe("recover document", 1, move |n, _| {
+            let (name, args) = match n {
+                0 => ("read_file", json!({"path":"report.pptx"})),
+                1 => (
+                    "office_edit",
+                    json!({
+                        "operation":"ppt_compose_from_template","template_id":"corporate_cobalt",
+                        "output_path":"report.pptx","slides":[{"layout":"cover","title":"Capacity"}]
+                    }),
+                ),
+                2 => (
+                    "office_edit",
+                    json!({
+                        "operation":"ppt_compose_from_template","template_id":"sand_editorial",
+                        "output_path":"other.pptx","slides":[{"layout":"cover","title":"Other"}]
+                    }),
+                ),
+                3 => (
+                    "office_inspect",
+                    json!({"path":if same {"report.pptx"} else {"other.pptx"}}),
+                ),
+                _ => return frame(json!({"content":"done"}), Some("stop"), true),
+            };
+            frame(
+                json!({"tool_calls":[{"index":0,"id":format!("tool{n}"),"type":"function",
+                "function":{"name":name,"arguments":args.to_string()}}]}),
+                Some("tool_calls"),
+                true,
+            )
+        })
+        .await;
+        assert_eq!(
+            end,
+            if same {
+                TurnEndStatus::Completed
+            } else {
+                TurnEndStatus::Failed {
+                    error: "tool_verification_failed".into(),
+                }
+            }
+        );
+    }
+}

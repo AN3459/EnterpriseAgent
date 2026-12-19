@@ -54,7 +54,11 @@ pub(crate) async fn execute_deliver_file(env: &ToolExecEnv, args: &Value) -> (St
     )
 }
 
-pub(crate) async fn execute_read_file(env: &ToolExecEnv, args: &Value) -> (String, bool) {
+pub(crate) async fn execute_read_file(
+    env: &ToolExecEnv,
+    args: &Value,
+    failure: &mut Option<FailureReceipt>,
+) -> (String, bool) {
     let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
     if let Some(key)=path.strip_prefix("context://"){
         let dir=env.data_dir.join("sessions").join(&env.session_id);
@@ -116,11 +120,24 @@ pub(crate) async fn execute_read_file(env: &ToolExecEnv, args: &Value) -> (Strin
             ) && let Ok(bytes) = std::fs::read(&full)
             {
                 env.read_file_hashes
-                    .insert(full, content_blake3_u64(&bytes));
+                    .insert(full, Some(content_blake3_u64(&bytes)));
             }
             (text, false)
         }
-        Err(e) => (format!("read_file error: {e}"), false),
+        Err(e) => {
+            if let ea_workspace::WorkspaceError::Io(io) = &e
+                && io.kind() == std::io::ErrorKind::NotFound
+                && let Ok(full) = ea_workspace::resolve_workspace_path(&env.workspace_cwd, path, false)
+                && std::fs::symlink_metadata(&full)
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+            {
+                // Record absence, not a missing guard. A concurrent re-creation
+                // must still fail the pre-write comparison.
+                env.read_file_hashes.insert(full, None);
+                *failure = Some(FailureReceipt::MissingFile);
+            }
+            (format!("read_file error: {e}"), false)
+        }
     }
 }
 
@@ -554,7 +571,10 @@ pub(crate) async fn acquire_raw_dir_guard(
 pub(crate) fn check_optimistic_hash(env: &ToolExecEnv, full_path: &Path) -> Option<String> {
     let prev_hash = env.read_file_hashes.get(full_path).map(|v| *v)?;
     let changed = match std::fs::read(full_path) {
-        Ok(bytes) => content_blake3_u64(&bytes) != prev_hash,
+        Ok(bytes) => Some(content_blake3_u64(&bytes)) != prev_hash,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => prev_hash.is_some()
+            || !std::fs::symlink_metadata(full_path)
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound),
         Err(_) => true,
     };
     if !changed {
@@ -570,7 +590,7 @@ pub(crate) fn refresh_hash_for_rel(env: &ToolExecEnv, rel_path: &str) {
     if let Ok(full) = ea_workspace::resolve_workspace_path(&env.workspace_cwd, rel_path, false) {
         if let Ok(bytes) = std::fs::read(&full) {
             env.read_file_hashes
-                .insert(full, content_blake3_u64(&bytes));
+                .insert(full, Some(content_blake3_u64(&bytes)));
         } else {
             env.read_file_hashes.remove(&full);
         }

@@ -2,6 +2,7 @@ pub mod bot_router;
 pub mod attachments;
 pub mod context;
 mod context_planner;
+mod continuity;
 mod response_recovery;
 mod task_checkpoint;
 pub mod office;
