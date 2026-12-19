@@ -45,6 +45,7 @@ pub fn normalize_lenient_args(tool_name: &str, args: &Value) -> Value {
     let mut normalized = obj.clone();
 
     let u64_keys: &[&str] = match tool_name {
+        "task_state" => &["revision", "offset"],
         "read_file" | "shared_read" => &["start_line", "end_line"],
         "web_fetch" => &["max_chars"],
         "schedule_routine" => &["interval_seconds", "delay_seconds"],

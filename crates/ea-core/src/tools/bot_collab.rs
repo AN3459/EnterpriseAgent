@@ -55,11 +55,22 @@ pub(crate) async fn execute_bot_tool(
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            let prompt = args
+            let mut prompt = args
                 .get("prompt")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            if args["include_task_plan"] == true {
+                let access = serde_json::json!({"action":"get"});
+                if env.allowed_tool_names.as_ref().is_some_and(|a| !a.contains("task_state"))
+                    || env.tool_authz_check.as_ref().is_some_and(|check| check("task_state", &access).is_err()) {
+                    return ("BLOCKED: task plan access denied".into(), false);
+                }
+                let Some(task) = &env.task else {
+                    return ("Error: no scoped task available for handoff".into(),false);
+                };
+                prompt.push_str(&task.lock().handoff());
+            }
             let mode = match args.get("mode").and_then(|v| v.as_str()) {
                 Some("fire_and_forget") => BotPromptMode::FireAndForget,
                 Some("async") => BotPromptMode::Async,

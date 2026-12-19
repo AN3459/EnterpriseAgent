@@ -28,7 +28,8 @@ fn effect(name: &str) -> bool {
     crate::tools::is_mutating_tool(name)
         || !matches!(
             name,
-            "read_file"
+            "task_state"
+                | "read_file"
                 | "search_files"
                 | "list_dir"
                 | "code_graph_search"
@@ -195,6 +196,8 @@ impl Progress {
         failed: bool,
         confirmed_failure: Option<FailureReceipt>,
     ) {
+        // Metadata is not execution evidence and cannot extend a run.
+        if c.name == "task_state" { return; }
         if failed && confirmed_failure == Some(FailureReceipt::BeforeWrite) {
             // Remove the pending reservation in both ledgers. Still record the
             // error below so a rejected patch cannot count as completion.

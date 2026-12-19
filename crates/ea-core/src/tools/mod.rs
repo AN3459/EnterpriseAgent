@@ -125,6 +125,7 @@ pub type GitPushAuthzFn =
 
 pub mod computer;
 pub struct ToolExecEnv {
+    pub task: Option<crate::task_state::Handle>,
     pub memory_intent: Option<&'static str>,
     pub computer: Option<computer::ComputerFn>,
     pub session_id: String,
@@ -282,11 +283,17 @@ pub async fn execute_tool_batch(
             call, output:reply.to_string(), modified_files:false, images:Vec::new()
         }).collect();
     }
+    // A task switch must finish before any operation can observe its base.
+    let mixed_task = calls.len()>1 && calls.iter().any(|c| c.name=="task_state");
     let gate = Arc::new(RwLock::new(()));
     let futs = calls.into_iter().map(|call| {
         let env = env.clone();
         let gate = gate.clone();
         async move {
+            if mixed_task {
+                return ToolExecOutcome { deferred:true, confirmed_failure:None, computer_status:None, call,
+                    output:"No calls executed. Use task_state alone before work.".into(), modified_files:false, images:Vec::new() };
+            }
             let mutating = is_mutating_tool(&call.name);
             let _read_guard;
             let _write_guard;
@@ -482,6 +489,21 @@ async fn execute_single_tool_with_images(
         }
     }
 
+    // Resolve the immutable copy only after policy checks, and still run the
+    // normal workspace/read-root check in each file tool.
+    let mut args = args;
+    if matches!(call.name.as_str(),"read_file"|"office_inspect"|"office_render_preview"|"office_edit")
+        && let Some(id)=args["path"].as_str().and_then(|s|s.strip_prefix("task://")) {
+        let Some(path)=env.task.as_ref().and_then(|t|t.lock().snapshot(id,&env.data_dir,&env.session_id).ok()) else {
+            *confirmed_failure=Some(FailureReceipt::BeforeWrite);
+            return ("Error: task snapshot unavailable".into(),false)
+        };
+        if call.name=="office_edit" && !args["output_path"].is_string() {
+            *confirmed_failure=Some(FailureReceipt::BeforeWrite);
+            return ("Error: provide workspace output_path for a snapshot".into(),false)
+        }
+        args["path"]=json!(path);
+    }
     let (result_text, modified) = if call.name == "office_render_preview" {
         match office_tools::render_office_preview(env, &args).await {
             Ok((report, frames)) => {
@@ -535,6 +557,15 @@ async fn dispatch_with_receipt(
     let args = normalize_lenient_args(&call.name, args);
     let args = &args;
     match call.name.as_str() {
+        "task_state" => {
+            let Some(task)=&env.task else{return ("Task metadata unavailable in this turn.".into(),false)};
+            if env.cancel.is_cancelled() { return ("Task metadata cancelled.".into(),false); }
+            let output=match task.lock().tool(args){
+                Ok(value)=>value.to_string(),
+                Err(error)=>format!("Task metadata unchanged: {error}. Check the current task with get."),
+            };
+            (output,false)
+        }
         "office_inspect" => office_tools::execute_office_inspect(env, args).await,
         "office_edit" => match office_tools::edit_office(env, &call.id, args, confirmed_failure).await {
             Ok(path) => (json!({"path": path, "modified": true}).to_string(), true),
@@ -645,6 +676,7 @@ pub(crate) mod tests {
             rx
         });
         ToolExecEnv {
+            task: None,
             memory_intent: Some("save"),
             session_id: "sess_test".to_string(),
             turn_id: "turn_test".to_string(),

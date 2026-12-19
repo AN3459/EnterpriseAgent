@@ -6,6 +6,7 @@ license.workspace = true
 description = "Headless Agent Runtime: Session Actor, SQ/EQ event sourcing, RwLock tool scheduler, Plan/Execute gating, Compaction, and Subagents"
 
 [dependencies]
+rusqlite = { workspace = true }
 ea-computer = { path = "../ea-computer" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }

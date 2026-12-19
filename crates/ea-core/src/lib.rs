@@ -5,6 +5,7 @@ mod context_planner;
 mod continuity;
 mod response_recovery;
 mod task_checkpoint;
+pub mod task_state;
 pub mod office;
 pub mod pty_manager;
 pub mod repo_ledger;

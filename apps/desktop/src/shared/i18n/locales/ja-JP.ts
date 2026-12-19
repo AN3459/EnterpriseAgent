@@ -1928,6 +1928,7 @@ export const jaJP = {
       office_inspect: { label: 'Office 文書を検査', desc: 'Office 文書のメタデータと構造を読み取ります' },
       office_edit: { label: 'Office 文書を編集', desc: 'Office 文書に対して構造化編集を適用します' },
       office_render_preview: { label: 'Office プレビュー生成', desc: 'Office 文書のページプレビュー画像を描画します' },
+      task_state: { label: 'タスク状態の管理', desc: 'この会話のタスクを検索して切り替え、計画、制約、受け入れ条件、成果物の版を管理します' },
       deliver_file: { label: 'ファイルを共有', desc: '生成されたファイルを会話へ配信します' },
       read_file: { label: 'ファイルを読み取る', desc: 'ワークスペース内のテキスト・画像・文書を読み取ります' },
       list_dir: { label: 'ディレクトリ一覧', desc: 'ワークスペース内のファイルとディレクトリを一覧表示します' },

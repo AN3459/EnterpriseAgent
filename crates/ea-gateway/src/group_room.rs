@@ -1188,7 +1188,7 @@ async fn run_single_group_member_turn(
             reply_to_seq: None,
             attachments,
             client_turn_id: Some(my_client_turn_id.clone()),
-            display_text: None,
+            display_text: Some(summary_prompt.clone()),
             initiator: None,
             delivery_mode: None,
             in_reply_to_message_id: None,

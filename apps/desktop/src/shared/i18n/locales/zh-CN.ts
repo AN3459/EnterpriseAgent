@@ -1911,6 +1911,7 @@ export const zhCN = {
       office_inspect: { label: '检查 Office 文档', desc: '读取 Word、Excel、PPT 元数据与结构' },
       office_edit: { label: '编辑 Office 文档', desc: '对 Office 文档执行结构化编辑' },
       office_render_preview: { label: '预览 Office 文档', desc: '渲染 Office 文档页面图像预览' },
+      task_state: { label: '管理任务状态', desc: '查询和切换当前会话的任务，维护计划、约束、验收标准和交付版本' },
       deliver_file: { label: '交付文件', desc: '向对话发布生成的结果文件' },
       read_file: { label: '读取文件', desc: '读取工作区文本、图片或文档内容' },
       list_dir: { label: '列出目录', desc: '列出工作区文件与子目录' },

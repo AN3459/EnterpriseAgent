@@ -359,3 +359,18 @@ test('new segments and completed turns clear pressure without dropping the activ
   assert.equal(state.taskPhase, undefined);
   assert.equal(state.turnActive, false);
 });
+
+test('replayed task metadata calls remain one tool entry without a chat message', () => {
+  const first = reduceSessionEvent(createEmptyTranscriptState('ses_test'),
+    ev(1, { type: 'turn_started', turn_id: 'turn_1', user_prompt: '继续', mode: 'execute' }));
+  const lookup = ev(2, { type: 'tool_call_started', call_id: 'lookup',
+    tool_name: 'task_state', args_summary: '', is_mutating: false });
+  const state = reduceSessionEvent(reduceSessionEvent(first, lookup), lookup);
+  assert.equal(state.items.length, 2);
+  const assistant = state.items[1];
+  assert.equal(assistant.kind, 'assistant-turn');
+  if (assistant.kind === 'assistant-turn') {
+    assert.deepEqual(assistant.tools.map(t => t.toolName), ['task_state']);
+    assert.equal(assistant.text, '');
+  }
+});

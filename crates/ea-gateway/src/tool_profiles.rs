@@ -1405,7 +1405,10 @@ async fn preview_tool_profile(
         eff_dept.as_deref(),
         eff_job.as_deref(),
     );
-    let current_defs = select_tool_definitions(current_opt.as_deref());
+    let current_defs = match current_opt.as_deref() {
+        Some(ids) => select_tool_definitions(Some(ids)),
+        None => ea_core::context::static_tool_definitions(),
+    };
     let current_prompt = if current_opt.is_some() {
         system_prompt_for_tools(&current_defs, "scoped_v1")
     } else {
@@ -1535,7 +1538,13 @@ async fn get_session_effective_tools(
     let pinned_tools: Vec<String> = meta
         .pinned_tool_ids
         .clone()
-        .unwrap_or_else(|| catalog.iter().map(|c| c.id.clone()).collect());
+        .unwrap_or_else(|| {
+            if matches!(meta.tool_template_version.as_deref(), Some("full-v1" | "legacy_full")) {
+                select_tool_definitions(None).into_iter().map(|d| d.name).collect()
+            } else {
+                catalog.iter().map(|c| c.id.clone()).collect()
+            }
+        });
     let (live_opt, live_rev, source) = resolve_live_allowed_tools(
         &state,
         meta.agent_id.as_deref(),

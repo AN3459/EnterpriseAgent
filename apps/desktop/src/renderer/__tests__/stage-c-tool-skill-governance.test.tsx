@@ -705,3 +705,43 @@ it('SkillsTab saves version/allowed_job_codes/required_tools & revokes/restores,
   expect(createSessSpy).toHaveBeenCalledWith({ agentId: bot.id });
   root.unmount();
 });
+
+it.each([
+  ['zh-CN', '管理任务状态', '验收标准'],
+  ['en-US', 'Manage task state', 'acceptance criteria'],
+  ['ja-JP', 'タスク状態の管理', '受け入れ条件'],
+] as const)('task state permission is localized and selectable in %s', async (locale, label, detail) => {
+  stubMinimalDesktop();
+  const runtime = new AppRuntime();
+  setActiveLocale(locale);
+  vi.spyOn(runtime, 'getToolCatalog').mockResolvedValue([{
+    ...SAMPLE_CATALOG[0],
+    id: 'task_state',
+    risk: 'governance',
+    group_id: 'orchestration',
+    label_key: 'toolsCatalog.tools.task_state.label',
+    description_key: 'toolsCatalog.tools.task_state.desc',
+  }]);
+  vi.spyOn(runtime, 'previewToolProfile').mockImplementation(async req => makePreview(req.allowed_tools));
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(
+      <AppRuntimeProvider runtime={runtime}>
+        <ToolPolicyEditor agentId="agt_rev" initialSelectionMode="explicit" initialAllowedTools={[]}
+          testIdPrefix="task" onSave={async () => {}} />
+      </AppRuntimeProvider>,
+    ));
+    await flushUi();
+    expect(host.textContent).toContain(label);
+    expect(host.textContent).toContain(detail);
+    const checkbox = host.querySelector<HTMLInputElement>('[data-testid="task-check-task_state"]')!;
+    expect(checkbox.checked).toBe(false);
+    await act(async () => checkbox.click());
+    expect(checkbox.checked).toBe(true);
+  } finally {
+    await act(async () => root.unmount());
+    setActiveLocale('en-US');
+  }
+});

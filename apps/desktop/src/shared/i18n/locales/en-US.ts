@@ -1936,6 +1936,7 @@ export const enUS = {
       office_inspect: { label: 'Inspect Office file', desc: 'Read metadata and structure from Office documents' },
       office_edit: { label: 'Edit Office file', desc: 'Apply structured edits to Office documents' },
       office_render_preview: { label: 'Preview Office file', desc: 'Render preview pages from Office documents' },
+      task_state: { label: 'Manage task state', desc: 'Find and switch tasks in this conversation. Manage plans, constraints, acceptance criteria and delivery versions.' },
       deliver_file: { label: 'Deliver file', desc: 'Publish a generated file to the conversation' },
       read_file: { label: 'Read file', desc: 'Read text, media, or document content in workspace' },
       list_dir: { label: 'List directory', desc: 'List files and subdirectories in workspace' },

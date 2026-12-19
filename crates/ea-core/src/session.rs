@@ -1069,13 +1069,15 @@ async fn run_session_actor(
     let connector_agent_id = meta.lock().agent_id.clone();
     let boot_templates = crate::office::templates::context_summary(&data_dir, connector_agent_id.as_deref());
     // Snapshot the opt-in list once. Execution still uses the live permission checks.
-    let (pinned_ids, saved_tpl, saved_rev, model_id) = {
+    let (pinned_ids, saved_tpl, saved_rev, model_id, legacy_full) = {
         let m = meta.lock();
         (
             pinned_tool_ids.or_else(|| m.pinned_tool_ids.clone()),
             tool_template_version.or_else(|| m.tool_template_version.clone()),
             tool_policy_revision.or(m.tool_policy_revision),
             m.provider.model.clone(),
+            matches!(m.tool_template_version.as_deref(), Some("full-v1" | "legacy_full"))
+                || (m.tool_template_version.is_none() && !live_history.read().is_empty()),
         )
     };
     let review = pinned_ids.is_none()
@@ -1107,25 +1109,33 @@ async fn run_session_actor(
         (tools, tpl, variant, prompt, Some(Arc::new(allowed_set)))
     } else {
         let tools = crate::context::fixed_schema(
-            tool_definitions_for_session_with_filter(mcp_hub.as_deref(), allowed_mcp),
+            if legacy_full {
+                crate::context::select_tool_definitions(None)
+            } else {
+                tool_definitions_for_session_with_filter(mcp_hub.as_deref(), allowed_mcp)
+            },
             review,
         );
         let tpl = if review {
             "review-v1".to_string()
-        } else {
+        } else if legacy_full {
             saved_tpl.unwrap_or_else(|| "full-v1".to_string())
+        } else {
+            "full-v2".to_string()
         };
         let variant = if review {
             "review_v1".to_string()
-        } else {
+        } else if legacy_full {
             "full-v1".to_string()
+        } else {
+            "full-v2".to_string()
         };
         let prompt = if review {
             crate::context::system_prompt_for_tools(&tools, "review_v1")
         } else {
             crate::context::STATIC_SYSTEM_PROMPT.to_string()
         };
-        let allowed_set = review.then(|| {
+        let allowed_set = (review || legacy_full).then(|| {
             Arc::new(
                 tools
                     .iter()
@@ -1466,6 +1476,10 @@ async fn run_session_actor(
                 let run_id_str = Some(run.context.run_id.to_string());
                 let human_source=matches!(&author,None|Some(MessageAuthor::Human{..}));
                 let initial_client_turn_id = client_turn_id.clone();
+                let task_owner=author.clone();
+                let task_request = if is_group_session {
+                    display_text.clone().unwrap_or_else(|| prompt.clone())
+                } else { prompt.clone() };
                 (emit)(EventMsg::TurnStarted {
                     turn_id: turn_id.clone(),
                     user_prompt: prompt.clone(),
@@ -1634,6 +1648,17 @@ async fn run_session_actor(
                 }else{crate::task_checkpoint::Progress::open(&task_path,&prompt)};
                 let unavailable=opened.is_err();
                 let mut progress=opened.unwrap_or_default();
+                let key=task_path.file_name().unwrap().to_str().unwrap();
+                let task_result=crate::task_state::scope(is_group_session,task_owner.as_ref(),turn_caller_id.as_deref(),initiator.as_deref(),key)
+                    .filter(|_| !unavailable)
+                    .map(|scope|crate::task_state::TaskSession::open(&session_dir,scope,key,&task_request,
+                        attachments.iter().take(8).map(|a|a.filename.clone()).collect())).transpose();
+                if let Err(error) = &task_result {
+                    tracing::warn!(%error, "unable to open session task state");
+                }
+                let mut state_failed=task_result.is_err();
+                let task=task_result.unwrap_or_default();
+                let mut task_reply:Option<(String,String)>=None;
                 let persist=|progress:&mut crate::task_checkpoint::Progress,phase:&str|->anyhow::Result<()>{
                     progress.save(&task_path,&run,phase)?;
                     if let Some(feed)=&input_feed {
@@ -1652,6 +1677,7 @@ async fn run_session_actor(
                 let guard = crate::task_checkpoint::ROUND_GUARD;
                 let start=if run.recovery_revision().is_some(){progress.step+1}else{0};
                 'steps: for step in start..guard * limit.clamp(1, 4) as usize {
+                    if state_failed {end_status=TurnEndStatus::Failed{error:"checkpoint_failed".into()};break;}
                     if unavailable {end_status=TurnEndStatus::Failed{error:"task_needs_review".into()};break;}
                     progress.step=step;
                     if cancel.is_cancelled() {
@@ -1709,6 +1735,9 @@ async fn run_session_actor(
                         (emit)(EventMsg::SteerApplied {
                             message: s.text.clone(),
                         });
+                        if !is_group_session && let Some(t)=&task {
+                            state_failed |= t.lock().correction(&s.text).is_err();
+                        }
                         let formatted = format_user_turn_with_attachments(&s.text, &s.attachments);
                         let imgs = extract_vision_images_from_attachments(&s.attachments);
                         history.push(LlmMessage::user_with_images(formatted, imgs));
@@ -1734,6 +1763,7 @@ async fn run_session_actor(
                                     }
                                 }
                             }
+                            state_failed |= record_task_inputs(&task, &batch, turn_caller_id.as_deref(), is_group_session).is_err();
                             apply_claimed_batch(
                                 &batch,
                                 &session_id,
@@ -1747,7 +1777,7 @@ async fn run_session_actor(
                     }
                     sync_history_state(&history, &live_history, &chat_state);
 
-                    if persist(&mut progress,"planning").is_err() || save_session_history(&history_path,&history).is_err(){
+                    if state_failed || persist(&mut progress,"planning").is_err() || save_session_history(&history_path,&history).is_err(){
                         end_status=TurnEndStatus::Failed{error:"checkpoint_failed".into()};break;
                     }
                     let input_limits=run.enter(||llm.effective_provider(&provider,&history,&tools_schema));
@@ -1868,6 +1898,12 @@ async fn run_session_actor(
                             ));
                         }
                     }
+                    // Private task lookups are request-local. Never archive one
+                    // participant's full task list in shared model history.
+                    if let Some((id,answer))=&task_reply
+                        && let Some(LlmMessage::Tool{content,..})=assembled.iter_mut().rev().find(|m| matches!(m,LlmMessage::Tool{tool_call_id,name,..} if tool_call_id==id && name=="task_state")) {
+                        content.push_str(answer);
+                    }
                     recovery.prepare(&mut assembled);
                     let retry_provider = recovery.active().then(|| ea_llm::openai_compat::direct_response_config(&provider));
                     let request_provider = retry_provider.as_ref().unwrap_or(&provider);
@@ -1880,7 +1916,7 @@ async fn run_session_actor(
                     }
                     // Leave room for a compact request reference even during
                     // the normal cooldown between compactions.
-                    let pressure = if !is_group_session && Reference::needed(&assembled) {
+                    let pressure = if task.is_some() && Reference::needed(&assembled) {
                         before.saturating_add(640)
                     } else { before };
                     if llm.automatic_compaction() && pressure*100>available*72 && (step>=compact_after || pressure>available) {
@@ -1911,9 +1947,11 @@ async fn run_session_actor(
                             }
                         }
                     }
-                    let reference = if !is_group_session && Reference::needed(&assembled) {
-                        dialogue.lock().reference(&turn_id)
-                    } else { None };
+                    let compacted=Reference::needed(&assembled);
+                    let has_legacy=compacted && !is_group_session && dialogue.lock().has_prior();
+                    let reference=task.as_ref().and_then(|t|t.lock().reference(compacted,has_legacy)).or_else(||{
+                        if compacted && !is_group_session && task.is_some() {dialogue.lock().reference(&turn_id)}else{None}
+                    });
                     let estimated = reference
                         .and_then(|r| r.project(&mut assembled, &limits, &tools_schema, available))
                         .unwrap_or_else(|| crate::context_planner::cost(&limits, &assembled, &tools_schema));
@@ -2104,6 +2142,7 @@ async fn run_session_actor(
                                     }
                                 }
                             }
+                            state_failed |= record_task_inputs(&task, &batch, turn_caller_id.as_deref(), is_group_session).is_err();
                             apply_claimed_batch(
                                 &batch,
                                 &session_id,
@@ -2127,6 +2166,7 @@ async fn run_session_actor(
                         .map(|a| a.effective_mcp_inheritance())
                         .unwrap_or_default();
                     let exec_env = Arc::new(ToolExecEnv {
+                        task: task.clone(),
                         memory_intent:crate::context::memory_intent(&source_text).filter(|_|authorized_intent()),
                         session_id: session_id.clone(),
                         turn_id: turn_id.clone(),
@@ -2214,12 +2254,18 @@ async fn run_session_actor(
                             });
                             continue;
                         }
-                        let Some(result) = results.next() else {
+                        let Some(mut result) = results.next() else {
                             end_status=TurnEndStatus::Failed{error:"tool_verification_failed".into()};
                             break 'steps;
                         };
                         workspace_touched |= result.modified_files;
                         let is_err=result.failed();
+                        if !result.deferred && let Some(t)=&task {
+                            state_failed |= t.lock().observe(&result.call,&result.output,is_err).is_err();
+                        }
+                        if result.call.name=="task_state" && !result.deferred && !is_err {
+                            task_reply=Some((result.call.id.clone(),std::mem::replace(&mut result.output,"Task metadata response (private). ".into())));
+                        }else{task_reply=None;}
                         if !is_err && result.call.name == "office_edit" {
                             dialogue.lock().office_written(&turn_id, &result.output);
                         }
@@ -2277,7 +2323,7 @@ async fn run_session_actor(
                     if progress.intents.is_empty() && let Ok(data)=serde_json::to_vec(&history){
                         progress.history_digest=blake3::hash(&data).to_hex().to_string();
                     }
-                    if save_session_history(&history_path,&history).is_err() || persist(&mut progress,"returned").is_err(){
+                    if save_session_history(&history_path,&history).is_err() || persist(&mut progress,"returned").is_err() || state_failed{
                         end_status=TurnEndStatus::Failed{error:"checkpoint_failed".into()};break;
                     }
                     if (progress.repeats() > 3 || progress.stale_batches >= 8)
@@ -2337,6 +2383,9 @@ async fn run_session_actor(
                 }
                 if save_session_history(&history_path,&history).is_err(){
                     end_status=TurnEndStatus::Failed{error:"history_write_failed".into()};
+                }
+                if let Some(task)=&task && task.lock().finish(&end_status).is_err() {
+                    end_status=TurnEndStatus::Failed{error:"checkpoint_failed".into()};
                 }
                 let title_snap = meta.lock().title.clone();
                 if let Some(h) = &hooks {
@@ -2711,6 +2760,26 @@ fn format_user_turn_with_attachments_and_pending(
         base.push_str(&extra.join("\n"));
     }
     base
+}
+
+fn record_task_inputs(
+    task: &Option<crate::task_state::Handle>,
+    batch: &ClaimedInputBatch,
+    caller: Option<&str>,
+    group: bool,
+) -> anyhow::Result<()> {
+    let Some(task) = task else { return Ok(()) };
+    for input in &batch.inputs {
+        let same_author = match &input.author {
+            Some(MessageAuthor::Human { principal_id, .. }) => Some(principal_id.as_str()) == caller,
+            None => !group,
+            _ => false,
+        };
+        if same_author {
+            task.lock().correction(&input.prompt)?;
+        }
+    }
+    Ok(())
 }
 
 fn apply_claimed_batch(

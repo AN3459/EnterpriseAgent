@@ -41,6 +41,12 @@ fn office_slide_schema() -> serde_json::Value {
 
 /// Returns the fixed-order tool definitions (block 0). Never mutated mid-session to preserve KV cache.
 pub fn static_tool_definitions() -> Vec<ToolDefinition> {
+    let mut tools = base_definitions(true);
+    tools.push(crate::task_state::definition());
+    tools
+}
+
+fn base_definitions(task_handoff: bool) -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: "office_inspect".into(),
@@ -418,7 +424,7 @@ pub fn static_tool_definitions() -> Vec<ToolDefinition> {
         },
         bot_tool_def("bot_list_agents"),
         bot_tool_def("bot_search_agents"),
-        bot_send_prompt_def(),
+        bot_send_prompt_def(task_handoff),
         bot_await_turn_def(),
         bot_tool_def("bot_get_agent_transcript_tail"),
         bot_tool_def("bot_transcript_offbox"),
@@ -552,13 +558,19 @@ fn bot_tool_def(name: &str) -> ToolDefinition {
     }
 }
 
-fn bot_send_prompt_def() -> ToolDefinition {
+fn bot_send_prompt_def(task_handoff: bool) -> ToolDefinition {
     let mut def = bot_tool_def("bot_send_prompt");
     if let Some(props) = def
         .parameters
         .get_mut("properties")
         .and_then(|v| v.as_object_mut())
     {
+        if task_handoff {
+            props.insert("include_task_plan".into(), json!({
+                "type":"boolean",
+                "description":"Opt in only for authorized handoff. Shares current constraints, acceptance and remaining steps with recipient. Exclude sensitive plans."
+            }));
+        }
         props.insert(
             "room_session_id".to_string(),
             json!({
@@ -612,6 +624,7 @@ pub(crate) fn fixed_schema(mut tools:Vec<ToolDefinition>,review:bool)->Vec<ToolD
 
 fn tool_catalog_meta(name: &str) -> (&'static str, ToolRiskLevel, &'static str, &'static [&'static str], &'static [&'static str]) {
     match name {
+        "task_state" => ("orchestration", ToolRiskLevel::Governance, "none", &[], &[]),
         "read_file" | "list_dir" | "search_files" | "code_graph_search" => (
             "workspace_read",
             ToolRiskLevel::ReadOnly,
@@ -786,11 +799,16 @@ pub fn tool_catalog() -> Vec<ToolCatalogEntry> {
 }
 
 /// Selects tool definitions from the canonical registry while preserving exact Block 0 order.
-/// When `allowed_ids` is `Some(&[])`, returns an empty `Vec` (explicit empty stays empty).
+/// None restores the original unversioned schema byte for byte. Use
+/// static_tool_definitions for the current unpinned catalog. Explicit empty stays empty.
 pub fn select_tool_definitions(allowed_ids: Option<&[String]>) -> Vec<ToolDefinition> {
-    let all = static_tool_definitions();
     let Some(ids) = allowed_ids else {
-        return all;
+        return base_definitions(false);
+    };
+    let all = if ids.iter().any(|id| id == "task_state") {
+        static_tool_definitions()
+    } else {
+        base_definitions(false)
     };
     let allow: std::collections::HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
     all.into_iter()
@@ -884,6 +902,7 @@ pub fn builtin_tool_profile_templates() -> Vec<ToolProfileRevision> {
                 "memory_save",
                 "notify_user",
                 "list_routines",
+                "task_state",
                 "bot_list_agents",
                 "bot_search_agents",
                 "bot_send_prompt",
@@ -922,6 +941,7 @@ pub fn builtin_tool_profile_templates() -> Vec<ToolProfileRevision> {
                 "memory_save",
                 "activate_skill",
                 "deliver_file",
+                "task_state",
                 "bot_list_agents",
                 "bot_search_agents",
                 "bot_send_prompt",
@@ -960,6 +980,7 @@ pub fn builtin_tool_profile_templates() -> Vec<ToolProfileRevision> {
                 "deliver_file",
                 "memory_search",
                 "activate_skill",
+                "task_state",
                 "bot_list_agents",
                 "bot_search_agents",
                 "bot_send_prompt",
@@ -992,6 +1013,7 @@ pub fn builtin_tool_profile_templates() -> Vec<ToolProfileRevision> {
                 "list_routines",
                 "notify_user",
                 "activate_skill",
+                "task_state",
                 "bot_list_agents",
                 "bot_search_agents",
                 "bot_send_prompt",
@@ -1589,6 +1611,20 @@ mod tests {
             LlmMessage::user("another template"),
         ];
         assert_eq!(compacted_goals(&messages), r#"["capacity plan","keep diagrams","another template"]"#);
+    }
+
+    #[test]
+    fn handoff_schema_requires_task_capability() {
+        let legacy=select_tool_definitions(None);
+        let pinned=select_tool_definitions(Some(&["bot_send_prompt".to_string()]));
+        let active=static_tool_definitions();
+        for tools in [&legacy, &pinned, &active] {
+            let can_plan=tools.iter().any(|d|d.name=="task_state");
+            let send=tools.iter().find(|d|d.name=="bot_send_prompt").unwrap();
+            assert_eq!(can_plan,send.parameters["properties"].get("include_task_plan").is_some());
+        }
+        assert!(active.iter().any(|d|d.name=="task_state"));
+        assert!(!legacy.iter().any(|d|d.name=="task_state"));
     }
 
     #[test]

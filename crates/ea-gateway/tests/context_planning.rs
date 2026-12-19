@@ -255,3 +255,35 @@ async fn missing_document_needs_inspection_of_the_same_recreated_path() {
         );
     }
 }
+
+#[tokio::test]
+async fn plan_and_delivery_survive_across_provider_calls_without_archiving_private_results() {
+    let (end,requests)=series("继续核验",1,2,|n,body|{
+        let send=|name:&str,args:Value| frame(json!({"tool_calls":[{"index":0,"id":format!("job{n}"),"type":"function","function":{"name":name,"arguments":args.to_string()}}]}),Some("tool_calls"),true);
+        match n {
+            0=>send("task_state",json!({"action":"get"})),
+            1=>send("task_state",json!({"action":"update","revision":0,"plan":{
+                "constraints":["keep numbers"],"steps":[{"text":"check contents","status":"in_progress"}],"acceptance":["contains v"]}})),
+            2=>send("deliver_file",json!({"path":"status.txt"})),
+            4=> {
+                let source=body["messages"].as_array().unwrap().iter()
+                  .filter_map(|m|m["content"].as_str()).find(|s|s.starts_with("<conversation_reference>")).unwrap_or("");
+                let id=source.split("task://att_").nth(1).unwrap_or("").split('"').next().unwrap_or("");
+                send("read_file",json!({"path":format!("task://att_{id}")}))
+            }
+            _=>frame(json!({"content":"done"}),Some("stop"),true)
+        }
+    }).await;
+    assert_eq!(end,TurnEndStatus::Completed);
+    assert_eq!(requests.len(),6);
+    assert!(requests[1].to_string().contains("objective_chars"));
+    let second=requests[4].to_string();
+    assert!(!second.contains("objective_chars"));
+    for phrase in ["check contents","keep numbers","contains v","task://att_","status.txt"] {
+        assert!(second.contains(phrase),"{phrase}");
+    }
+    assert_eq!(second.matches("<conversation_reference>").count(),1);
+    let answer=requests[5]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(answer["role"],"tool");
+    assert!(answer["content"].as_str().unwrap().contains('v'));
+}

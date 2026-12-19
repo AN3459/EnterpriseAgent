@@ -257,6 +257,10 @@ impl Dialogue {
         ))
     }
 
+    pub(crate) fn has_prior(&self) -> bool {
+        !self.prior.is_empty()
+    }
+
     pub fn reference(&self, turn_id: &str) -> Option<Reference> {
         let full = self.render(turn_id, false)?;
         let brief = self.render(turn_id, true)?;
@@ -273,11 +277,18 @@ pub(crate) struct Reference {
 }
 
 impl Reference {
+    pub(crate) fn task(full: String, brief: String) -> Self {
+        Self {
+            full: (full.len() <= 6400).then_some(full),
+            brief,
+        }
+    }
+
     pub fn needed(messages: &[LlmMessage]) -> bool {
         matches!(messages.get(2), Some(LlmMessage::Assistant { content, .. }) if content.starts_with("<compacted_context>"))
     }
 
-    /// Insert at the summary boundary only. This leaves bootstrap bytes,
+    /// Insert after the summary or the fixed prefix. This leaves bootstrap bytes,
     /// assistant/tool pairs, request-local reminders and durable history intact.
     pub fn project(
         self,
@@ -286,13 +297,14 @@ impl Reference {
         tools: &[ToolDefinition],
         available: u64,
     ) -> Option<u64> {
+        let index = if Self::needed(messages) { 3 } else { 2 };
         for text in self.full.into_iter().chain([self.brief]) {
-            messages.insert(3, LlmMessage::user(text));
+            messages.insert(index, LlmMessage::user(text));
             let cost = crate::context_planner::cost(limits, messages, tools);
             if cost <= available {
                 return Some(cost);
             }
-            messages.remove(3);
+            messages.remove(index);
         }
         None
     }
