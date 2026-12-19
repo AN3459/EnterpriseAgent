@@ -1644,12 +1644,17 @@ async fn run_session_actor(
                 };
                 let mut segment_start=progress.segment_start;
                 let mut recovery = crate::response_recovery::ResponseRecovery::default();
-                let mut max_steps = (segment_start + 32).min(128);
+                let mut last_phase = "";
+                let guard = crate::task_checkpoint::ROUND_GUARD;
                 let start=if run.recovery_revision().is_some(){progress.step+1}else{0};
-                'steps: for step in start..128usize {
+                'steps: for step in start..guard * limit.clamp(1, 4) as usize {
                     if unavailable {end_status=TurnEndStatus::Failed{error:"task_needs_review".into()};break;}
                     progress.step=step;
-                    if (step-segment_start>=28 || run.nearing_limit()) && progress.segment_progress && !progress.blocked()
+                    if cancel.is_cancelled() {
+                        end_status = TurnEndStatus::Interrupted;
+                        break;
+                    }
+                    if run.nearing_limit() && progress.segment_progress && !progress.blocked()
                         && run.snapshot().segment<limit.min(llm.max_task_segments()) {
                         if save_session_history(&history_path,&history).is_err() || persist(&mut progress,"handoff").is_err(){
                             end_status=TurnEndStatus::Failed{error:"checkpoint_failed".into()};break;
@@ -1659,19 +1664,29 @@ async fn run_session_actor(
                             segment_start=step;
                             progress.segment_start=step;
                             progress.segment_progress=false;
-                            max_steps=max_steps.max(step+32).min(128);
                             tracing::info!(segment=run.snapshot().segment,step,"task continued");
                             tokio::task::yield_now().await;
                         }
                     }
-                    if step >= max_steps {
-                        let error = ea_llm::LlmError::Budget("steps").to_string();
-                        end_status = TurnEndStatus::Failed { error };
+                    let budget = run.snapshot();
+                    let remaining = ea_llm::accounting::CALLS_PER_SEGMENT
+                        .saturating_sub(budget.calls.saturating_sub(budget.previous_calls));
+                    let tokens_left = ea_llm::accounting::TOKENS_PER_SEGMENT
+                        .saturating_sub(budget.generated.saturating_sub(budget.previous_generated));
+                    let stop = if remaining == 0 { Some("calls") }
+                        else if tokens_left == 0 { Some("generation") }
+                        else if step - segment_start >= guard { Some("steps") }
+                        else { None };
+                    if let Some(reason) = stop {
+                        end_status = TurnEndStatus::Failed { error: LlmError::Budget(reason).to_string() };
                         break;
                     }
-                    if cancel.is_cancelled() {
-                        end_status = TurnEndStatus::Interrupted;
-                        break;
+                    let phase = if run.nearing_limit() { "finishing" }
+                        else if remaining <= ea_llm::accounting::CALLS_PER_SEGMENT / 2 { "continuing" }
+                        else { "" };
+                    if phase != last_phase {
+                        report_progress("task_progress", if phase.is_empty() { "running" } else { phase });
+                        last_phase = phase;
                     }
                     event_writer.emit(SessionEvent::LoopStarted {
                         loop_index: step as u32,
@@ -1680,6 +1695,7 @@ async fn run_session_actor(
                     // Drain any mid-turn Steer interjections safely before next LLM step.
                     let steers = drain_formatted(&interjections, std::convert::identity);
                     for s in steers {
+                        progress.new_input();
                         recovery.reset_step();
                         event_writer.emit(SessionEvent::Interjected {
                             source: InterjectionSource::Direct,
@@ -1702,6 +1718,7 @@ async fn run_session_actor(
                         };
                         if !batch.is_empty() {
                             recovery.reset_step();
+                            progress.new_input();
                             if !batch.inputs.is_empty() {
                                 if direct{
                                     source_text.clear();
@@ -1712,7 +1729,6 @@ async fn run_session_actor(
                                         }
                                     }
                                 }
-                                max_steps = extended_steps(max_steps,step);
                             }
                             apply_claimed_batch(
                                 &batch,
@@ -1832,6 +1848,18 @@ async fn run_session_actor(
                         for row in rows {
                             let item=row.to_string();
                             if item.len()<=remaining {remaining-=item.len();content.push_str(&item);content.push('\n');}
+                        }
+                    }
+                    // Request-local guidance belongs on the retained tail, never
+                    // in user history, a future summary, or a tool call's arguments.
+                    if let Some(LlmMessage::Tool { content, .. } | LlmMessage::User { content, .. }) = assembled.last_mut() {
+                        if progress.repeats() == 3 || progress.stale_batches >= 4 {
+                            content.push_str("\n<system-reminder>No new evidence. Change strategy or explain the blocker. Do not repeat completed actions.</system-reminder>");
+                        }
+                        if !phase.is_empty() {
+                            content.push_str(&format!(
+                                "\n<system-reminder>Remaining in this segment, including this call: {remaining} calls, {tokens_left} generated tokens. Prioritize completing, verifying and delivering the requested result. Avoid redundant inspections. If blocked, report verified progress and outstanding work honestly.</system-reminder>"
+                            ));
                         }
                     }
                     recovery.prepare(&mut assembled);
@@ -2048,6 +2076,7 @@ async fn run_session_actor(
                                 Err(_)=>{end_status=TurnEndStatus::Failed{error:"input_commit_failed".into()};break;}
                             })
                         {
+                            progress.new_input();
                             if !batch.inputs.is_empty() {
                                 if direct{
                                     source_text.clear();
@@ -2058,7 +2087,6 @@ async fn run_session_actor(
                                         }
                                     }
                                 }
-                                max_steps = extended_steps(max_steps,step);
                             }
                             apply_claimed_batch(
                                 &batch,
@@ -2154,13 +2182,14 @@ async fn run_session_actor(
                     let results = run.scope(execute_tool_batch(exec_env, calls)).await;
                     let tool_elapsed_ms = tool_start.elapsed().as_millis() as u64;
                     let mut frames = Vec::new();
+                    let evidence_before = progress.evidence_count();
                     for result in results {
                         workspace_touched |= result.modified_files;
                         let is_err=result.failed();
                         if result.deferred {
                             progress.deferred(&result.call);
                         } else {
-                            progress.observe(&result.call, &result.output, is_err);
+                            progress.observe(&result.call, &result.output, is_err, result.confirmed_failure);
                         }
                         if capture_evidence && !result.deferred {
                             run.record_tool(ea_protocol::ToolEvidence {
@@ -2207,15 +2236,15 @@ async fn run_session_actor(
                         ));
                     }
                     sync_history_state(&history, &live_history, &chat_state);
+                    progress.finish_batch(evidence_before);
                     if progress.intents.is_empty() && let Ok(data)=serde_json::to_vec(&history){
                         progress.history_digest=blake3::hash(&data).to_hex().to_string();
                     }
                     if save_session_history(&history_path,&history).is_err() || persist(&mut progress,"returned").is_err(){
                         end_status=TurnEndStatus::Failed{error:"checkpoint_failed".into()};break;
                     }
-                    if progress.repeats()==3{
-                        history.push(LlmMessage::user("No progress after three identical observations. Change strategy or report the blocker."));
-                    }else if progress.repeats()>3{
+                    if (progress.repeats() > 3 || progress.stale_batches >= 8)
+                        && !input_feed.as_ref().is_some_and(|feed| feed.has_pending()) {
                         end_status=TurnEndStatus::Failed{error:"no_progress".into()};break;
                     }
                 }
@@ -2547,17 +2576,9 @@ fn save_session_history(path:&Path,history:&[LlmMessage])->anyhow::Result<()>{
     crate::task_checkpoint::atomic(path,&data)
 }
 
-fn extended_steps(old:usize,step:usize)->usize {old.max(step.saturating_add(16)).min(128)}
-
 #[cfg(test)]
 mod reliability_tests {
     use super::*;
-    #[test]
-    fn steer_never_reduces_steps(){
-        for (step,expected) in [(0,32),(2,32),(31,47),(127,128)]{
-            assert_eq!(extended_steps(32,step),expected);
-        }
-    }
     #[test]
     fn checksummed_rollback_preserves_corruption(){
         let d=tempfile::tempdir().unwrap();

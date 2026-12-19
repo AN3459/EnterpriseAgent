@@ -10,6 +10,11 @@ use std::{
 use tracing::Instrument;
 use uuid::Uuid;
 
+pub const CALLS_PER_SEGMENT: u32 = 64;
+pub const TOKENS_PER_SEGMENT: u64 = 65_536;
+const SUMMARY_CALLS: u32 = 8;
+const SUMMARY_TOKENS: u64 = 8192;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
     Main,
@@ -208,11 +213,11 @@ impl Run {
         let prior = usage.segment.saturating_sub(1);
         if self.recovery_revision.is_none() || b.generated != 0 || b.calls != 0
             || !(1..=cap).contains(&usage.segment)
-            || usage.previous_calls > 64 * prior
-            || usage.previous_generated > 65536 * u64::from(prior)
-            || usage.calls.checked_sub(usage.previous_calls).is_none_or(|calls| calls >= 64)
-            || usage.generated.checked_sub(usage.previous_generated).is_none_or(|tokens| tokens >= 65536)
-            || usage.summary_calls > 8 || usage.compression > 1024 * u64::from(usage.summary_calls)
+            || usage.previous_calls > CALLS_PER_SEGMENT * prior
+            || usage.previous_generated > TOKENS_PER_SEGMENT * u64::from(prior)
+            || usage.calls.checked_sub(usage.previous_calls).is_none_or(|calls| calls >= CALLS_PER_SEGMENT)
+            || usage.generated.checked_sub(usage.previous_generated).is_none_or(|tokens| tokens >= TOKENS_PER_SEGMENT)
+            || usage.summary_calls > SUMMARY_CALLS || usage.compression > 1024 * u64::from(usage.summary_calls)
         {
             return false;
         }
@@ -241,9 +246,15 @@ impl Run {
             b.segment_limit=limit.clamp(1,4);
         }
     }
-    pub fn nearing_limit(&self)->bool{
-        let b=self.root.budget.lock().unwrap();
-        b.generated.saturating_sub(b.previous_generated)>=52429 || b.calls.saturating_sub(b.previous_calls)>=52
+    pub fn summary_available(&self) -> bool {
+        let b = self.root.budget.lock().unwrap();
+        b.summary_calls < SUMMARY_CALLS && b.compression < SUMMARY_TOKENS
+    }
+
+    pub fn nearing_limit(&self) -> bool {
+        let b = self.root.budget.lock().unwrap();
+        b.generated.saturating_sub(b.previous_generated) >= (TOKENS_PER_SEGMENT * 4).div_ceil(5)
+            || b.calls.saturating_sub(b.previous_calls) >= (CALLS_PER_SEGMENT * 4).div_ceil(5)
     }
     pub fn advance_segment(&self,limit:u32)->bool{
         let mut b=self.root.budget.lock().unwrap();
@@ -357,13 +368,13 @@ impl Run {
         let (calls, cap, remaining) = if summary {
             (
                 b.summary_calls,
-                8,
-                8192u64.saturating_sub(b.compression).min(1024),
+                SUMMARY_CALLS,
+                SUMMARY_TOKENS.saturating_sub(b.compression).min(1024),
             )
         } else {
-            (b.calls.saturating_sub(b.previous_calls), 64,
-                65536u64.saturating_sub(b.generated.saturating_sub(b.previous_generated))
-                  .min((65536*u64::from(b.segment_limit.max(1))).saturating_sub(b.generated)))
+            (b.calls.saturating_sub(b.previous_calls), CALLS_PER_SEGMENT,
+                TOKENS_PER_SEGMENT.saturating_sub(b.generated.saturating_sub(b.previous_generated))
+                  .min((TOKENS_PER_SEGMENT*u64::from(b.segment_limit.max(1))).saturating_sub(b.generated)))
         };
         if calls >= cap {
             return Err(LlmError::Budget("calls"));
@@ -650,6 +661,7 @@ mod reservation_tests {
         assert!(run.restore_usage(&snapshot));
         assert_eq!(run.snapshot(), snapshot);
         assert!(!run.nearing_limit());
+        assert!(!run.summary_available());
         let mut summary = run.clone();
         summary.context.purpose = Purpose::Compression;
         assert!(summary.reserve(&mut 1, 4).is_err());

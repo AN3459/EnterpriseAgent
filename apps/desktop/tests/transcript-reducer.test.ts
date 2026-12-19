@@ -339,3 +339,23 @@ test('replayed final input receipts are never shown as still waiting', () => {
   }
   assert.deepEqual(state.items.filter(t=>t.kind==='user').map(t=>t.deliveryState), ['consumed','failed','failed']);
 });
+
+test('new segments and completed turns clear pressure without dropping the active turn', () => {
+  let state = createEmptyTranscriptState('ses_test');
+  state = reduceSessionEvent(state, ev(1, {
+    type: 'turn_started', turn_id: 'turn_1', user_prompt: 'work', mode: 'execute',
+  }));
+  const update = { type: 'subagent_update', subagent_id: 'turn_1', role: 'task_progress', status: 'finishing' } as const;
+  state = reduceSessionEvent(state, ev(2, update));
+  assert.equal(state.taskPhase, 'finishing');
+  state = reduceSessionEvent(state, ev(3, { ...update, role: 'task_segment', status: '2' }));
+  assert.equal(state.taskPhase, undefined);
+  assert.equal(state.segment, 2);
+  assert.equal(state.activeTurnId, 'turn_1');
+  state = reduceSessionEvent(state, ev(4, update));
+  state = reduceSessionEvent(state, ev(5, {
+    type: 'turn_completed', turn_id: 'turn_1', status: 'completed', usage: failedUsage,
+  }));
+  assert.equal(state.taskPhase, undefined);
+  assert.equal(state.turnActive, false);
+});

@@ -7,7 +7,7 @@ async fn eighty_files_three_segments_one_turn() {
         if n == 80 {
             frame(json!({"content":"all reviewed"}), Some("stop"), true)
         } else {
-            next_file(n, true).replace("\"completion_tokens\":10", "\"completion_tokens\":1000")
+            next_file(n, true).replace("\"completion_tokens\":10", "\"completion_tokens\":1500")
         }
     })
     .await;
@@ -172,4 +172,99 @@ async fn configured_task_output_cannot_exceed_the_model_cap() {
     .await;
     assert_eq!(end, TurnEndStatus::Completed);
     assert_eq!(calls[0]["max_tokens"], 8192);
+}
+
+#[tokio::test]
+async fn default_segment_survives_thirty_two_steps_and_exhausted_summaries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let step = AtomicUsize::new(0);
+    let (end, requests) = probe("preserve-deck-goal", 8000, move |_, body| {
+        if body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Summarize the ongoing")
+        {
+            return frame(json!({"content":""}), Some("stop"), true);
+        }
+        let n = step.fetch_add(1, Ordering::Relaxed);
+        let tool = |name: &str, args: Value| {
+            frame(
+                json!({"tool_calls":[{"index":0,"id":format!("tool{n}"),"type":"function",
+                    "function":{"name":name,"arguments":args.to_string()}}]}),
+                Some("tool_calls"), true,
+            )
+        };
+        match n {
+            0..=35 => next_file(n, true),
+            36 => tool("office_edit", json!({
+                "operation":"ppt_compose_from_template",
+                "template_id":"slate_executive",
+                "output_path":"reports/review.pptx",
+                "slides":[{"layout":"cover","title":"Continuity check"},{"layout":"closing","title":"Verified"}]
+            })),
+            37 => tool("office_inspect", json!({"path":"reports/review.pptx","slide_number":1})),
+            38 => tool("deliver_file", json!({"path":"reports/review.pptx"})),
+            _ => frame(json!({"content":"verified"}), Some("stop"), true),
+        }
+    })
+    .await;
+    assert_eq!(end, TurnEndStatus::Completed);
+    let main: Vec<_> = requests
+        .iter()
+        .filter(|r| r.get("tools").is_some())
+        .collect();
+    assert_eq!(main.len(), 40);
+    assert_eq!(requests.len() - main.len(), 8);
+    assert!(main[36].to_string().contains("item35 vvv"));
+    let last = main.last().unwrap().to_string();
+    assert!(last.contains("preserve-deck-goal"));
+    assert!(last.contains("Remaining in this segment"));
+    assert!(last.contains("attachment_id") && last.contains("review.pptx"));
+}
+
+#[tokio::test]
+async fn alternating_observations_stop_and_prompt_a_change_of_strategy() {
+    let (end, requests) = probe("inspect", 5, |n, _| next_file(n % 2, true)).await;
+    assert!(matches!(end,TurnEndStatus::Failed{error} if error=="no_progress"));
+    assert_eq!(requests.len(), 10);
+    assert!(requests[6].to_string().contains("Change strategy"));
+}
+
+#[tokio::test]
+async fn failed_patch_requires_correction_then_the_task_can_finish() {
+    for repair in [false, true] {
+        let (end, _) = probe("write a short report", 1, move |n, _| {
+            if n == 0 || (n == 1 && repair) {
+                let patch = if n == 0 {"broken"} else {"*** Begin Patch\n*** Add File: done.txt\n+ready\n*** End Patch"};
+                frame(json!({"tool_calls":[{"index":0,"id":format!("patch{n}"),"type":"function","function":{
+                    "name":"apply_patch","arguments":json!({"patch":patch}).to_string()
+                }}]}),Some("tool_calls"),true)
+            } else {
+                frame(json!({"content":"done"}),Some("stop"),true)
+            }
+        }).await;
+        if repair {
+            assert_eq!(end, TurnEndStatus::Completed);
+        } else {
+            assert!(
+                matches!(end,TurnEndStatus::Failed{error} if error=="tool_verification_failed")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn final_segment_warns_before_the_cap_and_guidance_is_not_persisted() {
+    let (end, calls) = series("audit items", 1, 2, |n, _| {
+        if n < 53 {
+            next_file(n, true)
+        } else {
+            frame(json!({"content":"done"}), Some("stop"), true)
+        }
+    })
+    .await;
+    assert_eq!(end, TurnEndStatus::Completed);
+    assert_eq!(calls.len(), 55);
+    assert!(calls[53].to_string().contains("11 calls"));
+    assert!(!calls[54].to_string().contains("Remaining in this segment"));
 }

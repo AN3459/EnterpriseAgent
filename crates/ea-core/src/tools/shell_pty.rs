@@ -145,6 +145,7 @@ pub(crate) async fn execute_run_shell(
     env: &ToolExecEnv,
     call: &ToolCallSpec,
     args: &Value,
+    confirmed_failure: &mut bool,
 ) -> (String, bool) {
     let command = args
         .get("command")
@@ -261,7 +262,11 @@ pub(crate) async fn execute_run_shell(
     let _ = pump.await;
 
     match res {
-        Ok(r) if r.exit_code!=0 => (format!("run_shell error: exit {}\n{}",r.exit_code,r.llm_output),false),
+        Ok(r) if r.exit_code != 0 || r.timed_out || r.cancelled => {
+            // A normal exit gives us a receipt, not permission to replay the command.
+            *confirmed_failure = !r.timed_out && !r.cancelled && (1..128).contains(&r.exit_code);
+            (format!("run_shell error: exit {}\n{}", r.exit_code, r.llm_output), false)
+        }
         Ok(r) => (r.llm_output, env.mode != AgentMode::Plan),
         Err(e) => (format!("run_shell sandbox failure: {e}"), false),
     }

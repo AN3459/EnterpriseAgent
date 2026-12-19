@@ -23,11 +23,12 @@ async fn budget_boundaries() {
     for usage in [false, true] {
         let (end, requests) = probe("read status", 5, move |n, _| next_file(n, usage)).await;
         assert!(
-            matches!(end,TurnEndStatus::Failed{ref error} if error.contains("steps")),
+            matches!(end,TurnEndStatus::Failed{ref error} if error.contains("budget_exceeded: calls")),
             "{end:?} {}",
             requests.len()
         );
-        assert_eq!(requests.len(), 32);
+        assert_eq!(requests.len(), 64);
+        assert!(requests.last().unwrap().to_string().contains("Remaining in this segment"));
     }
 }
 #[tokio::test]

@@ -861,7 +861,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                   </div>
                   <CardField label={t('settings.security.segments')}>
                     <select data-testid="segment-limit" value={segments} onChange={e=>setSegments(Number(e.target.value))}>
-                      {[1,2,3,4].map(n=><option key={n} value={n}>{t('settings.security.segmentLimit',{n:String(n),tokens:(n*65536).toLocaleString(locale)})}</option>)}
+                      {[1,2,3,4].map(n=><option key={n} value={n}>{t('settings.security.segmentLimit',{n:String(n),calls:String(n*64),tokens:(n*65536).toLocaleString(locale)})}</option>)}
                     </select>
                   </CardField>
                   <div className="sand-row-2">

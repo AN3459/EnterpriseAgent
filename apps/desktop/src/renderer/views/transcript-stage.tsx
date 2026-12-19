@@ -213,6 +213,8 @@ export const TranscriptStage: React.FC = () => {
     if (/budget_exceeded:\s*context|context_fixed_prefix_exceeded|input_chunk_limit/.test(reason)) return t('chat.windowLimit');
     if (/budget_exceeded:\s*steps?/.test(reason)) return t('chat.stepLimit');
     if (/budget_exceeded:\s*generation/.test(reason)) return t('chat.generationLimit');
+    if (/budget_exceeded:\s*calls/.test(reason)) return t('chat.callLimit');
+    if (/budget_exceeded:\s*deadline/.test(reason)) return t('chat.timeLimit');
     if (/budget_exceeded/.test(reason)) return t('chat.limitReached');
     if (/needs_review|tool_verification_failed/.test(reason)) return t('chat.checkResult');
     if (/memory_write_failed/.test(reason)) return t('chat.memoryNotSaved');
@@ -327,8 +329,8 @@ export const TranscriptStage: React.FC = () => {
     [transcript?.items],
   );
   const activeTurnId = transcript?.activeTurnId;
-  const liveTeamBotTurn =
-    isTeamBot && isRunning
+  const liveTurn =
+    isRunning
       ? visibleItems.findLast(
           (item) =>
             item.kind === 'assistant-turn' &&
@@ -337,6 +339,12 @@ export const TranscriptStage: React.FC = () => {
             !item.duplicateTask,
         )
       : undefined;
+  const liveTeamBotTurn = isTeamBot ? liveTurn : undefined;
+  const progressLabel = organizing ? t('chat.organizing')
+    : transcript?.taskPhase === 'finishing' ? t('chat.nearLimit')
+    : (transcript?.segment ?? 1) > 1 ? t('chat.continuing', { n: String(transcript?.segment) })
+    : transcript?.taskPhase === 'continuing' ? t('chat.stillRunning')
+    : null;
   const queueTask = teamBotQueue?.active;
   const activeQueueTask = queueTask?.session_id === state.selectedSessionId ? queueTask : undefined;
   const teamBotWaitingForApproval = Boolean(liveTeamBotTurn) && (
@@ -1360,8 +1368,8 @@ export const TranscriptStage: React.FC = () => {
                           </div>
                         )}
 
-                        {item.status==='running' && item.turnId===transcript?.activeTurnId && (
-                          <small role="status">{organizing?t('chat.organizing'):(transcript?.segment??1)>1?t('chat.continuing',{n:String(transcript?.segment)}):null}</small>
+                        {item === liveTurn && progressLabel && !teamBotWaitingForApproval && (
+                          <small role="status" data-testid="task-progress">{progressLabel}</small>
                         )}
                         {item.usage?.effective_window && (
                           <details className="sand-reliability" data-testid="task-usage">

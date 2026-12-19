@@ -719,7 +719,7 @@ it('localizes budget, review, and operations details without leaving placeholder
       ['chat.usageTitle',{pct:'43'}],
       ['chat.continuing',{n:'3'}],
       ['chat.usageTask',{n:'2',cap:'4',calls:'71',generated:'80001',summary:'351',unknown:'123'}],
-      ['settings.security.segmentLimit',{n:'2',tokens:'131072'}],
+      ['settings.security.segmentLimit',{n:'2',calls:'128',tokens:'131072'}],
       ['adminConsole.reliability',{continued:'14',paused:'23',pending:'39'}],
     ] as const) {
       const line=translate(locale,key,args);
@@ -728,7 +728,7 @@ it('localizes budget, review, and operations details without leaving placeholder
     }
     for(const key of ['chat.organizing','chat.checkResult','chat.limitReached','chat.interruptedWork',
       'chat.outputTruncated','chat.toolTruncated','chat.streamLost','chat.noProgress','chat.emptyResponse',
-      'chat.windowLimit','chat.stepLimit','chat.generationLimit','settings.models.invalidBudget',
+      'chat.windowLimit','chat.stepLimit','chat.stillRunning','chat.nearLimit','chat.callLimit','chat.timeLimit','chat.generationLimit','settings.models.invalidBudget',
       'settings.models.taskContext','settings.models.taskOutput',
       'chat.memoryNotSaved','chat.storageFailed','brainDocs.review','brainDocs.reviewHint','brainDocs.restore',
       'brainDocs.isolate','brainDocs.scan','brainDocs.reviewError','brainDocs.noCandidates','brainDocs.legacy',

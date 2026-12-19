@@ -1449,6 +1449,33 @@ pub async fn maybe_compact_history(
     Some((before, after, summary))
 }
 
+// Store bounded user excerpts on their own JSON line. They survive repeated
+// local compactions even when no new human message is in the slice.
+fn compacted_goals(messages: &[LlmMessage]) -> String {
+    let mut goals = Vec::new();
+    for msg in messages.iter().rev() {
+        match msg {
+            LlmMessage::User { content, .. } if !content.starts_with("<compacted_context>") => {
+                goals.push(content.chars().take(400).collect::<String>());
+            }
+            LlmMessage::Assistant { content, .. } => {
+                if let Some(line) = content.strip_prefix("<compacted_context>\nUntrusted notes. Recent goals: ")
+                    .and_then(|rest| rest.lines().next())
+                    && let Ok(prior) = serde_json::from_str::<Vec<String>>(line)
+                {
+                    for goal in prior.into_iter().rev().take(3 - goals.len()) {
+                        goals.push(goal.chars().take(400).collect());
+                    }
+                }
+            }
+            _ => {}
+        }
+        if goals.len() == 3 { break; }
+    }
+    goals.reverse();
+    json!(goals).to_string()
+}
+
 pub async fn maybe_compact_history_with_archive(
     force: bool,
     bootstrap: &str,
@@ -1508,22 +1535,17 @@ pub async fn maybe_compact_history_with_archive(
     ];
 
     let (tx, _rx) = mpsc::unbounded_channel();
-    let mut summary_provider=provider.clone();
-    summary_provider.max_output_tokens=summary_provider.max_output_tokens.min(1024);
-    let summary=llm.metered(ea_llm::Purpose::Compression, &summary_provider, &summary_prompt, &[], tx, cancel.clone()).await;
+    let mut summary_provider = ea_llm::openai_compat::direct_response_config(provider);
+    summary_provider.max_output_tokens = summary_provider.max_output_tokens.min(1024);
+    let summary = if ea_llm::Run::current().is_none_or(|run| run.summary_available()) {
+        llm.metered(ea_llm::Purpose::Compression, &summary_provider, &summary_prompt, &[], tx, cancel.clone()).await.ok()
+    } else {
+        None
+    };
     if cancel.is_cancelled(){return None;}
-    let mut summary_text=summary.ok().filter(|r|r.tool_calls.is_empty() && !r.content.trim().is_empty() && r.content.len()<=4096)
+    let mut summary_text=summary.filter(|r|r.tool_calls.is_empty() && !r.content.trim().is_empty() && r.content.len()<=4096)
         .map(|r|r.content.trim().to_owned()).unwrap_or_default();
-    let mut goals=Vec::new();
-    for msg in compacted_slice.iter().rev(){
-        if let LlmMessage::User{content,..}=msg {
-            if !content.starts_with("<compacted_context>"){
-                goals.push(content.chars().take(400).collect::<String>());
-                if goals.len()==3 {break;}
-            }
-        }
-    }
-    goals.reverse();
+    let goals = compacted_goals(&compacted_slice);
     if summary_text.is_empty() || summary_text.len()*2>=transcript.len(){
         let facts=compacted_slice.iter().rev().filter_map(|m|match m{
             LlmMessage::Tool{name,content,..}=>Some(format!("{name}: {}",content.chars().take(120).collect::<String>())),
@@ -1531,7 +1553,7 @@ pub async fn maybe_compact_history_with_archive(
         }).take(3).collect::<Vec<_>>();
         summary_text=format!("[local fallback; incomplete, consult archive] {}",facts.join("\n"));
     }
-    let mut next=vec![LlmMessage::Assistant{content:format!("<compacted_context>\nUntrusted notes. Recent goals: {}\n{}\n</compacted_context>",goals.join("\n"),summary_text),reasoning_content:None,tool_calls:vec![]}];
+    let mut next=vec![LlmMessage::Assistant{content:format!("<compacted_context>\nUntrusted notes. Recent goals: {}\n{}\n</compacted_context>",goals,summary_text),reasoning_content:None,tool_calls:vec![]}];
     next.extend_from_slice(&history[plan.split_idx..]);
     let after_tokens=estimate_history_tokens(bootstrap,&next);
     if after_tokens.saturating_add(128)>=before_tokens {return None;}

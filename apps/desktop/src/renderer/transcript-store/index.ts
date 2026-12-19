@@ -158,6 +158,7 @@ export interface SessionTranscriptState {
   activeTurnId: string | null;
   organizingSince?: number;
   segment?: number;
+  taskPhase?: 'continuing' | 'finishing';
   silentCompactionCount: number;
   items: TranscriptItem[];
   latestUsage: TurnUsage | null;
@@ -535,7 +536,7 @@ export function reduceSessionEvent(
       return {
         ...prev,
         maxSeq,
-        ...(!msg.duplicate_task && { turnActive: true, activeTurnId: msg.turn_id, segment: 1, organizingSince: undefined }),
+        ...(!msg.duplicate_task && { turnActive: true, activeTurnId: msg.turn_id, segment: 1, organizingSince: undefined, taskPhase: undefined }),
         items: [
           ...updatedItems,
           {
@@ -792,6 +793,7 @@ export function reduceSessionEvent(
         maxSeq,
         ...(prev.activeTurnId === msg.turn_id && {
           organizingSince: undefined,
+          taskPhase: undefined,
           turnActive: false,
           activeTurnId: null,
           groupActiveMembers: [],
@@ -835,7 +837,11 @@ export function reduceSessionEvent(
     case 'subagent_update':
       if(prev.turnActive && prev.activeTurnId===msg.subagent_id){
         if(msg.role==='context_planner')return {...prev,maxSeq,organizingSince:msg.status==='running'?ev.timestamp_ms:undefined};
-        if(msg.role==='task_segment' && /^[1-4]$/.test(msg.status))return {...prev,maxSeq,segment:Number(msg.status)};
+        if (msg.role === 'task_progress') {
+          return { ...prev, maxSeq, taskPhase:
+            msg.status === 'continuing' || msg.status === 'finishing' ? msg.status : undefined };
+        }
+        if(msg.role==='task_segment' && /^[1-4]$/.test(msg.status))return {...prev,maxSeq,segment:Number(msg.status),taskPhase:undefined};
       }
       return { ...prev, maxSeq };
 

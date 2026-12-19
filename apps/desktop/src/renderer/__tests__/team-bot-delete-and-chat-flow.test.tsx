@@ -330,3 +330,24 @@ it.each(SUPPORTED_LOCALES)('shows one specific failure when replaying a legacy c
   expect(host.querySelectorAll('.sand-error-strip')).toHaveLength(1);
   expect(find('.sand-error-strip').textContent).toBe(translate(locale, 'chat.outputTruncated'));
 });
+
+it.each(SUPPORTED_LOCALES)('renders a single live progress notice and a distinct call limit in %s', async (locale) => {
+  setActiveLocale(locale);
+  selectRole('system_admin', 'admin');
+  await render(<TranscriptStage />);
+  await emit({ type: 'turn_started', turn_id: 'long', mode: 'execute', user_prompt: 'PPT' });
+  const update = (status: string, subagent_id = 'long') =>
+    emit({ type: 'subagent_update', role: 'task_progress', subagent_id, status });
+  await update('continuing');
+  expect(find('[data-testid="task-progress"]').textContent).toBe(translate(locale, 'chat.stillRunning'));
+  await update('finishing', 'previous');
+  expect(find('[data-testid="task-progress"]').textContent).toBe(translate(locale, 'chat.stillRunning'));
+  await update('finishing');
+  expect(host.querySelectorAll('[data-testid="task-progress"]')).toHaveLength(1);
+  expect(find('[data-testid="task-progress"]').textContent).toBe(translate(locale, 'chat.nearLimit'));
+  await emit({ type: 'turn_completed', turn_id: 'long', status: 'failed', usage, error: 'budget_exceeded: calls' });
+  expect(host.querySelector('[data-testid="task-progress"]')).toBeNull();
+  expect(find('.sand-error-strip').textContent).toBe(translate(locale, 'chat.callLimit'));
+  await emit({ type: 'turn_started', turn_id: 'other', mode: 'execute', user_prompt: 'Next' });
+  expect(host.querySelector('[data-testid="task-progress"]')).toBeNull();
+});

@@ -237,6 +237,8 @@ pub fn summarize_args(args: &Value) -> String {
 
 pub struct ToolExecOutcome {
     pub(crate) deferred: bool,
+    /// An explicit failure receipt, never inferred from user-controlled text.
+    pub(crate) confirmed_failure: bool,
     pub computer_status: Option<ea_computer::Status>,
     pub call: ToolCallSpec,
     pub output: String,
@@ -247,12 +249,12 @@ pub struct ToolExecOutcome {
 impl ToolExecOutcome{
     pub fn failed(&self)->bool{
         if let Some(s)=&self.computer_status{return *s!=ea_computer::Status::Verified;}
-        if self.deferred { return true; }
+        if self.deferred || self.confirmed_failure { return true; }
         let head=self.output.lines().next().unwrap_or("").to_ascii_lowercase();
         head.starts_with(&format!("{} error:",self.call.name)) ||
             ["blocked","error:","denied by sentinel policy:","shell command rejected by user:",
              "unknown tool:","office inspection failed:","web_fetch denied by user","web_fetch request error:",
-             "web_fetch read error:","pty_exec_or_open sandbox failure:","memory_locked","invalid json arguments","file delivery failed:","office edit failed:","run_shell sandbox failure:","office preview failed:","concurrent_modification:","permission denied","tool execution failed","memory store unavailable"].iter().any(|prefix|head.starts_with(prefix))
+             "web_fetch read error:","pty_exec_or_open sandbox failure:","memory_locked","invalid json arguments","file delivery failed:","office edit failed:","apply_patch failed:","run_shell sandbox failure:","office preview failed:","concurrent_modification:","permission denied","tool execution failed","memory store unavailable"].iter().any(|prefix|head.starts_with(prefix))
     }
 }
 
@@ -265,6 +267,7 @@ pub async fn execute_tool_batch(
                     else { json!({"status":"denied","reason_code":"split_batch"}) };
         return computer::safe_calls(&calls).into_iter().map(|call|ToolExecOutcome{
             deferred: false,
+            confirmed_failure: false,
             computer_status: Some(serde_json::from_value(reply["status"].clone()).unwrap_or(ea_computer::Status::Failed)),
             call, output:reply.to_string(), modified_files:false, images:Vec::new()
         }).collect();
@@ -307,6 +310,7 @@ pub async fn execute_tool_batch(
                 });
                 return ToolExecOutcome {
                     deferred: true,
+                    confirmed_failure: false,
                     computer_status: None,
                     call,
                     output: paused_msg,
@@ -316,14 +320,16 @@ pub async fn execute_tool_batch(
             }
             let mut images = Vec::new();
             let started = std::time::Instant::now();
+            let mut confirmed_failure = false;
             let (output, modified_files) =
-                execute_single_tool_with_images(&env, &call, &mut images).await;
+                execute_single_tool_with_images(&env, &call, &mut images, &mut confirmed_failure).await;
             if let Some(run) = ea_llm::Run::current() {
                 run.stage("tool", started.elapsed().as_millis() as u64,
                     if env.cancel.is_cancelled() { "cancelled" } else { "returned" });
             }
             ToolExecOutcome {
                 deferred: false,
+                confirmed_failure,
                 computer_status: None,
                 call,
                 output,
@@ -338,13 +344,14 @@ pub async fn execute_tool_batch(
 
 #[cfg(test)]
 async fn execute_single_tool(env: &ToolExecEnv, call: &ToolCallSpec) -> (String, bool) {
-    execute_single_tool_with_images(env, call, &mut Vec::new()).await
+    execute_single_tool_with_images(env, call, &mut Vec::new(), &mut false).await
 }
 
 async fn execute_single_tool_with_images(
     env: &ToolExecEnv,
     call: &ToolCallSpec,
     images: &mut Vec<LlmImageRef>,
+    confirmed_failure: &mut bool,
 ) -> (String, bool) {
     let raw_args: Value = match serde_json::from_str(&call.arguments) {
         Ok(v) => v,
@@ -474,7 +481,7 @@ async fn execute_single_tool_with_images(
             Err(error) => (format!("Office preview failed: {error}"), false),
         }
     } else {
-        execute_tool_dispatch(env, call, &args).await
+        dispatch_with_receipt(env, call, &args, confirmed_failure).await
     };
 
     if let Some(hooks) = &env.hooks {
@@ -503,6 +510,15 @@ pub(crate) async fn execute_tool_dispatch(
     call: &ToolCallSpec,
     args: &Value,
 ) -> (String, bool) {
+    dispatch_with_receipt(env, call, args, &mut false).await
+}
+
+async fn dispatch_with_receipt(
+    env: &ToolExecEnv,
+    call: &ToolCallSpec,
+    args: &Value,
+    confirmed_failure: &mut bool,
+) -> (String, bool) {
     if crate::context::requires_explicit_capability(&call.name) {
         return ("BLOCKED: explicit session dispatch required".into(),false)
     }
@@ -521,8 +537,8 @@ pub(crate) async fn execute_tool_dispatch(
         "code_graph_search" => fs::execute_code_graph_search(env, args),
         "render_mermaid" => fs::execute_render_mermaid(env, args),
         "edit_file" => fs::execute_edit_file(env, call, args).await,
-        "apply_patch" => fs::execute_apply_patch(env, call, args).await,
-        "run_shell" => shell_pty::execute_run_shell(env, call, args).await,
+        "apply_patch" => fs::execute_apply_patch(env, call, args, confirmed_failure).await,
+        "run_shell" => shell_pty::execute_run_shell(env, call, args, confirmed_failure).await,
         "spawn_subagent" => enterprise::execute_spawn_subagent(env, args).await,
         "web_fetch" => {
             let url_str = args
@@ -669,6 +685,22 @@ pub(crate) mod tests {
             pending_input_check: None,
             cancel: CancellationToken::new(),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn normal_nonzero_shell_exit_is_a_failed_receipt_not_an_unknown_action() {
+        let data = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let env = Arc::new(make_test_env(data.path(), ws.path(), None, McpInheritance::None));
+        let calls = vec![ToolCallSpec {
+            id: "exit9".into(),
+            name: "run_shell".into(),
+            arguments: json!({"command":"exit 9"}).to_string(),
+        }];
+        let results = execute_tool_batch(env, calls).await;
+        assert!(results[0].failed());
+        assert!(results[0].confirmed_failure, "{}", results[0].output);
     }
 
     #[tokio::test]

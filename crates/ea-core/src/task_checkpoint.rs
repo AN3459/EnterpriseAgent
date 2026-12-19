@@ -7,6 +7,10 @@ use std::{
     path::Path,
 };
 
+// Scheduler admissions are authoritative. Leave slack for preempted planning
+// rounds, which need not issue an inference request.
+pub(crate) const ROUND_GUARD: usize = ea_llm::accounting::CALLS_PER_SEGMENT as usize + 16;
+
 fn digest(s: &str) -> String {
     blake3::hash(s.as_bytes()).to_hex().to_string()
 }
@@ -59,6 +63,8 @@ pub(crate) struct Progress {
     last: String,
     repeats: u32,
     pub segment_progress: bool,
+    #[serde(default)]
+    pub stale_batches: u32,
 }
 pub(crate) fn atomic(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
@@ -93,8 +99,9 @@ impl Progress {
                 && saved.intents.is_empty()
                 && !saved.blocked()
                 && saved.segment_start <= saved.step
-                && saved.step < 127
-                && saved.step - saved.segment_start < 31
+                && saved.step < ROUND_GUARD * saved.budget.segment.clamp(1, 4) as usize - 1
+                && saved.step - saved.segment_start < ROUND_GUARD - 1
+                && saved.stale_batches < 8
                 && ((saved.segment_start == 0) == (saved.budget.segment == 1))
                 && saved.repeats < 3
                 && Some(saved.revision) == run.recovery_revision()
@@ -145,13 +152,19 @@ impl Progress {
             self.skipped.insert(k);
         }
     }
-    pub fn observe(&mut self, c: &ToolCallSpec, out: &str, failed: bool) {
+    pub fn observe(&mut self, c: &ToolCallSpec, out: &str, failed: bool, confirmed_failure: bool) {
         let k = key(c);
         let receipt = digest(out);
         if let Some(item) = self.intents.get_mut(&k)
-            && !failed
+            && (!failed || confirmed_failure)
         {
-            *item = Some(receipt.clone());
+            // Keep failed actions fenced too. This receipt proves a return,
+            // never success. The verification ledger retains the failure.
+            *item = Some(if failed {
+                digest(&format!("failed:{receipt}"))
+            } else {
+                receipt.clone()
+            });
         }
         if failed {
             self.errors.insert(c.name.clone());
@@ -169,6 +182,26 @@ impl Progress {
             self.repeats = 1;
         }
     }
+    pub fn new_input(&mut self) {
+        // A correction can legitimately require revisiting earlier observations.
+        // Preserve all action fences, errors and cumulative budget.
+        self.stale_batches = 0;
+        self.repeats = 0;
+        self.last.clear();
+    }
+
+    pub fn evidence_count(&self) -> usize {
+        self.seen.len()
+    }
+
+    pub fn finish_batch(&mut self, before: usize) {
+        self.stale_batches = if self.seen.len() == before {
+            self.stale_batches.saturating_add(1)
+        } else {
+            0
+        };
+    }
+
     pub fn blocked(&self) -> bool {
         !self.errors.is_empty() || self.intents.values().any(Option::is_none)
     }
@@ -191,7 +224,7 @@ fn durable_intent_is_not_replayed() {
     progress.save(&p, &run, "dispatch").unwrap();
     assert!(Progress::open(&p, "goal").is_err());
     assert!(progress.blocked());
-    progress.observe(&c, "receipt", false);
+    progress.observe(&c, "receipt", false, false);
     assert!(!progress.blocked());
     assert!(
         progress
@@ -218,6 +251,7 @@ fn read_only_restart_matches_goal_history_and_revision() {
         .to_string();
     let first = Run::new(ea_llm::Purpose::Main);
     first.configure_segments(3);
+    progress.step = 41;
     progress.save(&p, &first, "returned").unwrap();
     let run = Run::recovering(
         first.context.run_id,
@@ -230,13 +264,17 @@ fn read_only_restart_matches_goal_history_and_revision() {
     assert!(Progress::recover(&p, "goal", &run, &history).is_ok());
     assert_eq!(run.snapshot().segment_limit, 2);
     assert!(first.advance_segment(3));
-    progress.segment_start = 28;
-    progress.step = 43;
+    progress.segment_start = 52;
+    progress.step = 95;
     progress.save(&p, &first, "returned").unwrap();
-    let resume = Run::recovering(first.context.run_id, progress.revision, std::time::Duration::from_secs(10));
+    let resume = Run::recovering(
+        first.context.run_id,
+        progress.revision,
+        std::time::Duration::from_secs(10),
+    );
     resume.configure_segments(2);
     let recovered = Progress::recover(&p, "goal", &resume, &history).unwrap();
-    assert_eq!(recovered.step, 43);
+    assert_eq!(recovered.step, 95);
     assert_eq!(resume.snapshot().segment, 2);
     assert!(!resume.advance_segment(3));
     progress.save(&p, &first, "stopped").unwrap();
@@ -253,14 +291,39 @@ fn repeated_inspection_and_deferred_actions_do_not_block_the_task() {
     };
     for _ in 0..2 {
         progress.begin(std::slice::from_ref(&call)).unwrap();
-        progress.observe(&call, "report", false);
+        progress.observe(&call, "report", false, false);
     }
     call.name = "office_edit".into();
     progress.begin(std::slice::from_ref(&call)).unwrap();
     progress.deferred(&call);
     assert!(!progress.blocked());
     progress.begin(std::slice::from_ref(&call)).unwrap();
-    progress.observe(&call, "unknown", true);
+    progress.observe(&call, "unknown", true, false);
     assert!(progress.blocked());
     assert!(progress.begin(&[call]).is_err());
+}
+
+#[test]
+fn confirmed_failure_can_be_corrected_but_never_replayed() {
+    let mut p = Progress::default();
+    let mut call = ToolCallSpec {
+        id: "a".into(),
+        name: "run_shell".into(),
+        arguments: "{}".into(),
+    };
+    p.begin(std::slice::from_ref(&call)).unwrap();
+    p.observe(&call, "nonzero", true, true);
+    assert!(p.blocked());
+    assert!(p.begin(std::slice::from_ref(&call)).is_err());
+    call.arguments = r#"{"command":"different"}"#.into();
+    p.begin(std::slice::from_ref(&call)).unwrap();
+    p.observe(&call, "ok", false, false);
+    assert!(!p.blocked());
+    call.arguments = r#"{"command":"uncertain"}"#.into();
+    p.begin(std::slice::from_ref(&call)).unwrap();
+    p.observe(&call, "uncertain", true, false);
+    call.arguments = r#"{"command":"unrelated"}"#.into();
+    p.begin(std::slice::from_ref(&call)).unwrap();
+    p.observe(&call, "ok", false, false);
+    assert!(p.blocked());
 }

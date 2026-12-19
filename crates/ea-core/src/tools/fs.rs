@@ -299,6 +299,7 @@ pub(crate) async fn execute_apply_patch(
     env: &ToolExecEnv,
     call: &ToolCallSpec,
     args: &Value,
+    confirmed_failure: &mut bool,
 ) -> (String, bool) {
     let patch = args.get("patch").and_then(|v| v.as_str()).unwrap_or("");
     // Approval NEVER holds RawDirWriteLock (Core Iron Law #3).
@@ -334,7 +335,11 @@ pub(crate) async fn execute_apply_patch(
             record_touched_and_emit_overlap(env, &summary);
             (format!("Applied patch to: {}", summary.join(", ")), true)
         }
-        Err(e) => (format!("apply_patch failed: {e}"), false),
+        Err(e) => {
+            // Patch errors precede the commit loop. I/O failures can be partial.
+            *confirmed_failure = matches!(e, ea_workspace::WorkspaceError::Patch(_));
+            (format!("apply_patch failed: {e}"), false)
+        }
     }
 }
 
