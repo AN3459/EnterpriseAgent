@@ -374,3 +374,25 @@ test('replayed task metadata calls remain one tool entry without a chat message'
     assert.equal(assistant.text, '');
   }
 });
+
+test('memory receipt survives replay without assistant prose and only binds to its call', () => {
+  let state = createEmptyTranscriptState('ses_test');
+  const call = { type: 'tool_call_started', tool_name: 'memory_save', args_summary: 'key=test', is_mutating: true } as const;
+  const delta = { type: 'tool_output_delta', stream: 'memory_receipt', call_id: 'second' } as const;
+  const receipt = { status: 'saved', scope: 'user', id: 'mem_1' };
+  for (const event of [
+    ev(1, {type:'turn_started', turn_id:'turn_1', user_prompt:'remember', mode:'execute'}),
+    ev(2, {...call, call_id:'first'}),
+    ev(3, {...call, call_id:'second'}),
+    ev(4, {...delta, call_id:'first', chunk:'{"status":"saved"}'}),
+    ev(5, {...delta, chunk:JSON.stringify({...receipt, content:'never persist this field'})}),
+    ev(5, {...delta, chunk:'{"status":"denied"}'}),
+    ev(6, {type:'turn_completed', turn_id:'turn_1', status:'completed', usage:failedUsage}),
+  ]) state = reduceSessionEvent(state, event);
+  const turn = getVisibleTranscriptItems(state.items).find(item => item.kind === 'assistant-turn');
+  assert.ok(turn?.kind === 'assistant-turn');
+  assert.equal(turn.tools[0].memoryReceipt, undefined);
+  assert.deepEqual(turn.tools[1].memoryReceipt, receipt);
+  assert.equal(turn.tools[1].output, '');
+  assert.ok(!JSON.stringify(turn).includes('never persist'));
+});

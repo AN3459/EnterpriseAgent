@@ -968,6 +968,7 @@ pub async fn delete_mcp_server(
 
 #[derive(Deserialize)]
 pub struct MemoryQuery {
+    pub exact: Option<String>,
     pub workspace_cwd: Option<PathBuf>,
     pub agent_id: Option<String>,
     pub q: Option<String>,
@@ -1026,7 +1027,14 @@ pub async fn list_memories(
             return Err(StatusCode::FORBIDDEN);
         }
     }
-    let rows = if let Some(query_str) = q.q.as_deref().filter(|s| !s.trim().is_empty()) {
+    let rows = if let Some(exact) = q.exact.as_deref() {
+        if exact.trim().is_empty() || exact.len() > 1024 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        state.memory_store.lookup_for_context_scoped(
+            q.workspace_cwd.as_deref(), q.agent_id.as_deref(), &caller.id, exact,
+        )
+    } else if let Some(query_str) = q.q.as_deref().filter(|s| !s.trim().is_empty()) {
         state.memory_store.search_for_context_scoped(
             query_str,
             q.workspace_cwd.as_deref(),

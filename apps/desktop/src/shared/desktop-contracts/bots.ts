@@ -293,6 +293,7 @@ export function createBotMethods() {
       unread_count: number;
     }>().noArgs,
     listGrokBotMemories: rpcMethod<MemoryRecord[]>().args({
+      exact: rpcOptional(rpcString()),
       agentId: rpcOptional(agentIdField),
       workspace_cwd: rpcOptional(rpcString()),
       q: rpcOptional(rpcString()),

@@ -619,3 +619,65 @@ async fn personal_memory_import_updates_the_document_without_exposing_it_to_othe
             .contains("Prefer stable Rust")
     );
 }
+
+#[tokio::test]
+async fn personal_confirmation_saves_only_the_prior_statement_and_can_be_verified() {
+    let data = tempfile::tempdir().unwrap();
+    let state = mock_state(data.path());
+    // The default mock tries to add the same demo file every turn. This
+    // provider only acknowledges, so it cannot supply or alter the saved text.
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    state.config.write().provider = ProviderConfig {
+        base_url: format!("http://{}/v1", socket.local_addr().unwrap()),
+        model: "memory-test".into(),
+        context_window: 128000,
+        max_output_tokens: 4096,
+        ..ProviderConfig::mac_studio_qwen_template()
+    };
+    let app = axum::Router::new().route("/v1/chat/completions", axum::routing::post(|| async {
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Acknowledged\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n"
+    }));
+    tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let (client, base) = start_server(state.clone()).await;
+    let agent = "agt_personal_muse";
+    let session: ea_protocol::SessionMeta = client
+        .post(format!("{base}/api/agents/{agent}/sessions"))
+        .header(ALICE.0, ALICE.1)
+        .json(&json!({}))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let sid = &session.session_id;
+    let log = data.path().join("sessions").join(sid).join("rollout.jsonl");
+    let text = "我习惯清晨散步，我通常晚上看书";
+    for (index, prompt) in [text, "记住", "记住"].iter().enumerate() {
+        client.post(format!("{base}/api/sessions/{sid}/submit"))
+            .header(ALICE.0, ALICE.1)
+            .json(&json!({"id":format!("request-{index}"),"session_id":sid,
+                "op":{"type":"user_turn","prompt":prompt,"client_turn_id":format!("message-{index}")}
+            }))
+            .send().await.unwrap().error_for_status().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while std::fs::read_to_string(&log).unwrap_or_default().matches("\"turn_completed\"").count() <= index {
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            }
+        }).await.unwrap();
+        let events = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(events.matches("\"memory_receipt\"").count(), usize::from(index != 0));
+        let statuses: Vec<_> = events.lines().filter_map(|line| {
+            let event: Value = serde_json::from_str(line).ok()?;
+            let msg = &event["msg"];
+            (msg["type"] == "turn_completed").then(|| msg.clone())
+        }).collect();
+        assert_eq!(statuses.len(), index + 1);
+        assert_eq!(statuses[index]["status"], "completed", "{statuses:?}");
+    }
+    let records = state.memory_store.list_for_context_scoped(None, Some(agent), Some(ALICE.1), 100).unwrap();
+    let stored = records.iter().find(|m| m.content == text).unwrap();
+    assert_eq!(stored.scope, MemoryScope::User);
+    for exact in [&stored.id, &stored.key] {
+        let records: Vec<ea_protocol::MemoryRecord> = client
+            .get(format!("{base}/api/memories?agent_id={agent}&exact={exact}"))
+            .header(ALICE.0, ALICE.1)
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(records, vec![stored.clone()]);
+    }
+}

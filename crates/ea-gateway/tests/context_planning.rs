@@ -287,3 +287,23 @@ async fn plan_and_delivery_survive_across_provider_calls_without_archiving_priva
     assert_eq!(answer["role"],"tool");
     assert!(answer["content"].as_str().unwrap().contains('v'));
 }
+
+#[tokio::test]
+async fn refused_memory_save_can_be_explained_without_verification_failure() {
+    let (end, requests) = probe("我习惯晚上看书", 1, |n, _| {
+        if n == 0 {
+            frame(
+                json!({"tool_calls":[{"index":0,"id":"m","type":"function","function":{
+                    "name":"memory_save","arguments":json!({"scope":"user","key":"reading","content":"reading"}).to_string()
+                }}]}),
+                Some("tool_calls"),
+                true,
+            )
+        } else {
+            frame(json!({"content":"No long-term memory saved."}), Some("stop"), true)
+        }
+    }).await;
+    assert_eq!(end, TurnEndStatus::Completed);
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1]["messages"].to_string().contains("MEMORY_LOCKED"));
+}

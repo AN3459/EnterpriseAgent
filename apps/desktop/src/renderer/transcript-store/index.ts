@@ -12,6 +12,7 @@ import type {
   GroupMemberActivity,
   InputAttachmentState,
   MessageAuthor,
+  MemoryScope,
   PendingAttachmentSpec,
   ProactiveMessageMeta,
   RepoPeerActivityState,
@@ -27,7 +28,26 @@ import { getActiveLocale } from '../i18n/index.js';
 import { createNamedStore } from '../reactive-store/index.js';
 import type { MutableStore } from '../reactive-store/index.js';
 
+export type MemoryReceipt =
+  | { status: 'saved' | 'deleted'; id: string; scope: MemoryScope }
+  | { status: 'denied' | 'review' | 'error' };
+
+function parseMemoryReceipt(chunk: string): MemoryReceipt | undefined {
+  try {
+    const { status, id, scope } = JSON.parse(chunk);
+    if (status === 'denied' || status === 'review' || status === 'error') return { status };
+    if ((status === 'saved' || status === 'deleted') && typeof id === 'string' && id.trim()
+      && ['agent', 'workspace', 'user', 'global'].includes(scope)) return { status, id, scope };
+  } catch { /* Missing or malformed receipts never imply success. */ }
+  return undefined;
+}
+
+export function isMemoryChange(tool: ToolCallEntry): boolean {
+  return tool.toolName === 'memory_save' || tool.toolName === 'memory_delete';
+}
+
 export interface ToolCallEntry {
+  memoryReceipt?: MemoryReceipt;
   callId: string;
   toolName: string;
   argsSummary: string;
@@ -625,7 +645,9 @@ export function reduceSessionEvent(
           ...t,
           tools: t.tools.map((tool) =>
             tool.callId === msg.call_id
-              ? msg.stream === 'stderr'
+              ? msg.stream === 'memory_receipt' && isMemoryChange(tool)
+                ? { ...tool, memoryReceipt: parseMemoryReceipt(msg.chunk) }
+                : msg.stream === 'stderr'
                 ? { ...tool, stderr: tool.stderr + msg.chunk }
                 : { ...tool, output: tool.output + msg.chunk }
               : tool,
@@ -978,6 +1000,7 @@ export function getVisibleTranscriptItems(items: readonly TranscriptItem[]): Tra
       item.text.trim().length === 0 &&
       !item.reasoning.trim() &&
       !item.deliveredAttachments?.length &&
+      !item.tools.some(isMemoryChange) &&
       !item.error
     ) {
       return false;

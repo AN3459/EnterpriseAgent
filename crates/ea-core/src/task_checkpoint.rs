@@ -198,6 +198,13 @@ impl Progress {
     ) {
         // Metadata is not execution evidence and cannot extend a run.
         if c.name == "task_state" { return; }
+        // A memory policy denial is a definitive no-op. It can be explained
+        // conversationally and must not clear an earlier unresolved failure.
+        if failed && confirmed_failure == Some(FailureReceipt::MemoryDenied)
+            && matches!(c.name.as_str(), "memory_save" | "memory_delete") {
+            self.deferred(c);
+            return;
+        }
         if failed && confirmed_failure == Some(FailureReceipt::BeforeWrite) {
             // Remove the pending reservation in both ledgers. Still record the
             // error below so a rejected patch cannot count as completion.
@@ -559,4 +566,21 @@ fn only_equivalent_reads_can_resolve_a_failed_file_display() {
     assert!(!p.blocked());
     assert!(p.correction_hint().is_none());
     assert!(p.begin(&[cat]).unwrap()[&0].contains("failure"));
+}
+
+#[test]
+fn memory_denial_is_not_an_unknown_effect() {
+    let mut p = Progress::default();
+    let call = ToolCallSpec { id:"m".into(), name:"memory_save".into(), arguments:"{}".into() };
+    p.begin(std::slice::from_ref(&call)).unwrap();
+    p.observe(&call,"locked",true,Some(FailureReceipt::MemoryDenied));
+    assert!(!p.blocked());
+    assert!(p.intents.is_empty());
+    assert_eq!(p.evidence_count(),0);
+    let other = ToolCallSpec { id:"n".into(), name:"notify_user".into(), ..call.clone() };
+    p.begin(&[call.clone(),other.clone()]).unwrap();
+    p.observe(&other,"MEMORY_LOCKED",true,None);
+    p.observe(&call,"locked",true,Some(FailureReceipt::MemoryDenied));
+    assert!(p.blocked());
+    assert!(p.begin(&[other]).is_err());
 }

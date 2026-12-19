@@ -27,8 +27,58 @@ pub(crate) async fn execute_spawn_subagent(env: &ToolExecEnv, args: &Value) -> (
     ea_llm::Run::child(ea_llm::Purpose::Subagent).scope(run_subagent(env, role, prompt, isolation)).await
 }
 
-pub(crate) fn execute_memory_delete(env: &ToolExecEnv, args: &Value) -> (String, bool) {
-    if env.memory_intent!=Some("delete"){return ("MEMORY_LOCKED: explicit human request required".into(),false);}
+// This event is a receipt for the operation, never a copy of private content.
+// Only the store can issue an id. Never infer outcomes from a tool's prose.
+#[derive(serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum MemoryReceipt {
+    Denied,
+    Review,
+    Saved { id: String, scope: MemoryScope },
+    Deleted { id: String, scope: MemoryScope },
+    Error,
+}
+
+pub(super) fn memory_change(
+    env: &ToolExecEnv,
+    call: &ToolCallSpec,
+    args: &Value,
+    failure: &mut Option<super::FailureReceipt>,
+) -> (String, bool) {
+    let mut receipt = MemoryReceipt::Error;
+    let save = call.name == "memory_save";
+    let result = if env.memory_intent != Some(if save { "save" } else { "delete" }) {
+        receipt = MemoryReceipt::Denied;
+        ("MEMORY_LOCKED: explicit human request required under current memory policy. No change. Do not retry, change scope, save elsewhere or infer an identity mismatch.".into(), false)
+    } else if save {
+        execute_memory_save(env, args, &mut receipt)
+    } else {
+        execute_memory_delete(env, args, &mut receipt)
+    };
+    if matches!(receipt, MemoryReceipt::Denied) {
+        *failure = Some(super::FailureReceipt::MemoryDenied);
+    }
+    emit_memory_receipt(env, call, receipt);
+    result
+}
+
+pub(super) fn memory_blocked(env: &ToolExecEnv, call: &ToolCallSpec, failure: &mut Option<super::FailureReceipt>) {
+    if matches!(call.name.as_str(), "memory_save" | "memory_delete") {
+        *failure = Some(super::FailureReceipt::MemoryDenied);
+        emit_memory_receipt(env, call, MemoryReceipt::Denied);
+    }
+}
+
+fn emit_memory_receipt(env: &ToolExecEnv, call: &ToolCallSpec, receipt: MemoryReceipt) {
+    (env.emit)(EventMsg::ToolOutputDelta {
+        call_id: call.id.clone(),
+        stream: "memory_receipt".into(),
+        chunk: json!(receipt).to_string(),
+        speaker: env.default_speaker.clone(),
+    });
+}
+
+fn execute_memory_delete(env: &ToolExecEnv, args: &Value, receipt: &mut MemoryReceipt) -> (String, bool) {
     let Some(mem) = &env.memory_store else {
         return ("Memory store unavailable.".to_string(), false);
     };
@@ -42,6 +92,7 @@ pub(crate) fn execute_memory_delete(env: &ToolExecEnv, args: &Value) -> (String,
     }
     let scope_agent = match &env.memory_write_policy {
         MemoryWritePolicy::LockedReadOnly => {
+            *receipt = MemoryReceipt::Denied;
             return (
                 "MEMORY_LOCKED: This Team Bot's memory is strictly read-only in non-admin and group conversations."
                     .to_string(),
@@ -75,6 +126,7 @@ pub(crate) fn execute_memory_delete(env: &ToolExecEnv, args: &Value) -> (String,
     };
     match mem.delete(&record.id) {
         Ok(true) => {
+            *receipt = MemoryReceipt::Deleted { id: record.id.clone(), scope: record.scope };
             let prose = mem
                 .render_deterministic_summary(&scope_agent)
                 .unwrap_or_default();
@@ -95,8 +147,7 @@ pub(crate) fn execute_memory_delete(env: &ToolExecEnv, args: &Value) -> (String,
     }
 }
 
-pub(crate) fn execute_memory_save(env: &ToolExecEnv, args: &Value) -> (String, bool) {
-    if env.memory_intent!=Some("save"){return ("MEMORY_LOCKED: explicit human request required".into(),false);}
+fn execute_memory_save(env: &ToolExecEnv, args: &Value, receipt: &mut MemoryReceipt) -> (String, bool) {
     let Some(mem) = &env.memory_store else {
         return ("Memory store unavailable.".to_string(), false);
     };
@@ -126,6 +177,7 @@ pub(crate) fn execute_memory_save(env: &ToolExecEnv, args: &Value) -> (String, b
     }
     match &env.memory_write_policy {
         MemoryWritePolicy::LockedReadOnly => {
+            *receipt = MemoryReceipt::Denied;
             return (
                 "MEMORY_LOCKED: This Team Bot's memory is strictly read-only in non-admin and group conversations. Only System Administrators or designated Team Bot Managers can record memories or rules for this bot in 1:1 coaching chats. Continue assisting the user normally without saving memory."
                     .to_string(),
@@ -167,6 +219,7 @@ pub(crate) fn execute_memory_save(env: &ToolExecEnv, args: &Value) -> (String, b
             );
             return match saved {
                 Ok(rec) => {
+                    *receipt = MemoryReceipt::Saved { id: rec.id.clone(), scope: rec.scope };
                     let prose = mem
                         .render_deterministic_summary(scope_agent_id)
                         .unwrap_or_default();
@@ -224,6 +277,7 @@ pub(crate) fn execute_memory_save(env: &ToolExecEnv, args: &Value) -> (String, b
             );
             return match saved {
                 Ok(rec) => {
+                    *receipt = MemoryReceipt::Saved { id: rec.id.clone(), scope: rec.scope };
                     let prose = mem
                         .render_deterministic_summary(agent_id)
                         .unwrap_or_default();
@@ -248,7 +302,10 @@ pub(crate) fn execute_memory_save(env: &ToolExecEnv, args: &Value) -> (String, b
         MemoryWritePolicy::PersonalOwner => {}
     }
     let scope = match args.get("scope").and_then(|v| v.as_str()) {
-        Some("global") => return ("MEMORY_LOCKED: global changes require administration".into(),false),
+        Some("global") => {
+            *receipt = MemoryReceipt::Denied;
+            return ("MEMORY_LOCKED: global changes require administration".into(),false);
+        }
         None if env.caller_id.is_some()=>MemoryScope::User,
         Some("agent") => MemoryScope::Agent,
         Some("user") => MemoryScope::User,
@@ -301,6 +358,7 @@ pub(crate) fn execute_memory_save(env: &ToolExecEnv, args: &Value) -> (String, b
             source_session_id: Some(env.session_id.clone()),
         }) {
             Ok(item) => {
+                *receipt = MemoryReceipt::Review;
                 if let Some(notify) = &env.state_change_notifier {
                     notify(env.agent_id.as_deref().unwrap_or("*"), &["reviews"]);
                 }
@@ -312,7 +370,7 @@ pub(crate) fn execute_memory_save(env: &ToolExecEnv, args: &Value) -> (String, b
                     false,
                 )
             }
-            Err(e) => (format!("memory_save review error: {e}"), false),
+            Err(e) => (format!("memory_save error: review submission failed: {e}"), false),
         }
     } else {
         match mem.upsert_detailed(
@@ -331,6 +389,7 @@ pub(crate) fn execute_memory_save(env: &ToolExecEnv, args: &Value) -> (String, b
             learned_at_ms,
         ) {
             Ok(rec) => {
+                *receipt = MemoryReceipt::Saved { id: rec.id.clone(), scope: rec.scope };
                 if let Some(agent_id) = env.agent_id.as_deref() {
                     if scope == MemoryScope::Agent {
                         let _ = mem.bump_team_context_summary(agent_id);

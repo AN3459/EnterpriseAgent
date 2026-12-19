@@ -198,6 +198,7 @@ export function createBotHandlers(host: MainHandlerHost) {
       ),
 
     listGrokBotMemories: async ({
+      exact,
       agentId,
       workspace_cwd,
       q,
@@ -205,7 +206,8 @@ export function createBotHandlers(host: MainHandlerHost) {
       const params = new URLSearchParams();
       if (agentId) params.set('agent_id', agentId);
       if (workspace_cwd) params.set('workspace_cwd', workspace_cwd);
-      if (q) params.set('q', q);
+      if (exact) params.set('exact', exact);
+      else if (q) params.set('q', q);
       const qs = params.toString();
       return http.get<MemoryRecord[]>(`/api/memories${qs ? `?${qs}` : ''}`);
     },

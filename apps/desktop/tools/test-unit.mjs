@@ -17,6 +17,7 @@ const domSuites = [
   'create-team-bot-import-and-password.test.tsx',
   'busy-delivery-capsules.test.tsx',
   'continuous-chat.test.tsx',
+  'memory-receipts.test.tsx',
   'p7-departments-ops-proactive.test.tsx',
   'stage-a-admin-proactive.test.tsx',
   'stage-c-tool-skill-governance.test.tsx',

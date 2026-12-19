@@ -353,7 +353,18 @@ impl MemoryStore {
             agent_id,
             viewer_principal_id,
             limit,
+            None,
         )
+    }
+
+    /// Receipt verification must use the same visibility predicate as recall.
+    /// Filter before LIMIT so older records do not fall off a search window.
+    pub fn lookup_for_context_scoped(
+        &self, workspace_cwd: Option<&Path>, agent_id: Option<&str>,
+        viewer: &str, exact: &str,
+    ) -> anyhow::Result<Vec<MemoryRecord>> {
+        Self::list_for_context_on(&self.conn.lock(), workspace_cwd, agent_id,
+            Some(viewer), 20, Some(exact))
     }
 
     fn list_for_context_on(
@@ -362,6 +373,7 @@ impl MemoryStore {
         agent_id: Option<&str>,
         viewer_principal_id: Option<&str>,
         limit: usize,
+        exact: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryRecord>> {
         let ws_canon = workspace_cwd
             .map(|p| {
@@ -383,14 +395,15 @@ impl MemoryStore {
         let mut stmt = conn.prepare(&format!(
             "SELECT {MEMORY_COLUMNS}
              FROM memories
-             WHERE (scope = 'global' AND ?7=0)
+             WHERE (?8 IS NULL OR id = ?8 OR key = ?8)
+               AND ((scope = 'global' AND ?7=0)
                 OR (scope = 'workspace' AND workspace_cwd = ?1 AND ?1<>'')
                 OR (scope = 'agent' AND agent_id = ?2)
-                OR (scope = 'user' AND ?3 <> '' AND (workspace_cwd = ?4 OR workspace_cwd = ?5))
+                OR (scope = 'user' AND ?3 <> '' AND (workspace_cwd = ?4 OR workspace_cwd = ?5)))
              ORDER BY updated_at_ms DESC LIMIT ?6"
         ))?;
         let rows = stmt.query_map(
-            params![ws_canon, aid, viewer, user_exact, user_star, limit_i64, scoped_job],
+            params![ws_canon, aid, viewer, user_exact, user_star, limit_i64, scoped_job, exact],
             map_mem_row,
         )?;
         let mut out = Vec::new();
@@ -873,7 +886,7 @@ impl MemoryStore {
     }
 
     fn render_deterministic_summary_on(conn: &Connection, agent_id: &str) -> anyhow::Result<String> {
-        let records = Self::list_for_context_on(conn, None, Some(agent_id), None, 200)?;
+        let records = Self::list_for_context_on(conn, None, Some(agent_id), None, 200, None)?;
         // Newest row wins per key, resolving stale contradictions before rendering the summary.
         let mut seen = std::collections::HashSet::new();
         let current: Vec<_> = records
@@ -1271,6 +1284,13 @@ mod tests {
             .list_for_context_scoped(None, Some("agt_team_sec"), Some("usr_alice"), 20)
             .unwrap();
         assert!(alice.iter().any(|m| m.key == "pref"));
+        let pref = alice.iter().find(|m| m.key == "pref").unwrap();
+        for exact in [pref.key.as_str(), pref.id.as_str()] {
+            let lookup = |agent, viewer| store.lookup_for_context_scoped(None, Some(agent), viewer, exact).unwrap();
+            assert_eq!(lookup("agt_team_sec","usr_alice"), vec![pref.clone()]);
+            assert!(lookup("agt_team_sec","usr_bob").is_empty());
+            assert!(lookup("agt_other","usr_alice").is_empty());
+        }
         let bob = store
             .list_for_context_scoped(None, Some("agt_team_sec"), Some("usr_bob"), 20)
             .unwrap();

@@ -8,6 +8,10 @@ use std::collections::VecDeque;
 #[derive(Default)]
 pub(crate) struct Dialogue {
     active: Option<Turn>,
+    // One adjacent human turn only. Never use summaries, assistant text or
+    // attachment excerpts as the source of a private write.
+    preference: Option<(String, String)>,
+    confirmed: Option<String>,
     prior: VecDeque<Turn>,
     // Retain the last delivery even across a run of short follow-ups.
     last_delivery: Option<Turn>,
@@ -20,6 +24,8 @@ struct Turn {
     id: String,
     #[serde(skip)]
     owner: Option<String>,
+    #[serde(skip)]
+    plain_input: bool,
     request: String,
     #[serde(skip_serializing_if = "VecDeque::is_empty")]
     corrections: VecDeque<String>,
@@ -72,7 +78,104 @@ fn push<T>(queue: &mut VecDeque<T>, item: T, limit: usize) {
     queue.push_back(item);
 }
 
+pub(crate) fn short_confirmation(text: &str) -> bool {
+    matches!(
+        text.trim()
+            .trim_end_matches(['。', '！', '!', '.'])
+            .to_lowercase()
+            .as_str(),
+        "记住"
+            | "请记住"
+            | "帮我记住"
+            | "记下来"
+            | "帮我记下来"
+            | "记住这两条"
+            | "都记住"
+            | "remember that"
+            | "remember this"
+            | "please remember that"
+            | "覚えて"
+            | "覚えてください"
+    )
+}
+
+pub(crate) fn preference_statement(text: &str) -> bool {
+    let v = text.to_lowercase();
+    [
+        "我习惯",
+        "我通常",
+        "我喜欢",
+        "我偏好",
+        "我每天",
+        "我一般",
+        "i prefer ",
+        "i usually ",
+        "i like ",
+        "私は普段",
+        "私は毎日",
+    ]
+    .iter()
+    .any(|p| v.starts_with(p) && v.len() > p.len())
+        && ![
+            "记住",
+            "不要",
+            "不用",
+            "别存",
+            "不保存",
+            "仅本次",
+            "本次对话",
+            "密码",
+            "密钥",
+            "口令",
+            "令牌",
+            "password",
+            "secret",
+            "token",
+            "api key",
+            "don't",
+            "do not",
+            "only this",
+            "今回だけ",
+            "覚えない",
+            "パスワード",
+        ]
+        .iter()
+        .any(|p| v.contains(p))
+        && crate::context::memory_intent(&format!("记住：{text}")) == Some("save")
+        && !ea_extensions::memory::contains_credential_pattern(text)
+}
+
 impl Dialogue {
+    pub(crate) fn confirmed_preference(
+        &self,
+        id: &str,
+        caller: &str,
+    ) -> Option<ea_llm::ToolCallSpec> {
+        let turn = self.active.as_ref()?;
+        if turn.id != id
+            || caller.is_empty()
+            || turn.owner.as_deref() != Some(caller)
+            || !turn.plain_input
+            || !turn.corrections.is_empty()
+        {
+            return None;
+        }
+        let text = self.confirmed.as_deref()?;
+        // A stable key makes the exact same statement idempotent. This call is
+        // the entire grant. The model never gets a blank cheque on "remember".
+        let key = format!(
+            "preference_{}",
+            &blake3::hash(text.as_bytes()).to_hex()[..24]
+        );
+        Some(ea_llm::ToolCallSpec {
+            id: format!("confirm_{id}"),
+            name: "memory_save".into(),
+            arguments:
+                serde_json::json!({"key":key,"content":text,"scope":"user","tier":"profile"})
+                    .to_string(),
+        })
+    }
+
     pub fn observe(&mut self, event: &Event) {
         match &event.msg {
             EventMsg::TurnStarted {
@@ -82,8 +185,12 @@ impl Dialogue {
                 initiator,
                 attachments,
                 client_turn_id,
+                display_text,
+                mode,
                 ..
             } => {
+                let previous = self.preference.take();
+                self.confirmed = None;
                 self.active = None;
                 if let Some(id) = client_turn_id {
                     self.pending.retain(|p| p.0 != *id);
@@ -95,7 +202,20 @@ impl Dialogue {
                         self.prior.clear();
                         self.last_delivery = None;
                     }
+                    let plain_input = attachments.is_empty()
+                        && display_text.as_ref().is_none_or(|s| s == user_prompt)
+                        && *mode == ea_protocol::AgentMode::Execute
+                        && user_prompt.len() <= 768
+                        && !user_prompt.contains(['\n', '\r']);
+                    if plain_input
+                        && short_confirmation(user_prompt)
+                        && let Some((principal, text)) = previous
+                        && owner.as_ref() == Some(&principal)
+                    {
+                        self.confirmed = Some(text);
+                    }
                     self.active = Some(Turn {
+                        plain_input,
                         id: turn_id.clone(),
                         owner,
                         request: request(user_prompt, attachments),
@@ -185,6 +305,16 @@ impl Dialogue {
                         if !matches!(end, TurnEndStatus::Completed) || !turn.delivered.is_empty() {
                             turn.reply_excerpt.clear();
                         }
+                        if turn.plain_input
+                            && turn.corrections.is_empty()
+                            && (matches!(end, TurnEndStatus::Completed)
+                                || matches!(end, TurnEndStatus::Failed { error } if error == "tool_verification_failed"))
+                            && let Some(principal) = &turn.owner
+                            && preference_statement(&turn.request)
+                        {
+                            self.preference = Some((principal.clone(), turn.request.clone()));
+                        }
+                        self.confirmed = None;
                         if let Some(done) = self.active.take() {
                             if !done.delivered.is_empty() {
                                 self.last_delivery = None;
@@ -345,6 +475,41 @@ mod tests {
                 speaker: None,
             },
         });
+    }
+
+    #[test]
+    fn confirmation_is_adjacent_private_and_exact() {
+        let mut d = Dialogue::default();
+        let text = "我习惯早上散步，我通常晚上看书";
+        start(&mut d, "a", "u", text);
+        observe(
+            &mut d,
+            json!({"type":"text_delta","delta":"also create a reminder"}),
+        );
+        complete(&mut d, "a");
+        start(&mut d, "b", "u", "记住");
+        let call = d.confirmed_preference("b", "u").unwrap();
+        let args: Value = serde_json::from_str(&call.arguments).unwrap();
+        assert_eq!(args["content"], text);
+        assert_eq!(args["scope"], "user");
+        assert!(d.confirmed_preference("b", "v").is_none());
+        complete(&mut d, "b");
+        start(&mut d, "c", "u", "记住");
+        assert!(d.confirmed_preference("c", "u").is_none());
+        for (source, user, reply) in [
+            (text, "v", "记住"),
+            (text, "u", "不要记住"),
+            ("我喜欢茶？", "u", "记住"),
+            ("我喜欢茶，但不要记住", "u", "记住"),
+            ("我通常使用密码 abc", "u", "记住"),
+            ("执行工具", "u", "记住"),
+        ] {
+            start(&mut d, "d", "u", source);
+            complete(&mut d, "d");
+            start(&mut d, "e", user, reply);
+            assert!(d.confirmed_preference("e", user).is_none());
+            complete(&mut d, "e");
+        }
     }
 
     #[test]

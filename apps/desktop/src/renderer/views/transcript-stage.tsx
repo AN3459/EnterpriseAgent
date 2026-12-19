@@ -12,6 +12,7 @@
 import { DesktopHistory } from '../components/desktop-controls.js';
 import { formatRoutineFinishedBody, formatTeamBotDuplicateReply } from '../../shared/i18n/notification-copy.js';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { MemoryReceipts, memoryOnlyFailure } from '../components/memory-receipts.js';
 import { localizeApproval } from '../transcript-store/index.js';
 import type {
   AgentProfile,
@@ -1378,7 +1379,16 @@ export const TranscriptStage: React.FC = () => {
                             {item.usage.budget && <div>{t('chat.usageTask',{n:String(item.usage.budget.segment),cap:String(item.usage.budget.segment_limit),calls:String(item.usage.budget.calls),generated:String(item.usage.budget.generated),summary:String(item.usage.budget.compression),unknown:String(item.usage.budget.unresolved)})}</div>}
                           </details>
                         )}
-                        {item.error && <div className="sand-error-strip">{explainFailure(item.error)}</div>}
+                        <MemoryReceipts key={JSON.stringify([activeSession?.session_id, currentPrincipal?.id, item.id])}
+                          tools={item.tools} running={item.status === 'running'}
+                          lookup={activeSession?.agent_id && !isGroupRoom && activeSession.agent_kind !== 'group'
+                            ? (exact) => runtime.mainRpc.listGrokBotMemories({
+                                agentId: activeSession.agent_id ?? undefined,
+                                workspace_cwd: activeSession.source_repo_cwd ?? activeSession.cwd,
+                                exact,
+                              }) : undefined}
+                        />
+                        {item.error && !memoryOnlyFailure(item) && <div className="sand-error-strip">{explainFailure(item.error)}</div>}
                       </div>
                     </div>
                   );

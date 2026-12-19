@@ -1719,7 +1719,7 @@ pub fn computer_definitions() -> Vec<ToolDefinition> {
 /// Only call on the unformatted text of a direct human message.
 pub(crate) fn memory_intent(text:&str)->Option<&'static str>{
     let v=text.trim().to_lowercase();
-    if v.len()>2048 || v.contains(['?','？','\n','`','“','"','<']) ||
+    if crate::continuity::short_confirmation(&v) || v.len()>2048 || v.contains(['?','？','\n','`','“','"','<']) ||
         ["不要记","不用记","don't remember","do not remember","反例","仅本次","今回だけ"].iter().any(|s|v.contains(s)) ||
         ea_extensions::memory::contains_credential_pattern(&v){return None}
     if ["记住：","记住:", "请记住：","请记住我","记住我","remember:","remember that ","please remember ","覚えてください："].iter().any(|s|v.starts_with(s)){Some("save")}
@@ -1729,6 +1729,9 @@ pub(crate) fn memory_intent(text:&str)->Option<&'static str>{
 #[test]
 fn explicit_intent_only(){
     for v in ["## Brief decision context","不要记住","记住：为什么？","记住：仅本次","记住：反例","remember: do not remember","must","覚えてください：今回だけ"]{assert_eq!(memory_intent(v),None)}
+    for v in ["记住", "请记住", "please remember that", "remember this"] {
+        assert_eq!(memory_intent(v), None);
+    }
     assert_eq!(memory_intent("请记住我喜欢茶"),Some("save"));
     assert_eq!(memory_intent("forget my email"),Some("delete"));
 }

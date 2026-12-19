@@ -1633,6 +1633,7 @@ async fn run_session_actor(
                     ea_protocol::MemoryWritePolicy::PersonalOwner=>direct,
                     _=>false,
                 };
+                let mut confirmation_saved = false;
                 let mut source_text=if direct{prompt.as_str().to_owned()}else{String::new()};
                 let report_progress=|role:&str,status:&str|{
                     (emit)(EventMsg::SubagentUpdate{subagent_id:turn_id.clone(),role:role.to_string(),status:status.to_string(),summary:None});
@@ -1754,6 +1755,7 @@ async fn run_session_actor(
                             progress.new_input();
                             if !batch.inputs.is_empty() {
                                 if direct{
+                                    confirmation_saved = false;
                                     source_text.clear();
                                     for input in &batch.inputs{
                                         if input.author.as_ref().is_none_or(|a|matches!(a,MessageAuthor::Human{principal_id,..} if Some(principal_id)==turn_caller_id.as_ref())){
@@ -1886,6 +1888,13 @@ async fn run_session_actor(
                     // Request-local guidance belongs on the retained tail, never
                     // in user history, a future summary, or a tool call's arguments.
                     if let Some(LlmMessage::Tool { content, .. } | LlmMessage::User { content, .. }) = assembled.last_mut() {
+                        if confirmation_saved {
+                            content.push_str("\n<system-reminder>The confirmed previous human statement was saved verbatim in one private user memory. Acknowledge that receipt. Do not call another tool or infer reminders or calendar rules.</system-reminder>");
+                        } else if crate::continuity::short_confirmation(&source_text) {
+                            content.push_str("\n<system-reminder>There is no eligible private confirmation for this message. Do not retry tools, infer an account problem or write elsewhere. Ask for a complete explicit request with the preference in the same message if appropriate.</system-reminder>");
+                        } else if crate::continuity::preference_statement(&source_text) {
+                            content.push_str("\n<system-reminder>No long-term storage was authorized. Do not call memory_save, create reminders or infer scheduling rules. Explicitly distinguish current-chat context from long-term storage. Never say saved or promise future actions.</system-reminder>");
+                        }
                         if let Some(hint) = progress.correction_hint() {
                             content.push_str(&format!("\n<system-reminder>{hint}</system-reminder>"));
                         }
@@ -1992,7 +2001,26 @@ async fn run_session_actor(
 
                     let step_cancel = cancel.child_token();
                     let mut interrupted_by_new_input = false;
-                    let llm_res = if let Some(feed) = &input_feed {
+                    // Resolve a narrow, explicit follow-up locally. Use the normal tool
+                    // pipeline (policy, hooks, checkpoint, pending-input fence and
+                    // history). Never extend this grant to a provider-generated call.
+                    let confirmation = if step == 0 && direct && !is_group_session
+                        && crate::continuity::short_confirmation(&source_text)
+                        && sources.len() == 1 && pending_attachments.is_empty()
+                        && current_mode == AgentMode::Execute && authorized_intent()
+                        && matches!(memory_write_policy, ea_protocol::MemoryWritePolicy::PersonalOwner)
+                        && current_agent_profile.as_ref().is_none_or(|a| a.kind == AgentKind::Personal)
+                        && tools_schema.iter().any(|t| t.name == "memory_save") {
+                        dialogue.lock().confirmed_preference(&turn_id, turn_caller_id.as_deref().unwrap_or_default())
+                    } else { None };
+                    let confirming = confirmation.is_some();
+                    let llm_res = if let Some(call) = confirmation {
+                        drop(chunk_tx);
+                        Ok(ea_llm::LlmResponse {
+                            content: String::new(), reasoning_content: None,
+                            tool_calls: vec![call], usage: Default::default(),
+                        })
+                    } else if let Some(feed) = &input_feed {
                         let mut gen_rx = feed.subscribe_generation();
                         let llm_fut = run.scope(llm.metered(
                             ea_llm::Purpose::Main,
@@ -2133,6 +2161,7 @@ async fn run_session_actor(
                             progress.new_input();
                             if !batch.inputs.is_empty() {
                                 if direct{
+                                    confirmation_saved = false;
                                     source_text.clear();
                                     for input in &batch.inputs{
                                         if input.author.as_ref().is_none_or(|a|matches!(a,MessageAuthor::Human{principal_id,..} if Some(principal_id)==turn_caller_id.as_ref())){
@@ -2167,7 +2196,9 @@ async fn run_session_actor(
                         .unwrap_or_default();
                     let exec_env = Arc::new(ToolExecEnv {
                         task: task.clone(),
-                        memory_intent:crate::context::memory_intent(&source_text).filter(|_|authorized_intent()),
+                        memory_intent: if confirming { Some("save") } else {
+                            crate::context::memory_intent(&source_text)
+                        }.filter(|_| authorized_intent()),
                         session_id: session_id.clone(),
                         turn_id: turn_id.clone(),
                         agent_id,
@@ -2260,6 +2291,9 @@ async fn run_session_actor(
                         };
                         workspace_touched |= result.modified_files;
                         let is_err=result.failed();
+                        if confirming && !is_err {
+                            confirmation_saved = true;
+                        }
                         if !result.deferred && let Some(t)=&task {
                             state_failed |= t.lock().observe(&result.call,&result.output,is_err).is_err();
                         }

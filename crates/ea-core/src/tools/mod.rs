@@ -213,7 +213,7 @@ pub fn summarize_args(args: &Value) -> String {
     if let Some(u) = args.get("url").and_then(|v| v.as_str()) {
         return u.chars().take(120).collect();
     }
-    if let Some(k) = args.get("key").and_then(|v| v.as_str()) {
+    if let Some(k) = args.get("key").or_else(|| args.get("key_or_id")).and_then(|v| v.as_str()) {
         return format!("key={k}");
     }
     if let Some(q) = args.get("query").and_then(|v| v.as_str()) {
@@ -242,6 +242,7 @@ pub fn summarize_args(args: &Value) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FailureReceipt {
     MissingFile,
+    MemoryDenied,
     BeforeWrite,
     Returned,
 }
@@ -401,6 +402,7 @@ async fn execute_single_tool_with_images(
             chunk: msg.clone(),
             speaker: env.default_speaker.clone(),
         });
+        enterprise::memory_blocked(env, call, confirmed_failure);
         return (msg, false);
     }
 
@@ -421,6 +423,7 @@ async fn execute_single_tool_with_images(
             chunk: msg.clone(),
             speaker: env.default_speaker.clone(),
         });
+        enterprise::memory_blocked(env, call, confirmed_failure);
         return (msg, false);
     }
 
@@ -451,6 +454,7 @@ async fn execute_single_tool_with_images(
             chunk: msg.clone(),
             speaker: env.default_speaker.clone(),
         });
+        enterprise::memory_blocked(env, call, confirmed_failure);
         return (msg, false);
     }
 
@@ -485,6 +489,7 @@ async fn execute_single_tool_with_images(
                 chunk: msg.clone(),
                 speaker: env.default_speaker.clone(),
             });
+            enterprise::memory_blocked(env, call, confirmed_failure);
             return (msg, false);
         }
     }
@@ -594,8 +599,7 @@ async fn dispatch_with_receipt(
             let text = fs::execute_web_fetch(env, &call.id, url_str, max_chars).await;
             (text, false)
         }
-        "memory_delete" => enterprise::execute_memory_delete(env, args),
-        "memory_save" => enterprise::execute_memory_save(env, args),
+        "memory_delete" | "memory_save" => enterprise::memory_change(env, call, args, confirmed_failure),
         "memory_search" => enterprise::execute_memory_search(env, args),
         "scan_oss_vulnerabilities" => {
             enterprise::execute_scan_oss_vulnerabilities(env, call, args).await
@@ -1055,6 +1059,42 @@ rl.on('line', (line) => {
             assert!(!modified);
         }
         assert!(env.pty_manager.list_ids().is_empty());
+    }
+
+    #[tokio::test]
+    async fn memory_receipts_are_authoritative_and_exclude_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = make_test_env(dir.path(), dir.path(), None, McpInheritance::None);
+        env.memory_store = Some(Arc::new(MemoryStore::open(&dir.path().join("test.db")).unwrap()));
+        env.caller_id = Some("owner".into());
+        env.memory_intent = None;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        env.emit = Arc::new(move |event| {
+            if let EventMsg::ToolOutputDelta { stream, chunk, .. } = event
+                && stream == "memory_receipt" {
+                assert!(!chunk.contains("confidential"));
+                tx.send(serde_json::from_str::<Value>(&chunk).unwrap()).unwrap();
+            }
+        });
+        let call = ToolCallSpec { id:"private".into(), name:"memory_save".into(),
+            arguments:json!({"scope":"user","key":"sample","content":"confidential"}).to_string() };
+        let mut env = Arc::new(env);
+        let results = execute_tool_batch(env.clone(), vec![call.clone()]).await;
+        assert!(results[0].failed());
+        assert_eq!(results[0].confirmed_failure,Some(FailureReceipt::MemoryDenied));
+        assert_eq!(rx.try_recv().unwrap()["status"],"denied");
+        Arc::get_mut(&mut env).unwrap().memory_intent = Some("save");
+        Arc::get_mut(&mut env).unwrap().mode = AgentMode::Plan;
+        let results = execute_tool_batch(env.clone(), vec![call.clone()]).await;
+        assert_eq!(results[0].confirmed_failure, Some(FailureReceipt::MemoryDenied));
+        assert_eq!(rx.try_recv().unwrap()["status"], "denied");
+        Arc::get_mut(&mut env).unwrap().mode = AgentMode::Execute;
+        let results = execute_tool_batch(env.clone(), vec![call]).await;
+        assert!(!results[0].failed(), "{}", results[0].output);
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event["status"],"saved");
+        assert_eq!(event["scope"],"user");
+        assert_eq!(env.memory_store.as_ref().unwrap().get(event["id"].as_str().unwrap()).unwrap().unwrap().content,"confidential");
     }
 
     #[tokio::test]
