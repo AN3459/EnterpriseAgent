@@ -1191,7 +1191,7 @@ mod restart_contract {
                     run.configure_segments(3);
                     feed.record_segment(ea_core::session::SegmentRecord{
                         task:name,root:rid.clone(),run:rid.clone(),revision:1,phase:"handoff",
-                        budget:&run.snapshot(),receipts:&Default::default(),
+                        budget:&run.snapshot(),receipts:&[("skipped".to_owned(), None)].into(),skipped:&Default::default(),
                     }).unwrap();
                     assert!(run.advance_segment(3));
                 }
@@ -1199,6 +1199,7 @@ mod restart_contract {
                     feed.record_segment(ea_core::session::SegmentRecord{
                         task:name,root:rid.clone(),run:rid,revision:2,phase:if matches!(name,"read"|"second"){"returned"}else{"dispatch"},
                         budget:&run.snapshot(),receipts:&Default::default(),
+                        skipped:&if name=="second" { ["skipped".to_owned()].into() } else { Default::default() },
                     }).unwrap();
                 }
             }

@@ -121,7 +121,7 @@ import type {
   CoordinatorSource,
   TransportState,
 } from '../source-transport/index.js';
-import { TranscriptStoreRegistry } from '../transcript-store/index.js';
+import { deliveryFromReceipt, TranscriptStoreRegistry } from '../transcript-store/index.js';
 
 export type SettingsSectionId =
   'account' | 'models' | 'daemon' | 'appearance' | 'language' | 'security' | 'principals' | 'notifications' | 'office';
@@ -853,6 +853,9 @@ export class AppRuntime {
         }
         if (sessionId === 'global') return;
         this.transcripts.applyEvent(sessionId, event);
+        if (event.msg.type === 'input_consumed' || event.msg.type === 'input_accepted') {
+          this.clearConsumedSend(sessionId, event.msg.client_turn_id);
+        }
         if (event.msg.type === 'session_configured') {
           const updatedSession = event.msg.session;
           this.appStore.update((prev) => ({
@@ -1953,6 +1956,7 @@ export class AppRuntime {
         });
         if (this.outboxGeneration !== gen) return;
 
+        if (this.clearConsumedSend(sessionId, clientMessageId)) return;
         if (receipt && receipt.accepted === false) {
           this.transcripts.updateOptimisticUserMessage(sessionId, clientMessageId, {
             deliveryState: 'failed',
@@ -1965,30 +1969,16 @@ export class AppRuntime {
 
         this.failedOutboxPayloads.delete(retryKey);
         this.persistOutboxForCurrentPrincipal();
-        const cur = this.transcripts
-          .getOrCreate(sessionId)
-          .get()
-          .items.find(
-            (i) => i.kind === 'user' && i.clientMessageId === clientMessageId,
-          );
-        const curState =
-          cur && cur.kind === 'user' ? cur.deliveryState : undefined;
-        if (curState !== 'consumed') {
-          const nextState = receipt?.reason_code
-            ? 'waiting'
-            : staged.length > 0 && supportsBackgroundAttachments
-              ? 'uploading'
-              : 'accepted';
-          this.transcripts.updateOptimisticUserMessage(sessionId, clientMessageId, {
-            ...(receipt?.server_seq ? { serverSeq: receipt.server_seq } : {}),
-            ...(syncUploadedRefs.length > 0 ? { attachments: syncUploadedRefs } : {}),
-            deliveryState: nextState,
-            deliveryReasonCode: receipt?.reason_code ?? null,
-            deliveryError: null,
-          });
-        }
+        this.transcripts.updateOptimisticUserMessage(sessionId, clientMessageId, {
+          ...(receipt?.server_seq ? { serverSeq: receipt.server_seq } : {}),
+          ...(syncUploadedRefs.length > 0 ? { attachments: syncUploadedRefs } : {}),
+          deliveryState: deliveryFromReceipt(receipt?.state, receipt?.reason_code,
+            supportsBackgroundAttachments && staged.length > 0),
+          deliveryReasonCode: receipt?.reason_code ?? null,
+          deliveryError: receipt?.error ?? null,
+        });
       } catch (err) {
-        if (this.outboxGeneration !== gen) return;
+        if (this.outboxGeneration !== gen || this.clearConsumedSend(sessionId, clientMessageId)) return;
         const message = err instanceof Error ? err.message : String(err);
         this.transcripts.updateOptimisticUserMessage(sessionId, clientMessageId, {
           deliveryState: 'failed',
@@ -1998,10 +1988,26 @@ export class AppRuntime {
     });
   }
 
+  // The stream may acknowledge consumption before the send RPC responds or times out.
+  // A consumed message must not reappear in the persisted retry outbox.
+  private clearConsumedSend(sessionId: string, clientMessageId: string): boolean {
+    const consumed = this.transcripts.getOrCreate(sessionId).get().items.some(
+      item => item.kind === 'user' && item.clientMessageId === clientMessageId && item.deliveryState === 'consumed',
+    );
+    if (consumed && this.failedOutboxPayloads.delete(`${sessionId}::${clientMessageId}`)) {
+      this.persistOutboxForCurrentPrincipal();
+    }
+    return consumed;
+  }
+
+  canRetryContinuousMessage(sessionId: string, clientMessageId: string): boolean {
+    return this.failedOutboxPayloads.has(`${sessionId}::${clientMessageId}`);
+  }
+
   async retryContinuousMessage(sessionId: string, clientMessageId: string): Promise<void> {
     const retryKey = `${sessionId}::${clientMessageId}`;
     const entry = this.failedOutboxPayloads.get(retryKey);
-    if (!entry) return;
+    if (!entry || this.clearConsumedSend(sessionId, clientMessageId)) return;
     const coord = this.requireCoordinator();
     const gen = this.outboxGeneration;
     this.transcripts.updateOptimisticUserMessage(sessionId, clientMessageId, {
@@ -2046,6 +2052,7 @@ export class AppRuntime {
         });
         if (this.outboxGeneration !== gen) return;
         if (receipt && receipt.accepted === false) {
+          if (this.clearConsumedSend(sessionId, clientMessageId)) return;
           this.transcripts.updateOptimisticUserMessage(sessionId, clientMessageId, {
             deliveryState: 'failed',
             deliveryReasonCode: receipt.reason_code ?? null,
@@ -2069,16 +2076,18 @@ export class AppRuntime {
             entry.uploadedAttachments,
           );
         }
+        if (this.clearConsumedSend(sessionId, clientMessageId)) return;
         this.failedOutboxPayloads.delete(retryKey);
         this.persistOutboxForCurrentPrincipal();
         this.transcripts.updateOptimisticUserMessage(sessionId, clientMessageId, {
           ...(receipt?.server_seq ? { serverSeq: receipt.server_seq } : {}),
-          deliveryState: receipt?.reason_code ? 'waiting' : 'accepted',
+          deliveryState: deliveryFromReceipt(receipt?.state, receipt?.reason_code,
+            supportsBackgroundAttachments && entry.uploadedAttachments.length < entry.stagedAttachments.length),
           deliveryReasonCode: receipt?.reason_code ?? null,
           deliveryError: null,
         });
       } catch (err) {
-        if (this.outboxGeneration !== gen) return;
+        if (this.outboxGeneration !== gen || this.clearConsumedSend(sessionId, clientMessageId)) return;
         const message = err instanceof Error ? err.message : String(err);
         this.transcripts.updateOptimisticUserMessage(sessionId, clientMessageId, {
           deliveryState: 'failed',

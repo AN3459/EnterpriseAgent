@@ -665,6 +665,8 @@ it('requires a server preset, uses its model limits and clears keys across endpo
       },
     },
   })));
+  expect(get<HTMLInputElement>('[data-testid="task-output"]').value).toBe('1024');
+  expect(get<HTMLInputElement>('[data-testid="task-window"]').value).toBe('16384');
   const key = get<HTMLInputElement>('input[type="password"]');
   await type(key, 'test-key');
   await act(async () => button().click());
@@ -712,6 +714,7 @@ it('previews scoped candidates and sends only the selected revision for isolatio
 it('localizes budget, review, and operations details without leaving placeholder variables', () => {
   for (const locale of SUPPORTED_LOCALES) {
     for (const [key,args] of [
+      ['settings.models.taskBudget',{input:'24576',output:'8192'}],
       ['chat.usageWindow',{window:'32768',input:'1023',output:'4096'}],
       ['chat.usageTitle',{pct:'43'}],
       ['chat.continuing',{n:'3'}],
@@ -724,6 +727,9 @@ it('localizes budget, review, and operations details without leaving placeholder
       for (const value of Object.values(args)) expect(line).toContain(value);
     }
     for(const key of ['chat.organizing','chat.checkResult','chat.limitReached','chat.interruptedWork',
+      'chat.outputTruncated','chat.toolTruncated','chat.streamLost','chat.noProgress','chat.emptyResponse',
+      'chat.windowLimit','chat.stepLimit','chat.generationLimit','settings.models.invalidBudget',
+      'settings.models.taskContext','settings.models.taskOutput',
       'chat.memoryNotSaved','chat.storageFailed','brainDocs.review','brainDocs.reviewHint','brainDocs.restore',
       'brainDocs.isolate','brainDocs.scan','brainDocs.reviewError','brainDocs.noCandidates','brainDocs.legacy',
       'brainDocs.summaryCandidate','adminConsole.segmentCount','settings.security.segments',
@@ -731,4 +737,29 @@ it('localizes budget, review, and operations details without leaving placeholder
       expect(translate(locale,key)).not.toBe(key);
     }
   }
+});
+
+it('previews both scheduler and model caps, rejects an empty input window, and saves the task limits', async () => {
+  const save = vi.fn();
+  Object.assign(runtime.mainRpc, { updateDaemonConfig: save });
+  vi.spyOn(runtime, 'saveDaemonEndpoint').mockResolvedValue({daemonUrl:'local',authToken:'',serverChanged:false});
+  vi.spyOn(runtime, 'refreshGlobalIntegrations').mockResolvedValue(undefined);
+  await render(<SettingsModal />);
+  const hint = get('[data-testid="task-budget"]');
+  const apply = Array.from(container.querySelectorAll('button')).find(
+    b => b.textContent === translate('zh-CN', 'settings.models.apply'),
+  )!;
+  expect(hint.textContent).toContain('28,672');
+  const output = get<HTMLInputElement>('[data-testid="task-output"]');
+  await type(output, '32768');
+  expect(apply.disabled).toBe(true);
+  expect(hint.textContent).toBe(translate('zh-CN','settings.models.invalidBudget'));
+  await type(output, '16384');
+  expect(hint.textContent).toContain('8,192');
+  expect(hint.textContent).toContain('24,576');
+  await type(output, '8192');
+  await type(get<HTMLInputElement>('[data-testid="task-window"]'), '65536');
+  expect(hint.textContent).toContain('57,344');
+  await act(async () => apply.click());
+  expect(save.mock.calls[0][0].inference).toMatchObject({task_output_tokens:8192, task_context_tokens:65536});
 });

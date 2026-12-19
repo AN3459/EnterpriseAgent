@@ -7,7 +7,7 @@ async fn eof_is_not_completion() {
     })
     .await;
     assert!(matches!(end, TurnEndStatus::Failed { .. }), "{end:?}");
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 2, "one bounded attempt to finish the interrupted text");
 }
 #[tokio::test]
 async fn length_is_not_completion() {

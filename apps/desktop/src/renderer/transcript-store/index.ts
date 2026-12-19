@@ -71,6 +71,17 @@ export type UserDeliveryState =
   | 'consumed'
   | 'failed';
 
+export function deliveryFromReceipt(
+  state: SessionInputState | undefined,
+  reason: string | null | undefined,
+  uploading: boolean,
+): UserDeliveryState {
+  if (state === 'consumed' || state === 'completed') return 'consumed';
+  if (state === 'rejected' || state === 'cancelled') return 'failed';
+  if (reason) return 'waiting';
+  return uploading ? 'uploading' : 'accepted';
+}
+
 export interface PendingUserAttachmentView {
   attachmentId: string;
   filename: string;
@@ -138,7 +149,7 @@ export type TranscriptItem =
       timestampMs?: number;
     }
   | { id: string; kind: 'compacted'; beforeTokens: number; afterTokens: number; summary: string }
-  | { id: string; kind: 'error'; message: string };
+  | { id: string; kind: 'error'; message: string; turnId?: string };
 
 export interface SessionTranscriptState {
   sessionId: string;
@@ -206,7 +217,7 @@ function withSpeakerAssistantTurn(
 
   for (let i = next.length - 1; i >= lowerBound; i -= 1) {
     const entry = next[i];
-    if (entry.kind !== 'assistant-turn') continue;
+    if (entry.kind !== 'assistant-turn' || entry.turnId !== turnId) continue;
     const entryKey = speakerKeyOf(entry.speaker);
 
     if (targetKey) {
@@ -232,17 +243,6 @@ function withSpeakerAssistantTurn(
     }
   }
 
-  // Fallback for synthetic single-bot streams with no consumed user turn yet
-  if (!targetKey && lowerBound === 0 && !next.some((item) => item.kind === 'user')) {
-    for (let i = next.length - 1; i >= 0; i -= 1) {
-      const entry = next[i];
-      if (entry.kind === 'assistant-turn') {
-        next[i] = transform(entry);
-        return next;
-      }
-    }
-  }
-
   const created: AssistantTurnEntry = {
     id: `a-${seq}-${turnId}-${targetKey ?? 'default'}`,
     kind: 'assistant-turn',
@@ -258,7 +258,6 @@ function withSpeakerAssistantTurn(
   let insertAt = next.length;
   while (
     insertAt > 0 &&
-    next[insertAt - 1].kind === 'user' &&
     next[insertAt - 1].kind === 'user' &&
     (next[insertAt - 1] as Extract<TranscriptItem, { kind: 'user' }>).deliveryState !== undefined &&
     (next[insertAt - 1] as Extract<TranscriptItem, { kind: 'user' }>).deliveryState !== 'consumed'
@@ -276,31 +275,25 @@ function finalizeTurnItems(
   error: string | undefined,
   usage: TurnUsage,
 ): TranscriptItem[] {
-  const next = [...items];
-  let settledAny = false;
+  // Older daemons emitted Error and TurnCompleted for the same failure.
+  // Intervening checkpoints, other speakers and unrelated warnings are valid.
+  const next = items.filter((item) =>
+    !(item.kind === 'error' && item.turnId === turnId && item.message === error),
+  );
+  let settled = false;
   for (let i = next.length - 1; i >= 0; i -= 1) {
     const entry = next[i];
-    if (
-      entry.kind === 'assistant-turn' &&
-      (entry.turnId === turnId || entry.status === 'running')
-    ) {
-      next[i] = {
-        ...entry,
-        status,
-        error,
-        usage: !settledAny ? usage : entry.usage,
-      };
-      settledAny = true;
-    }
+    if (entry.kind !== 'assistant-turn' || entry.turnId !== turnId) continue;
+    next[i] = {
+      ...entry,
+      status,
+      error: settled ? undefined : error,
+      usage: settled ? undefined : usage,
+    };
+    settled = true;
   }
-  if (!settledAny) {
-    for (let i = next.length - 1; i >= 0; i -= 1) {
-      const entry = next[i];
-      if (entry.kind === 'assistant-turn') {
-        next[i] = { ...entry, status, error, usage };
-        break;
-      }
-    }
+  if (!settled && error) {
+    next.push({ id: `err-turn-${turnId}`, kind: 'error', turnId, message: error });
   }
   return next;
 }
@@ -315,8 +308,17 @@ export function reduceSessionEvent(
   const maxSeq = Math.max(prev.maxSeq, ev.seq);
   const msg = ev.msg;
   const scopedDuplicate = ev.turn_id && prev.items.some((item) =>
-    item.kind === 'assistant-turn' && item.turnId === ev.turn_id && item.duplicateTask,
+    item.kind === 'assistant-turn' && item.turnId === ev.turn_id && item.duplicateTask && item.status === 'running',
   );
+
+  // A delayed frame from an older turn must never land on the current bubble.
+  if (ev.turn_id && ev.turn_id !== prev.activeTurnId &&
+      ['reasoning_delta', 'text_delta', 'assistant_attachment_delivered', 'tool_call_started',
+        'tool_output_delta', 'file_diff_applied'].includes(msg.type) &&
+      !(scopedDuplicate && msg.type === 'text_delta') &&
+      prev.items.some((item) => item.kind === 'assistant-turn' && item.turnId === ev.turn_id)) {
+    return { ...prev, maxSeq };
+  }
 
   switch (msg.type) {
     case 'session_configured':
@@ -326,14 +328,9 @@ export function reduceSessionEvent(
       return { ...prev, maxSeq };
 
     case 'input_accepted': {
-      const targetState: UserDeliveryState =
-        msg.state === 'consumed'
-          ? 'consumed'
-          : msg.reason_code
-            ? 'waiting'
-            : (msg.pending_attachments?.length ?? 0) > 0
-              ? 'uploading'
-              : 'accepted';
+      const targetState = deliveryFromReceipt(
+        msg.state, msg.reason_code, Boolean(msg.pending_attachments?.length),
+      );
       const idx = prev.items.findIndex(
         (item) => item.kind === 'user' && item.clientMessageId === msg.client_turn_id,
       );
@@ -343,8 +340,7 @@ export function reduceSessionEvent(
         next[idx] = {
           ...existing,
           serverSeq: msg.server_seq || existing.serverSeq,
-          deliveryState:
-            existing.deliveryState === 'consumed' ? 'consumed' : targetState,
+          deliveryState: existing.deliveryState === 'consumed' ? 'consumed' : targetState,
           deliveryReasonCode: msg.reason_code ?? null,
           deliveryError: null,
           ...(msg.attachments && msg.attachments.length > 0
@@ -393,6 +389,7 @@ export function reduceSessionEvent(
       if (idx === -1) return { ...prev, maxSeq };
       const next = [...prev.items];
       const existing = next[idx] as Extract<TranscriptItem, { kind: 'user' }>;
+      if (existing.deliveryState === 'consumed') return { ...prev, maxSeq };
       next[idx] = {
         ...existing,
         deliveryState: 'failed',
@@ -484,6 +481,9 @@ export function reduceSessionEvent(
       };
 
     case 'turn_started': {
+      if (prev.items.some((item) => item.kind === 'assistant-turn' && item.turnId === msg.turn_id)) {
+        return { ...prev, maxSeq };
+      }
       const isProactive = msg.initiator === 'proactive_routine' || Boolean(msg.proactive_meta);
       const clientId = msg.client_turn_id ?? undefined;
       const hasMatchedUser = Boolean(
@@ -790,7 +790,7 @@ export function reduceSessionEvent(
       return {
         ...prev,
         maxSeq,
-        ...(!scopedDuplicate && {
+        ...(prev.activeTurnId === msg.turn_id && {
           organizingSince: undefined,
           turnActive: false,
           activeTurnId: null,
@@ -816,15 +816,21 @@ export function reduceSessionEvent(
         ),
       };
 
-    case 'error':
+    case 'error': {
+      const turnId = ev.turn_id ?? prev.activeTurnId ?? undefined;
+      if (turnId && prev.items.some((item) =>
+        (item.kind === 'assistant-turn' && item.turnId === turnId && item.error === msg.message) ||
+        (item.kind === 'error' && item.turnId === turnId && item.message === msg.message),
+      )) return { ...prev, maxSeq };
       return {
         ...prev,
         maxSeq,
         items: [
           ...prev.items,
-          { id: `err-${ev.seq}-${Date.now()}`, kind: 'error', message: msg.message },
+          { id: `err-${ev.seq}-${Date.now()}`, kind: 'error', turnId, message: msg.message },
         ],
       };
+    }
 
     case 'subagent_update':
       if(prev.turnActive && prev.activeTurnId===msg.subagent_id){

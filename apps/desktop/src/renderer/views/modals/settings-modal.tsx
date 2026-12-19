@@ -109,6 +109,18 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
   const [maxTokens, setMaxTokens] = useState(String(cfg?.provider.max_output_tokens ?? 8192));
   const [temperature, setTemperature] = useState(String(cfg?.provider.temperature ?? 0.2));
 
+  // Unedited scheduler limits follow the daemon even if settings load after mount.
+  const [contextOverride, setContextOverride] = useState<string>();
+  const [outputOverride, setOutputOverride] = useState<string>();
+  const taskWindow = contextOverride ?? String(cfg?.inference?.task_context_tokens ?? 32768);
+  const taskOutput = outputOverride ?? String(cfg?.inference?.task_output_tokens ?? 4096);
+  const effectiveWindow = Math.min(Number(contextWindow), Number(taskWindow));
+  const effectiveOutput = Math.min(Number(maxTokens), Number(taskOutput));
+  const validLimits = [contextWindow, maxTokens, taskWindow, taskOutput].every((value) =>
+    Number.isInteger(Number(value)) && Number(value) > 0 && Number(value) <= 0xffff_ffff,
+  ) && Number(contextWindow) >= 4096 && Number(maxTokens) >= 256 &&
+    Number(maxTokens) < Number(contextWindow) && Number(taskOutput) < Number(taskWindow);
+
   // Security & Egress state
   const [security, setSecurity] = useState<SecurityPreset>(cfg?.security ?? 'auto_safe');
   const [allowedHosts, setAllowedHosts] = useState((cfg?.allowed_egress_hosts ?? []).join(', '));
@@ -205,6 +217,10 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
 
   const handleSaveDaemonAndModel = async () => {
     if (saving) return;
+    if (!validLimits) {
+      runtime.setError(t('settings.models.invalidBudget'));
+      return;
+    }
     setSaving(true);
     try {
       const { serverChanged } = await runtime.saveDaemonEndpoint({
@@ -229,9 +245,9 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
           max_heavy_tasks_per_user: cfg?.inference?.max_heavy_tasks_per_user ?? 2,
           max_subagents_per_task: cfg?.inference?.max_subagents_per_task ?? 2,
           interactive_context_tokens: cfg?.inference?.interactive_context_tokens ?? 16384,
-          task_context_tokens: cfg?.inference?.task_context_tokens ?? 12288,
-          interactive_output_tokens: cfg?.inference?.interactive_output_tokens ?? 2048,
-          task_output_tokens: cfg?.inference?.task_output_tokens ?? 2048,
+          task_context_tokens: Number(taskWindow),
+          interactive_output_tokens: cfg?.inference?.interactive_output_tokens ?? 1024,
+          task_output_tokens: Number(taskOutput),
           automatic_compaction: autoCompact,
           conversation_memory_writes: conversationWrites,
           max_task_segments: segments,
@@ -520,12 +536,29 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                   </CardField>
                 </div>
 
+                <div className="sand-row-2">
+                  <CardField label={t('settings.models.taskContext')}>
+                    <input type="number" min={2} data-testid="task-window" value={taskWindow}
+                      onChange={(e) => setContextOverride(e.target.value)} />
+                  </CardField>
+                  <CardField label={t('settings.models.taskOutput')}>
+                    <input type="number" min={1} data-testid="task-output" value={taskOutput}
+                      onChange={(e) => setOutputOverride(e.target.value)} />
+                  </CardField>
+                </div>
+                <div className="sand-field-hint" data-testid="task-budget" aria-live="polite">
+                  {validLimits ? t('settings.models.taskBudget', {
+                    input: (effectiveWindow - effectiveOutput).toLocaleString(locale),
+                    output: effectiveOutput.toLocaleString(locale),
+                  }) : <span role="alert">{t('settings.models.invalidBudget')}</span>}
+                </div>
+
                 <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '4px' }}>
                   <button
                     type="button"
                     className="sand-btn"
                     data-variant="primary"
-                    disabled={saving}
+                    disabled={saving || !validLimits}
                     onClick={() => void handleSaveDaemonAndModel()}
                   >
                     {saving ? t('settings.models.applying') : t('settings.models.apply')}

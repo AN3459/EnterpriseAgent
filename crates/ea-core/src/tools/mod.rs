@@ -236,6 +236,7 @@ pub fn summarize_args(args: &Value) -> String {
 }
 
 pub struct ToolExecOutcome {
+    pub(crate) deferred: bool,
     pub computer_status: Option<ea_computer::Status>,
     pub call: ToolCallSpec,
     pub output: String,
@@ -246,9 +247,12 @@ pub struct ToolExecOutcome {
 impl ToolExecOutcome{
     pub fn failed(&self)->bool{
         if let Some(s)=&self.computer_status{return *s!=ea_computer::Status::Verified;}
+        if self.deferred { return true; }
         let head=self.output.lines().next().unwrap_or("").to_ascii_lowercase();
         head.starts_with(&format!("{} error:",self.call.name)) ||
-            ["blocked","error:","memory_locked","invalid json arguments","file delivery failed:","office edit failed:","run_shell sandbox failure:","office preview failed:","concurrent_modification:","permission denied","tool execution failed","memory store unavailable"].iter().any(|prefix|head.starts_with(prefix))
+            ["blocked","error:","denied by sentinel policy:","shell command rejected by user:",
+             "unknown tool:","office inspection failed:","web_fetch denied by user","web_fetch request error:",
+             "web_fetch read error:","pty_exec_or_open sandbox failure:","memory_locked","invalid json arguments","file delivery failed:","office edit failed:","run_shell sandbox failure:","office preview failed:","concurrent_modification:","permission denied","tool execution failed","memory store unavailable"].iter().any(|prefix|head.starts_with(prefix))
     }
 }
 
@@ -260,6 +264,7 @@ pub async fn execute_tool_batch(
         let reply = if calls.len()==1 { computer::execute(&env,&calls[0]).await }
                     else { json!({"status":"denied","reason_code":"split_batch"}) };
         return computer::safe_calls(&calls).into_iter().map(|call|ToolExecOutcome{
+            deferred: false,
             computer_status: Some(serde_json::from_value(reply["status"].clone()).unwrap_or(ea_computer::Status::Failed)),
             call, output:reply.to_string(), modified_files:false, images:Vec::new()
         }).collect();
@@ -301,6 +306,7 @@ pub async fn execute_tool_batch(
                     speaker: env.default_speaker.clone(),
                 });
                 return ToolExecOutcome {
+                    deferred: true,
                     computer_status: None,
                     call,
                     output: paused_msg,
@@ -317,6 +323,7 @@ pub async fn execute_tool_batch(
                     if env.cancel.is_cancelled() { "cancelled" } else { "returned" });
             }
             ToolExecOutcome {
+                deferred: false,
                 computer_status: None,
                 call,
                 output,

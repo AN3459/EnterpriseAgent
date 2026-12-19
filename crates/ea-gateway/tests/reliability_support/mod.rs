@@ -113,6 +113,16 @@ pub async fn with_policy(
         }
     }
     let end = outcome;
+    if matches!(&end, TurnEndStatus::Failed { error } if error.contains("output_truncated")) {
+        let log = data.path().join("sessions").join(&m.session_id).join("rollout.jsonl");
+        let events = std::fs::read_to_string(log).unwrap();
+        let types: Vec<_> = events.lines().map(|line| {
+            let event: Value = serde_json::from_str(line).unwrap();
+            event["msg"]["type"].as_str().unwrap().to_owned()
+        }).collect();
+        assert!(!types.iter().any(|t| t == "error"));
+        assert_eq!(types.iter().filter(|t| *t == "turn_completed").count(), turns);
+    }
     if segments > 1 && end == TurnEndStatus::Completed {
         let dir = data
             .path()

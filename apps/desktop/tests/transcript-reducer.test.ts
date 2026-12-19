@@ -286,3 +286,56 @@ test('only scheduled turns can localize the generated routine fallback', () => {
     undefined,
   );
 });
+
+const failedUsage = { prompt_tokens: 24861, completion_tokens: 4096, cached_tokens: 0, estimated_context_pct: 91 };
+const cutoff = 'malformed response: output_truncated';
+
+test('legacy failure across checkpoint and speakers settles once and retains independent warnings', () => {
+  const events: Event['msg'][] = [
+    { type: 'turn_started', turn_id: 'turn_1', user_prompt: 'Review', mode: 'execute' },
+    { type: 'text_delta', delta: 'Checking', speaker: {kind:'agent',agent_id:'a',handle:'a',name:'A'} },
+    { type: 'reasoning_delta', delta: 'Draft', speaker: {kind:'agent',agent_id:'b',handle:'b',name:'B'} },
+    { type: 'error', message: 'memory_write_failed' },
+    { type: 'error', message: cutoff },
+    { type: 'checkpoint_created', checkpoint_id: 'cp', label: 'step', files_changed: [], created_at_ms: 1 },
+    { type: 'turn_completed', turn_id: 'turn_1', status: 'failed', error: cutoff, usage: failedUsage },
+  ];
+  let state = createEmptyTranscriptState('ses_test');
+  for (const [i, msg] of events.entries()) {
+    state = reduceSessionEvent(state, {...ev(i+1, msg), turn_id: undefined});
+  }
+  state = reduceSessionEvent(state, ev(8, {type: 'error', message: cutoff}));
+  const turns = state.items.filter(t => t.kind === 'assistant-turn');
+  assert.deepEqual(turns.map(t => t.status), ['failed', 'failed']);
+  assert.deepEqual(turns.map(t => t.error), [undefined, cutoff]);
+  assert.deepEqual(turns.map(t => t.usage), [undefined, failedUsage]);
+  assert.deepEqual(state.items.filter(t => t.kind === 'error').map(t => t.message), ['memory_write_failed']);
+});
+
+test('duplicate starts and delayed events never settle or append to the newer turn', () => {
+  let state = createEmptyTranscriptState('ses_test');
+  const first = {type: 'turn_started', turn_id:'turn_1', user_prompt:'one', mode:'execute'} as const;
+  const done = {type:'turn_completed', turn_id:'turn_1', status:'failed', error:cutoff, usage:failedUsage} as const;
+  for (const event of [
+    ev(1, first), ev(2, first), ev(3, done),
+    {...ev(4, {...first, turn_id:'two', user_prompt:'two'}), turn_id:'two'},
+    ev(5, done), ev(6, {type:'text_delta',delta:'late'}),
+    {...ev(7, {type:'turn_completed', turn_id:'missing', status:'completed', usage:failedUsage}), turn_id:undefined},
+  ]) state = reduceSessionEvent(state, event);
+  assert.equal(state.activeTurnId, 'two');
+  assert.equal(state.turnActive, true);
+  assert.deepEqual(state.items.filter(t=>t.kind==='assistant-turn').map(t=>[t.status,t.text]), [['failed',''],['running','']]);
+  state = reduceSessionEvent(state, {...ev(8, {...done, turn_id:'two'}), turn_id:'two'});
+  assert.equal(state.items.filter(t=>t.kind==='assistant-turn' && t.error===cutoff).length,2);
+});
+
+test('replayed final input receipts are never shown as still waiting', () => {
+  let state = createEmptyTranscriptState('ses_test');
+  for (const [i, status] of (['completed','rejected','cancelled'] as const).entries()) {
+    state = reduceSessionEvent(state, ev(i+1, {
+      type:'input_accepted',session_id:'ses_test',client_turn_id:String(i),server_seq:i+1,
+      state:status,reason_code:'settled',
+    }));
+  }
+  assert.deepEqual(state.items.filter(t=>t.kind==='user').map(t=>t.deliveryState), ['consumed','failed','failed']);
+});

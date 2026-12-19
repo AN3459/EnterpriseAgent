@@ -179,6 +179,12 @@ impl SessionInputFeed for GatewaySessionInputFeed {
             WHERE task_segments.checkpoint_revision<excluded.checkpoint_revision AND task_segments.lease_epoch=excluded.lease_epoch AND task_segments.business_task_id=excluded.business_task_id",
             rusqlite::params![record.task,record.root,rid,sid,record.budget.segment,record.revision,epoch,record.phase,serde_json::to_string(record.budget)?,now])?;
         anyhow::ensure!(changed==1,"stale_checkpoint");
+        // Only release intents explicitly skipped before dispatch by this run.
+        for action in record.skipped {
+            tx.execute("DELETE FROM task_action_receipts WHERE session_id=? AND business_task_id=?
+                AND action_key=? AND run_id=? AND receipt_digest IS NULL",
+                rusqlite::params![sid,record.task,action,rid])?;
+        }
         for (action,receipt) in record.receipts {
             let changed=tx.execute("INSERT INTO task_action_receipts VALUES(?,?,?,?,?,?)
                 ON CONFLICT(session_id,business_task_id,action_key) DO UPDATE SET receipt_digest=COALESCE(task_action_receipts.receipt_digest,excluded.receipt_digest),updated_at_ms=excluded.updated_at_ms

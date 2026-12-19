@@ -34,6 +34,8 @@ fn effect(name: &str) -> bool {
                 | "list_directory"
                 | "shared_list"
                 | "shared_read"
+                | "office_inspect"
+                | "office_render_preview"
                 | "office_preview"
                 | "pty_snapshot"
         )
@@ -50,6 +52,8 @@ pub(crate) struct Progress {
     pub state: String,
     pub budget: ea_protocol::BudgetSnapshot,
     pub(crate) intents: BTreeMap<String, Option<String>>,
+    #[serde(skip)]
+    pub(crate) skipped: BTreeSet<String>,
     errors: BTreeSet<String>,
     seen: BTreeSet<String>,
     last: String,
@@ -131,6 +135,15 @@ impl Progress {
             self.intents.insert(k, None);
         }
         Ok(())
+    }
+    // Only called for actions the executor explicitly skipped before dispatch.
+    // A real failure with unknown effects must retain its replay fence.
+    pub fn deferred(&mut self, c: &ToolCallSpec) {
+        let k = key(c);
+        if self.intents.get(&k) == Some(&None) {
+            self.intents.remove(&k);
+            self.skipped.insert(k);
+        }
     }
     pub fn observe(&mut self, c: &ToolCallSpec, out: &str, failed: bool) {
         let k = key(c);
@@ -228,4 +241,26 @@ fn read_only_restart_matches_goal_history_and_revision() {
     assert!(!resume.advance_segment(3));
     progress.save(&p, &first, "stopped").unwrap();
     assert!(Progress::recover(&p, "goal", &run, &history).is_err());
+}
+
+#[test]
+fn repeated_inspection_and_deferred_actions_do_not_block_the_task() {
+    let mut progress = Progress::default();
+    let mut call = ToolCallSpec {
+        id: "1".into(),
+        name: "office_inspect".into(),
+        arguments: "{}".into(),
+    };
+    for _ in 0..2 {
+        progress.begin(std::slice::from_ref(&call)).unwrap();
+        progress.observe(&call, "report", false);
+    }
+    call.name = "office_edit".into();
+    progress.begin(std::slice::from_ref(&call)).unwrap();
+    progress.deferred(&call);
+    assert!(!progress.blocked());
+    progress.begin(std::slice::from_ref(&call)).unwrap();
+    progress.observe(&call, "unknown", true);
+    assert!(progress.blocked());
+    assert!(progress.begin(&[call]).is_err());
 }

@@ -35,6 +35,19 @@ const DEEPSEEK_IMAGE_BUDGET: u64 = 32 * 1024 * 1024;
 const DEEPSEEK_FLASH: &str = "deepseek-flash";
 const TEXT_ONLY_NOTE: &str = "\n\n<image_notice>This model endpoint only accepts text. The image pixels were not sent; use any accompanying descriptions or file metadata and explain the limitation if relevant.</image_notice>";
 
+/// The two legacy Cloud aliases serialize to the same model. On a retry
+/// after exhausted reasoning, request a direct answer from that model.
+/// Never change endpoints, budgets or the configured model on a private host.
+pub fn direct_response_config(provider: &ProviderConfig) -> ProviderConfig {
+    let mut retry = provider.clone();
+    if is_official_deepseek(provider)
+        && matches!(provider.model.as_str(), "deepseek-reasoner" | DEEPSEEK_FLASH)
+    {
+        retry.model = "deepseek-chat".into();
+    }
+    retry
+}
+
 fn is_official_deepseek(config: &ProviderConfig) -> bool {
     config.kind == ProviderKind::DeepSeek
         && reqwest::Url::parse(&config.base_url).is_ok_and(|url| {
@@ -577,7 +590,10 @@ impl LlmClient for OpenAiCompatClient {
             let Some(ev) = next_event else {
                 break;
             };
-            let ev = ev.map_err(|e| LlmError::Transport(format!("SSE error: {e}")))?;
+            let ev = ev.map_err(|e| {
+                tracing::debug!(error = %e, "interrupted SSE stream");
+                LlmError::Protocol("incomplete_stream".into())
+            })?;
             let data = ev.data.trim();
             if data == "[DONE]" {
                 done=true;
@@ -590,6 +606,9 @@ impl LlmClient for OpenAiCompatClient {
             let val: Value = serde_json::from_str(data)
                 .map_err(|e| LlmError::Protocol(format!("invalid SSE JSON chunk: {e}")))?;
 
+            if val.get("error").is_some_and(|error| !error.is_null()) {
+                return Err(LlmError::Protocol("provider_stream_error".into()));
+            }
             if let Some(u) = val.get("usage").filter(|u| u.is_object()) {
                 crate::accounting::reported(u);
                 usage.prompt_tokens = u
@@ -736,6 +755,26 @@ impl LlmClient for OpenAiCompatClient {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn direct_retry_keeps_wire_model_and_respects_custom_gateways() {
+        let mut config = ProviderConfig::deepseek_default();
+        config.model = "deepseek-reasoner".into();
+        let first = build_chat_completions_payload(&config, &[], &[], true);
+        let retry = direct_response_config(&config);
+        let second = build_chat_completions_payload(&retry, &[], &[], true);
+        assert_eq!(first["model"], second["model"]);
+        assert_eq!(first["thinking"]["type"], "enabled");
+        assert_eq!(second["thinking"]["type"], "disabled");
+        assert_eq!(first["max_tokens"], second["max_tokens"]);
+        config.model = DEEPSEEK_FLASH.into();
+        let direct = build_chat_completions_payload(&direct_response_config(&config), &[], &[], true);
+        assert_eq!(direct["model"], DEEPSEEK_FLASH);
+        assert_eq!(direct["thinking"]["type"], "disabled");
+        config.model = "deepseek-reasoner".into();
+        config.base_url = "https://private.example/v1".into();
+        assert_eq!(direct_response_config(&config).model, config.model);
+    }
 
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 

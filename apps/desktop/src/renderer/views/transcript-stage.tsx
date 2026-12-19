@@ -205,11 +205,19 @@ export const TranscriptStage: React.FC = () => {
 
   const isRunning = Boolean(transcript?.turnActive);
   const explainFailure = (reason: string) => {
-    if (/budget_exceeded|context_fixed_prefix_exceeded|input_chunk_limit/.test(reason)) return t('chat.limitReached');
+    if (/tool_arguments_truncated/.test(reason)) return t('chat.toolTruncated');
+    if (/output_truncated/.test(reason)) return t('chat.outputTruncated');
+    if (/incomplete_stream|provider_stream_error/.test(reason)) return t('chat.streamLost');
+    if (/empty_response/.test(reason)) return t('chat.emptyResponse');
+    if (/no_progress/.test(reason)) return t('chat.noProgress');
+    if (/budget_exceeded:\s*context|context_fixed_prefix_exceeded|input_chunk_limit/.test(reason)) return t('chat.windowLimit');
+    if (/budget_exceeded:\s*steps?/.test(reason)) return t('chat.stepLimit');
+    if (/budget_exceeded:\s*generation/.test(reason)) return t('chat.generationLimit');
+    if (/budget_exceeded/.test(reason)) return t('chat.limitReached');
     if (/needs_review|tool_verification_failed/.test(reason)) return t('chat.checkResult');
     if (/memory_write_failed/.test(reason)) return t('chat.memoryNotSaved');
     if (/history_write_failed|checkpoint_failed|context_archive_failed|input_(claim|commit)_failed/.test(reason)) return t('chat.storageFailed');
-    if (/truncated|incomplete_stream|no_progress|empty_response|invalid_generation|missing_tool_call|generation_blocked|conflicting_finish/.test(reason)) return t('chat.interruptedWork');
+    if (/truncated|invalid_generation|missing_tool_call|generation_blocked|conflicting_finish/.test(reason)) return t('chat.interruptedWork');
     return reason;
   };
   const since=transcript?.organizingSince;
@@ -1060,7 +1068,7 @@ export const TranscriptStage: React.FC = () => {
                             </span>
                             {item.deliveryState === 'failed' &&
                               item.clientMessageId &&
-                              activeSession && (
+                              activeSession && runtime.canRetryContinuousMessage(activeSession.session_id, item.clientMessageId) && (
                                 <button
                                   type="button"
                                   className="sand-user-msg-retry"

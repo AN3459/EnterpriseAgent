@@ -371,11 +371,33 @@ describe('Continuous conversation reducer, transport, runtime outbox & persisted
     expect(failedBubble && failedBubble.kind === 'user' && failedBubble.deliveryState).toBe('failed');
 
     const failedId = failedBubble && failedBubble.kind === 'user' ? failedBubble.clientMessageId! : '';
+    expect(runtime.canRetryContinuousMessage('sess_new', failedId)).toBe(true);
+    fakeCoord.sendPrompt.mockImplementationOnce(async (_sid, prompt, opt) => {
+      sendPromptCalls.push({ prompt, clientMessageId: opt.clientMessageId });
+      runtime.transcripts.applyEvent('sess_new', {
+        seq: 15, timestamp_ms: 15, session_id: 'sess_new',
+        msg: { type: 'input_consumed', client_turn_id: opt.clientMessageId,
+          server_seq: 15, turn_id: 'active', step: 1, session_id: 'sess_new' },
+      });
+      throw new Error('ack timeout after consumption');
+    });
     await runtime.retryContinuousMessage('sess_new', failedId);
+    expect(runtime.canRetryContinuousMessage('sess_new', failedId)).toBe(false);
+    expect(runtime.transcripts.getOrCreate('sess_new').get().items.find(
+      item => item.kind === 'user' && item.clientMessageId === failedId,
+    )).toMatchObject({deliveryState:'consumed'});
     expect(sendPromptCalls.at(-1)).toMatchObject({
       prompt: 'Will retry once',
       clientMessageId: failedId,
     });
+
+    fakeCoord.sendPrompt.mockImplementationOnce(async (session_id, _prompt, opt) => ({
+      session_id, accepted: true, client_turn_id: opt.clientMessageId, server_seq: 16, state: 'completed',
+    }));
+    await runtime.sendOrCreateAndSend('Already done');
+    expect(runtime.transcripts.getOrCreate('sess_new').get().items.find(
+      item => item.kind === 'user' && item.prompt === 'Already done',
+    )).toMatchObject({deliveryState:'consumed'});
 
     // Legacy server detection while busy shows localized upgrade notice without restoring delivery capsules
     runtime.transcripts.applyEvent('sess_new', {

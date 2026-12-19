@@ -316,3 +316,17 @@ it('localizes deletion, reasoning, and the scroll shortcut in every shipped loca
     expect(translate(locale, 'chat.scrollLatest')).not.toContain('chat.');
   }
 });
+
+it.each(SUPPORTED_LOCALES)('shows one specific failure when replaying a legacy cutoff in %s', async (locale) => {
+  setActiveLocale(locale);
+  selectRole('system_admin', 'admin');
+  await render(<TranscriptStage />);
+  const error = 'malformed response: output_truncated';
+  await emit({type:'turn_started', turn_id:'one', mode:'execute', user_prompt:'Edit slides'});
+  await emit({type:'reasoning_delta', delta:'Planning'});
+  await emit({type:'error', message:error});
+  await emit({type:'checkpoint_created',checkpoint_id:'cp',label:'step',files_changed:[],created_at_ms:1});
+  await emit({type:'turn_completed', turn_id:'one', status:'failed', usage, error});
+  expect(host.querySelectorAll('.sand-error-strip')).toHaveLength(1);
+  expect(find('.sand-error-strip').textContent).toBe(translate(locale, 'chat.outputTruncated'));
+});
