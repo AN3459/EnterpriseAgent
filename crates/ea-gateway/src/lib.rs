@@ -746,7 +746,7 @@ impl GatewayState {
             explicit_notified: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 memory_agent_id: agent_profile.as_ref().map(|a| a.id.clone()),
                 memory_write_policy: if agent_profile.as_ref().is_some_and(|a| a.kind == AgentKind::TeamBot) {
-                    if caller_can_manage_agent {
+                    if caller_can_manage_agent && caller.system_role.can_manage_team_bots() {
                         ea_protocol::MemoryWritePolicy::TeamBotAdminCoaching {
                             agent_id: agent_profile.as_ref().map(|a| a.id.clone()).unwrap_or_default(),
                         }
@@ -1044,7 +1044,7 @@ impl GatewayState {
             explicit_notified: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 memory_agent_id: agent_profile.as_ref().map(|a| a.id.clone()),
                 memory_write_policy: if agent_profile.as_ref().is_some_and(|a| a.kind == AgentKind::TeamBot) {
-                    if caller_can_manage_agent {
+                    if caller_can_manage_agent && caller_profile.as_ref().is_some_and(|p| p.system_role.can_manage_team_bots()) {
                         ea_protocol::MemoryWritePolicy::TeamBotAdminCoaching {
                             agent_id: agent_profile.as_ref().map(|a| a.id.clone()).unwrap_or_default(),
                         }

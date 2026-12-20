@@ -14,7 +14,7 @@ EnterpriseAgent is a headless Rust Agent Daemon (`crates/*`) paired with a forma
 - `crates/ea-workspace`: Path-confined FS tools, 3-pass fuzzy `apply_patch`, Shadow Git checkpoints, and per-session `WorktreeGuard` isolation
 - `crates/ea-sandbox`: macOS Seatbelt and native Windows MXC ProcessContainer shell isolation, bounded streaming output, and process-tree cleanup
 - `crates/ea-mcp`: Native JSON-RPC 2.0 MCP Client Hub (`stdio` subprocesses & Streamable `http`)
-- `crates/ea-extensions`: Active Memory (`global` / `workspace` / `agent`), `SKILL.md` discovery & persistence, Lifecycle Hooks, and Outbound IM Notifications
+- `crates/ea-extensions`: Active Memory (`global` / `workspace` / `agent` / `user`), `SKILL.md` discovery & persistence, Lifecycle Hooks, and Outbound IM Notifications
 - `crates/ea-scheduler`: Persistent Cron, Interval, One-Shot, and authenticated Webhook routine scheduler
 - `crates/ea-core`: `SessionHandle` & `SessionActor`, atomic per-session history persistence (`sessions/<id>/history.json`), concurrent-read / exclusive-write tool scheduler, Plan/Execute gating, Compaction, Subagents, `web_fetch`
 - `crates/ea-gateway`: Axum REST + WebSocket server with Principal directory (`principals` SQLite table), Agent/Team Bot governance & RBAC, session rename/delete with detached worktree cleanup, and `.jsonl` rollout `after_seq` replay
@@ -38,7 +38,7 @@ apps/desktop/
 
 Two first-class Agent archetypes are built in:
 
-1. **Personal Assistant (`personal`)**: Private 1:1 copilot (`@muse`) with multi-scope Active Memory (`global` / `workspace` / `agent`), personal routines, and `SKILL.md` playbooks, plus 1-click promotion/cloning into a Team Bot.
+1. **Personal Assistant (`personal`)** — Boro is a private 1:1 assistant with owner-only memory, personal routines and `SKILL.md` playbooks. Teams create their own Team Bots separately.
 2. **Team Bot / Digital Employee (`team_bot`)**: Shared collaborator bots (`@sec-fixer`, `@release-steward`) with Owner/Manager/Approver RBAC governance, isolated per-thread Git worktrees, host-brokered Service Account HTTP secrets, and Shadow Git rollback / cumulative branch diff inspection.
 
 ### Internationalization
@@ -142,7 +142,7 @@ The desktop client keeps running in the Windows system tray / macOS menu bar aft
 
 ### SOUL & MEMORY Generation
 
-Bots can be provisioned from literal-safe role templates (title, role, creator context, trusted skills, routines, and seeded journal memory). Personal owners and Team Bot Owner/Managers can update SOUL identity in chat through the static `update_bot_soul` tool; collaborator proposals enter the shared review queue. Memory now supports `User` scope isolation, `Profile`/`Log`/`Journal` tiers, versioned team summaries, cross-assistant import with UTF-16/credential validation, deterministic pre-compaction flush, Dream consolidation, batch promotion counters, and Personal → Team memory migration receipts. `AgentStateChanged` broadcasts carry only agent IDs and family names for renderer cache invalidation.
+The editable `MEMORY.md` document and chat recall use the same SQLite records. Boro can learn and update private preferences in personal chats. Team Bot memory changes require a System Admin or Team Bot Admin. Group Boro uses a separate room scope. See [system design and change policy](docs/dev-guides/SYSTEM_DESIGN.md) before modifying these boundaries.
 
 
 Authenticated `Op::UserTurn` submissions are stamped server-side from the session token; client-supplied `author` values are ignored. Team Bot 1:1 sessions and task threads are strictly owner-scoped (legacy ownerless Agent sessions are repaired at startup), while group workers keep an anonymous Block 1 and receive a per-turn `<current_speaker>` identity header. The desktop flushes transcripts and closes old WebSocket streams on logout/account switch, and renders self messages on the right and colleague messages on the left with employee ID/role badges.

@@ -1,5 +1,7 @@
 # EnterpriseAgent Bot SOUL 与 MEMORY 生成体系完备化开发指南
 
+> 历史设计。个人助手类型固定、长期记忆来源与团队记忆权限的现行约定见 [系统关键设计](SYSTEM_DESIGN.md)。与该文档冲突的旧方案已废止。
+
 > **致下一会话开发模型的执行指令（Read First）**
 > 本文档基于本机两份专项分析报告 `/Users/zhangchenhao/Documents/ChatGPT/grokbot/docs/grok-bot-feature-reverse/08-soul-generation`、`/Users/zhangchenhao/Documents/ChatGPT/grokbot/docs/grok-bot-feature-reverse/09-memory-generation`（含 `soul-memory-evidence.json` 中 `0.75.0` 与 `1.4.0` 的 50 处字节证据与探针断言），并结合本地开源执行端 `/Users/zhangchenhao/Documents/Gemini/OSS/grok-build/crates/codegen/xai-grok-memory`（补齐桌面端报告中标注“待执行端取证”的自动抽取与归并算法），制定了融入当前 `/Users/zhangchenhao/Documents/Gemini/EnterpriseAgent` 项目的完整增量开发规范。
 >

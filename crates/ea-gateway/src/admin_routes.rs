@@ -406,6 +406,10 @@ pub async fn transfer_agent_owner(
         .get(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "agent not found".to_string()))?;
+    // Personal SOUL and document entries are bound to this owner for life.
+    if agent.kind == AgentKind::Personal {
+        return Err((StatusCode::FORBIDDEN, "personal_agent_is_private".into()));
+    }
     if !caller.system_role.can_configure_system() && agent.owner_id != caller.id {
         return Err((
             StatusCode::FORBIDDEN,

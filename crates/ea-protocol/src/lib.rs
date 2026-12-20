@@ -2210,14 +2210,6 @@ pub enum UserPushEvent {
     },
 }
 
-/// Result projection for Personal → Team Bot memory migration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemoryMigrationReceipt {
-    pub stage: String,
-    pub shared_count: usize,
-    pub retained_private_count: usize,
-}
-
 /// Versioned deterministic/LLM prose summary over a Bot's approved memory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamContextSummaryView {
@@ -2387,8 +2379,6 @@ pub struct AgentProfile {
     #[serde(default)]
     pub setup_handled_by_server: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_migration_receipt: Option<MemoryMigrationReceipt>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewer_is_owner: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewer_can_manage: Option<bool>,
@@ -2537,6 +2527,15 @@ impl AgentProfile {
                     || self.owner_id == principal.id
                     || self.managers.iter().any(|m| m == &principal.id)
             }
+        }
+    }
+
+    /// Managing a bot or its workspace does not grant permission to teach it.
+    pub fn can_edit_memory_by(&self, principal: &PrincipalRecord) -> bool {
+        match self.kind {
+            AgentKind::Personal => principal.id == self.owner_id,
+            AgentKind::TeamBot => principal.system_role.can_manage_team_bots(),
+            AgentKind::Group => self.can_manage_by(principal),
         }
     }
 

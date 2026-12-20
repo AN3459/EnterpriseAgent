@@ -4,8 +4,8 @@ use ea_extensions::{MemoryStore, SkillRegistry};
 use ea_llm::{LlmClient, LlmMessage, ToolDefinition};
 use ea_mcp::McpHub;
 use ea_protocol::{
-    AgentKind, AgentMode, AgentProfile, MemoryScope, MemoryTier, PrincipalRecord, ProviderConfig,
-    ToolCatalogEntry, ToolProfileRevision, ToolRiskLevel, ToolSelectionMode, now_ms,
+    AgentKind, AgentMode, AgentProfile, PrincipalRecord, ProviderConfig,
+    ToolCatalogEntry, ToolProfileRevision, ToolRiskLevel, ToolSelectionMode,
 };
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -1411,14 +1411,8 @@ fn estimate_msg_tokens(msg: &LlmMessage) -> u32 {
     u32::try_from(chars.max(4)).unwrap_or(u32::MAX)
 }
 
-/// Captures explicit admin coaching directives even when the model forgets `memory_save`.
-pub fn capture_admin_coaching_directives(
-    prompt: &str,
-    memory: &MemoryStore,
-    agent_id: &str,
-    caller_id: Option<&str>,
-    model_label: &str,
-) -> bool {
+/// Prepare a normal, policy-checked tool call if no coaching tool ran.
+pub fn admin_coaching_call(prompt: &str, turn_id: &str) -> Option<ea_llm::ToolCallSpec> {
     let text = prompt.trim();
     if text.chars().count() < 12
         || ea_extensions::memory::contains_credential_pattern(text)
@@ -1426,7 +1420,7 @@ pub fn capture_admin_coaching_directives(
         || !["记住：","记住:", "请记住：","remember:", "覚えてください："]
             .iter().any(|prefix| text.to_ascii_lowercase().starts_with(prefix))
     {
-        return false;
+        return None;
     }
     let mut hash = 0u64;
     for b in text.as_bytes() {
@@ -1434,27 +1428,12 @@ pub fn capture_admin_coaching_directives(
     }
     let key = format!("coaching_{hash:016x}");
     let content: String = text.chars().take(1000).collect();
-    if memory
-        .upsert_detailed(
-            MemoryScope::Agent,
-            None,
-            Some(agent_id),
-            caller_id,
-            &key,
-            &content,
-            vec!["admin_coaching".to_string()],
-            MemoryTier::Profile,
-            now_ms(),
-        )
-        .is_err()
-    {
-        return false;
-    }
-    let prose = memory
-        .render_deterministic_summary(agent_id)
-        .unwrap_or_default();
-    let _ = memory.upsert_team_context_summary(agent_id, &prose, model_label);
-    true
+    Some(ea_llm::ToolCallSpec {
+        id: format!("coaching_{turn_id}"),
+        name: "memory_save".into(),
+        arguments: json!({"scope":"agent", "key":key, "content":content,
+            "tier":"profile","tags":["admin_coaching"]}).to_string(),
+    })
 }
 
 pub async fn maybe_compact_history(

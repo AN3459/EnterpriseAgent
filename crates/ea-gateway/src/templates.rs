@@ -293,7 +293,6 @@ pub async fn create_from_template(
         template_id: Some(recipe.id.clone()),
         setup_completed: true,
         setup_handled_by_server: true,
-        memory_migration_receipt: None,
         viewer_is_owner: None,
         viewer_can_manage: None,
         viewer_role: None,

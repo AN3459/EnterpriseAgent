@@ -59,7 +59,6 @@ const boro = {
   template_id: null,
   setup_completed: true,
   setup_handled_by_server: true,
-  memory_migration_receipt: null,
   default_mode: 'execute',
   default_security: 'auto_safe',
   isolate_worktree: false,

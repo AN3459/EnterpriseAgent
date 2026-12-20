@@ -118,23 +118,14 @@ export function createBotHandlers(host: MainHandlerHost) {
 
     publishGrokBotAgent: async ({
       agentId,
-      memoryMigrationMode,
     }: MainArguments<'publishGrokBotAgent'>) =>
       http.post<AgentProfile>(`/api/agents/${encodeURIComponent(agentId)}/publish`, {
         published: true,
-        promote_to_team: true,
-        memory_migration_mode: memoryMigrationMode ?? 'filter_and_share',
       }),
 
     unpublishGrokBotAgent: async ({ agentId }: MainArguments<'unpublishGrokBotAgent'>) =>
       http.post<AgentProfile>(`/api/agents/${encodeURIComponent(agentId)}/publish`, {
         published: false,
-      }),
-
-    cloneGrokBotAgentToTeam: async ({ agentId }: MainArguments<'cloneGrokBotAgentToTeam'>) =>
-      http.post<AgentProfile>(`/api/agents/${encodeURIComponent(agentId)}/publish`, {
-        published: true,
-        promote_to_team: true,
       }),
 
     listGrokBotAgentSessions: async ({ agentId }: MainArguments<'listGrokBotAgentSessions'>) => {
@@ -457,9 +448,10 @@ export function createBotHandlers(host: MainHandlerHost) {
         `/api/agents/${encodeURIComponent(agentId)}/docs/memory/import`,
         { exported_text: exportedText },
       ),
-    putBotMemoryDoc: async ({ agentId, markdown }: MainArguments<'putBotMemoryDoc'>) =>
+    putBotMemoryDoc: async ({ agentId, markdown, expectedVersion }: MainArguments<'putBotMemoryDoc'>) =>
       http.put<BotMarkdownDocView>(`/api/agents/${encodeURIComponent(agentId)}/memory-doc`, {
         markdown,
+        expected_version: expectedVersion,
       }),
     cancelGroupMemberTurn: async ({
       sessionId,

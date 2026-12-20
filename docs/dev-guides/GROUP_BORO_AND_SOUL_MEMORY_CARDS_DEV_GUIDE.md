@@ -1,5 +1,7 @@
 # 群聊专属 Boro 演进记忆、Team Bot 管理员受控记忆与右侧 `SOUL.md` / `MEMORY.md` 档案卡片增量开发指南
 
+> 历史设计。个人助手类型固定、长期记忆来源与团队记忆权限的现行约定见 [系统关键设计](SYSTEM_DESIGN.md)。与该文档冲突的旧方案已废止。
+
 > **目标仓库**：`/Users/zhangchenhao/Documents/Gemini/EnterpriseAgent`
 > **前置基线**：已完成 `TEAM_BOT_COMPLETION_DEV_GUIDE.md`、`MULTI_USER_IDENTITY_FIX_DEV_GUIDE.md`、`SOUL_AND_MEMORY_DEV_GUIDE.md` 与 `NOTIFICATION_SYSTEM_DEV_GUIDE.md` 全部阶段。
 > **架构铁律（严禁破坏）**：

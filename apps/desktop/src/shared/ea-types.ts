@@ -574,7 +574,6 @@ export interface AgentProfile {
   template_id?: string | null;
   setup_completed?: boolean;
   setup_handled_by_server?: boolean;
-  memory_migration_receipt?: MemoryMigrationReceipt | null;
   default_mode: AgentMode;
   default_security: SecurityPreset;
   isolate_worktree: boolean;
@@ -1515,12 +1514,6 @@ export interface MemoryRecord {
   tier: MemoryTier;
   learned_at_ms: number;
   updated_at_ms: number;
-}
-
-export interface MemoryMigrationReceipt {
-  stage: string;
-  shared_count: number;
-  retained_private_count: number;
 }
 
 export interface TeamContextSummaryView {

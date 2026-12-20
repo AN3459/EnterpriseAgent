@@ -106,6 +106,8 @@ pub fn is_placeholder_summary(text: &str) -> bool {
 }
 
 use rusqlite::OptionalExtension;
+mod document;
+pub use document::{DocumentEdit, MemoryDocument};
 mod governance;
 pub use governance::{language_preference, PreferenceResult, PreferenceSource};
 pub struct MemoryStore {
@@ -148,6 +150,7 @@ impl MemoryStore {
         let _ = conn.execute("ALTER TABLE memories ADD COLUMN tier TEXT NOT NULL DEFAULT 'log'", []);
         let _ = conn.execute("ALTER TABLE memories ADD COLUMN learned_at_ms INTEGER NOT NULL DEFAULT 0", []);
         governance::migrate(&conn)?;
+        document::migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -409,23 +412,6 @@ impl MemoryStore {
         Ok(out)
     }
 
-    /// Internal migration helper: all rows bound to an agent, including every employee's User rows.
-    pub fn list_all_for_agent(&self, agent_id: &str) -> anyhow::Result<Vec<MemoryRecord>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {MEMORY_COLUMNS} FROM memories
-             WHERE (scope = 'agent' AND agent_id = ?1)
-                OR (scope = 'user' AND (agent_id = ?1 OR workspace_cwd LIKE 'user:%:{agent_id}'))
-             ORDER BY updated_at_ms DESC LIMIT 2000"
-        ))?;
-        let rows = stmt.query_map(params![agent_id], map_mem_row)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
-    }
-
     pub fn get(&self, memory_id: &str) -> anyhow::Result<Option<MemoryRecord>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(&format!(
@@ -635,108 +621,12 @@ impl MemoryStore {
         }
     }
 
-    /// Atomically replaces the Agent-scoped memory rows for an admin-edited MEMORY.md.
-    pub fn sync_agent_memory_markdown(
-        &self,
-        agent_id: &str,
-        summary_prose: &str,
-        entries: &[ParsedMemoryEntry],
-        author_id: Option<&str>,
-        model_label: &str,
-    ) -> anyhow::Result<TeamContextSummaryView> {
-        if contains_credential_pattern(summary_prose) {
-            anyhow::bail!("credential-like summary cannot be stored");
-        }
-        for entry in entries {
-            if contains_credential_pattern(&entry.key)
-                || contains_credential_pattern(&entry.content)
-            {
-                anyhow::bail!("credential-like memory cannot be stored");
-            }
-        }
-        let previous_summary = self.get_team_context_summary(agent_id, 0)?;
-        let regenerate_summary = is_placeholder_summary(summary_prose)
-            || (previous_summary.summary_model == "deterministic-v1"
-                && previous_summary.prose.trim() == summary_prose.trim());
-        let now = now_ms();
-        let author = author_id.unwrap_or("").trim().to_string();
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        let mut existing_by_key = std::collections::HashMap::new();
-        {
-            let mut stmt = tx.prepare(
-                "SELECT key, learned_at_ms, tags_json FROM memories
-                 WHERE scope = 'agent' AND agent_id = ?1",
-            )?;
-            let rows = stmt.query_map(params![agent_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1).unwrap_or(0),
-                    row.get::<_, String>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (key, learned, tags_json) = row?;
-                let tags = serde_json::from_str::<Vec<String>>(&tags_json).unwrap_or_default();
-                existing_by_key.insert(key, (learned, tags));
-            }
-        }
-        tx.execute(
-            "DELETE FROM memories WHERE scope = 'agent' AND agent_id = ?1",
-            params![agent_id],
-        )?;
-        for entry in entries {
-            let previous = existing_by_key.get(&entry.key);
-            let learned = previous
-                .map(|(learned, _)| *learned)
-                .filter(|v| *v > 0)
-                .unwrap_or(now);
-            // Preserve existing governance labels, including private imports, across Markdown edits.
-            let mut tags = entry.tags.clone();
-            if let Some((_, previous_tags)) = previous {
-                for tag in previous_tags {
-                    if !tags.contains(tag) {
-                        tags.push(tag.clone());
-                    }
-                }
-            }
-            let tags_json = serde_json::to_string(&tags)?;
-            tx.execute(
-                "INSERT INTO memories
-                   (id, scope, workspace_cwd, agent_id, author_id, key, content,
-                    tags_json, updated_at_ms, tier, learned_at_ms)
-                 VALUES (?1, 'agent', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
-                    format!("mem_{}", &Uuid::new_v4().to_string()[..10]),
-                    format!("agent:{agent_id}"),
-                    agent_id,
-                    author,
-                    entry.key,
-                    entry.content,
-                    tags_json,
-                    now,
-                    tier_str(entry.tier),
-                    learned,
-                ],
-            )?;
-        }
-        let (prose, model) = if regenerate_summary {
-            (Self::render_deterministic_summary_on(&tx, agent_id)?, "deterministic-v1")
-        } else {
-            (summary_prose.trim().to_string(), model_label)
-        };
-        Self::write_team_context_summary(&tx, agent_id, &prose, model, now)?;
-        tx.commit()?;
-        drop(conn);
-        self.get_team_context_summary(agent_id, 0)
-    }
-
     pub fn get_memory_folder(
         &self,
         agent_id: &str,
         viewer_id: Option<&str>,
     ) -> anyhow::Result<MemoryFolderView> {
-        let records = self.list_for_context_scoped(None, Some(agent_id), viewer_id, 500)?;
+        let records = self.memory_document(agent_id, viewer_id)?.records;
         let mut profile = Vec::new();
         let mut logs: BTreeMap<String, Vec<MemoryRecord>> = BTreeMap::new();
         for record in records
@@ -858,7 +748,8 @@ impl MemoryStore {
         Ok(version)
     }
 
-    /// Resets a freshly promoted Team Bot to the initial v1 summary.
+    /// Establish the v1 baseline after provisioning. Template directives are
+    /// initial content, not later changes to an already published document.
     pub fn reset_team_context_summary(
         &self,
         agent_id: &str,
@@ -866,8 +757,9 @@ impl MemoryStore {
         summary_model: &str,
     ) -> anyhow::Result<TeamContextSummaryView> {
         {
-            let conn = self.conn.lock();
-            conn.execute(
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
                 "INSERT INTO agent_memory_summaries (agent_id, memory_version, generated_at_ms, prose, summary_model)
                  VALUES (?1, 1, ?2, ?3, ?4)
                  ON CONFLICT(agent_id) DO UPDATE SET
@@ -877,6 +769,11 @@ impl MemoryStore {
                    summary_model = excluded.summary_model",
                 params![agent_id, now_ms(), prose, summary_model],
             )?;
+            tx.execute(
+                "DELETE FROM memory_document_versions WHERE scope = ?",
+                [format!("agent:{agent_id}")],
+            )?;
+            tx.commit()?;
         }
         self.get_team_context_summary(agent_id, 0)
     }

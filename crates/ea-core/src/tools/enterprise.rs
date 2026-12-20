@@ -127,11 +127,11 @@ fn private_change(
         Err(_) => return MemoryReceipt::Error,
     };
     if let Some(notify) = &env.state_change_notifier {
-        notify(agent, &["memoryFacts"]);
+        notify(agent, &["memoryFacts", "memoryDoc"]);
     }
     (env.emit)(EventMsg::AgentStateChanged {
         agent_id: agent.clone(),
-        families: vec!["memoryFacts".into()],
+        families: vec!["memoryFacts".into(), "memoryDoc".into()],
         changed_at_ms: ea_protocol::now_ms(),
     });
     receipt
@@ -186,10 +186,9 @@ fn execute_memory_delete(env: &ToolExecEnv, args: &Value, receipt: &mut MemoryRe
     match mem.delete(&record.id) {
         Ok(true) => {
             *receipt = MemoryReceipt::Deleted { id: record.id.clone(), scope: record.scope };
-            let prose = mem
-                .render_deterministic_summary(&scope_agent)
-                .unwrap_or_default();
-            let _ = mem.upsert_team_context_summary(&scope_agent, &prose, &env.provider.model);
+            if record.scope == MemoryScope::Agent {
+                let _ = mem.bump_team_context_summary(&scope_agent);
+            }
             if let Some(notify) = &env.state_change_notifier {
                 notify(
                     env.agent_id.as_deref().unwrap_or("*"),

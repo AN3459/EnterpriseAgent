@@ -9,10 +9,10 @@ use axum::http::{HeaderMap, StatusCode};
 use ea_extensions::memory::{
     EMPTY_DIRECTIVES_HINT, EMPTY_FACTS_HINT, EMPTY_MEMORY_SUMMARY_GROUP,
     EMPTY_MEMORY_SUMMARY_PERSONAL, EMPTY_MEMORY_SUMMARY_TEAM, ParsedMemoryEntry,
-    is_placeholder_summary,
+    is_placeholder_summary, DocumentEdit, MemoryDocument,
 };
 use ea_protocol::{
-    AgentKind, AgentProfile, BotMarkdownDocView, MemoryTier, PrincipalRecord, now_ms,
+    AgentKind, AgentProfile, BotMarkdownDocView, MemoryScope, MemoryTier, PrincipalRecord, now_ms,
 };
 use serde::Deserialize;
 
@@ -22,6 +22,7 @@ use crate::routes_ext::resolve_caller_principal;
 #[derive(Deserialize)]
 pub struct PutDocRequest {
     pub markdown: String,
+    pub expected_version: Option<u64>,
 }
 
 pub fn can_view_brain_doc(agent: &AgentProfile, caller: &PrincipalRecord) -> bool {
@@ -102,69 +103,60 @@ pub fn render_soul_markdown(agent: &AgentProfile) -> BotMarkdownDocView {
     }
 }
 
+const PRIVATE_HEADING: &str = "## Personal Preferences";
+
 pub fn render_memory_markdown(
     state: &GatewayState,
     agent: &AgentProfile,
-) -> BotMarkdownDocView {
-    let memory_agent_id = resolve_doc_memory_agent_id(agent);
-    let summary = state
-        .memory_store
-        .get_team_context_summary(&memory_agent_id, 0)
-        .unwrap_or_else(|_| ea_protocol::TeamContextSummaryView {
-            agent_id: memory_agent_id.clone(),
-            memory_version: 1,
-            generated_at_ms: now_ms(),
-            prose: String::new(),
-            summary_model: "deterministic-v1".to_string(),
-            approved_fact_count: 0,
-            pending_review_count: 0,
-        });
-    let records = state
-        .memory_store
-        .list_agent_scoped_only(&memory_agent_id, 300)
-        .unwrap_or_default();
+) -> Result<BotMarkdownDocView, (StatusCode, String)> {
+    let owner = (agent.kind == AgentKind::Personal).then_some(agent.owner_id.as_str());
+    let snapshot = state.memory_store.memory_document(&resolve_doc_memory_agent_id(agent), owner)
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "memory_unavailable".into()))?;
+    Ok(render_snapshot(agent, snapshot))
+}
+
+fn render_snapshot(agent: &AgentProfile, snapshot: MemoryDocument) -> BotMarkdownDocView {
+    let records = snapshot.records;
+    let summary = snapshot.summary;
     let empty_hint = match agent.kind {
         AgentKind::Group => EMPTY_MEMORY_SUMMARY_GROUP,
         AgentKind::TeamBot => EMPTY_MEMORY_SUMMARY_TEAM,
         AgentKind::Personal => EMPTY_MEMORY_SUMMARY_PERSONAL,
     };
-    let prose = if is_placeholder_summary(&summary.prose) {
-        empty_hint
+    let prose = if is_placeholder_summary(&summary) {
+        if records.is_empty() { empty_hint } else { "" }
     } else {
-        summary.prose.trim()
+        summary.trim()
     };
-    let profile: Vec<_> = records
-        .iter()
-        .filter(|r| r.tier == MemoryTier::Profile)
-        .collect();
-    let rest: Vec<_> = records
-        .iter()
-        .filter(|r| r.tier != MemoryTier::Profile)
-        .collect();
-    let mut markdown = format!(
-        "# MEMORY.md — {}\n\n## Summary\n{}\n\n## Standing Directives\n",
-        if agent.kind == AgentKind::Group {
-            format!("Boro · {}", agent.name)
-        } else {
-            agent.name.clone()
-        },
-        prose
-    );
-    if profile.is_empty() {
-        markdown.push_str(EMPTY_DIRECTIVES_HINT);
-        markdown.push('\n');
+    let title = if agent.kind == AgentKind::Group {
+        format!("Boro · {}", agent.name)
     } else {
-        for rec in &profile {
+        agent.name.clone()
+    };
+    let mut markdown = format!("# MEMORY.md — {title}\n");
+    if !prose.is_empty() {
+        markdown.push_str(&format!("\n## Summary\n{prose}\n"));
+    }
+    for (profile, heading, hint) in [
+        (true, "Standing Directives", EMPTY_DIRECTIVES_HINT),
+        (false, "Learned Facts & Timeline", EMPTY_FACTS_HINT),
+    ] {
+        let mut rows = records.iter().filter(|r| r.scope == MemoryScope::Agent
+            && (r.tier == MemoryTier::Profile) == profile).peekable();
+        let empty = rows.peek().is_none();
+        if empty && agent.kind == AgentKind::Personal && !records.is_empty() && prose.is_empty() { continue; }
+        markdown.push_str(&format!("\n## {heading}\n"));
+        if empty { markdown.push_str(hint); markdown.push('\n'); }
+        for rec in rows {
             markdown.push_str(&format!("- [{}] {}\n", rec.key, rec.content));
         }
     }
-    markdown.push_str("\n## Learned Facts & Timeline\n");
-    if rest.is_empty() {
-        markdown.push_str(EMPTY_FACTS_HINT);
-        markdown.push('\n');
-    } else {
-        for rec in &rest {
-            markdown.push_str(&format!("- [{}] {}\n", rec.key, rec.content));
+    if agent.kind == AgentKind::Personal {
+        // A separate section is an access boundary. These entries never
+        // participate in shared summaries, including when editing the file.
+        markdown.push_str(&format!("\n{PRIVATE_HEADING}\n"));
+        for rec in records.iter().filter(|r| r.scope == MemoryScope::User) {
+            markdown.push_str(&format!("- [{}] {}\n", encode_field(&rec.key), encode_field(&rec.content)));
         }
     }
     let subtitle = if agent.kind == AgentKind::Group {
@@ -176,11 +168,13 @@ pub fn render_memory_markdown(
     };
     let hint = if agent.kind == AgentKind::Personal {
         "仅 Owner 可见 · 仅 Owner 可编辑"
+    } else if agent.kind == AgentKind::TeamBot {
+        "仅系统管理员与 Team Bot 管理员可编辑"
     } else {
-        "全员可见 · 仅系统管理员与 Team Bot / 群管理员可编辑"
+        "仅系统管理员与群管理员可编辑"
     };
-    let preview_excerpt = if !summary.prose.trim().is_empty() {
-        summary.prose.trim().chars().take(90).collect()
+    let preview_excerpt = if !summary.trim().is_empty() {
+        summary.trim().chars().take(90).collect()
     } else {
         records
             .first()
@@ -195,14 +189,10 @@ pub fn render_memory_markdown(
         markdown,
         preview_excerpt,
         entry_count: records.len(),
-        memory_version: Some(summary.memory_version),
+        memory_version: Some(snapshot.version),
         can_edit: false,
         governance_hint: hint.to_string(),
-        updated_at_ms: records
-            .iter()
-            .map(|r| r.updated_at_ms)
-            .max()
-            .unwrap_or(agent.updated_at_ms),
+        updated_at_ms: snapshot.updated_at_ms.max(agent.updated_at_ms),
     }
 }
 
@@ -425,8 +415,8 @@ pub async fn get_memory_doc(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<BotMarkdownDocView>, (StatusCode, String)> {
     let (agent, caller) = load_agent_for_doc(&state, &headers, &id).await?;
-    let mut view = render_memory_markdown(&state, &agent);
-    view.can_edit = can_edit_brain_doc(&agent, &caller);
+    let mut view = render_memory_markdown(&state, &agent)?;
+    view.can_edit = agent.can_edit_memory_by(&caller);
     Ok(Json(view))
 }
 
@@ -474,6 +464,44 @@ pub async fn put_soul_doc(
     Ok(Json(view))
 }
 
+// Keep private rows on a single Markdown line, including imported multiline
+// values. They cannot introduce a second section or an extra list item.
+fn encode_field(s: &str) -> String {
+    s.replace('&', "&amp;").replace(']', "&#93;").replace('\r', "&#13;").replace('\n', "&#10;")
+}
+
+fn decode_field(s: &str) -> String {
+    s.replace("&#10;", "\n").replace("&#13;", "\r").replace("&#93;", "]").replace("&amp;", "&")
+}
+
+fn split_private(markdown: &str) -> anyhow::Result<(String, Option<Vec<ParsedMemoryEntry>>)> {
+    let mut rest = Vec::new();
+    let mut private = None;
+    let mut keys = std::collections::HashSet::new();
+    let mut active = false;
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case(PRIVATE_HEADING) {
+            anyhow::ensure!(private.is_none(), "duplicate private section");
+            private = Some(Vec::new());
+            active = true;
+        } else if active {
+            if trimmed.is_empty() { continue; }
+            let (key, text) = trimmed.strip_prefix("- [").and_then(|s| s.split_once("] "))
+                .ok_or_else(|| anyhow::anyhow!("expected private memory list entry"))?;
+            let key = decode_field(key.trim());
+            anyhow::ensure!(keys.insert(key.clone()), "duplicate private memory key");
+            private.as_mut().unwrap().push(ParsedMemoryEntry {
+                key, content: decode_field(text.trim()), tier: MemoryTier::Profile,
+                tags: vec!["private".into(), "markdown_sync".into()],
+            });
+        } else {
+            rest.push(line);
+        }
+    }
+    Ok((rest.join("\n"), private))
+}
+
 pub async fn put_memory_doc(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -481,36 +509,38 @@ pub async fn put_memory_doc(
     Json(req): Json<PutDocRequest>,
 ) -> Result<Json<BotMarkdownDocView>, (StatusCode, String)> {
     let (agent, caller) = load_agent_for_doc(&state, &headers, &id).await?;
-    if !can_edit_brain_doc(&agent, &caller) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Only System Administrators or designated Team Bot / Group Managers may edit SOUL.md or MEMORY.md".to_string(),
-        ));
+    if !agent.can_edit_memory_by(&caller) {
+        return Err((StatusCode::FORBIDDEN, "memory_access_denied".into()));
     }
     let _doc_lock = acquire_doc_lock(&state, &agent.id)?;
-    let analysis = xai_grok_markdown_core::analyze(&req.markdown);
-    if !analysis.issues.is_empty() {
-        tracing::debug!(agent_id = %agent.id, issues = ?analysis.issues, "MEMORY.md structural markdown notes");
-    }
     let memory_agent_id = resolve_doc_memory_agent_id(&agent);
-    let (summary, entries) = parse_memory_markdown(&req.markdown);
-    let model = state.config.read().provider.model.clone();
-    state
-        .memory_store
-        .sync_agent_memory_markdown(
-            &memory_agent_id,
-            &summary,
-            &entries,
-            Some(&caller.id),
-            &model,
-        )
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let (body, private) = split_private(&req.markdown)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid_private_section".into()))?;
+    if private.is_some() && agent.kind != AgentKind::Personal {
+        return Err((StatusCode::BAD_REQUEST, "private_section_not_allowed".into()));
+    }
+    if agent.kind == AgentKind::Personal && req.expected_version.is_some() && private.is_none() {
+        return Err((StatusCode::BAD_REQUEST, "invalid_private_section".into()));
+    }
+    let (summary, entries) = parse_memory_markdown(&body);
+    let snapshot = state.memory_store.sync_memory_document(DocumentEdit {
+        agent: &memory_agent_id,
+        actor: &caller.id,
+        expected_version: req.expected_version,
+        summary: &summary,
+        entries: &entries,
+        private_entries: private.as_deref(),
+    }).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+        .ok_or((StatusCode::CONFLICT, "memory_version_conflict".into()))?;
     state.notify_agent_state_changed(
         &agent.id,
         &["memoryFacts", "teamSummary", "memoryDoc", "reviews"],
     );
-    let mut view = render_memory_markdown(&state, &agent);
+    let mut view = if agent.kind == AgentKind::Personal && private.is_none() {
+        render_memory_markdown(&state, &agent)?
+    } else {
+        render_snapshot(&agent, snapshot)
+    };
     view.can_edit = true;
     Ok(Json(view))
 }
-

@@ -394,7 +394,7 @@ async fn memory_import_utf16_cap_dual_text_and_credential_skip_e2e() {
 }
 
 #[tokio::test]
-async fn user_scope_isolation_batch_promote_counters_and_team_migration_e2e() {
+async fn user_scope_isolation_and_batch_promote_counters_e2e() {
     let data = tempfile::tempdir().unwrap();
     let state = mock_state(data.path());
     let (client, base) = start_server(state.clone()).await;
@@ -492,100 +492,6 @@ async fn user_scope_isolation_batch_promote_counters_and_team_migration_e2e() {
     assert_eq!(batch["already_shared_count"], 1);
     assert_eq!(batch["kept_private_count"], 1);
 
-    // Personal → Team migration splits clean agent memory from private/user memory.
-    let personal: Value = client
-        .post(format!("{base}/api/agents"))
-        .header(ALICE.0, ALICE.1)
-        .json(&json!({
-            "kind": "personal", "name": "Migration Bot", "handle": "migration-bot",
-            "description": "test", "instructions": "test"
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let pid = personal["id"].as_str().unwrap();
-    for (scope, key, content, tags) in [
-        ("agent", "shared_workflow", "Reusable release workflow", Vec::<&str>::new()),
-        ("agent", "private_tagged", "Personal diary note", vec!["personal"]),
-        ("user", "owner_pref", "Owner prefers terse updates", vec![]),
-    ] {
-        client
-            .post(format!("{base}/api/memories"))
-            .header(ALICE.0, ALICE.1)
-            .json(&json!({
-                "scope": scope, "agent_id": pid, "key": key, "content": content, "tags": tags
-            }))
-            .send()
-            .await
-            .unwrap();
-    }
-    let published: Value = client
-        .post(format!("{base}/api/agents/{pid}/publish"))
-        .header(ALICE.0, ALICE.1)
-        .json(&json!({
-            "published": true, "promote_to_team": true,
-            "memory_migration_mode": "filter_and_share"
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let receipt = &published["memory_migration_receipt"];
-    assert_eq!(receipt["stage"], "completed");
-    assert_eq!(receipt["shared_count"], 1, "publish response: {published}");
-    assert_eq!(receipt["retained_private_count"], 2);
-    let migrated_summary = state
-        .memory_store
-        .get_team_context_summary(pid, 0)
-        .unwrap();
-    assert_eq!(migrated_summary.memory_version, 1);
-
-    let private_bot: Value = client
-        .post(format!("{base}/api/agents"))
-        .header(ALICE.0, ALICE.1)
-        .json(&json!({
-            "kind": "personal", "name": "Private Migration Bot", "handle": "private-migration-bot",
-            "description": "test", "instructions": "test"
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let private_pid = private_bot["id"].as_str().unwrap();
-    for (key, content) in [("keep1", "One domain fact"), ("keep2", "Two domain facts")] {
-        client
-            .post(format!("{base}/api/memories"))
-            .header(ALICE.0, ALICE.1)
-            .json(&json!({ "scope": "agent", "agent_id": private_pid, "key": key, "content": content }))
-            .send()
-            .await
-            .unwrap();
-    }
-    let private_published: Value = client
-        .post(format!("{base}/api/agents/{private_pid}/publish"))
-        .header(ALICE.0, ALICE.1)
-        .json(&json!({
-            "published": true, "promote_to_team": true,
-            "memory_migration_mode": "keep_all_private"
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(private_published["memory_migration_receipt"]["shared_count"], 0);
-    assert_eq!(
-        private_published["memory_migration_receipt"]["retained_private_count"],
-        2
-    );
 }
 
 #[tokio::test]

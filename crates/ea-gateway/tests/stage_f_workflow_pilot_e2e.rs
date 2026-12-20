@@ -184,7 +184,7 @@ async fn setup_dept(sys: &Client, base: &str) -> (String, String, String) {
 
     for bid in [&dev_id, &qa_id] {
         sys.post(format!("{base}/api/agents/{bid}/publish"))
-            .json(&json!({ "published": true, "promote_to_team": true }))
+            .json(&json!({ "published": true }))
             .send()
             .await
             .unwrap()

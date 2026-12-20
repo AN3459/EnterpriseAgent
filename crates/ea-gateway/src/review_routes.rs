@@ -97,6 +97,9 @@ pub async fn resolve_review(
     if approve {
         match item.kind.as_str() {
             "memory" => {
+                if !agent.can_edit_memory_by(&caller) {
+                    return Err((StatusCode::FORBIDDEN, "memory_admin_required".into()));
+                }
                 state
                     .memory_store
                     .upsert_with_agent(

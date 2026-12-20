@@ -1645,10 +1645,11 @@ async fn run_session_actor(
                     message: initial_client_turn_id.clone().unwrap_or_else(||sub.id.clone()), received_at_ms,
                 });
                 let authorized_intent=||llm.conversation_memory_writes() && match &memory_write_policy{
-                    ea_protocol::MemoryWritePolicy::TeamBotAdminCoaching{agent_id}=>input_feed.as_ref().is_some_and(|feed|feed.can_teach(agent_id,turn_caller_id.as_deref().unwrap_or(""))),
+                    ea_protocol::MemoryWritePolicy::TeamBotAdminCoaching{agent_id}=>direct && owner_matches && !is_group_session && input_feed.as_ref().is_some_and(|feed|feed.can_teach(agent_id,turn_caller_id.as_deref().unwrap_or(""))),
                     ea_protocol::MemoryWritePolicy::PersonalOwner=>direct,
                     _=>false,
                 };
+                let mut team_save_attempted = false;
                 let mut confirmation_saved = false;
                 let mut source_text=if direct{prompt.as_str().to_owned()}else{String::new()};
                 let mut preferences = auto_source.as_ref().map(|_| crate::personal_memory::Preferences::parse(&source_text)).unwrap_or_default();
@@ -1840,6 +1841,7 @@ async fn run_session_actor(
                             if !batch.inputs.is_empty() {
                                 if direct{
                                     confirmation_saved = false;
+                                    team_save_attempted = false;
                                     corrected = true;
                                     (source_text, auto_source, preferences) = crate::personal_memory::latest_input(
                                         &batch.inputs, turn_caller_id.as_deref(), auto_enabled());
@@ -2246,6 +2248,7 @@ async fn run_session_actor(
                             if !batch.inputs.is_empty() {
                                 if direct{
                                     confirmation_saved = false;
+                                    team_save_attempted = false;
                                     corrected = true;
                                     (source_text, auto_source, preferences) = crate::personal_memory::latest_input(
                                         &batch.inputs, turn_caller_id.as_deref(), auto_enabled());
@@ -2268,6 +2271,7 @@ async fn run_session_actor(
                         break;
                     }
 
+                    team_save_attempted |= calls.iter().any(|call| call.name == "memory_save");
                     let intent = if confirming { Some("save") } else if preferences.pending() && auto_enabled() {
                         None
                     } else {
@@ -2480,28 +2484,20 @@ async fn run_session_actor(
                         }
                     }
                 }
-                if matches!(end_status,TurnEndStatus::Completed) && authorized_intent() && let ea_protocol::MemoryWritePolicy::TeamBotAdminCoaching { agent_id } =
-                    &memory_write_policy
-                    && let Some(mem) = &memory_store
-                    && crate::context::memory_intent(&source_text)==Some("save")
-                    && crate::context::capture_admin_coaching_directives(
-                        &source_text,
-                        mem,
-                        agent_id,
-                        turn_caller_id.as_deref(),
-                        &provider.model,
-                    )
-                    && let Some(notify) = &memory_change_notifier
+                // The deterministic coaching fallback must never duplicate an actual
+                // tool call or override a policy/hook denial.
+                let final_mode = meta.lock().mode;
+                if matches!(end_status, TurnEndStatus::Completed)
+                    && matches!(memory_write_policy, ea_protocol::MemoryWritePolicy::TeamBotAdminCoaching { .. })
+                    && !team_save_attempted && !cancel.is_cancelled()
+                    && final_mode == AgentMode::Execute && authorized_intent()
+                    && tools_schema.iter().any(|t| t.name == "memory_save")
+                    && crate::context::memory_intent(&source_text) == Some("save")
+                    && let Some(call) = crate::context::admin_coaching_call(&source_text, &turn_id)
                 {
-                    notify(agent_id);
-                    if let Some(state_notify) = &state_change_notifier {
-                        state_notify(agent_id, &["memoryFacts", "teamSummary", "memoryDoc"]);
-                    }
-                    (emit)(EventMsg::AgentStateChanged {
-                        agent_id: agent_id.clone(),
-                        families: vec!["memoryFacts".to_string(), "teamSummary".to_string()],
-                        changed_at_ms: ea_protocol::now_ms(),
-                    });
+                    let profile = live_agent_profile.read().clone().or_else(|| agent_profile.clone());
+                    let env = make_env(final_mode, profile.as_ref(), Some("save"), None);
+                    run.scope(execute_tool_batch(env, vec![call])).await;
                 }
                 if matches!(end_status, TurnEndStatus::Completed) && meta.lock().department_id.is_none()
                     && turn_started_at.elapsed() >= std::time::Duration::from_secs(15)

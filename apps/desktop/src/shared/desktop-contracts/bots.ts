@@ -253,12 +253,8 @@ export function createBotMethods() {
     }),
     publishGrokBotAgent: rpcMethod<AgentProfile>().args({
       agentId: agentIdField,
-      memoryMigrationMode: rpcOptional(rpcString()),
     }),
     unpublishGrokBotAgent: rpcMethod<AgentProfile>().args({
-      agentId: agentIdField,
-    }),
-    cloneGrokBotAgentToTeam: rpcMethod<AgentProfile>().args({
       agentId: agentIdField,
     }),
     listGrokBotAgentSessions: rpcMethod<SessionMeta[]>().args({
@@ -521,6 +517,7 @@ export function createBotMethods() {
     }),
     putBotMemoryDoc: rpcMethod<BotMarkdownDocView>().args({
       agentId: agentIdField,
+      expectedVersion: rpcOptional(rpcNumber()),
       markdown: rpcString(),
     }),
     listSessionRuns: rpcMethod<PersistedRunSummary[]>().args({

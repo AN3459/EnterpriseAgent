@@ -1,0 +1,284 @@
+//! MEMORY.md is an editable projection of the same rows used by recall.
+//! Only the exact owner/bot pair participates in the private section.
+use super::*;
+use rusqlite::TransactionBehavior;
+
+pub struct MemoryDocument {
+    pub records: Vec<MemoryRecord>,
+    pub summary: String,
+    pub version: u64,
+    pub updated_at_ms: i64,
+}
+
+pub struct DocumentEdit<'a> {
+    pub agent: &'a str,
+    pub actor: &'a str,
+    pub expected_version: Option<u64>,
+    pub summary: &'a str,
+    pub entries: &'a [ParsedMemoryEntry],
+    /// None for shared documents and older clients editing only the agent section.
+    pub private_entries: Option<&'a [ParsedMemoryEntry]>,
+}
+
+/// Track edits, including deletion of the last fact, without ever copying
+/// private text into a shared summary or changing another user's version.
+pub(super) fn migrate(c: &Connection) -> anyhow::Result<()> {
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS memory_document_versions(
+        scope TEXT PRIMARY KEY, version INTEGER NOT NULL, changed_at_ms INTEGER NOT NULL
+    );",
+    )?;
+    for (event, row) in [("insert", "new"), ("update", "new"), ("delete", "old")] {
+        c.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS memory_document_{event}
+            AFTER {event} ON memories WHEN {row}.scope IN ('agent','user') BEGIN
+            INSERT INTO memory_document_versions VALUES({row}.workspace_cwd,1,
+                CAST((julianday('now')-2440587.5)*86400000 AS INTEGER))
+            ON CONFLICT(scope) DO UPDATE SET version=version+1,changed_at_ms=excluded.changed_at_ms;
+            END;"
+        ))?;
+    }
+    Ok(())
+}
+
+fn load(c: &Connection, agent: &str, owner: Option<&str>) -> anyhow::Result<MemoryDocument> {
+    let private = owner.map(|id| format!("user:{id}:{agent}"));
+    let (version, mut updated, mut summary, model) = c
+        .query_row(
+            "SELECT memory_version, generated_at_ms, prose, summary_model
+         FROM agent_memory_summaries WHERE agent_id=?",
+            [agent],
+            |r| {
+                Ok((
+                    r.get::<_, u64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?
+        .unwrap_or((1, 0, String::new(), String::new()));
+    if model == "invalidated" || model.is_empty() || is_placeholder_summary(&summary) {
+        summary = MemoryStore::render_deterministic_summary_on(c, agent)?;
+    }
+    let (fact_version, fact_time) = c
+        .query_row(
+            "SELECT COALESCE(SUM(version),0),COALESCE(MAX(changed_at_ms),0) FROM memory_document_versions WHERE scope IN (?,?)",
+            params![format!("agent:{agent}"), private],
+            |r| Ok((r.get::<_, u64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()?
+        .unwrap_or_default();
+    // A document can be edited as a whole. A recall/search limit here would
+    // silently delete the tail on the next save.
+    let mut stmt = c.prepare(&format!("SELECT {MEMORY_COLUMNS} FROM memories
+        WHERE agent_id=?1 AND (scope='agent' OR (scope='user' AND author_id=?2 AND workspace_cwd=?3))
+        ORDER BY updated_at_ms DESC,id"))?;
+    let records = stmt
+        .query_map(params![agent, owner, private], map_mem_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    updated = updated.max(fact_time).max(
+        records
+            .iter()
+            .map(|r| r.updated_at_ms)
+            .max()
+            .unwrap_or_default(),
+    );
+    Ok(MemoryDocument {
+        records,
+        summary,
+        version: version + fact_version,
+        updated_at_ms: updated,
+    })
+}
+
+impl MemoryStore {
+    pub fn memory_document(
+        &self,
+        agent: &str,
+        owner: Option<&str>,
+    ) -> anyhow::Result<MemoryDocument> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let doc = load(&tx, agent, owner)?;
+        tx.commit()?;
+        Ok(doc)
+    }
+
+    /// Check the version and apply both sections in one SQLite transaction.
+    /// None means that another writer changed the document.
+    pub fn sync_memory_document(
+        &self,
+        edit: DocumentEdit<'_>,
+    ) -> anyhow::Result<Option<MemoryDocument>> {
+        let DocumentEdit {
+            agent,
+            actor,
+            expected_version,
+            summary,
+            entries,
+            private_entries,
+        } = edit;
+        anyhow::ensure!(!agent.is_empty() && !actor.is_empty());
+        anyhow::ensure!(
+            !contains_credential_pattern(summary),
+            "credential-like summary"
+        );
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owner = private_entries.map(|_| actor);
+        let before = load(&tx, agent, owner)?;
+        if expected_version.is_some_and(|v| v != before.version) {
+            return Ok(None);
+        }
+        let now = now_ms();
+        let mut agent_changed = false;
+        for (scope, items) in [
+            (MemoryScope::Agent, Some(entries)),
+            (MemoryScope::User, private_entries),
+        ] {
+            let Some(items) = items else { continue };
+            let mut old = before
+                .records
+                .iter()
+                .filter(|r| r.scope == scope)
+                .map(|r| (r.key.as_str(), r))
+                .collect::<BTreeMap<_, _>>();
+            let mut seen = std::collections::HashSet::new();
+            let private = scope == MemoryScope::User;
+            let ws = if private {
+                format!("user:{actor}:{agent}")
+            } else {
+                format!("agent:{agent}")
+            };
+            for item in items {
+                anyhow::ensure!(
+                    !item.key.is_empty()
+                        && !item.content.is_empty()
+                        && seen.insert(&item.key)
+                        && !contains_credential_pattern(&item.key)
+                        && !contains_credential_pattern(&item.content),
+                    "invalid or credential-like memory"
+                );
+                if let Some(r) = old.remove(item.key.as_str()) {
+                    let tier = if private
+                        || (r.tier == MemoryTier::Journal && item.tier == MemoryTier::Log)
+                    {
+                        r.tier
+                    } else {
+                        item.tier
+                    };
+                    if r.content == item.content && tier == r.tier {
+                        continue;
+                    }
+                    if private && expected_version.is_none() {
+                        return Ok(None);
+                    }
+                    tx.execute("UPDATE memories SET content=?,tier=?,updated_at_ms=?,author_id=? WHERE id=?",
+                        params![item.content,tier_str(tier),now.max(r.updated_at_ms+1),actor,r.id])?;
+                } else {
+                    if private && expected_version.is_none() {
+                        return Ok(None);
+                    }
+                    tx.execute("INSERT INTO memories(id,scope,workspace_cwd,agent_id,author_id,key,content,tags_json,updated_at_ms,tier,learned_at_ms)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        params![format!("mem_{}",Uuid::new_v4()),scope_str(scope),ws,agent,actor,item.key,item.content,
+                            serde_json::to_string(&item.tags)?,now,tier_str(item.tier),now])?;
+                }
+                agent_changed |= !private;
+            }
+            for r in old.values() {
+                if private && expected_version.is_none() {
+                    return Ok(None);
+                }
+                tx.execute("DELETE FROM memories WHERE id=?", [&r.id])?;
+                agent_changed |= !private;
+            }
+        }
+        if agent_changed || summary.trim() != before.summary.trim() {
+            // Existing empty documents start at v1 even before their first
+            // summary row exists. A first summary-only edit must advance it.
+            tx.execute("INSERT OR IGNORE INTO agent_memory_summaries
+                (agent_id,memory_version,generated_at_ms,prose,summary_model) VALUES(?,1,?,'','deterministic-v1')",
+                params![agent,now])?;
+            let generated = tx
+                .query_row(
+                    "SELECT summary_model FROM agent_memory_summaries WHERE agent_id=?",
+                    [agent],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .is_none_or(|m| m == "deterministic-v1" || m == "invalidated");
+            let (prose, model) = if is_placeholder_summary(summary)
+                || (generated && summary.trim() == before.summary.trim())
+            {
+                (
+                    Self::render_deterministic_summary_on(&tx, agent)?,
+                    "deterministic-v1",
+                )
+            } else {
+                (summary.trim().to_owned(), "markdown")
+            };
+            Self::write_team_context_summary(&tx, agent, &prose, model, now)?;
+        }
+        let doc = load(&tx, agent, owner)?;
+        tx.commit()?;
+        Ok(Some(doc))
+    }
+}
+
+#[test]
+fn document_preserves_full_scope_and_rolls_back_both_sections() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory.db");
+    let store = MemoryStore::open(&path).unwrap();
+    let entries = (0..312)
+        .map(|n| ParsedMemoryEntry {
+            key: format!("policy_{n}"),
+            content: format!("rule {n}"),
+            tier: MemoryTier::Profile,
+            tags: vec!["template".into()],
+        })
+        .collect::<Vec<_>>();
+    let edit = |expected_version| DocumentEdit {
+        agent: "personal",
+        actor: "alice",
+        expected_version,
+        summary: "Hand-written summary",
+        entries: &entries,
+        private_entries: Some(&[]),
+    };
+    let before = store.memory_document("personal", Some("alice")).unwrap();
+    let full = store
+        .sync_memory_document(edit(Some(before.version)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(full.records.len(), 312);
+    assert!(full.version > before.version);
+    drop(store);
+    let store = MemoryStore::open(&path).unwrap();
+    let again = store
+        .sync_memory_document(edit(Some(full.version)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.version, full.version);
+    assert_eq!(again.records, full.records);
+    let bad = ParsedMemoryEntry {
+        content: "sk-0123456789abcdefghijkl".into(),
+        ..entries[0].clone()
+    };
+    assert!(
+        store
+            .sync_memory_document(DocumentEdit {
+                entries: &[],
+                private_entries: Some(&[bad]),
+                ..edit(Some(full.version))
+            })
+            .is_err()
+    );
+    let after = store.memory_document("personal", Some("alice")).unwrap();
+    assert_eq!(full.records, after.records);
+    assert_eq!(full.version, after.version);
+    assert_eq!(after.summary, "Hand-written summary");
+}

@@ -2408,18 +2408,6 @@ export class AppRuntime {
     return updated;
   }
 
-  async clonePersonalToTeam(agentId: string): Promise<AgentProfile> {
-    const cloned = await this.mainRpc.cloneGrokBotAgentToTeam({ agentId });
-    this.appStore.update((prev) => ({
-      ...prev,
-      agents: [...prev.agents, cloned],
-      selectedAgentId: cloned.id,
-      selectedSessionId: null,
-    }));
-    await this.refreshAgentInspectorData(cloned.id);
-    return cloned;
-  }
-
   async duplicateAgent(
     agentId: string,
     options?: { name?: string; handle?: string; as_personal?: boolean; placement?: BotPlacementInput | null },

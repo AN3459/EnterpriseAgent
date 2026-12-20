@@ -576,48 +576,43 @@ async fn personal_memory_import_updates_the_document_without_exposing_it_to_othe
     client
         .put(&doc_url)
         .header(ALICE.0, ALICE.1)
-        .json(&json!({"markdown": markdown.replace("Prefer Rust", "Prefer stable Rust")}))
+        .json(&json!({"expected_version":doc["memory_version"],"markdown": markdown.replace("Prefer Rust", "Prefer stable Rust")}))
         .send()
         .await
         .unwrap()
         .error_for_status()
         .unwrap();
-    let import = state
-        .memory_store
-        .list_agent_scoped_only(&boro.id, 20)
-        .unwrap();
+    let repeated: Value = client.post(format!("{doc_url}/import")).header(ALICE.0,ALICE.1)
+        .json(&export).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(repeated["imported_fact_count"], 0);
+    let import = state.memory_store.memory_document(&boro.id,Some(ALICE.1)).unwrap().records;
+    assert_eq!(import.len(),1);
+    assert_eq!(import[0].scope,MemoryScope::User);
     assert!(
         import
             .iter()
             .any(|fact| fact.content.contains("Prefer stable Rust")
                 && fact.tags.iter().any(|tag| tag == "private"))
     );
-    client
-        .post(format!("{base}/api/agents/{}/publish", boro.id))
-        .header(ALICE.0, ALICE.1)
-        .json(&json!({"published": true, "promote_to_team": true}))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    let published: Value = client
-        .get(&doc_url)
-        .header(BOB.0, BOB.1)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(
-        !published["markdown"]
-            .as_str()
-            .unwrap()
-            .contains("Prefer stable Rust")
-    );
+    // A legacy client cannot change the kind, even for a privileged owner.
+    let url = format!("{base}/api/agents/{}", boro.id);
+    for request in [
+        client.post(format!("{url}/publish")).json(&json!({"published":true,"promote_to_team":true})),
+        client.post(format!("{url}/publish")).json(&json!({"published":true})),
+        client.post(format!("{url}/owner")).json(&json!({"new_owner_id":BOB.1})),
+        client.post(format!("{url}/clone")).json(&json!({"as_personal":false})),
+        client.put(&url).json(&json!({"published":true})),
+    ] {
+        let res = request.header(ALICE.0,ALICE.1).send().await.unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::FORBIDDEN);
+    }
+    let current = state.agent_store.get(&boro.id).unwrap().unwrap();
+    assert_eq!(current.kind, AgentKind::Personal);
+    assert_eq!(current.owner_id, ALICE.1);
+    assert!(!current.published);
+    assert_eq!(client.get(&doc_url).header(BOB.0,BOB.1).send().await.unwrap().status(),403);
+    let after: Value = client.get(&doc_url).header(ALICE.0,ALICE.1).send().await.unwrap().json().await.unwrap();
+    assert!(after["markdown"].as_str().unwrap().contains("Prefer stable Rust"));
 }
 
 #[tokio::test]
@@ -739,10 +734,19 @@ async fn personal_auto_memory_updates_recall_and_forget_are_scoped() {
         }).await.unwrap()
     };
     let lookup=|who,key|state.memory_store.lookup_for_context_scoped(None,Some(agent),who,key).unwrap();
+    let url=format!("{base}/api/agents/{agent}/memory-doc");
+    let doc=async || client.get(&url).header(ALICE.0,ALICE.1).send().await.unwrap()
+        .error_for_status().unwrap().json::<Value>().await.unwrap();
+    let save=async |v:&Value, text:&str| client.put(&url).header(ALICE.0,ALICE.1)
+        .json(&json!({"expected_version":v["memory_version"],"markdown":text})).send().await.unwrap();
     let sid=session().await;
     let initial=turn(&sid,1,"我习惯早上10点喝咖啡，我通常晚上6点下班").await;
     assert_eq!(initial.len(),2,"{initial:?}");
     assert!(initial.iter().all(|v|v["automatic"]==true && v["status"]=="saved" && v["scope"]=="user"));
+    let first_doc = doc().await;
+    let text = first_doc["markdown"].as_str().unwrap();
+    assert!(text.contains("## Personal Preferences") && text.contains("10点喝咖啡") && text.contains("6点下班"));
+    assert_eq!(first_doc["entry_count"],2);
     let old=lookup(ALICE.1,"preference.work_end").pop().unwrap();
     let coffee=lookup(ALICE.1,"preference.coffee_time");
     assert_eq!(coffee.len(),1);
@@ -753,6 +757,9 @@ async fn personal_auto_memory_updates_recall_and_forget_are_scoped() {
     assert_eq!(updated.last().unwrap()["status"],"updated");
     assert_eq!(updated.last().unwrap()["id"],old.id);
     assert_eq!(lookup(ALICE.1,"preference.coffee_time"),coffee);
+    let second_doc=doc().await;
+    assert!(second_doc["memory_version"].as_u64()>first_doc["memory_version"].as_u64());
+    assert_eq!(save(&first_doc,text).await.status(),409);
     assert_eq!(requests.lock().unwrap().len(),4);
     let next=session().await;
     turn(&next,1,"我通常几点下班？").await;
@@ -760,7 +767,20 @@ async fn personal_auto_memory_updates_recall_and_forget_are_scoped() {
     assert!(prompt.contains("晚上7点下班") && !prompt.contains("晚上6点下班"));
     turn(&next,2,"我做演示文稿时偏好深色背景").await;
     assert_eq!(lookup(ALICE.1,"preference.extra.slide_background")[0].content,"我做演示文稿时偏好深色背景");
+    let current=doc().await;
+    let markdown=current["markdown"].as_str().unwrap();
+    assert!(!markdown.contains("6点下班"));
+    assert!(markdown.contains("深色背景"));
+    let edit=markdown.replace("晚上7点下班","晚上8点下班");
+    let saved:Value=save(&current,&edit).await.error_for_status().unwrap().json().await.unwrap();
+    assert!(saved["memory_version"].as_u64()>current["memory_version"].as_u64());
     let new=lookup(ALICE.1,"preference.work_end").pop().unwrap();
+    assert_eq!(old.id,new.id);
+    assert_eq!(new.scope, MemoryScope::User);
+    assert!(new.content.contains("8点下班"));
+    assert_eq!(lookup(ALICE.1,"preference.coffee_time"),coffee);
+    assert!(state.memory_store.list_agent_scoped_only(agent,100).unwrap().is_empty());
+    assert!(!state.memory_store.get_team_context_summary(agent,0).unwrap().prose.contains("下班"));
     let forget=async |version:i64|{
         let r:Value=client.delete(format!("{base}/api/memories/{}?private_revision={version}",old.id))
             .header(ALICE.0,ALICE.1).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
@@ -768,7 +788,62 @@ async fn personal_auto_memory_updates_recall_and_forget_are_scoped() {
     };
     assert!(!forget(old.updated_at_ms).await);
     assert!(forget(new.updated_at_ms).await);
+    let after=doc().await;
+    assert!(!after["markdown"].as_str().unwrap().contains("下班"));
+    assert!(after["memory_version"].as_u64()>saved["memory_version"].as_u64());
+    assert_eq!(save(&saved, &edit).await.status(),409);
+    let remove=after["markdown"].as_str().unwrap().lines().filter(|line| !line.contains("咖啡")).collect::<Vec<_>>().join("\n");
+    save(&after,&remove).await.error_for_status().unwrap();
+    assert!(lookup(ALICE.1,"preference.coffee_time").is_empty());
     state.inference_scheduler.configure(ea_protocol::InferenceConfig{automatic_personal_memory:false,..Default::default()});
     turn(&next,3,"我通常晚上8点下班").await;
     assert!(lookup(ALICE.1,"preference.work_end").is_empty());
+}
+
+#[tokio::test]
+async fn memory_document_uses_exact_owner_and_never_grants_team_memory_to_member_managers() {
+    let data = tempfile::tempdir().unwrap();
+    let state = mock_state(data.path());
+    let (client, base) = start_server(state.clone()).await;
+    let personal = "agt_personal_muse";
+    let team = "agt_team_sec_fixer";
+    let mut bot = state.agent_store.get(team).unwrap().unwrap();
+    bot.managers.push(BOB.1.to_string());
+    state.agent_store.upsert(&bot).unwrap();
+    let store = &state.memory_store;
+    for (target,principal,key) in [
+        (Some(personal),BOB.1,"different_user"),
+        (None,ALICE.1,"wildcard"),
+        (Some(team),ALICE.1,"private_on_team"),
+        (Some(personal),ALICE.1,"visible"),
+    ] {
+        store.upsert_with_agent(MemoryScope::User,None,target,Some(principal),key,key,vec![]).unwrap();
+    }
+    let url = |id:&str| format!("{base}/api/agents/{id}/docs/memory");
+    let get = async |id:&str,caller:&str| client.get(url(id)).header(ALICE.0,caller)
+        .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+    let doc = get(personal,ALICE.1).await;
+    assert_eq!(doc["entry_count"],1);
+    let md=doc["markdown"].as_str().unwrap();
+    assert!(md.contains("visible") && !md.contains("wildcard") && !md.contains("different_user"));
+    let private = store.upsert_with_agent(MemoryScope::Agent,None,Some(personal),Some(ALICE.1),
+        "personal_notes","owner only",vec![]).unwrap();
+    let member=get(team,BOB.1).await;
+    assert_eq!(member["can_edit"],false);
+    assert!(!get(team,ALICE.1).await.to_string().contains("private_on_team"));
+    let write=async |caller:&str| client.put(url(team)).header(ALICE.0,caller)
+        .json(&json!({"markdown":"## Standing Directives\n- [policy] approved"})).send().await.unwrap();
+    assert_eq!(write(BOB.1).await.status(),403);
+    let mut bob=state.agent_store.resolve_principal(BOB.1);
+    for role in [ea_protocol::SystemRole::TeamBotAdmin,ea_protocol::SystemRole::SystemAdmin] {
+        bob.system_role=role;
+        state.agent_store.upsert_principal(&bob).unwrap();
+        assert!(write(BOB.1).await.status().is_success());
+        assert_eq!(client.post(format!("{base}/api/memories/{}/promote",private.id)).header(BOB.0,BOB.1)
+            .json(&json!({"agent_id":team})).send().await.unwrap().status(),403);
+        assert_eq!(client.get(url(personal)).header(BOB.0,BOB.1).send().await.unwrap().status(),403);
+    }
+    assert!(!store.format_bootstrap_block_for_agent_strict(team).unwrap().contains("private_on_team"));
+    assert_eq!(client.put(url(team)).header(ALICE.0,ALICE.1).json(&json!({"markdown":md}))
+        .send().await.unwrap().status(),400);
 }

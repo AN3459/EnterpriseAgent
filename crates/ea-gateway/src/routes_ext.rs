@@ -257,7 +257,6 @@ pub(crate) fn ensure_personal_assistant_for_principal(
         template_id: None,
         setup_completed: false,
         setup_handled_by_server: false,
-        memory_migration_receipt: None,
         viewer_is_owner: None,
         viewer_can_manage: None,
         viewer_role: None,
@@ -1069,12 +1068,11 @@ pub async fn upsert_memory(
     if let Some(aid) = req.agent_id.clone()
         && let Ok(Some(target_agent)) = state.agent_store.get(&aid)
     {
-        if matches!(target_agent.kind, AgentKind::TeamBot | AgentKind::Group)
-            && !target_agent.can_manage_by(&caller)
+        if !target_agent.can_edit_memory_by(&caller)
         {
             return Err((
                 StatusCode::FORBIDDEN,
-                "Only System Administrators or designated Team Bot / Group Managers may edit shared memory".to_string(),
+                "memory_access_denied".to_string(),
             ));
         }
         if target_agent.kind == AgentKind::Group {
@@ -1093,7 +1091,7 @@ pub async fn upsert_memory(
         if actor_is_viewer(&agent, &caller) {
             return Err((StatusCode::FORBIDDEN, "Viewer access is read-only".to_string()));
         }
-        if !agent.can_manage_by(&caller) {
+        if !agent.can_edit_memory_by(&caller) {
             if agent.kind != AgentKind::TeamBot {
                 return Err((StatusCode::FORBIDDEN, "no access to target agent memory".to_string()));
             }
@@ -1187,12 +1185,10 @@ pub async fn promote_memory(
             "credential-like or private memories cannot be promoted".to_string(),
         ));
     }
-    if source.scope == MemoryScope::User
-        && source.author_id.as_deref() != Some(caller.id.as_str())
-    {
+    if !crate::memory_routes::may_share_source(&state, &caller, &source) {
         return Err((StatusCode::FORBIDDEN, "cannot promote another employee's private memory".to_string()));
     }
-    if !agent.can_manage_by(&caller) {
+    if !agent.can_edit_memory_by(&caller) {
         if agent.kind != AgentKind::TeamBot {
             return Err((StatusCode::FORBIDDEN, "only Team Bot collaborators can propose shared memory".to_string()));
         }
@@ -1237,7 +1233,8 @@ pub async fn delete_memory(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let caller = resolve_caller_principal(&state, &headers).map_err(|(status, _)| status)?;
-    let existing = state.memory_store.get(&id).ok().flatten();
+    let existing = state.memory_store.get(&id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if existing.is_none() { return Ok(Json(json!({ "deleted": false }))); }
     if let Some(record) = existing.as_ref() {
         if record.scope == MemoryScope::User
             && record.author_id.as_deref() != Some(caller.id.as_str())
@@ -1252,7 +1249,7 @@ pub async fn delete_memory(
                 .get(agent_id)
                 .ok()
                 .flatten()
-                .is_some_and(|agent| agent.can_manage_by(&caller));
+                .is_some_and(|agent| agent.can_edit_memory_by(&caller));
             let group_managed = agent_id
                 .strip_prefix(crate::group_room::GROUP_BORO_PREFIX)
                 .and_then(|gid| state.agent_store.get(gid).ok().flatten())
@@ -1269,7 +1266,7 @@ pub async fn delete_memory(
     }.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if deleted && let Some(record) = existing {
         if record.scope == MemoryScope::User {
-            state.notify_agent_state_changed(record.agent_id.as_deref().unwrap_or("*"), &["memoryFacts"]);
+            state.notify_agent_state_changed(record.agent_id.as_deref().unwrap_or("*"), &["memoryFacts", "memoryDoc"]);
             return Ok(Json(json!({ "deleted": true })));
         }
         if let Some(agent_id) = record.agent_id.as_deref() {
@@ -1952,7 +1949,7 @@ pub async fn create_agent(
         owner_id: caller.id.clone(),
         owner_display_name: caller.display_name.clone(),
         managers,
-        published: req.published.unwrap_or(req.kind == AgentKind::TeamBot),
+        published: req.kind != AgentKind::Personal && req.published.unwrap_or(req.kind == AgentKind::TeamBot),
         owner_department: caller.department.clone(),
         visibility: if req.kind == AgentKind::Personal {
             BotVisibility::Private
@@ -1967,7 +1964,6 @@ pub async fn create_agent(
         template_id: None,
         setup_completed: req.setup_completed,
         setup_handled_by_server: false,
-        memory_migration_receipt: None,
         default_mode: req.default_mode,
         default_security: req.default_security,
         isolate_worktree: req.isolate_worktree,
@@ -2194,7 +2190,6 @@ pub async fn create_group(
         template_id: None,
         setup_completed: false,
         setup_handled_by_server: false,
-        memory_migration_receipt: None,
         default_mode: req.default_mode,
         default_security: req.default_security,
         isolate_worktree: false,
@@ -2592,6 +2587,9 @@ pub async fn update_agent(
         agent.managers = v;
     }
     if let Some(v) = req.published {
+        if v && agent.kind == AgentKind::Personal {
+            return Err((StatusCode::FORBIDDEN, "personal_agent_is_private".into()));
+        }
         agent.published = v;
     }
     if let Some(v) = req.visibility {
@@ -2695,6 +2693,9 @@ pub async fn clone_agent(
     let as_personal = req
         .as_personal
         .unwrap_or(source.kind == AgentKind::Personal);
+    if source.kind == AgentKind::Personal && !as_personal {
+        return Err((StatusCode::FORBIDDEN, "personal_agent_is_private".into()));
+    }
     let kind = if as_personal {
         AgentKind::Personal
     } else {
@@ -2753,7 +2754,6 @@ pub async fn clone_agent(
         template_id: None,
         setup_completed: false,
         setup_handled_by_server: false,
-        memory_migration_receipt: None,
         viewer_is_owner: None,
         viewer_can_manage: None,
         viewer_role: None,
@@ -2784,10 +2784,6 @@ pub async fn clone_agent(
 #[derive(Deserialize)]
 pub struct PublishAgentRequest {
     pub published: bool,
-    pub promote_to_team: Option<bool>,
-    /// `filter_and_share` (default) or `keep_all_private`.
-    #[serde(default)]
-    pub memory_migration_mode: Option<String>,
 }
 
 pub async fn publish_agent(
@@ -2809,93 +2805,20 @@ pub async fn publish_agent(
     if !agent.can_manage_by(&caller) {
         return Err((StatusCode::FORBIDDEN, "Only owner/Team Bot administrators may publish or unpublish".to_string()));
     }
-    let was_personal = agent.kind == AgentKind::Personal;
-    if req.promote_to_team.unwrap_or(false) {
+    if agent.kind == AgentKind::Personal {
+        return Err((StatusCode::FORBIDDEN, "personal_agent_is_private".into()));
+    }
+    // Department provisioning always stages a Team Bot as private. Publishing
+    // releases that staging flag. Live department membership still gates use.
+    if req.published && !agent.published && agent.kind == AgentKind::TeamBot
+        && agent.visibility == BotVisibility::Private
+        && state.departments.department_of(&agent.id)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.is_some()
+    {
         if !caller.system_role.can_manage_team_bots() {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "Team Bot Admin privileges required to promote an agent to Team Bot".to_string(),
-            ));
+            return Err((StatusCode::FORBIDDEN, "team_bot_admin_required".into()));
         }
-        agent.kind = AgentKind::TeamBot;
-        if agent.visibility == BotVisibility::Private {
-            agent.visibility = BotVisibility::Organization;
-        }
-        if !agent.managers.contains(&agent.owner_id) {
-            agent.managers.push(agent.owner_id.clone());
-        }
-        if was_personal {
-            let keep_all_private = req.memory_migration_mode.as_deref()
-                == Some("keep_all_private");
-            let memories = state
-                .memory_store
-                .list_all_for_agent(&agent.id)
-                .unwrap_or_default();
-            let mut shared_count = 0usize;
-            let mut retained_private_count = 0usize;
-            for memory in memories {
-                let is_private = keep_all_private
-                    || memory.scope == MemoryScope::User
-                    || ea_extensions::memory::contains_credential_pattern(&memory.content)
-                    || memory.tags.iter().any(|tag| {
-                        matches!(
-                            tag.trim().to_ascii_lowercase().as_str(),
-                            "personal" | "private"
-                        )
-                    });
-                if is_private {
-                    if memory.scope != MemoryScope::User {
-                        let _ = state.memory_store.delete(&memory.id);
-                        let _ = state.memory_store.upsert_detailed(
-                            MemoryScope::User,
-                            None,
-                            Some(&agent.id),
-                            Some(&agent.owner_id),
-                            &memory.key,
-                            &memory.content,
-                            memory.tags.clone(),
-                            memory.tier,
-                            memory.learned_at_ms,
-                        );
-                    }
-                    retained_private_count += 1;
-                } else {
-                    if memory.scope != MemoryScope::Agent {
-                        let _ = state.memory_store.delete(&memory.id);
-                        let _ = state.memory_store.upsert_detailed(
-                            MemoryScope::Agent,
-                            None,
-                            Some(&agent.id),
-                            Some(&caller.id),
-                            &memory.key,
-                            &memory.content,
-                            memory.tags.clone(),
-                            memory.tier,
-                            memory.learned_at_ms,
-                        );
-                    }
-                    shared_count += 1;
-                }
-            }
-            let prose = state
-                .memory_store
-                .render_deterministic_summary(&agent.id)
-                .unwrap_or_default();
-            let _ = state.memory_store.reset_team_context_summary(
-                &agent.id,
-                &prose,
-                &state.config.read().provider.model,
-            );
-            agent.memory_migration_receipt = Some(ea_protocol::MemoryMigrationReceipt {
-                stage: "completed".to_string(),
-                shared_count,
-                retained_private_count,
-            });
-            state.notify_agent_state_changed(
-                &agent.id,
-                &["memoryFacts", "teamSummary", "soulProfile"],
-            );
-        }
+        agent.visibility = BotVisibility::Organization;
     }
     agent.published = req.published;
     agent.last_publish_receipt = if req.published {

@@ -452,7 +452,7 @@ async fn setup_dept_dev_qa(
 
     for bot_id in [&dev_id, &qa_id, &fin_id] {
         sys.post(format!("{base}/api/agents/{bot_id}/publish"))
-            .json(&json!({ "published": true, "promote_to_team": true }))
+            .json(&json!({ "published": true }))
             .send()
             .await
             .unwrap()

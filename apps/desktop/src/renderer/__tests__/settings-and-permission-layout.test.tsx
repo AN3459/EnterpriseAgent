@@ -139,6 +139,7 @@ beforeEach(() => {
         patchUserRoleAndProfile: patchProfile,
         updateMyProfile,
         getBotMemoryDoc,
+        putBotMemoryDoc: vi.fn(),
         manageMemoryIsolation: vi.fn(),
         getBotSoulDoc: async () => ({ ...memory, doc_kind: 'soul', filename: 'SOUL.md' }),
         importPersonalMemoryDoc,
@@ -408,6 +409,32 @@ it.each([['overview', 'soul'], ['memories', 'memory']] as const)(
     expect(get('[data-testid="brain-doc-modal"]').textContent).toContain(docKind.toUpperCase() + '.md');
   },
 );
+
+it('refreshes the open memory document without overwriting an edited preference', async () => {
+  const save = vi.mocked(runtime.mainRpc.putBotMemoryDoc).mockRejectedValue(new Error('HTTP 409: memory_version_conflict'));
+  const updated = { ...memory, memory_version: 3, markdown: '## Personal Preferences\n- [work_end] 19:00' };
+  getBotMemoryDoc.mockResolvedValueOnce(updated);
+  await render(<SoulMemoryDocModal agent={boro} kind="memory" initialDoc={memory} onClose={() => {}} />);
+  const refresh = () => window.dispatchEvent(new CustomEvent('ea:brain-docs-changed', {
+    detail: { agentId: boro.id, families: ['memoryDoc'] },
+  }));
+  await act(async () => { refresh(); });
+  expect(get('[data-testid="brain-doc-preview"]').textContent).toContain('19:00');
+  const click = (key: 'brainEdit' | 'brainSave') =>
+    [...container.querySelectorAll('button')].find(b => b.textContent === translate('zh-CN', `brainDocs.${key}`))!.click();
+  await act(async () => click('brainEdit'));
+  const editor = get<HTMLTextAreaElement>('[data-testid="brain-doc-editor"]');
+  const draft = updated.markdown.replace('19:00', '20:00');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(editor, draft);
+    editor.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => { refresh(); });
+  await act(async () => click('brainSave'));
+  expect(save).toHaveBeenCalledWith({ agentId: boro.id, expectedVersion: 3, markdown: draft });
+  expect(editor.value).toBe(draft);
+  expect(get('.sand-brain-error').textContent).toContain(translate('zh-CN', 'brainDocs.memoryConflict'));
+});
 
 it('imports memory within the personal document and refreshes the rendered version', async () => {
   await render(<SoulMemoryDocModal agent={boro} kind="memory" initialDoc={memory} onClose={() => {}} />);

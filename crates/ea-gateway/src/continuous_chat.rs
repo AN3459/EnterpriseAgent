@@ -157,7 +157,7 @@ impl SessionInputFeed for GatewaySessionInputFeed {
         let Some(state)=self.state.upgrade()else{return false};
         self.revalidate(&state,caller).is_ok() && state.agent_store.get(agent).ok().flatten().is_some_and(|a|{
             let principal=state.agent_store.resolve_principal(caller);
-            a.is_visible_to_principal(&principal)&&a.can_manage_by(&principal)
+            a.kind == ea_protocol::AgentKind::TeamBot && a.can_edit_memory_by(&principal)
         })
     }
     fn record_segment(&self,record:ea_core::session::SegmentRecord<'_>)->anyhow::Result<()>{

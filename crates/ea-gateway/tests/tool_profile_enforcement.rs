@@ -235,7 +235,7 @@ async fn setup_dept_and_bots(
 
     for bot_id in [&dev_bot_id, &review_bot_id] {
         sys.post(format!("{base}/api/agents/{bot_id}/publish"))
-            .json(&json!({ "published": true, "promote_to_team": true }))
+            .json(&json!({ "published": true }))
             .send()
             .await
             .unwrap()

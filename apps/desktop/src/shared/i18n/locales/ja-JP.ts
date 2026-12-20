@@ -636,6 +636,8 @@ export const jaJP = {
     brainSaving: '保存中…',
     brainUnsaved: '未保存の変更があります',
     brainSaved: '保存しました',
+    memoryConflict: '編集中に記憶が更新されました。下書きをコピーして文書を開き直してください。',
+    memoryFormat: 'Personal Preferences の見出しを残し、1 行に 1 件ずつ - [キー] 内容 の形式で入力してください。',
     brainSaveError: '保存に失敗しました：{error}',
     brainCopy: 'ソースをコピー',
     brainCopied: 'コピーしました',
@@ -1533,8 +1535,7 @@ export const jaJP = {
     selectDepartment: '部署を選択',
     ownership: '所有権',
       ownerId: '所有者プリンシパル ID：{id}',
-      personalNote:
-        '個人アシスタントは 1 対 1 のプライベートワークスペースです。同僚と協働するには、概要の「Team Bot へ昇格」を使用してください。',
+      personalNote: '個人アシスタントは本人専用です。チームでの共同作業には別の Team Bot を使用してください。',
       coManagers: '共同管理者',
       approvers: '指定承認者',
       visibility: '可視範囲',

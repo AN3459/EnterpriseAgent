@@ -238,6 +238,28 @@ export const SoulMemoryDocModal: React.FC<{
     };
   }, [agent.id, kind, initialDoc, runtime]);
 
+  // Never replace a draft with an incoming chat update. The store checks
+  // the loaded version again when saving, including after a missed event.
+  React.useEffect(() => {
+    if (kind !== 'memory' || !doc || dirty || working || importOpen) return;
+    let sequence = 0;
+    const changed = (event: Event) => {
+      const detail = (event as CustomEvent<{ agentId: string; families: string[] }>).detail;
+      if (detail?.agentId !== agent.id || !detail.families?.some(f => ['memoryDoc', 'memoryFacts', 'teamSummary'].includes(f))) return;
+      const request = ++sequence;
+      void runtime.mainRpc.getBotMemoryDoc({ agentId: agent.id }).then(fresh => {
+        if (request !== sequence) return;
+        setDoc(fresh);
+        setDraft(fresh.markdown);
+      }).catch(() => { /* Keep the last loaded version until the next refresh. */ });
+    };
+    window.addEventListener('ea:brain-docs-changed', changed);
+    return () => {
+      sequence++;
+      window.removeEventListener('ea:brain-docs-changed', changed);
+    };
+  }, [agent.id, kind, doc, dirty, working, importOpen, runtime]);
+
   const save = React.useCallback(async () => {
     if (!editable || working) return;
     setSaving(true);
@@ -247,7 +269,9 @@ export const SoulMemoryDocModal: React.FC<{
       const savedDoc =
         kind === 'soul'
           ? await runtime.mainRpc.putBotSoulDoc({ agentId: agent.id, markdown: draft })
-          : await runtime.mainRpc.putBotMemoryDoc({ agentId: agent.id, markdown: draft });
+          : await runtime.mainRpc.putBotMemoryDoc({
+              agentId: agent.id, markdown: draft, expectedVersion: doc?.memory_version ?? undefined,
+            });
       setDoc(savedDoc);
       setDraft(savedDoc.markdown);
       setSaved(true);
@@ -258,11 +282,13 @@ export const SoulMemoryDocModal: React.FC<{
       );
       if (kind === 'soul') void runtime.refreshRosterAndSessions().catch(() => {});
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const message = err instanceof Error ? err.message : String(err);
+      setError(message.includes('memory_version_conflict') ? t('brainDocs.memoryConflict')
+        : message.includes('invalid_private_section') ? t('brainDocs.memoryFormat') : message);
     } finally {
       setSaving(false);
     }
-  }, [agent.id, draft, editable, kind, onSaved, runtime, working]);
+  }, [agent.id, doc?.memory_version, draft, editable, kind, onSaved, runtime, t, working]);
 
   async function dream() {
     if (!editable || dirty || working) return;
