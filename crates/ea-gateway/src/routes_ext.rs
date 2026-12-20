@@ -1222,7 +1222,13 @@ pub async fn promote_memory(
     Ok(Json(json!(rec)))
 }
 
+#[derive(Deserialize)]
+pub struct ForgetMemoryQuery {
+    pub private_revision: Option<i64>,
+}
+
 pub async fn delete_memory(
+    Query(query): Query<ForgetMemoryQuery>,
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
@@ -1256,11 +1262,16 @@ pub async fn delete_memory(
             }
         }
     }
-    let deleted = state
-        .memory_store
-        .delete(&id)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let deleted = if let Some(revision) = query.private_revision {
+        state.memory_store.forget_private_revision(&caller.id, &id, revision)
+    } else {
+        state.memory_store.delete(&id)
+    }.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if deleted && let Some(record) = existing {
+        if record.scope == MemoryScope::User {
+            state.notify_agent_state_changed(record.agent_id.as_deref().unwrap_or("*"), &["memoryFacts"]);
+            return Ok(Json(json!({ "deleted": true })));
+        }
         if let Some(agent_id) = record.agent_id.as_deref() {
             let prose = state
                 .memory_store

@@ -171,6 +171,8 @@ impl Default for EnterpriseConfig {
 pub struct InferenceConfig {
     pub automatic_compaction: bool,
     pub conversation_memory_writes: bool,
+    /// Learn durable personal preferences from authenticated private conversations.
+    pub automatic_personal_memory: bool,
     pub max_task_segments:u32,
     pub max_in_flight: u32,
     pub max_heavy_tasks_per_user: u32,
@@ -191,6 +193,7 @@ impl Default for InferenceConfig {
         Self {
             automatic_compaction: true,
             conversation_memory_writes: true,
+            automatic_personal_memory: true,
             max_task_segments:1,
             max_in_flight: 1,
             max_heavy_tasks_per_user: 1,

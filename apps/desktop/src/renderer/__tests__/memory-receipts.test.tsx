@@ -57,3 +57,37 @@ for (const locale of SUPPORTED_LOCALES) {
     await act(async () => root.unmount());
   });
 }
+
+for (const locale of SUPPORTED_LOCALES) {
+  it(`confirms removal only for the current private revision in ${locale}`, async () => {
+    setActiveLocale(locale);
+    const div = document.createElement('div');
+    const root = createRoot(div);
+    const record = { key: 'preference.work_end', id: 'rec', scope: 'user', updated_at_ms: 1234, content: '7 pm' };
+    const lookup = vi.fn().mockResolvedValue([record]);
+    const forget = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const tool: ToolCallEntry = { ...old, memoryReceipt: { automatic: true, status: 'updated', scope: 'user', id: 'rec' } };
+    await act(async () => root.render(<MemoryReceipts tools={[tool]} running={false} lookup={lookup} forget={forget} />));
+    expect(div.textContent).toContain(translate(locale, 'chat.receipt.updated'));
+    expect(div.textContent).toContain(translate(locale, 'chat.receipt.auto'));
+    const click = async (key: 'chat.receipt.check' | 'chat.receipt.forget' | 'common.cancel') => {
+      const button = Array.from(div.querySelectorAll('button')).find(b => b.textContent === translate(locale, key));
+      await act(async () => button!.click());
+    };
+    await click('chat.receipt.check');
+    await click('chat.receipt.forget');
+    await click('common.cancel');
+    expect(forget).not.toHaveBeenCalled();
+    await click('chat.receipt.forget');
+    await click('chat.receipt.forget');
+    expect(forget).toHaveBeenCalledWith(record);
+    expect(div.textContent).toContain(translate(locale, 'chat.receipt.changed'));
+    await click('chat.receipt.check');
+    await click('chat.receipt.forget');
+    await click('chat.receipt.forget');
+    expect(div.textContent).toContain(translate(locale, 'chat.receipt.forgotten'));
+    expect(div.textContent).not.toContain(record.content);
+    expect(div.textContent).not.toMatch(/chat\.receipt/);
+    await act(async () => root.unmount());
+  });
+}

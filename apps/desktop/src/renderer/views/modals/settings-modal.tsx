@@ -141,6 +141,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
   const [conversationWrites, setConversationWrites] = useState(
     cfg?.inference?.conversation_memory_writes ?? true,
   );
+  const [automaticMemory, setAutomaticMemory] = useState(cfg?.inference?.automatic_personal_memory ?? true);
   const [segments,setSegments] = useState(cfg?.inference?.max_task_segments ?? 1);
   const [maxPending, setMaxPending] = useState(String(cfg?.inference?.max_pending ?? 16));
   const [backgroundIdleOnly, setBackgroundIdleOnly] = useState(
@@ -250,6 +251,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
           task_output_tokens: Number(taskOutput),
           automatic_compaction: autoCompact,
           conversation_memory_writes: conversationWrites,
+          automatic_personal_memory: automaticMemory,
           max_task_segments: segments,
           max_pending: Math.max(1, Number(maxPending) || 16),
           background_idle_only: backgroundIdleOnly,
@@ -857,6 +859,11 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
                       <input type="checkbox" checked={conversationWrites}
                         onChange={(e) => setConversationWrites(e.target.checked)} />
                       <span>{t('settings.security.conversationWrites')}</span>
+                    </label>
+                    <label className="sand-checkbox-row">
+                      <input type="checkbox" checked={conversationWrites && automaticMemory} disabled={!conversationWrites}
+                        onChange={(e) => setAutomaticMemory(e.target.checked)} />
+                      <span>{t('settings.security.automaticPersonalMemory')}</span>
                     </label>
                   </div>
                   <CardField label={t('settings.security.segments')}>

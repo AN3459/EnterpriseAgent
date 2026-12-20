@@ -37,6 +37,7 @@ export interface InferenceConfig {
   task_output_tokens: number;
   automatic_compaction?: boolean;
   conversation_memory_writes?: boolean;
+  automatic_personal_memory?: boolean;
   max_task_segments?: number;
   max_pending: number;
   background_idle_only: boolean;

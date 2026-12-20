@@ -35,6 +35,9 @@ enum MemoryReceipt {
     Denied,
     Review,
     Saved { id: String, scope: MemoryScope },
+    Updated { id: String, scope: MemoryScope },
+    Unchanged { id: String, scope: MemoryScope },
+    Skipped,
     Deleted { id: String, scope: MemoryScope },
     Error,
 }
@@ -47,7 +50,14 @@ pub(super) fn memory_change(
 ) -> (String, bool) {
     let mut receipt = MemoryReceipt::Error;
     let save = call.name == "memory_save";
-    let result = if env.memory_intent != Some(if save { "save" } else { "delete" }) {
+    let result = if let Some(source) = &env.preference_source {
+        receipt = private_change(env, args, save, source);
+        match receipt {
+            MemoryReceipt::Error => ("memory_save error: preference storage unavailable".into(), false),
+            MemoryReceipt::Denied => ("MEMORY_LOCKED: private preference not authorized".into(), false),
+            _ => ("Private preference processed.".into(), false),
+        }
+    } else if env.memory_intent != Some(if save { "save" } else { "delete" }) {
         receipt = MemoryReceipt::Denied;
         ("MEMORY_LOCKED: explicit human request required under current memory policy. No change. Do not retry, change scope, save elsewhere or infer an identity mismatch.".into(), false)
     } else if save {
@@ -70,12 +80,61 @@ pub(super) fn memory_blocked(env: &ToolExecEnv, call: &ToolCallSpec, failure: &m
 }
 
 fn emit_memory_receipt(env: &ToolExecEnv, call: &ToolCallSpec, receipt: MemoryReceipt) {
+    let mut payload = json!(receipt);
+    if env.preference_source.is_some() {
+        payload["automatic"] = json!(true);
+    }
     (env.emit)(EventMsg::ToolOutputDelta {
         call_id: call.id.clone(),
         stream: "memory_receipt".into(),
-        chunk: json!(receipt).to_string(),
+        chunk: payload.to_string(),
         speaker: env.default_speaker.clone(),
     });
+}
+
+fn private_change(
+    env: &ToolExecEnv,
+    args: &Value,
+    save: bool,
+    source: &ea_extensions::memory::PreferenceSource,
+) -> MemoryReceipt {
+    use ea_extensions::memory::PreferenceResult;
+    let (Some(principal), Some(agent), Some(mem)) = (&env.caller_id, &env.agent_id, &env.memory_store) else {
+        return MemoryReceipt::Denied;
+    };
+    if !matches!(env.memory_write_policy, MemoryWritePolicy::PersonalOwner)
+        || env.mode != AgentMode::Execute || env.is_group_session || env.is_team_bot
+        || env.memory_agent_id.as_ref().is_some_and(|id| id != agent)
+        || env.cancel.is_cancelled() || !env.llm.conversation_memory_writes()
+        || !env.llm.automatic_personal_memory()
+    {
+        return MemoryReceipt::Denied;
+    }
+    let Some(key) = args[if save { "key" } else { "key_or_id" }].as_str() else {
+        return MemoryReceipt::Error;
+    };
+    let value = if save {
+        let Some(text) = args["content"].as_str() else { return MemoryReceipt::Error };
+        Some(text)
+    } else { None };
+    let scope = MemoryScope::User;
+    let receipt = match mem.commit_preference(agent, principal, &env.session_id, source, key, value) {
+        Ok(PreferenceResult::Created(id)) => MemoryReceipt::Saved { id, scope },
+        Ok(PreferenceResult::Updated(id)) => MemoryReceipt::Updated { id, scope },
+        Ok(PreferenceResult::Deleted(id)) => MemoryReceipt::Deleted { id, scope },
+        Ok(PreferenceResult::Unchanged(id)) => return MemoryReceipt::Unchanged { id, scope },
+        Ok(PreferenceResult::Skipped) => return MemoryReceipt::Skipped,
+        Err(_) => return MemoryReceipt::Error,
+    };
+    if let Some(notify) = &env.state_change_notifier {
+        notify(agent, &["memoryFacts"]);
+    }
+    (env.emit)(EventMsg::AgentStateChanged {
+        agent_id: agent.clone(),
+        families: vec!["memoryFacts".into()],
+        changed_at_ms: ea_protocol::now_ms(),
+    });
+    receipt
 }
 
 fn execute_memory_delete(env: &ToolExecEnv, args: &Value, receipt: &mut MemoryReceipt) -> (String, bool) {

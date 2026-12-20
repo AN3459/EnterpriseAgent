@@ -224,8 +224,10 @@ export function createBotHandlers(host: MainHandlerHost) {
         learned_at_ms: args.learned_at_ms ?? 0,
       }),
 
-    deleteGrokBotMemory: async ({ memoryId }: MainArguments<'deleteGrokBotMemory'>) =>
-      http.delete<{ deleted: boolean }>(`/api/memories/${encodeURIComponent(memoryId)}`),
+    deleteGrokBotMemory: async ({ memoryId, privateRevision }: MainArguments<'deleteGrokBotMemory'>) => {
+      const query = privateRevision === undefined ? '' : `?private_revision=${encodeURIComponent(privateRevision)}`;
+      return http.delete<{ deleted: boolean }>(`/api/memories/${encodeURIComponent(memoryId)}${query}`);
+    },
 
     promoteGrokBotMemoriesToTeam: async ({
       memoryId,

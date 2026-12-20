@@ -127,6 +127,8 @@ pub mod computer;
 pub struct ToolExecEnv {
     pub task: Option<crate::task_state::Handle>,
     pub memory_intent: Option<&'static str>,
+    /// Only populated for controller-created, private preference operations.
+    pub preference_source: Option<ea_extensions::memory::PreferenceSource>,
     pub computer: Option<computer::ComputerFn>,
     pub session_id: String,
     pub turn_id: String,
@@ -682,6 +684,7 @@ pub(crate) mod tests {
         ToolExecEnv {
             task: None,
             memory_intent: Some("save"),
+            preference_source: None,
             session_id: "sess_test".to_string(),
             turn_id: "turn_test".to_string(),
             agent_id: Some("agt_test".to_string()),

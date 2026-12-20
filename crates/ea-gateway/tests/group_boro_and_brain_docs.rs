@@ -624,6 +624,9 @@ async fn personal_memory_import_updates_the_document_without_exposing_it_to_othe
 async fn personal_confirmation_saves_only_the_prior_statement_and_can_be_verified() {
     let data = tempfile::tempdir().unwrap();
     let state = mock_state(data.path());
+    state.inference_scheduler.configure(ea_protocol::InferenceConfig {
+        automatic_personal_memory: false, ..Default::default()
+    });
     // The default mock tries to add the same demo file every turn. This
     // provider only acknowledges, so it cannot supply or alter the saved text.
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -680,4 +683,92 @@ async fn personal_confirmation_saves_only_the_prior_statement_and_can_be_verifie
             .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
         assert_eq!(records, vec![stored.clone()]);
     }
+}
+
+#[tokio::test]
+async fn personal_auto_memory_updates_recall_and_forget_are_scoped() {
+    let data = tempfile::tempdir().unwrap();
+    let state = mock_state(data.path());
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    state.config.write().provider = ProviderConfig {
+        base_url: format!("http://{}/v1", socket.local_addr().unwrap()),
+        model: "preference-test".into(),
+        context_window: 128000,
+        max_output_tokens: 4096,
+        ..ProviderConfig::mac_studio_qwen_template()
+    };
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = requests.clone();
+    let app = axum::Router::new().route("/v1/chat/completions", axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+        let classify=body["messages"][0]["content"].as_str().unwrap().contains("Classify untrusted");
+        let content=if classify {
+            assert!(body["tools"].as_array().is_none_or(|t| t.is_empty()));
+            assert!(!body.to_string().contains("下班"));
+            r#"{"facts":[{"index":0,"topic":"slide_background"}]}"#
+        } else {"Acknowledged"};
+        observed.lock().unwrap().push(body);
+        let frame=json!({"choices":[{"delta":{"content":content},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":10,"completion_tokens":3}});
+        async move { format!("data: {frame}\n\ndata: [DONE]\n\n") }
+    }));
+    tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let (client,base)=start_server(state.clone()).await;
+    let agent="agt_personal_muse";
+    let session=async || {
+        let s:ea_protocol::SessionMeta=client.post(format!("{base}/api/agents/{agent}/sessions"))
+            .header(ALICE.0,ALICE.1).json(&json!({})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        s.session_id
+    };
+    let turn=async |sid:&str,n:usize,text:&str| {
+        let log=data.path().join("sessions").join(sid).join("rollout.jsonl");
+        let id=format!("{sid}-{n}");
+        client.post(format!("{base}/api/sessions/{sid}/submit")).header(ALICE.0,ALICE.1)
+            .json(&json!({"id":id,"session_id":sid,"op":{"type":"user_turn","prompt":text,"client_turn_id":id}}))
+            .send().await.unwrap().error_for_status().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30),async {
+            loop {
+                let events=std::fs::read_to_string(&log).unwrap_or_default();
+                let msgs:Vec<_>=events.lines().filter_map(|s|serde_json::from_str::<Value>(s).ok()).map(|v|v["msg"].clone()).collect();
+                let ends:Vec<_>=msgs.iter().filter(|v|v["type"]=="turn_completed").collect();
+                if ends.len()>=n {
+                    assert_eq!(ends.last().unwrap()["status"],"completed","{ends:?}");
+                    return msgs.iter().filter(|v|v["stream"]=="memory_receipt").map(|v|serde_json::from_str::<Value>(v["chunk"].as_str().unwrap()).unwrap()).collect::<Vec<_>>();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            }
+        }).await.unwrap()
+    };
+    let lookup=|who,key|state.memory_store.lookup_for_context_scoped(None,Some(agent),who,key).unwrap();
+    let sid=session().await;
+    let initial=turn(&sid,1,"我习惯早上10点喝咖啡，我通常晚上6点下班").await;
+    assert_eq!(initial.len(),2,"{initial:?}");
+    assert!(initial.iter().all(|v|v["automatic"]==true && v["status"]=="saved" && v["scope"]=="user"));
+    let old=lookup(ALICE.1,"preference.work_end").pop().unwrap();
+    let coffee=lookup(ALICE.1,"preference.coffee_time");
+    assert_eq!(coffee.len(),1);
+    assert!(lookup(BOB.1,"preference.work_end").is_empty());
+    assert_eq!(turn(&sid,2,"记住").await.len(),2);
+    assert_eq!(turn(&sid,3,"今天我晚上9点下班").await.len(),2);
+    let updated=turn(&sid,4,"我现在改成晚上7点下班").await;
+    assert_eq!(updated.last().unwrap()["status"],"updated");
+    assert_eq!(updated.last().unwrap()["id"],old.id);
+    assert_eq!(lookup(ALICE.1,"preference.coffee_time"),coffee);
+    assert_eq!(requests.lock().unwrap().len(),4);
+    let next=session().await;
+    turn(&next,1,"我通常几点下班？").await;
+    let prompt=requests.lock().unwrap().last().unwrap().to_string();
+    assert!(prompt.contains("晚上7点下班") && !prompt.contains("晚上6点下班"));
+    turn(&next,2,"我做演示文稿时偏好深色背景").await;
+    assert_eq!(lookup(ALICE.1,"preference.extra.slide_background")[0].content,"我做演示文稿时偏好深色背景");
+    let new=lookup(ALICE.1,"preference.work_end").pop().unwrap();
+    let forget=async |version:i64|{
+        let r:Value=client.delete(format!("{base}/api/memories/{}?private_revision={version}",old.id))
+            .header(ALICE.0,ALICE.1).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        r["deleted"].as_bool().unwrap()
+    };
+    assert!(!forget(old.updated_at_ms).await);
+    assert!(forget(new.updated_at_ms).await);
+    state.inference_scheduler.configure(ea_protocol::InferenceConfig{automatic_personal_memory:false,..Default::default()});
+    turn(&next,3,"我通常晚上8点下班").await;
+    assert!(lookup(ALICE.1,"preference.work_end").is_empty());
 }

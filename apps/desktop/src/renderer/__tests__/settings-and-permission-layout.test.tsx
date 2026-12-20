@@ -256,11 +256,15 @@ it('keeps notification preferences and admin lifecycle hooks without duplicate s
   const limit = get<HTMLSelectElement>('[data-testid="segment-limit"]');
   expect(limit.value).toBe('1');
   const controls = container.querySelectorAll<HTMLInputElement>('[data-testid="conversation-controls"] input');
-  expect([...controls].map(c => c.checked)).toEqual([true, true]);
+  expect([...controls].map(c => c.checked)).toEqual([true, true, true]);
   await act(async () => controls[0]!.click());
-  expect([...controls].map(c => c.checked)).toEqual([false, true]);
+  expect([...controls].map(c => c.checked)).toEqual([false, true, true]);
   await act(async () => controls[1]!.click());
-  expect([...controls].map(c => c.checked)).toEqual([false, false]);
+  expect([...controls].map(c => c.checked)).toEqual([false, false, false]);
+  expect(controls[2]!.disabled).toBe(true);
+  await act(async () => controls[1]!.click());
+  await act(async () => controls[2]!.click());
+  expect([...controls].map(c => c.checked)).toEqual([false, true, false]);
   expect(limit.value).toBe('1');
   expect([...limit.options].map(o => o.value)).toEqual(['1','2','3','4']);
   expect(container.textContent).toContain(translate('zh-CN', 'settings.mcp.hooksTitle'));
@@ -733,7 +737,7 @@ it('localizes budget, review, and operations details without leaving placeholder
       'chat.memoryNotSaved','chat.storageFailed','brainDocs.review','brainDocs.reviewHint','brainDocs.restore',
       'brainDocs.isolate','brainDocs.scan','brainDocs.reviewError','brainDocs.noCandidates','brainDocs.legacy',
       'brainDocs.summaryCandidate','adminConsole.segmentCount','settings.security.segments',
-      'settings.security.automaticCompaction','settings.security.conversationWrites'] as const) {
+      'settings.security.automaticCompaction','settings.security.conversationWrites','settings.security.automaticPersonalMemory'] as const) {
       expect(translate(locale,key)).not.toBe(key);
     }
   }
@@ -761,5 +765,5 @@ it('previews both scheduler and model caps, rejects an empty input window, and s
   await type(get<HTMLInputElement>('[data-testid="task-window"]'), '65536');
   expect(hint.textContent).toContain('57,344');
   await act(async () => apply.click());
-  expect(save.mock.calls[0][0].inference).toMatchObject({task_output_tokens:8192, task_context_tokens:65536});
+  expect(save.mock.calls[0][0].inference).toMatchObject({task_output_tokens:8192, task_context_tokens:65536,automatic_personal_memory:true});
 });

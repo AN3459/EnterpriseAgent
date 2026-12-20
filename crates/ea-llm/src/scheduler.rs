@@ -295,6 +295,10 @@ impl LlmClient for ScheduledLlmClient {
     fn automatic_compaction(&self) -> bool {
         self.pool.lock().unwrap().limits.automatic_compaction
     }
+    fn automatic_personal_memory(&self) -> bool {
+        let pool = self.pool.lock().unwrap();
+        pool.limits.conversation_memory_writes && pool.limits.automatic_personal_memory
+    }
     fn conversation_memory_writes(&self) -> bool {
         self.pool.lock().unwrap().limits.conversation_memory_writes
     }

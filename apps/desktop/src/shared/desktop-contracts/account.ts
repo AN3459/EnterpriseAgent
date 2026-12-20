@@ -269,6 +269,7 @@ export function createAccountMethods() {
         task_output_tokens: rpcNumber(),
         automatic_compaction: rpcOptional(rpcBoolean()),
         conversation_memory_writes: rpcOptional(rpcBoolean()),
+        automatic_personal_memory: rpcOptional(rpcBoolean()),
         max_task_segments: rpcOptional(rpcNumber()),
         max_pending: rpcNumber(),
         background_idle_only: rpcBoolean(),

@@ -26,6 +26,8 @@ struct Turn {
     owner: Option<String>,
     #[serde(skip)]
     plain_input: bool,
+    #[serde(skip)]
+    learned: bool,
     request: String,
     #[serde(skip_serializing_if = "VecDeque::is_empty")]
     corrections: VecDeque<String>,
@@ -146,6 +148,10 @@ pub(crate) fn preference_statement(text: &str) -> bool {
 }
 
 impl Dialogue {
+    pub(crate) fn previous_learned(&self) -> bool {
+        self.prior.back().is_some_and(|t| t.learned)
+    }
+
     pub(crate) fn confirmed_preference(
         &self,
         id: &str,
@@ -260,6 +266,16 @@ impl Dialogue {
                             push(&mut turn.corrections, text, 2);
                         }
                     }
+                    EventMsg::ToolOutputDelta { stream, chunk, .. } if stream == "memory_receipt" => {
+                        if let Ok(receipt) = serde_json::from_str::<serde_json::Value>(chunk)
+                            && receipt["automatic"] == true
+                            && matches!(receipt["status"].as_str(), Some("saved" | "updated" | "unchanged" | "skipped"))
+                        {
+                            // A subsequent short acknowledgement must not create
+                            // another copy of all clauses under a content hash.
+                            turn.learned = true;
+                        }
+                    }
                     EventMsg::SteerApplied { message } => {
                         push(&mut turn.corrections, excerpt(message, 768), 2)
                     }
@@ -305,7 +321,7 @@ impl Dialogue {
                         if !matches!(end, TurnEndStatus::Completed) || !turn.delivered.is_empty() {
                             turn.reply_excerpt.clear();
                         }
-                        if turn.plain_input
+                        if turn.plain_input && !turn.learned
                             && turn.corrections.is_empty()
                             && (matches!(end, TurnEndStatus::Completed)
                                 || matches!(end, TurnEndStatus::Failed { error } if error == "tool_verification_failed"))

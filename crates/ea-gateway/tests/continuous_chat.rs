@@ -541,6 +541,7 @@ async fn mutating_tool_pauses_before_execution_when_new_user_input_is_pending() 
     let mut env = ea_core::tools::ToolExecEnv {
         task: None,
         memory_intent: None,
+        preference_source: None,
         session_id: "s1".into(),
         turn_id: "t1".into(),
         agent_id: None,

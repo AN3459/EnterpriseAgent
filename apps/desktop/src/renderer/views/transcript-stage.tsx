@@ -1381,6 +1381,10 @@ export const TranscriptStage: React.FC = () => {
                         )}
                         <MemoryReceipts key={JSON.stringify([activeSession?.session_id, currentPrincipal?.id, item.id])}
                           tools={item.tools} running={item.status === 'running'}
+                          forget={!isGroupRoom && activeSession?.agent_kind === 'personal'
+                            ? async (row) => (await runtime.mainRpc.deleteGrokBotMemory({
+                                memoryId: row.id, privateRevision: row.updated_at_ms,
+                              })).deleted : undefined}
                           lookup={activeSession?.agent_id && !isGroupRoom && activeSession.agent_kind !== 'group'
                             ? (exact) => runtime.mainRpc.listGrokBotMemories({
                                 agentId: activeSession.agent_id ?? undefined,

@@ -5,6 +5,11 @@ pub(super) fn migrate(c: &Connection) -> anyhow::Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS memory_isolation AS SELECT * FROM memories WHERE 0;
  CREATE UNIQUE INDEX IF NOT EXISTS isolated_id ON memory_isolation(id);
  CREATE TABLE IF NOT EXISTS memory_sources(scope TEXT,source_kind TEXT,principal_id TEXT,session_id TEXT,client_message_id TEXT,source_revision INTEGER,fact_key TEXT,content_digest TEXT,state TEXT,at_ms INTEGER,PRIMARY KEY(scope,session_id,client_message_id,source_revision,fact_key));
+ CREATE INDEX IF NOT EXISTS memory_sources_topic ON memory_sources(scope,fact_key,at_ms);
+ CREATE TRIGGER IF NOT EXISTS private_source_deleted AFTER DELETE ON memories WHEN old.scope='user' BEGIN
+ UPDATE memory_sources SET state='deleted',at_ms=MAX(at_ms,CAST((julianday('now')-2440587.5)*86400000 AS INTEGER))
+ WHERE scope=old.workspace_cwd AND fact_key=old.key AND state='active';
+ END;
  CREATE TABLE IF NOT EXISTS memory_events(seq INTEGER PRIMARY KEY, fact_id TEXT,actor TEXT,action TEXT,revision TEXT,at_ms INTEGER);
  CREATE TABLE IF NOT EXISTS memory_dirty(agent_id TEXT PRIMARY KEY);
  CREATE TRIGGER IF NOT EXISTS memory_added AFTER INSERT ON memories WHEN new.scope='agent' BEGIN
@@ -181,45 +186,104 @@ impl MemoryStore {
     }
 }
 
+/// Provided by the session controller. This is never parsed from a tool argument.
+#[derive(Debug, Clone)]
+pub struct PreferenceSource {
+    pub message: String,
+    pub received_at_ms: i64,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum PreferenceResult {
+    Created(String),
+    Updated(String),
+    Unchanged(String),
+    Deleted(String),
+    Skipped,
+}
+
 impl MemoryStore {
-    /// Only explicit private preferences from authenticated, unformatted inputs.
-    /// Keep the source key after deletion to suppress delayed/replayed writes.
-    pub fn apply_private_preference(
-        &self,
-        agent: &str,
-        principal: &str,
-        session: &str,
-        message: &str,
-        text: &str,
-    ) -> anyhow::Result<bool> {
-        let input = text.trim().trim_end_matches(['。', '.']);
-        let Some((key, content)) = language_preference(input) else {
-            return Ok(false);
-        };
-        anyhow::ensure!([principal, session, message].iter().all(|s| !s.is_empty()));
-        let scope = format!(
-            "user:{principal}:{}",
-            if agent.is_empty() { "*" } else { agent }
-        );
+    /// The receipt, latest source and private record are committed together.
+    /// Order by input time, not inference completion time across sessions.
+    pub fn commit_preference(
+        &self, agent: &str, principal: &str, session: &str, source: &PreferenceSource,
+        key: &str, value: Option<&str>,
+    ) -> anyhow::Result<PreferenceResult> {
+        use rusqlite::OptionalExtension;
+        use PreferenceResult::*;
+        anyhow::ensure!([agent, principal, session, &source.message, key].iter().all(|s| !s.trim().is_empty()));
+        anyhow::ensure!(!contains_credential_pattern(key) && value.is_none_or(|v|
+            !v.trim().is_empty() && v.len() <= 768 && !contains_credential_pattern(v)));
+        let scope = format!("user:{principal}:{agent}");
         let mut c = self.conn.lock();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let now = now_ms();
-        let revision = blake3::hash(input.as_bytes()).to_hex().to_string();
+        let at = source.received_at_ms;
+        let message = &source.message;
+        let latest: Option<i64> = tx.query_row(
+            "SELECT MAX(at_ms) FROM memory_sources WHERE scope=? AND fact_key=?",
+            params![scope,key], |r|r.get(0))?;
+        if latest.is_some_and(|t| t > at) { return Ok(Skipped); }
+        let old = tx.query_row(
+            "SELECT id,content,updated_at_ms FROM memories WHERE scope='user' AND workspace_cwd=? AND author_id=? AND key=?",
+            params![scope,principal,key], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?))).optional()?;
+        // An independently edited record must not be replaced by a delayed turn.
+        if old.as_ref().is_some_and(|(_,_,time)| *time > at && Some(*time) != latest) { return Ok(Skipped); }
+        let digest = blake3::hash(value.unwrap_or_default().as_bytes()).to_hex().to_string();
         if tx.execute("INSERT OR IGNORE INTO memory_sources(scope,source_kind,principal_id,session_id,client_message_id,source_revision,fact_key,content_digest,state,at_ms)
-            VALUES(?1,'human',?2,?3,?4,1,?5,?6,?7,?8)", params![scope,principal,session,message,key,revision,if content.is_some(){"active"}else{"deleted"},now])?==0{return Ok(false)}
+            VALUES(?1,'human',?2,?3,?4,1,?5,?6,?7,?8)", params![scope,principal,session,message,key,digest,if value.is_some(){"active"}else{"deleted"},at])? == 0 {
+            return Ok(Skipped);
+        }
         tx.execute("UPDATE memory_sources SET state='superseded' WHERE scope=? AND fact_key=? AND state='active' AND NOT(session_id=? AND client_message_id=?)",params![scope,key,session,message])?;
-        let changed = if let Some(value) = content {
-            tx.execute("INSERT INTO memories(id,scope,workspace_cwd,agent_id,author_id,key,content,tags_json,updated_at_ms,tier,learned_at_ms)
-              VALUES(?1,'user',?2,?3,?4,?5,?6,'[]',?7,'profile',?7) ON CONFLICT(scope,workspace_cwd,key) DO UPDATE SET
-              content=excluded.content,updated_at_ms=excluded.updated_at_ms,learned_at_ms=excluded.learned_at_ms
-              WHERE memories.author_id=excluded.author_id AND memories.content<>excluded.content",
-              params![format!("mem_{}",Uuid::new_v4()),scope,agent,principal,key,value,now])?
-        } else {
-            tx.execute("DELETE FROM memories WHERE scope='user' AND workspace_cwd=? AND author_id=? AND key=?",params![scope,principal,key])?
+        let result = match (old, value) {
+            (Some((id,content,_)),Some(v)) if v == content => Unchanged(id),
+            (Some((id,_,_)),Some(v)) => {
+                tx.execute("UPDATE memories SET content=?,updated_at_ms=?,learned_at_ms=? WHERE id=?",params![v,at,at,id])?;
+                Updated(id)
+            }
+            (None,Some(v)) => {
+                let id = format!("mem_{}",Uuid::new_v4());
+                tx.execute("INSERT INTO memories(id,scope,workspace_cwd,agent_id,author_id,key,content,tags_json,updated_at_ms,tier,learned_at_ms)
+                    VALUES(?1,'user',?2,?3,?4,?5,?6,'[]',?7,'profile',?7)",params![id,scope,agent,principal,key,v,at])?;
+                Created(id)
+            }
+            (Some((id,_,_)),None) => {
+                tx.execute("DELETE FROM memories WHERE id=?",params![id])?;
+                Deleted(id)
+            }
+            (None,None) => Skipped,
         };
         tx.commit()?;
-        Ok(changed == 1)
+        Ok(result)
     }
+
+    pub fn apply_private_preference(
+        &self, agent: &str, principal: &str, session: &str, message: &str, text: &str,
+    ) -> anyhow::Result<bool> {
+        let Some((key, content)) = language_preference(text.trim().trim_end_matches(['。', '.'])) else {
+            return Ok(false);
+        };
+        let source = PreferenceSource { message: message.into(), received_at_ms: now_ms() };
+        Ok(matches!(self.commit_preference(agent,principal,session,&source,&key,content.as_deref())?,
+            PreferenceResult::Created(_) | PreferenceResult::Updated(_) | PreferenceResult::Deleted(_)))
+    }
+}
+
+#[test]
+fn newer_preferences_win_and_removed_sources_cannot_resurrect() {
+    use PreferenceResult::*;
+    let d = tempfile::tempdir().unwrap();
+    let m = MemoryStore::open(&d.path().join("test.db")).unwrap();
+    let apply = |session,mid:&str,time,value| m.commit_preference("p","alice",session,
+        &PreferenceSource { message: mid.into(), received_at_ms: time },"preference.work_end",Some(value)).unwrap();
+    let Created(id) = apply("s","a",100,"18:00") else { panic!() };
+    assert_eq!(apply("other","b",300,"19:00"), Updated(id.clone()));
+    assert_eq!(apply("s","c",200,"17:00"), Skipped);
+    assert_eq!(apply("s","d",400,"19:00"), Unchanged(id.clone()));
+    assert_eq!(m.get(&id).unwrap().unwrap().updated_at_ms,300);
+    m.delete(&id).unwrap();
+    assert_eq!(apply("s","later",500,"18:00"),Skipped);
+    assert_eq!(apply("other","b",now_ms()+2,"19:00"),Skipped);
+    assert!(m.get(&id).unwrap().is_none());
 }
 #[test]
 fn private_preference_source_and_tombstone() {
@@ -254,7 +318,7 @@ fn private_preference_source_and_tombstone() {
 
 /// High precision grammar for durable language preferences. No inference from
 /// quoted documents, temporary instructions, code, negations or free text.
-fn language_preference(input: &str) -> Option<(String, Option<String>)> {
+pub fn language_preference(input: &str) -> Option<(String, Option<String>)> {
     let lower = input.to_lowercase();
     for (key, zh, en, ja) in [
         ("weekly_report", "周报", "weekly reports", "週報"),

@@ -6,7 +6,6 @@ use ea_protocol::{
     MemoryFolderView, MemoryRecord, MemoryScope, MemoryTier, TeamContextSummaryView, now_ms,
 };
 use parking_lot::Mutex;
-use regex::Regex;
 use rusqlite::{Connection, params};
 use uuid::Uuid;
 
@@ -14,18 +13,14 @@ const MEMORY_COLUMNS: &str = "id, scope, workspace_cwd, key, content, tags_json,
 
 /// Lightweight credential detector used by imports, tools and promotion paths.
 pub fn contains_credential_pattern(text: &str) -> bool {
-    let patterns = [
+    static PATTERNS: std::sync::LazyLock<regex::RegexSet> = std::sync::LazyLock::new(|| regex::RegexSet::new([
         r"sk-[A-Za-z0-9_-]{20,}",
         r"gh[pousr]_[A-Za-z0-9]{20,}",
         r"AKIA[0-9A-Z]{16}",
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
         r"xox[baprs]-[A-Za-z0-9-]{10,}",
-    ];
-    patterns.iter().any(|pattern| {
-        Regex::new(pattern)
-            .map(|regex| regex.is_match(text))
-            .unwrap_or(false)
-    })
+    ]).expect("credential patterns must be valid"));
+    PATTERNS.is_match(text)
 }
 
 fn scope_str(scope: MemoryScope) -> &'static str {
@@ -112,6 +107,7 @@ pub fn is_placeholder_summary(text: &str) -> bool {
 
 use rusqlite::OptionalExtension;
 mod governance;
+pub use governance::{language_preference, PreferenceResult, PreferenceSource};
 pub struct MemoryStore {
     conn: Mutex<Connection>,
 }
@@ -538,6 +534,15 @@ impl MemoryStore {
         limit: usize,
     ) -> anyhow::Result<Vec<MemoryRecord>> {
         self.search_for_context_unscoped(query, workspace_cwd, None, limit)
+    }
+
+    /// A receipt can refer to an older revision after the user updates a habit.
+    /// Compare both owner and revision inside the deletion statement.
+    pub fn forget_private_revision(&self, principal: &str, id: &str, revision: i64) -> anyhow::Result<bool> {
+        Ok(self.conn.lock().execute(
+            "DELETE FROM memories WHERE id=? AND scope='user' AND author_id=? AND updated_at_ms=?",
+            params![id, principal, revision],
+        )? == 1)
     }
 
     pub fn delete(&self, id: &str) -> anyhow::Result<bool> {

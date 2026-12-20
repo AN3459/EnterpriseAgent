@@ -28,16 +28,18 @@ import { getActiveLocale } from '../i18n/index.js';
 import { createNamedStore } from '../reactive-store/index.js';
 import type { MutableStore } from '../reactive-store/index.js';
 
-export type MemoryReceipt =
-  | { status: 'saved' | 'deleted'; id: string; scope: MemoryScope }
-  | { status: 'denied' | 'review' | 'error' };
+export type MemoryReceipt = { automatic?: boolean } & (
+  | { status: 'saved' | 'updated' | 'unchanged' | 'deleted'; id: string; scope: MemoryScope }
+  | { status: 'denied' | 'review' | 'error' | 'skipped' }
+);
 
 function parseMemoryReceipt(chunk: string): MemoryReceipt | undefined {
   try {
-    const { status, id, scope } = JSON.parse(chunk);
-    if (status === 'denied' || status === 'review' || status === 'error') return { status };
-    if ((status === 'saved' || status === 'deleted') && typeof id === 'string' && id.trim()
-      && ['agent', 'workspace', 'user', 'global'].includes(scope)) return { status, id, scope };
+    const { status, id, scope, automatic } = JSON.parse(chunk);
+    const origin = automatic === true ? { automatic: true } : {};
+    if (['denied', 'review', 'error', 'skipped'].includes(status)) return { status, ...origin };
+    if (['saved', 'updated', 'unchanged', 'deleted'].includes(status) && typeof id === 'string' && id.trim()
+      && ['agent', 'workspace', 'user', 'global'].includes(scope)) return { status, id, scope, ...origin };
   } catch { /* Missing or malformed receipts never imply success. */ }
   return undefined;
 }

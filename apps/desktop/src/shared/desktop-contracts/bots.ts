@@ -309,6 +309,7 @@ export function createBotMethods() {
       learned_at_ms: rpcOptional(rpcNumber()),
     }),
     deleteGrokBotMemory: rpcMethod<{ deleted: boolean }>().args({
+      privateRevision: rpcOptional(rpcNumber()),
       memoryId: nonBlankString,
     }),
     promoteGrokBotMemoriesToTeam: rpcMethod<MemoryRecord>().args({

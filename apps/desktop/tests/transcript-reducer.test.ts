@@ -396,3 +396,19 @@ test('memory receipt survives replay without assistant prose and only binds to i
   assert.equal(turn.tools[1].output, '');
   assert.ok(!JSON.stringify(turn).includes('never persist'));
 });
+
+test('automatic preference updates remain scoped and verifiable after replay', () => {
+  let state = createEmptyTranscriptState('ses_test');
+  const receipt = { automatic: true, status: 'updated', scope: 'user', id: 'mem_7' };
+  for (const event of [
+    ev(1, {type:'turn_started', turn_id:'turn_1', user_prompt:'I now leave work at 7 pm', mode:'execute'}),
+    ev(2, {type:'text_delta',delta:'OK'}),
+    ev(3, {type:'tool_call_started',call_id:'pref',tool_name:'memory_save',args_summary:'key=preference.work_end',is_mutating:true}),
+    ev(4, {type:'tool_output_delta',call_id:'pref',stream:'memory_receipt',chunk:JSON.stringify(receipt)}),
+    ev(5, {type:'turn_completed',turn_id:'turn_1',status:'completed',usage:failedUsage}),
+  ]) state = reduceSessionEvent(state,event);
+  const turn = state.items.find(i => i.kind === 'assistant-turn');
+  assert.ok(turn?.kind === 'assistant-turn');
+  assert.deepEqual(turn.tools[0].memoryReceipt,receipt);
+  assert.equal(turn.text,'OK');
+});
