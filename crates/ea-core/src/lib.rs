@@ -4,6 +4,7 @@ pub mod context;
 mod context_planner;
 mod continuity;
 mod personal_memory;
+mod team_memory;
 mod response_recovery;
 mod task_checkpoint;
 pub mod task_state;

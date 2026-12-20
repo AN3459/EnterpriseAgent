@@ -117,30 +117,23 @@ impl GatewaySessionInputFeed {
         }
     }
 
-    fn revalidate(&self,state:&Arc<GatewayState>,principal:&str)->anyhow::Result<()>{
-            let still_authorized = state
-                .sessions
-                .get(&self.session_id)
-                .map(|h| h.meta.lock().clone())
-                .or_else(|| state.session_store.get(&self.session_id).ok().flatten())
-                .is_some_and(|meta| {
-                    let workspace_ok = meta.department_id.is_none() || WorkspaceResolver(&state).check(&meta);
-                    let dept_ok = state.department_access(&meta, &principal);
-                    let agent_ok = meta.agent_id.as_deref().is_none_or(|aid| {
-                        let caller = state.agent_store.resolve_principal(&principal);
-                        state
-                            .agent_store
-                            .get(aid)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|a| a.is_visible_to_principal(&caller))
-                    });
-                    workspace_ok && dept_ok && agent_ok
+    fn revalidate(&self, state: &Arc<GatewayState>, principal: &str) -> anyhow::Result<SessionMeta> {
+        state.sessions.get(&self.session_id)
+            .map(|h| h.meta.lock().clone())
+            .or_else(|| state.session_store.get(&self.session_id).ok().flatten())
+            .filter(|meta| {
+                let workspace_ok = meta.department_id.is_none() || WorkspaceResolver(state).check(meta);
+                let dept_ok = state.department_access(meta, principal);
+                let agent_ok = meta.agent_id.as_deref().is_none_or(|aid| {
+                    let caller = state.agent_store.resolve_principal(principal);
+                    state.agent_store.get(aid).ok().flatten()
+                        .is_some_and(|a| a.is_visible_to_principal(&caller))
                 });
-
-            anyhow::ensure!(still_authorized,"access_revoked");
-            Ok(())
+                workspace_ok && dept_ok && agent_ok
+            })
+            .ok_or_else(|| anyhow::anyhow!("access_revoked"))
     }
+
     fn principal_id(&self) -> String {
         self.hub
             .lock
@@ -153,12 +146,17 @@ impl GatewaySessionInputFeed {
 }
 
 impl SessionInputFeed for GatewaySessionInputFeed {
-    fn can_teach(&self,agent:&str,caller:&str)->bool{
-        let Some(state)=self.state.upgrade()else{return false};
-        self.revalidate(&state,caller).is_ok() && state.agent_store.get(agent).ok().flatten().is_some_and(|a|{
-            let principal=state.agent_store.resolve_principal(caller);
-            a.kind == ea_protocol::AgentKind::TeamBot && a.can_edit_memory_by(&principal)
-        })
+    fn can_teach(&self, agent: &str, caller: &str) -> bool {
+        let Some(state) = self.state.upgrade() else { return false };
+        let Ok(meta) = self.revalidate(&state, caller) else { return false };
+        !meta.session_id.starts_with("bcw_")
+            && meta.caller_id.as_deref() == Some(caller)
+            && meta.agent_id.as_deref() == Some(agent)
+            && meta.agent_kind == Some(ea_protocol::AgentKind::TeamBot)
+            && state.agent_store.get(agent).ok().flatten().is_some_and(|a| {
+                let principal = state.agent_store.resolve_principal(caller);
+                a.kind == ea_protocol::AgentKind::TeamBot && a.can_edit_memory_by(&principal)
+            })
     }
     fn record_segment(&self,record:ea_core::session::SegmentRecord<'_>)->anyhow::Result<()>{
         let state=self.state.upgrade().ok_or_else(||anyhow::anyhow!("gateway_closed"))?;

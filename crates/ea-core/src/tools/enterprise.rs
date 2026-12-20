@@ -57,6 +57,17 @@ pub(super) fn memory_change(
             MemoryReceipt::Denied => ("MEMORY_LOCKED: private preference not authorized".into(), false),
             _ => ("Private preference processed.".into(), false),
         }
+    } else if env.is_team_bot && (env.is_group_session || env.mode != AgentMode::Execute
+        || !env.llm.conversation_memory_writes() || env.cancel.is_cancelled()
+        || !env.team_write_check.as_ref().is_some_and(|check| check())
+        || !matches!(&env.memory_write_policy, MemoryWritePolicy::TeamBotAdminCoaching { agent_id }
+            if env.agent_id.as_ref() == Some(agent_id))
+        || (save && env.memory_intent != Some("team_coaching")))
+    {
+        receipt = MemoryReceipt::Denied;
+        ("MEMORY_LOCKED: Shared memory is host-managed. No change. Do not retry or save elsewhere. Do not infer an identity or settings problem.".into(), false)
+    } else if save && env.is_team_bot {
+        execute_memory_save(env, args, &mut receipt)
     } else if env.memory_intent != Some(if save { "save" } else { "delete" }) {
         receipt = MemoryReceipt::Denied;
         ("MEMORY_LOCKED: explicit human request required under current memory policy. No change. Do not retry, change scope, save elsewhere or infer an identity mismatch.".into(), false)
@@ -65,7 +76,7 @@ pub(super) fn memory_change(
     } else {
         execute_memory_delete(env, args, &mut receipt)
     };
-    if matches!(receipt, MemoryReceipt::Denied) {
+    if matches!(receipt, MemoryReceipt::Denied) || (env.is_team_bot && save && matches!(receipt, MemoryReceipt::Skipped | MemoryReceipt::Error)) {
         *failure = Some(super::FailureReceipt::MemoryDenied);
     }
     emit_memory_receipt(env, call, receipt);
@@ -304,58 +315,33 @@ fn execute_memory_save(env: &ToolExecEnv, args: &Value, receipt: &mut MemoryRece
             };
         }
         MemoryWritePolicy::TeamBotAdminCoaching { agent_id } => {
-            let tier = match args.get("tier").and_then(|v| v.as_str()) {
-                Some("profile") => MemoryTier::Profile,
-                Some("journal") => MemoryTier::Journal,
-                _ => MemoryTier::Log,
+            use ea_extensions::memory::PreferenceResult;
+            let (Some(actor), Some(version), Some(revise)) = (
+                env.caller_id.as_deref(), args["expected_version"].as_u64(), args["revise"].as_bool()
+            ) else {
+                *receipt = MemoryReceipt::Denied;
+                return ("MEMORY_LOCKED: missing team coaching decision.".into(), false);
             };
-            let tags: Vec<String> = args
-                .get("tags")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(ToString::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let learned_at_ms = args
-                .get("learned_at_ms")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let saved = mem.upsert_detailed(
-                MemoryScope::Agent,
-                None,
-                Some(agent_id.as_str()),
-                env.caller_id.as_deref(),
-                key,
-                content,
-                tags,
-                tier,
-                learned_at_ms,
-            );
-            return match saved {
-                Ok(rec) => {
-                    *receipt = MemoryReceipt::Saved { id: rec.id.clone(), scope: rec.scope };
-                    let prose = mem
-                        .render_deterministic_summary(agent_id)
-                        .unwrap_or_default();
-                    let _ = mem.upsert_team_context_summary(agent_id, &prose, &env.provider.model);
-                    if let Some(notify) = &env.memory_change_notifier {
-                        notify(agent_id);
-                    }
-                    if let Some(notify) = &env.state_change_notifier {
-                        notify(
-                            env.agent_id.as_deref().unwrap_or("*"),
-                            &["memoryFacts", "teamSummary", "memoryDoc"],
-                        );
-                    }
-                    (
-                        format!("Saved authoritative Team Bot memory `{}`.", rec.key),
-                        false,
-                    )
+            let scope = MemoryScope::Agent;
+            *receipt = match mem.commit_coaching(agent_id, actor, version, key, content, revise) {
+                Ok(PreferenceResult::Created(id)) => MemoryReceipt::Saved { id, scope },
+                Ok(PreferenceResult::Updated(id)) => MemoryReceipt::Updated { id, scope },
+                Ok(PreferenceResult::Unchanged(id)) => MemoryReceipt::Unchanged { id, scope },
+                Ok(PreferenceResult::Skipped) => {
+                    *receipt = MemoryReceipt::Skipped;
+                    return ("MEMORY_LOCKED: Team memory changed during evaluation. No write. Check the latest document.".into(), false);
                 }
-                Err(e) => (format!("memory_save error: {e}"), false),
+                _ => return ("memory_save error: team storage unavailable".into(), false),
             };
+            if !matches!(receipt, MemoryReceipt::Unchanged { .. }) {
+                if let Some(notify) = &env.memory_change_notifier {
+                    notify(agent_id);
+                }
+                if let Some(notify) = &env.state_change_notifier {
+                    notify(agent_id, &["memoryFacts", "teamSummary", "memoryDoc"]);
+                }
+            }
+            return (format!("Verified Team Bot memory `{key}` in MEMORY.md."), false);
         }
         MemoryWritePolicy::PersonalOwner => {}
     }

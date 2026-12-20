@@ -1411,31 +1411,6 @@ fn estimate_msg_tokens(msg: &LlmMessage) -> u32 {
     u32::try_from(chars.max(4)).unwrap_or(u32::MAX)
 }
 
-/// Prepare a normal, policy-checked tool call if no coaching tool ran.
-pub fn admin_coaching_call(prompt: &str, turn_id: &str) -> Option<ea_llm::ToolCallSpec> {
-    let text = prompt.trim();
-    if text.chars().count() < 12
-        || ea_extensions::memory::contains_credential_pattern(text)
-        || text.contains(['?', '？', '\n'])
-        || !["记住：","记住:", "请记住：","remember:", "覚えてください："]
-            .iter().any(|prefix| text.to_ascii_lowercase().starts_with(prefix))
-    {
-        return None;
-    }
-    let mut hash = 0u64;
-    for b in text.as_bytes() {
-        hash = hash.wrapping_mul(1099511628211).wrapping_add(u64::from(*b));
-    }
-    let key = format!("coaching_{hash:016x}");
-    let content: String = text.chars().take(1000).collect();
-    Some(ea_llm::ToolCallSpec {
-        id: format!("coaching_{turn_id}"),
-        name: "memory_save".into(),
-        arguments: json!({"scope":"agent", "key":key, "content":content,
-            "tier":"profile","tags":["admin_coaching"]}).to_string(),
-    })
-}
-
 pub async fn maybe_compact_history(
     force: bool,
     bootstrap: &str,

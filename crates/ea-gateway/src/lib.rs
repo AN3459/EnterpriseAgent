@@ -6137,6 +6137,8 @@ mod tests {
             llm.clone(),
         )
         .unwrap();
+        // This scripted peer only implements the main coding conversation.
+        state.config.write().provider = ProviderConfig::mock_default();
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

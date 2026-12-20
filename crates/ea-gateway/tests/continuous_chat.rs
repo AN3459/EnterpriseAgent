@@ -542,6 +542,7 @@ async fn mutating_tool_pauses_before_execution_when_new_user_input_is_pending() 
         task: None,
         memory_intent: None,
         preference_source: None,
+        team_write_check: None,
         session_id: "s1".into(),
         turn_id: "t1".into(),
         agent_id: None,

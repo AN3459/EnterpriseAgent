@@ -106,6 +106,69 @@ impl MemoryStore {
         Ok(doc)
     }
 
+    /// Apply a single lesson against the exact snapshot used for classification.
+    /// A stale decision cannot undo a later edit or resurrect a deleted rule.
+    pub fn commit_coaching(
+        &self,
+        agent: &str,
+        actor: &str,
+        expected_version: u64,
+        key: &str,
+        content: &str,
+        revise: bool,
+    ) -> anyhow::Result<PreferenceResult> {
+        use PreferenceResult::*;
+        anyhow::ensure!(!agent.is_empty() && !actor.is_empty() && !key.is_empty());
+        anyhow::ensure!(
+            !content.is_empty()
+                && !contains_credential_pattern(content)
+                && !contains_credential_pattern(key)
+        );
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let before = load(&tx, agent, None)?;
+        if before.version != expected_version {
+            return Ok(Skipped);
+        }
+        let manual: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_memory_summaries WHERE agent_id=? AND summary_model='markdown')",
+            [agent], |row| row.get(0))?;
+        let now = now_ms();
+        let outcome = if let Some(r) = before.records.iter().find(|r| r.key == key) {
+            if !r.tags.iter().any(|t| t == "admin_coaching") {
+                return Ok(Skipped);
+            }
+            if r.content == content {
+                return Ok(Unchanged(r.id.clone()));
+            }
+            if !revise {
+                return Ok(Skipped);
+            }
+            tx.execute(
+                "UPDATE memories SET content=?,author_id=?,updated_at_ms=? WHERE id=?",
+                params![content, actor, now.max(r.updated_at_ms + 1), r.id],
+            )?;
+            Updated(r.id.clone())
+        } else {
+            if revise {
+                return Ok(Skipped);
+            }
+            let id = format!("mem_{}", Uuid::new_v4());
+            tx.execute("INSERT INTO memories (id,scope,workspace_cwd,agent_id,author_id,key,content,tags_json,updated_at_ms,tier,learned_at_ms)
+                        VALUES (?1,'agent',?2,?3,?4,?5,?6,?7,?8,'profile',?8)",
+                params![id, format!("agent:{agent}"), agent, actor, key, content, r#"["admin_coaching"]"#, now])?;
+            Created(id)
+        };
+        if manual {
+            Self::write_team_context_summary(&tx, agent, &before.summary, "markdown", now)?;
+        } else {
+            let prose = Self::render_deterministic_summary_on(&tx, agent)?;
+            Self::write_team_context_summary(&tx, agent, &prose, "deterministic-v1", now)?;
+        }
+        tx.commit()?;
+        Ok(outcome)
+    }
+
     /// Check the version and apply both sections in one SQLite transaction.
     /// None means that another writer changed the document.
     pub fn sync_memory_document(
@@ -281,4 +344,49 @@ fn document_preserves_full_scope_and_rolls_back_both_sections() {
     assert_eq!(full.records, after.records);
     assert_eq!(full.version, after.version);
     assert_eq!(after.summary, "Hand-written summary");
+}
+
+#[test]
+fn coaching_preserves_manual_content_and_rejects_stale_changes() {
+    use PreferenceResult::*;
+    let dir = tempfile::tempdir().unwrap();
+    let store = MemoryStore::open(&dir.path().join("memory.db")).unwrap();
+    let bot = "oss";
+    store
+        .upsert_with_agent(
+            MemoryScope::Agent,
+            None,
+            Some(bot),
+            Some("admin"),
+            "manual",
+            "Template",
+            vec![],
+        )
+        .unwrap();
+    store
+        .upsert_team_context_summary(bot, "Manual summary", "markdown")
+        .unwrap();
+    let doc = || store.memory_document(bot, None).unwrap();
+    let write = |version, key, text, revise| {
+        store
+            .commit_coaching(bot, "alice", version, key, text, revise)
+            .unwrap()
+    };
+    let initial = doc().version;
+    assert_eq!(write(initial, "manual", "change", true), Skipped);
+    let Created(id) = write(initial, "rule", "First rule", false) else {
+        panic!()
+    };
+    let v = doc().version;
+    assert_eq!(write(v, "rule", "First rule", false), Unchanged(id.clone()));
+    assert_eq!(doc().version, v);
+    assert_eq!(write(initial, "rule", "stale", true), Skipped);
+    assert_eq!(write(v, "rule", "New rule", true), Updated(id.clone()));
+    assert_eq!(doc().summary, "Manual summary");
+    let latest = doc().version;
+    store.delete(&id).unwrap();
+    assert_eq!(write(latest, "rule", "stale", true), Skipped);
+    assert_eq!(write(doc().version, "rule", "stale", true), Skipped);
+    assert_eq!(doc().records.len(), 1);
+    assert_eq!(doc().records[0].content, "Template");
 }

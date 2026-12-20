@@ -126,6 +126,8 @@ pub type GitPushAuthzFn =
 pub mod computer;
 pub struct ToolExecEnv {
     pub task: Option<crate::task_state::Handle>,
+    /// Revalidate administrator access after any hook or approval wait.
+    pub team_write_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub memory_intent: Option<&'static str>,
     /// Only populated for controller-created, private preference operations.
     pub preference_source: Option<ea_extensions::memory::PreferenceSource>,
@@ -685,6 +687,7 @@ pub(crate) mod tests {
             task: None,
             memory_intent: Some("save"),
             preference_source: None,
+            team_write_check: None,
             session_id: "sess_test".to_string(),
             turn_id: "turn_test".to_string(),
             agent_id: Some("agt_test".to_string()),

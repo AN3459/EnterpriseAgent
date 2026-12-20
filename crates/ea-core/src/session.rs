@@ -63,6 +63,13 @@ pub struct PendingUserInput {
     pub author: Option<MessageAuthor>,
 }
 
+impl PendingUserInput {
+    fn plain_human(&self, caller: &Option<String>) -> bool {
+        matches!(&self.author, Some(MessageAuthor::Human { principal_id, .. }) if Some(principal_id) == caller.as_ref())
+            && self.attachments.is_empty() && self.uploading_attachments.is_empty() && self.failed_attachments.is_empty()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NewlyReadyAttachment {
     pub client_message_id: String,
@@ -1644,12 +1651,30 @@ async fn run_session_actor(
                 let mut auto_source = (plain_human && auto_enabled()).then(|| ea_extensions::memory::PreferenceSource {
                     message: initial_client_turn_id.clone().unwrap_or_else(||sub.id.clone()), received_at_ms,
                 });
-                let authorized_intent=||llm.conversation_memory_writes() && match &memory_write_policy{
-                    ea_protocol::MemoryWritePolicy::TeamBotAdminCoaching{agent_id}=>direct && owner_matches && !is_group_session && input_feed.as_ref().is_some_and(|feed|feed.can_teach(agent_id,turn_caller_id.as_deref().unwrap_or(""))),
-                    ea_protocol::MemoryWritePolicy::PersonalOwner=>direct,
-                    _=>false,
+                use crate::team_memory::Status as Learning;
+                use ea_protocol::MemoryWritePolicy;
+                let team = agent_profile.as_ref().is_some_and(|a| a.kind == AgentKind::TeamBot);
+                // Re-read the current role for each direct turn, including sessions
+                // opened before a promotion or revocation. The gateway checks the
+                // authenticated owner, bot, department and worker status.
+                let team_write_check = if team && direct && owner_matches && !is_group_session
+                    && let (Some(feed), Some(agent), Some(caller)) = (&input_feed, &agent_id_snap, &turn_caller_id)
+                {
+                    let (feed, agent, caller) = (feed.clone(), agent.clone(), caller.clone());
+                    Some(Arc::new(move || feed.can_teach(&agent, &caller)) as Arc<dyn Fn() -> bool + Send + Sync>)
+                } else { None };
+                let authorized_intent = || llm.conversation_memory_writes() && if team {
+                    team_write_check.as_ref().is_some_and(|check| check())
+                } else {
+                    direct && matches!(memory_write_policy, MemoryWritePolicy::PersonalOwner)
                 };
-                let mut team_save_attempted = false;
+                let new_lesson = |plain: bool| {
+                    if plain && team && direct && owner_matches && !is_group_session
+                        && mode == AgentMode::Execute && run.recovery_revision().is_none()
+                        && team_write_check.is_some() && tools_schema.iter().any(|t| t.name == "memory_save")
+                    { Learning::Pending } else { Learning::Skipped }
+                };
+                let mut learning = new_lesson(plain_human);
                 let mut confirmation_saved = false;
                 let mut source_text=if direct{prompt.as_str().to_owned()}else{String::new()};
                 let mut preferences = auto_source.as_ref().map(|_| crate::personal_memory::Preferences::parse(&source_text)).unwrap_or_default();
@@ -1691,6 +1716,7 @@ async fn run_session_actor(
                         task: task.clone(),
                         memory_intent,
                         preference_source,
+                        team_write_check: team_write_check.clone(),
                         session_id: session_id.clone(),
                         turn_id: turn_id.clone(),
                         agent_id,
@@ -1720,7 +1746,13 @@ async fn run_session_actor(
                         notify_sink: notify_sink.clone(),
                         explicit_notified: explicit_notified.clone(),
                         memory_agent_id: memory_agent_id.clone(),
-                        memory_write_policy: memory_write_policy.clone(),
+                        // Limit a refreshed grant to a single host-generated
+                        // memory call. Other capabilities retain their own policy.
+                        memory_write_policy: if team && matches!(memory_intent, Some("team_coaching" | "delete")) {
+                            MemoryWritePolicy::TeamBotAdminCoaching { agent_id: agent_id_snap.clone().unwrap_or_default() }
+                        } else {
+                            memory_write_policy.clone()
+                        },
                         memory_change_notifier: memory_change_notifier.clone(),
                         state_change_notifier: state_change_notifier.clone(),
                         hooks: hooks.clone(),
@@ -1811,6 +1843,7 @@ async fn run_session_actor(
                     // Drain any mid-turn Steer interjections safely before next LLM step.
                     let steers = drain_formatted(&interjections, std::convert::identity);
                     for s in steers {
+                        learning = Learning::Skipped;
                         progress.new_input();
                         recovery.reset_step();
                         event_writer.emit(SessionEvent::Interjected {
@@ -1841,7 +1874,7 @@ async fn run_session_actor(
                             if !batch.inputs.is_empty() {
                                 if direct{
                                     confirmation_saved = false;
-                                    team_save_attempted = false;
+                                    learning = new_lesson(batch.inputs.last().is_some_and(|i| i.plain_human(&turn_caller_id)));
                                     corrected = true;
                                     (source_text, auto_source, preferences) = crate::personal_memory::latest_input(
                                         &batch.inputs, turn_caller_id.as_deref(), auto_enabled());
@@ -1890,6 +1923,28 @@ async fn run_session_actor(
                         .read()
                         .clone()
                         .or_else(|| agent_profile.clone());
+                    // One tool-free decision per eligible message. Never delay
+                    // a correction while an older decision is still in flight.
+                    let mut coaching = None;
+                    if learning == Learning::Pending {
+                        learning = Learning::Skipped;
+                        if current_mode == AgentMode::Execute && let Some(feed) = &input_feed
+                        {
+                            let mut generation = feed.subscribe_generation();
+                            let env = make_env(current_mode, current_agent_profile.as_ref(), None, None);
+                            let decision = tokio::select! {
+                                _ = cancel.cancelled() => { end_status = TurnEndStatus::Interrupted; break; }
+                                _ = generation.changed() => { continue; }
+                                decision = run.scope(crate::team_memory::classify(&env, &source_text)) => decision,
+                            };
+                            if feed.has_pending() { continue; }
+                            match decision {
+                                Ok(call) => coaching = call,
+                                Err(()) => learning = Learning::Unavailable,
+                            }
+                        }
+                    }
+                    let coaching_call = coaching.is_some();
                     let mut assembled = crate::context::assemble_messages_with_system_prompt(
                         &system_prompt,
                         &bootstrap,
@@ -1970,7 +2025,9 @@ async fn run_session_actor(
                     // Request-local guidance belongs on the retained tail, never
                     // in user history, a future summary, or a tool call's arguments.
                     if let Some(LlmMessage::Tool { content, .. } | LlmMessage::User { content, .. }) = assembled.last_mut() {
-                        if confirmation_saved {
+                        if team {
+                            content.push_str(&format!("\n<system-reminder>{}</system-reminder>", learning.reminder()));
+                        } else if confirmation_saved {
                             content.push_str("\n<system-reminder>The confirmed previous human statement was saved verbatim in one private user memory. Acknowledge that receipt. Do not call another tool or infer reminders or calendar rules.</system-reminder>");
                         } else if preferences.pending() && auto_enabled() {
                             content.push_str("\n<system-reminder>The host will evaluate personal preference changes after a successful turn. Acknowledge naturally. Do not ask for confirmation, call memory tools, claim persistence, schedule anything or infer extra rules. Current direct corrections supersede prior memory.</system-reminder>");
@@ -2100,7 +2157,7 @@ async fn run_session_actor(
                         dialogue.lock().confirmed_preference(&turn_id, turn_caller_id.as_deref().unwrap_or_default())
                     } else { None };
                     let confirming = confirmation.is_some();
-                    let llm_res = if let Some(call) = confirmation {
+                    let llm_res = if let Some(call) = confirmation.or(coaching) {
                         drop(chunk_tx);
                         Ok(ea_llm::LlmResponse {
                             content: String::new(), reasoning_content: None,
@@ -2248,7 +2305,7 @@ async fn run_session_actor(
                             if !batch.inputs.is_empty() {
                                 if direct{
                                     confirmation_saved = false;
-                                    team_save_attempted = false;
+                                    learning = new_lesson(batch.inputs.last().is_some_and(|i| i.plain_human(&turn_caller_id)));
                                     corrected = true;
                                     (source_text, auto_source, preferences) = crate::personal_memory::latest_input(
                                         &batch.inputs, turn_caller_id.as_deref(), auto_enabled());
@@ -2271,8 +2328,13 @@ async fn run_session_actor(
                         break;
                     }
 
-                    team_save_attempted |= calls.iter().any(|call| call.name == "memory_save");
-                    let intent = if confirming { Some("save") } else if preferences.pending() && auto_enabled() {
+                    let intent = if coaching_call {
+                        Some("team_coaching")
+                    } else if team {
+                        calls.iter().any(|c| c.name == "memory_delete")
+                            .then(|| crate::context::memory_intent(&source_text)).flatten()
+                            .filter(|intent| *intent == "delete")
+                    } else if confirming { Some("save") } else if preferences.pending() && auto_enabled() {
                         None
                     } else {
                         crate::context::memory_intent(&source_text)
@@ -2318,6 +2380,9 @@ async fn run_session_actor(
                         };
                         workspace_touched |= result.modified_files;
                         let is_err=result.failed();
+                        if coaching_call {
+                            learning = if is_err { Learning::Failed } else { Learning::Saved };
+                        }
                         if confirming && !is_err {
                             confirmation_saved = true;
                         }
@@ -2483,21 +2548,6 @@ async fn run_session_actor(
                             run.scope(execute_tool_batch(env, calls)).await;
                         }
                     }
-                }
-                // The deterministic coaching fallback must never duplicate an actual
-                // tool call or override a policy/hook denial.
-                let final_mode = meta.lock().mode;
-                if matches!(end_status, TurnEndStatus::Completed)
-                    && matches!(memory_write_policy, ea_protocol::MemoryWritePolicy::TeamBotAdminCoaching { .. })
-                    && !team_save_attempted && !cancel.is_cancelled()
-                    && final_mode == AgentMode::Execute && authorized_intent()
-                    && tools_schema.iter().any(|t| t.name == "memory_save")
-                    && crate::context::memory_intent(&source_text) == Some("save")
-                    && let Some(call) = crate::context::admin_coaching_call(&source_text, &turn_id)
-                {
-                    let profile = live_agent_profile.read().clone().or_else(|| agent_profile.clone());
-                    let env = make_env(final_mode, profile.as_ref(), Some("save"), None);
-                    run.scope(execute_tool_batch(env, vec![call])).await;
                 }
                 if matches!(end_status, TurnEndStatus::Completed) && meta.lock().department_id.is_none()
                     && turn_started_at.elapsed() >= std::time::Duration::from_secs(15)
