@@ -95,8 +95,8 @@ async fn member_private_dm_isolation_viewer_projection_and_clone_e2e() {
     let state = mock_state(data.path());
     let (client, base) = start_server(state).await;
 
-    let alice_sess = session_for(&client, &base, "agt_team_sec_fixer", ALICE).await;
-    let bob_sess = session_for(&client, &base, "agt_team_sec_fixer", BOB).await;
+    let alice_sess = session_for(&client, &base, "agt_team_secops", ALICE).await;
+    let bob_sess = session_for(&client, &base, "agt_team_secops", BOB).await;
 
     let alice_list: Vec<SessionMeta> = client
         .get(format!("{base}/api/sessions"))
@@ -117,7 +117,7 @@ async fn member_private_dm_isolation_viewer_projection_and_clone_e2e() {
         .header(ALICE.0, ALICE.1)
         .send().await.unwrap().json().await.unwrap();
     assert_eq!(
-        alice_agents.iter().find(|a| a.id == "agt_team_sec_fixer").unwrap()
+        alice_agents.iter().find(|a| a.id == "agt_team_secops").unwrap()
             .viewer_session_id.as_deref(),
         Some(alice_sess.session_id.as_str())
     );
@@ -126,13 +126,13 @@ async fn member_private_dm_isolation_viewer_projection_and_clone_e2e() {
         .header(BOB.0, BOB.1)
         .send().await.unwrap().json().await.unwrap();
     assert_eq!(
-        bob_agents.iter().find(|a| a.id == "agt_team_sec_fixer").unwrap()
+        bob_agents.iter().find(|a| a.id == "agt_team_secops").unwrap()
             .viewer_session_id.as_deref(),
         Some(bob_sess.session_id.as_str())
     );
 
     let _: Value = client
-        .post(format!("{base}/api/agents/agt_team_sec_fixer/secrets"))
+        .post(format!("{base}/api/agents/agt_team_secops/secrets"))
         .header(ALICE.0, ALICE.1)
         .json(&json!({
             "name": "slack-token", "description": "source",
@@ -142,7 +142,7 @@ async fn member_private_dm_isolation_viewer_projection_and_clone_e2e() {
         .send().await.unwrap().json().await.unwrap();
 
     client
-        .patch(format!("{base}/api/agents/agt_team_sec_fixer"))
+        .patch(format!("{base}/api/agents/agt_team_secops"))
         .header(ALICE.0, ALICE.1)
         .json(&json!({
             "visibility": "restricted",
@@ -156,12 +156,12 @@ async fn member_private_dm_isolation_viewer_projection_and_clone_e2e() {
         .header(BOB.0, BOB.1)
         .send().await.unwrap().json().await.unwrap();
     assert_eq!(
-        bob_agents.iter().find(|a| a.id == "agt_team_sec_fixer").unwrap().viewer_role,
+        bob_agents.iter().find(|a| a.id == "agt_team_secops").unwrap().viewer_role,
         Some(ea_protocol::BotAccessRole::Viewer)
     );
 
     let viewer_sess: SessionMeta = client
-        .post(format!("{base}/api/agents/agt_team_sec_fixer/sessions"))
+        .post(format!("{base}/api/agents/agt_team_secops/sessions"))
         .header(BOB.0, BOB.1)
         .json(&json!({ "mode": "execute" }))
         .send().await.unwrap().json().await.unwrap();
@@ -177,7 +177,7 @@ async fn member_private_dm_isolation_viewer_projection_and_clone_e2e() {
     assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
 
     let clone: Value = client
-        .post(format!("{base}/api/agents/agt_team_sec_fixer/clone"))
+        .post(format!("{base}/api/agents/agt_team_secops/clone"))
         .header(BOB.0, BOB.1)
         .json(&json!({ "name": "Bob Copy", "handle": "bob-copy" }))
         .send().await.unwrap().json().await.unwrap();
@@ -198,7 +198,7 @@ async fn task_threads_from_message_independent_blocking_and_retention_e2e() {
     let state = mock_state(data.path());
     let (client, base) = start_server(state.clone()).await;
 
-    let parent = session_for(&client, &base, "agt_team_sec_fixer", ALICE).await;
+    let parent = session_for(&client, &base, "agt_team_secops", ALICE).await;
     submit(&client, &base, &parent.session_id, ALICE, json!({
         "type": "user_turn", "prompt": "[TEST_GROUP_SEC_CHECK] parent message"
     })).await;
@@ -209,7 +209,7 @@ async fn task_threads_from_message_independent_blocking_and_retention_e2e() {
     }).unwrap();
 
     let task: AgentTaskView = client
-        .post(format!("{base}/api/agents/agt_team_sec_fixer/tasks"))
+        .post(format!("{base}/api/agents/agt_team_secops/tasks"))
         .header(ALICE.0, ALICE.1)
         .json(&json!({
             "parent_session_id": parent.session_id,
@@ -221,24 +221,24 @@ async fn task_threads_from_message_independent_blocking_and_retention_e2e() {
     assert!(task.source_quote.unwrap_or_default().contains("parent message"));
 
     let pinned: AgentTaskView = client
-        .patch(format!("{base}/api/agents/agt_team_sec_fixer/tasks/{}", task.task_id))
+        .patch(format!("{base}/api/agents/agt_team_secops/tasks/{}", task.task_id))
         .header(ALICE.0, ALICE.1)
         .json(&json!({ "pinned": true }))
         .send().await.unwrap().json().await.unwrap();
     assert!(pinned.pinned_at_ms.is_some());
     let done: AgentTaskView = client
-        .patch(format!("{base}/api/agents/agt_team_sec_fixer/tasks/{}", task.task_id))
+        .patch(format!("{base}/api/agents/agt_team_secops/tasks/{}", task.task_id))
         .header(ALICE.0, ALICE.1)
         .json(&json!({ "status": "done" }))
         .send().await.unwrap().json().await.unwrap();
     assert_eq!(done.status, "done");
     let hidden: Vec<AgentTaskView> = client
-        .get(format!("{base}/api/agents/agt_team_sec_fixer/tasks"))
+        .get(format!("{base}/api/agents/agt_team_secops/tasks"))
         .header(ALICE.0, ALICE.1)
         .send().await.unwrap().json().await.unwrap();
     assert!(!hidden.iter().any(|t| t.task_id == task.task_id));
     let recent: Vec<AgentTaskView> = client
-        .get(format!("{base}/api/agents/agt_team_sec_fixer/tasks?include_recently_done=true"))
+        .get(format!("{base}/api/agents/agt_team_secops/tasks?include_recently_done=true"))
         .header(ALICE.0, ALICE.1)
         .send().await.unwrap().json().await.unwrap();
     assert!(recent.iter().any(|t| t.task_id == task.task_id));
@@ -250,13 +250,13 @@ async fn task_threads_from_message_independent_blocking_and_retention_e2e() {
         ).unwrap();
     }
     let old: Vec<AgentTaskView> = client
-        .get(format!("{base}/api/agents/agt_team_sec_fixer/tasks?include_recently_done=true"))
+        .get(format!("{base}/api/agents/agt_team_secops/tasks?include_recently_done=true"))
         .header(ALICE.0, ALICE.1)
         .send().await.unwrap().json().await.unwrap();
     assert!(!old.iter().any(|t| t.task_id == task.task_id));
 
     let alice_task: AgentTaskView = client
-        .post(format!("{base}/api/agents/agt_team_sec_fixer/tasks"))
+        .post(format!("{base}/api/agents/agt_team_secops/tasks"))
         .header(ALICE.0, ALICE.1)
         .json(&json!({ "title": "Alice blocked" }))
         .send().await.unwrap().json().await.unwrap();
@@ -269,7 +269,7 @@ async fn task_threads_from_message_independent_blocking_and_retention_e2e() {
     let mut blocked = false;
     for _ in 0..60 {
         let rows: Vec<AgentTaskView> = client
-            .get(format!("{base}/api/agents/agt_team_sec_fixer/tasks"))
+            .get(format!("{base}/api/agents/agt_team_secops/tasks"))
             .header(ALICE.0, ALICE.1)
             .send().await.unwrap().json().await.unwrap();
         if rows.iter().any(|t| t.task_id == alice_task.task_id && t.runtime_state == "blocked") {
@@ -281,7 +281,7 @@ async fn task_threads_from_message_independent_blocking_and_retention_e2e() {
     assert!(blocked, "Alice task must be blocked on its own approval");
 
     let bob_task: AgentTaskView = client
-        .post(format!("{base}/api/agents/agt_team_sec_fixer/tasks"))
+        .post(format!("{base}/api/agents/agt_team_secops/tasks"))
         .header(BOB.0, BOB.1)
         .json(&json!({
             "title": "Bob independent",
@@ -290,7 +290,7 @@ async fn task_threads_from_message_independent_blocking_and_retention_e2e() {
         .send().await.unwrap().json().await.unwrap();
     tokio::time::sleep(Duration::from_millis(400)).await;
     let bob_rows: Vec<AgentTaskView> = client
-        .get(format!("{base}/api/agents/agt_team_sec_fixer/tasks"))
+        .get(format!("{base}/api/agents/agt_team_secops/tasks"))
         .header(BOB.0, BOB.1)
         .send().await.unwrap().json().await.unwrap();
     assert_ne!(
@@ -299,7 +299,7 @@ async fn task_threads_from_message_independent_blocking_and_retention_e2e() {
     );
 
     let work: AgentWorkSnapshot = client
-        .get(format!("{base}/api/agents/agt_team_sec_fixer/work"))
+        .get(format!("{base}/api/agents/agt_team_secops/work"))
         .header(ALICE.0, ALICE.1)
         .send().await.unwrap().json().await.unwrap();
     assert!(work.tasks.iter().any(|t| t.task_id == alice_task.task_id));
@@ -327,29 +327,29 @@ async fn team_learning_review_queue_blocks_unapproved_memory_poisoning_e2e() {
     let promoted: Value = client
         .post(format!("{base}/api/memories/{}/promote", memory.id))
         .header(BOB.0, BOB.1)
-        .json(&json!({ "agent_id": "agt_team_sec_fixer" }))
+        .json(&json!({ "agent_id": "agt_team_secops" }))
         .send().await.unwrap().json().await.unwrap();
     assert!(promoted.get("pending_review").is_some());
 
-    let effective = state.memory_store.list_for_context(None, Some("agt_team_sec_fixer"), None, 100).unwrap();
+    let effective = state.memory_store.list_for_context(None, Some("agt_team_secops"), None, 100).unwrap();
     assert!(!effective.iter().any(|m| m.key == "security-rule"));
     let pending: Vec<TeamReviewItem> = client
-        .get(format!("{base}/api/agents/agt_team_sec_fixer/reviews?status=pending"))
+        .get(format!("{base}/api/agents/agt_team_secops/reviews?status=pending"))
         .header(ALICE.0, ALICE.1)
         .send().await.unwrap().json().await.unwrap();
     let item = pending.iter().find(|i| i.key_or_name == "security-rule").unwrap();
     assert_eq!(item.proposer_id.as_deref(), Some("usr_bob"));
 
     let resolved: TeamReviewItem = client
-        .post(format!("{base}/api/agents/agt_team_sec_fixer/reviews/{}/resolve", item.id))
+        .post(format!("{base}/api/agents/agt_team_secops/reviews/{}/resolve", item.id))
         .header(ALICE.0, ALICE.1)
         .json(&json!({ "decision": "approve", "note": "reviewed" }))
         .send().await.unwrap().json().await.unwrap();
     assert_eq!(resolved.status, "approved");
-    let effective = state.memory_store.list_for_context(None, Some("agt_team_sec_fixer"), None, 100).unwrap();
+    let effective = state.memory_store.list_for_context(None, Some("agt_team_secops"), None, 100).unwrap();
     assert!(effective.iter().any(|m| m.key == "security-rule"));
     let approved: Vec<TeamReviewItem> = client
-        .get(format!("{base}/api/agents/agt_team_sec_fixer/reviews?status=approved"))
+        .get(format!("{base}/api/agents/agt_team_secops/reviews?status=approved"))
         .header(ALICE.0, ALICE.1)
         .send().await.unwrap().json().await.unwrap();
     assert!(approved.iter().any(|i| i.id == item.id));
@@ -419,8 +419,8 @@ async fn group_room_incremental_is_self_context_reply_routing_and_member_cancel_
 
     let group_body = json!({
         "name": "Completion Group",
-        "member_agent_ids": ["agt_team_sec_fixer", "agt_team_release_steward"],
-        "primary_agent_id": "agt_team_release_steward",
+        "member_agent_ids": ["agt_team_secops", "agt_team_sre_ops"],
+        "primary_agent_id": "agt_team_sre_ops",
         "human_member_ids": ["usr_alice", "usr_bob"],
         "client_nonce": "group-nonce-1"
     });
@@ -467,7 +467,7 @@ async fn group_room_incremental_is_self_context_reply_routing_and_member_cancel_
         .header(BOB.0, BOB.1)
         .json(&json!({
             "member_agent_ids": [
-                "agt_team_sec_fixer", "agt_team_release_steward", third.id
+                "agt_team_secops", "agt_team_sre_ops", third.id
             ]
         }))
         .send().await.unwrap().json().await.unwrap();
@@ -475,7 +475,7 @@ async fn group_room_incremental_is_self_context_reply_routing_and_member_cancel_
     let remove_denied = client
         .put(format!("{base}/api/groups/{}/members", group.id))
         .header(BOB.0, BOB.1)
-        .json(&json!({ "member_agent_ids": ["agt_team_sec_fixer"] }))
+        .json(&json!({ "member_agent_ids": ["agt_team_secops"] }))
         .send().await.unwrap();
     assert_eq!(remove_denied.status(), reqwest::StatusCode::FORBIDDEN);
 
@@ -488,7 +488,7 @@ async fn group_room_incremental_is_self_context_reply_routing_and_member_cancel_
 
     let first = json!({
         "type": "user_turn",
-        "prompt": "@sec-fixer [TURN1] inspect dependency graph",
+        "prompt": "@secops [TURN1] inspect dependency graph",
         "author": { "kind": "human", "principal_id": "usr_alice", "display_name": "Alice Chen" },
         "client_turn_id": "group-msg-dedupe-1"
     });
@@ -500,7 +500,7 @@ async fn group_room_incremental_is_self_context_reply_routing_and_member_cancel_
         1
     );
     let reply_seq = events.iter().find_map(|e| {
-        matches!(&e.msg, EventMsg::TextDelta { speaker: Some(MessageAuthor::Agent { agent_id, .. }), .. } if agent_id == "agt_team_sec_fixer")
+        matches!(&e.msg, EventMsg::TextDelta { speaker: Some(MessageAuthor::Agent { agent_id, .. }), .. } if agent_id == "agt_team_secops")
             .then_some(e.seq)
     }).unwrap();
 
@@ -512,20 +512,20 @@ async fn group_room_incremental_is_self_context_reply_routing_and_member_cancel_
     })).await;
     let events = wait_for_gturn(data.path(), &room.session_id, 2).await;
     let reply_turn_start = events.iter().filter(|e| matches!(&e.msg, EventMsg::TurnCompleted { turn_id, .. } if turn_id.starts_with("gturn_"))).nth(1).map(|e| e.seq).unwrap_or(u64::MAX);
-    assert!(events.iter().any(|e| e.seq < reply_turn_start && matches!(&e.msg, EventMsg::TextDelta { speaker: Some(MessageAuthor::Agent { agent_id, .. }), .. } if agent_id == "agt_team_sec_fixer")));
+    assert!(events.iter().any(|e| e.seq < reply_turn_start && matches!(&e.msg, EventMsg::TextDelta { speaker: Some(MessageAuthor::Agent { agent_id, .. }), .. } if agent_id == "agt_team_secops")));
     let captured = prompts.lock().await.clone();
     let context_prompt = captured.iter().find(|p| p.contains("<room_shared_context") && p.contains("[TURN2]")).expect("context prompt");
     assert!(context_prompt.contains("is_self=\"true\""));
-    assert!(context_prompt.contains("speaker_name=\"@sec-fixer\""));
+    assert!(context_prompt.contains("speaker_name=\"@secops\""));
     assert!(context_prompt.contains("BOT_A_FIRST_REPLY"));
 
     submit(&client, &base, &room.session_id, BOB, json!({
         "type": "user_turn",
-        "prompt": "@release-steward [TURN3] release notes",
+        "prompt": "@sre-ops [TURN3] release notes",
         "author": { "kind": "human", "principal_id": "usr_bob", "display_name": "Bob Wu" }
     })).await;
     let events = wait_for_gturn(data.path(), &room.session_id, 3).await;
-    assert!(events.iter().any(|e| matches!(&e.msg, EventMsg::TextDelta { speaker: Some(MessageAuthor::Agent { agent_id, .. }), .. } if agent_id == "agt_team_release_steward")));
+    assert!(events.iter().any(|e| matches!(&e.msg, EventMsg::TextDelta { speaker: Some(MessageAuthor::Agent { agent_id, .. }), .. } if agent_id == "agt_team_sre_ops")));
     let captured = prompts.lock().await.clone();
     let bot_b_context = captured
         .iter()
@@ -536,7 +536,7 @@ async fn group_room_incremental_is_self_context_reply_routing_and_member_cancel_
     assert!(bot_b_context.contains("is_self=\"false\""));
 
     submit(&client, &base, &room.session_id, ALICE, json!({
-        "type": "user_turn", "prompt": "@release-steward PASS_MARKER"
+        "type": "user_turn", "prompt": "@sre-ops PASS_MARKER"
     })).await;
     let events = wait_for_gturn(data.path(), &room.session_id, 4).await;
     assert!(events.iter().any(|e| matches!(&e.msg, EventMsg::GroupMemberSettlement { status, .. } if status == "pass")));
@@ -544,7 +544,7 @@ async fn group_room_incremental_is_self_context_reply_routing_and_member_cancel_
     let one: ea_protocol::AgentProfile = client
         .put(format!("{base}/api/groups/{}/members", group.id))
         .header(ALICE.0, ALICE.1)
-        .json(&json!({ "member_agent_ids": ["agt_team_release_steward"] }))
+        .json(&json!({ "member_agent_ids": ["agt_team_sre_ops"] }))
         .send().await.unwrap().json().await.unwrap();
     assert_eq!(one.member_agent_ids.len(), 1);
     let last_denied = client
@@ -555,11 +555,11 @@ async fn group_room_incremental_is_self_context_reply_routing_and_member_cancel_
     assert_eq!(last_denied.status(), reqwest::StatusCode::BAD_REQUEST);
 
     submit(&client, &base, &room.session_id, ALICE, json!({
-        "type": "user_turn", "prompt": "@release-steward SLOW_MARKER"
+        "type": "user_turn", "prompt": "@sre-ops SLOW_MARKER"
     })).await;
     let _ = tokio::time::timeout(Duration::from_secs(3), slow_started.notified()).await;
     let cancel: Value = client
-        .post(format!("{base}/api/sessions/{}/group-turns/agt_team_release_steward/cancel", room.session_id))
+        .post(format!("{base}/api/sessions/{}/group-turns/agt_team_sre_ops/cancel", room.session_id))
         .header(ALICE.0, ALICE.1)
         .json(&json!({ "reason": "stop this member" }))
         .send().await.unwrap().json().await.unwrap();
@@ -598,7 +598,7 @@ async fn routine_completion_sync_cooldown_and_slack_teams_channel_state_e2e() {
             "mode": "execute",
             "trigger": { "kind": "webhook" },
             "enabled": true,
-            "agent_id": "agt_team_sec_fixer"
+            "agent_id": "agt_team_secops"
         }))
         .send().await.unwrap().json().await.unwrap();
     let first: Value = client
@@ -615,7 +615,7 @@ async fn routine_completion_sync_cooldown_and_slack_teams_channel_state_e2e() {
     let mut completed = false;
     for _ in 0..60 {
         let routines: Vec<RoutineRecord> = client
-            .get(format!("{base}/api/routines?agent_id=agt_team_sec_fixer"))
+            .get(format!("{base}/api/routines?agent_id=agt_team_secops"))
             .header(ALICE.0, ALICE.1)
             .send().await.unwrap().json().await.unwrap();
         if routines.iter().any(|r| r.id == routine.id && r.last_status.as_deref() == Some("completed")) {
@@ -627,7 +627,7 @@ async fn routine_completion_sync_cooldown_and_slack_teams_channel_state_e2e() {
     assert!(completed, "routine completion must be written back");
 
     let pending: ChannelInstallation = client
-        .post(format!("{base}/api/agents/agt_team_sec_fixer/channels/slack/connect"))
+        .post(format!("{base}/api/agents/agt_team_secops/channels/slack/connect"))
         .header(CAROL.0, CAROL.1)
         .json(&json!({
             "workspace_or_tenant_id": "T-SECOPS",
@@ -637,18 +637,18 @@ async fn routine_completion_sync_cooldown_and_slack_teams_channel_state_e2e() {
         .send().await.unwrap().json().await.unwrap();
     assert_eq!(pending.status, "pending_admin_approval");
     let isolated: Vec<ChannelInstallation> = client
-        .get(format!("{base}/api/agents/agt_team_release_steward/channels"))
+        .get(format!("{base}/api/agents/agt_team_sre_ops/channels"))
         .header(ALICE.0, ALICE.1)
         .send().await.unwrap().json().await.unwrap();
     assert!(isolated.is_empty());
     let before = client
-        .post(format!("{base}/api/channels/slack/agt_team_sec_fixer/events"))
+        .post(format!("{base}/api/channels/slack/agt_team_secops/events"))
         .json(&json!({ "workspace_id": "T-SECOPS", "external_user_id": "U_BOB", "channel_type": "dm", "text": "x" }))
         .send().await.unwrap();
     assert_eq!(before.status(), reqwest::StatusCode::CONFLICT);
 
     let connected: ChannelInstallation = client
-        .post(format!("{base}/api/agents/agt_team_sec_fixer/channels/slack/approve"))
+        .post(format!("{base}/api/agents/agt_team_secops/channels/slack/approve"))
         .header(ALICE.0, ALICE.1)
         .json(&json!({ "workspace_or_tenant_id": "T-SECOPS" }))
         .send().await.unwrap().json().await.unwrap();
@@ -659,7 +659,7 @@ async fn routine_completion_sync_cooldown_and_slack_teams_channel_state_e2e() {
         .json(&json!({ "external_user_id": "U_BOB", "principal_id": "usr_bob" }))
         .send().await.unwrap().json().await.unwrap();
     let inbound: Value = client
-        .post(format!("{base}/api/channels/slack/agt_team_sec_fixer/events"))
+        .post(format!("{base}/api/channels/slack/agt_team_secops/events"))
         .json(&json!({
             "workspace_id": "T-SECOPS",
             "external_user_id": "U_BOB",

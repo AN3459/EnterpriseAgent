@@ -14,11 +14,11 @@
 | 对象 | 负责的状态和入口 | 需要保持的边界 |
 | --- | --- | --- |
 | 身份与权限 | [AgentProfile](../../crates/ea-protocol/src/lib.rs)、[网关](../../crates/ea-gateway/src/lib.rs) | 网关解析实际主体并校验资源权限。可见、可调用、可管理、可审批、可更新记忆分别判断。模型生成的身份声明没有授权效力。 |
-| 连续输入与恢复 | [continuous_chat](../../crates/ea-gateway/src/continuous_chat.rs)、[会话执行](../../crates/ea-core/src/session.rs)、[执行检查点](../../crates/ea-core/src/task_checkpoint.rs) | 用户使用同一输入框补充或纠正任务。最新直接指令优先，持久化输入和工具回执用于恢复。有副作用且结果未知的操作须先核对。已明确拒绝的操作不能显示为结果未知。 |
+| 连续输入与恢复 | [continuous_chat](../../crates/ea-gateway/src/continuous_chat.rs)、[会话执行](../../crates/ea-core/src/session.rs)、[主动询问](../../crates/ea-core/src/user_question.rs)、[执行检查点](../../crates/ea-core/src/task_checkpoint.rs) | 用户使用同一输入框补充或纠正任务。最新直接指令优先：当会话处于 `ask_user_question` 待确认状态时，用户既可提交结构化选项/自定义补充/按推荐继续，也可直接在输入框发消息自动抢占（`SupersededByChat`）并在本轮无缝消费；重启或超时后的历史待答卡通过 `rollout.jsonl` 自动转为续跑轮次。持久化输入和工具回执用于恢复，有副作用且结果未知的操作须先核对。 |
 | 任务与交付 | [task_state](../../crates/ea-core/src/task_state.rs)、[跨轮任务指南](STRUCTURED_TASK_STATE_DEV_GUIDE.md) | 目标、约束、任务计划、产物版本与验证证据归属具体任务。换模板等局部调整保留原主题。压缩、重启、切换模型和分支需要保留任务关联。 |
 | 模型与上下文 | [上下文规划](../../crates/ea-core/src/context_planner.rs)、[调度器](../../crates/ea-llm/src/scheduler.rs) | 根据可用窗口按需召回，保留输出空间。区分单次输出、整个任务预算和摘要开销。旧版工具和静态提示词有字节兼容约定，实时事实与策略放入动态上下文。 |
 | 人设、长期记忆与技能 | [文档接口](../../crates/ea-gateway/src/soul_memory_docs.rs)、[MemoryStore](../../crates/ea-extensions/src/memory.rs) | SOUL.md 表达人设与职责，MEMORY.md 表达长期偏好和受控事实，Skill 提供可复用流程。学到偏好不代表获准执行动作、修改权限或创建例程。 |
-| Bot 协作和共享文件 | [协作与沙盒指南](BOT_CONVERSATIONS_SHARED_ARTIFACTS_AND_SANDBOXED_GIT_DEV_GUIDE.md) | 显式交接任务和经授权的产物。文件路径、群聊和委派消息不授予其他 Bot 访问私人记录或宿主机任意路径的权限。 |
+| Bot 协作和共享文件 | [协作与沙盒指南](BOT_CONVERSATIONS_SHARED_ARTIFACTS_AND_SANDBOXED_GIT_DEV_GUIDE.md)、[GitRelay](../../crates/ea-sandbox/src/git_relay.rs) | 显式交接任务和经授权的产物。文件路径、群聊和委派消息不授予其他 Bot 访问私人记录或宿主机任意路径的权限。受管 Git 代理无条件拦截向受保护引用（`main`、`master`、`release/*`、`hotfix/*`、`refs/tags/*`）的推送及远端引用删除，不受单次推送审批绕过。 |
 | 客户端 | [桌面运行时](../../apps/desktop/src/renderer/app-runtime/index.ts)、[文档组件](../../apps/desktop/src/renderer/components/bot-brain-docs.tsx) | 缓存按账号、Bot 和会话隔离。状态变更广播只传失效信息，正文由客户端按权限重新获取。回执与重连回放都指向同一条事实。 |
 
 ## 3. Bot 类型与记忆权限
@@ -46,6 +46,12 @@
 4. **按回执答复**。[会话控制器](../../crates/ea-core/src/session.rs) 在生成正式回复前经常规工具、权限、钩子和检查点执行一次写入。补充输入到来时放弃尚未执行的旧判断。写入前复核角色、会话归属及开关。[存储事务](../../crates/ea-extensions/src/memory/document.rs) 核对文档版本，原子更新事实和摘要。版本不符时跳过，不能覆盖并发编辑。只有成功回执才能确认保存，禁止主模型另行写入或重试。
 5. **验收**。系统管理员说“记住，在处理 OSS 任务时，先查文档再改代码”与“发布说明统一附上回滚步骤”均可入档。Team Bot 管理员改为“发布说明必须包含回滚负责人和恢复时限”时更新对应记录。临时例外或个人习惯不得入档。应验证普通成员、同一会话的授权与撤权、全局关闭、畸形分类结果、越权工具调用、旧版本冲突和新会话召回。
 
+### 3.2 内置五大研发岗位与结构化主动询问（`ask_user_question`）
+
+1. **内置岗位与一次性迁移**。系统默认内置覆盖软件研发全链路的 5 个标准 Team Bot：`agt_team_req_analyst`（`@req-analyst`，`ba`）、`agt_team_dev_engineer`（`@dev-engineer`，`dev`）、`agt_team_qa_verifier`（`@qa-verifier`，`qa`）、`agt_team_secops`（`@secops`，`secops`）、`agt_team_sre_ops`（`@sre-ops`，`sre`）。旧数据库升级时通过 `agent_seed_migrations`（`five_builtin_team_bots_v1`）一次性清理退役的 `agt_team_sec_fixer` 与 `agt_team_release_steward` 并补齐新岗位；管理员后续手动删除任意内置 Bot 后重启不得复活。`@req-analyst` 首次初始化绑定 `builtin_ba`（`seed_builtin_ba_req_analyst_v1`），默认具备代码/Office 只读检索与 `ask_user_question`，不暴露 `edit_file`、`apply_patch`、`run_shell`。
+2. **代码优先的主动澄清与权限边界**。收到模糊需求时，Agent 须先检索工作区代码或附件确认上下文，再按需调用 `ask_user_question` 发起 1～4 道单选/多选问题（推荐项置顶，允许自定义补充文本或按推荐方案跳过）。1:1 私聊与任务线程仅允许会话所属员工提交 `Op::AnswerUserQuestion`（跨员工或只读 `Viewer` 返回 HTTP 403）；群聊向可见且非只读的群成员开放并将答复路由回对应工作会话。非交互执行（定时例程、后台无头委派）立即返回无交互提示而不阻塞；交互等待期间暂停 Team Bot 队列执行超时计时。
+3. **协议兼容与回归入口**。`legacy_full`（`full-v1`）与 `full-v2` 静态工具集字节摘要保持冻结，新未锁定会话使用包含 `ask_user_question` 的 `full-v3`。回归见 [五大岗位与主动询问验收](../../crates/ea-gateway/tests/builtin_five_team_bots_and_ask_question.rs)、[GitRelay 分支保护测试](../../crates/ea-sandbox/src/git_relay.rs) 与 [桌面提问卡片测试](../../apps/desktop/src/renderer/__tests__/user-question-card.test.tsx)。
+
 ## 4. MEMORY.md 的读写约定
 
 **SQLite 的 memories 表是长期事实的唯一来源。** 桌面端的 MEMORY.md 是可以直接编辑的 Markdown 文档，读取和保存都操作同一批记录。禁止在共享项目中写第二份私人明文或通过定时复制来同步。工作区的 `.agent/MEMORY.md` 是单独的项目资料，不能充当私人档案。显式 workspace 记录仍绑定源仓库，便于隔离 worktree 共享项目规则。
@@ -59,4 +65,4 @@
 
 ## 5. 已替代的历史约定
 
-[早期记忆指南](SOUL_AND_MEMORY_DEV_GUIDE.md) 中的个人 Bot 转团队 Bot、记忆迁移、压缩前自动沉淀和 [群聊指南](GROUP_BORO_AND_SOUL_MEMORY_CARDS_DEV_GUIDE.md) 中按单 Bot Owner 或 Manager 身份授予团队记忆写权限的约定已经废止。历史报告里要求特定口令的团队教学规则已由第 3.1 节替代。开发和验收以本文的权限矩阵与当前测试为准。
+[早期记忆指南](SOUL_AND_MEMORY_DEV_GUIDE.md) 中的个人 Bot 转团队 Bot、记忆迁移、压缩前自动沉淀和 [群聊指南](GROUP_BORO_AND_SOUL_MEMORY_CARDS_DEV_GUIDE.md) 中按单 Bot Owner 或 Manager 身份授予团队记忆写权限的约定已经废止。历史报告里要求特定口令的团队教学规则已由第 3.1 节替代；早期默认预置的两个示例 Team Bot（`@sec-fixer`、`@release-steward`）已由第 3.2 节五大标准研发岗位替代。开发和验收以本文的权限矩阵与当前测试为准。

@@ -24,6 +24,7 @@ import type {
   ServerWorkspaceEntry,
   SessionMeta,
   SkillRecord,
+  UserQuestionResponse,
   WorktreeApplyOutcome,
   WorktreeDiffPayload,
 } from '../../shared/ea-types.js';
@@ -460,6 +461,21 @@ export function createCoordinatorHandlers(deps: {
           id: `apr_${Date.now()}`,
           session_id: sessionId,
           op: { type: 'approval_decision', approval_id: approvalId, decision },
+        },
+        signal,
+      );
+    },
+
+    answerUserQuestion: async (args, signal) => {
+      const sessionId = reqStr(args, 'sessionId');
+      const requestId = reqStr(args, 'requestId');
+      const response = args.response as UserQuestionResponse;
+      return http.post(
+        `/api/sessions/${encodeURIComponent(sessionId)}/submit`,
+        {
+          id: `uq_${Date.now()}`,
+          session_id: sessionId,
+          op: { type: 'answer_user_question', request_id: requestId, response },
         },
         signal,
       );

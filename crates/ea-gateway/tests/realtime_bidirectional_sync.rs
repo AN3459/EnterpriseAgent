@@ -383,7 +383,7 @@ async fn http_memory_skill_and_secret_writes_broadcast_families_e2e() {
         .error_for_status()
         .unwrap();
     client
-        .post(format!("{base}/api/agents/agt_team_sec_fixer/secrets"))
+        .post(format!("{base}/api/agents/agt_team_secops/secrets"))
         .header(ALICE.0, ALICE.1)
         .json(&json!({
             "name": "rt_secret", "description": "sync", "target_host": "example.com",

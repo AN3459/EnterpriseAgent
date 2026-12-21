@@ -587,6 +587,13 @@ pub enum Op {
         approval_id: String,
         decision: DecisionKind,
     },
+    /// User response (selected options, custom free-form input, or skip) to an `ask_user_question` prompt.
+    AnswerUserQuestion {
+        request_id: String,
+        response: UserQuestionResponse,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answered_by: Option<MessageAuthor>,
+    },
     Interrupt,
     UndoToCheckpoint {
         checkpoint_id: String,
@@ -636,6 +643,44 @@ pub enum DecisionKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserQuestionOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserQuestionItem {
+    pub id: String,
+    #[serde(default)]
+    pub header: String,
+    pub question: String,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default)]
+    pub options: Vec<UserQuestionOption>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserQuestionAnswer {
+    #[serde(default)]
+    pub selected_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum UserQuestionResponse {
+    Submitted {
+        #[serde(default)]
+        answers: std::collections::BTreeMap<String, UserQuestionAnswer>,
+    },
+    Skipped,
+    SupersededByChat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -891,6 +936,21 @@ pub enum EventMsg {
     ApprovalResolved {
         approval_id: String,
         decision: DecisionKind,
+    },
+    UserQuestionRequired {
+        request_id: String,
+        call_id: String,
+        questions: Vec<UserQuestionItem>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speaker: Option<MessageAuthor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_by: Option<String>,
+    },
+    UserQuestionResolved {
+        request_id: String,
+        response: UserQuestionResponse,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answered_by: Option<MessageAuthor>,
     },
     GroupTurnStateChanged {
         #[serde(default)]

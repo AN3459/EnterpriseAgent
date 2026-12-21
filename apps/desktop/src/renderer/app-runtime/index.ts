@@ -2290,6 +2290,14 @@ export class AppRuntime {
     await this.requireCoordinator().resolveLocalToolPermission(sessionId, approvalId, decision);
   }
 
+  async answerUserQuestion(
+    sessionId: string,
+    requestId: string,
+    response: import('../../shared/ea-types.js').UserQuestionResponse,
+  ): Promise<void> {
+    await this.requireCoordinator().answerUserQuestion(sessionId, requestId, response);
+  }
+
   async rollbackToCheckpoint(checkpointId: string): Promise<void> {
     const sessionId = this.appStore.get().selectedSessionId;
     if (!sessionId) return;

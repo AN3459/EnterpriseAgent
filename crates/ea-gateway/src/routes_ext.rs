@@ -1698,7 +1698,7 @@ pub fn project_agent_for_viewer(
         if !visible_meta(&meta) {
             continue;
         }
-        if entry.value().has_any_pending_approval() {
+        if entry.value().has_any_pending_approval() || entry.value().has_any_pending_question() {
             awaiting.push(meta.session_id);
         } else if entry.value().is_turn_active() {
             running.push(meta.session_id);

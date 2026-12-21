@@ -858,6 +858,34 @@ pub fn bridge_worker_event_into_room(
                 requested_by: (!requested_by.is_empty()).then(|| requested_by.to_string()),
             });
         }
+        EventMsg::UserQuestionRequired {
+            request_id,
+            call_id,
+            questions,
+            ..
+        } => {
+            let room_sid = room_handle.meta.lock().session_id.clone();
+            let speaker_agent_id = match speaker {
+                MessageAuthor::Agent { agent_id, .. } => agent_id.clone(),
+                _ => String::new(),
+            };
+            state.group_pending_questions.insert(
+                request_id.clone(),
+                (
+                    room_sid,
+                    worker_session_id.to_string(),
+                    requested_by.to_string(),
+                    speaker_agent_id,
+                ),
+            );
+            room_handle.emit_event_msg(EventMsg::UserQuestionRequired {
+                request_id,
+                call_id,
+                questions,
+                speaker: Some(speaker.clone()),
+                requested_by: (!requested_by.is_empty()).then(|| requested_by.to_string()),
+            });
+        }
         _ => {}
     }
 }
@@ -973,6 +1001,42 @@ pub fn spawn_group_user_turn(
                 return;
             }
         };
+
+        // If a targeted Bot currently has a pending `ask_user_question` in this room from the same speaker,
+        // preempt it with `SupersededByChat` so the worker unblocks and consumes this direct chat reply.
+        let target_ids: Vec<&str> = targets.iter().map(|t| t.id.as_str()).collect();
+        let superseded_ids: Vec<String> = state
+            .group_pending_questions
+            .iter()
+            .filter_map(|entry| {
+                let (r_sid, _, req_by, agt_id) = entry.value();
+                (r_sid == &room_sid
+                    && (req_by.is_empty() || req_by == &caller_id)
+                    && (agt_id.is_empty() || target_ids.contains(&agt_id.as_str())))
+                .then(|| entry.key().clone())
+            })
+            .collect();
+        for req_id in superseded_ids {
+            if let Some((_, (_, worker_sid, _, _))) = state.group_pending_questions.remove(&req_id) {
+                let superseded = ea_protocol::UserQuestionResponse::SupersededByChat;
+                room_handle.emit_event_msg(EventMsg::UserQuestionResolved {
+                    request_id: req_id.clone(),
+                    response: superseded.clone(),
+                    answered_by: Some(resolved_author.clone()),
+                });
+                if let Some(worker_h) = state.sessions.get(&worker_sid) {
+                    let _ = worker_h.submit(Submission {
+                        id: format!("grp_uqs_{req_id}"),
+                        session_id: worker_sid,
+                        op: Op::AnswerUserQuestion {
+                            request_id: req_id,
+                            response: superseded,
+                            answered_by: Some(resolved_author.clone()),
+                        },
+                    });
+                }
+            }
+        }
 
         let route_detail = if !has_explicit && reply_msg.is_some() {
             "Reply-to routing"

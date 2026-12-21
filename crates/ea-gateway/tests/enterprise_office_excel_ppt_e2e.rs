@@ -509,7 +509,7 @@ async fn office_workflow_upload_patch_render_deliver_and_preview() -> anyhow::Re
         "agent_id":"agt_personal_muse","name":"Private Brand","data_base64":upload["data_base64"],
     })).send().await?.error_for_status()?.json().await?;
     assert!(templates::source(&data, &scoped.id, Some("agt_personal_muse")).is_some());
-    assert!(templates::source(&data, &scoped.id, Some("agt_team_release_steward")).is_none());
+    assert!(templates::source(&data, &scoped.id, Some("agt_team_sre_ops")).is_none());
     let member_list: Value = client
         .get(&api)
         .header("X-EA-Session-Token", &member)

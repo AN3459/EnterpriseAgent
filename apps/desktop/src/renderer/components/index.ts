@@ -28,5 +28,7 @@ export { MarkdownContent } from './markdown-content.js';
 export { ToolPolicyEditor } from './tool-policy-editor.js';
 export type { ToolPolicyDraft, ToolPolicyEditorProps } from './tool-policy-editor.js';
 export { TeamBotTeammateIntro } from './team-bot-teammate-intro.js';
+export { UserQuestionCard } from './user-question-card.js';
+export type { UserQuestionCardProps } from './user-question-card.js';
 
 export { BotBrainDocsCards, SoulMemoryDocModal } from './bot-brain-docs.js';

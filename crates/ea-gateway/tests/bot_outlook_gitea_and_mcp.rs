@@ -19,11 +19,11 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
-const TEAM: &str = "agt_team_sec_fixer";
+const TEAM: &str = "agt_team_secops";
 const BOB_TOKEN: &str = "bob-outlook-test-access-A111";
 const ALICE_TOKEN: &str = "alice-outlook-test-access-B222";
-const TEAM_TOKEN: &str = "sec-fixer-gitea-test-access-C333";
-const APP_TOKEN: &str = "sec-fixer-outlook-app-test-access-D444";
+const TEAM_TOKEN: &str = "secops-gitea-test-access-C333";
+const APP_TOKEN: &str = "secops-outlook-app-test-access-D444";
 const REFRESH: &str = "outlook-test-refresh-R555";
 
 type Seen = Arc<Mutex<Vec<(Method, String, String)>>>;
@@ -59,9 +59,9 @@ async fn graph_graph_api(
         (true, Some(BOB_TOKEN)) => "bob",
         (true, Some(ALICE_TOKEN)) => "alice",
         (false, Some(APP_TOKEN))
-            if path.starts_with("/v1.0/users/sec-fixer-bot@enterprise.local") =>
+            if path.starts_with("/v1.0/users/secops-bot@enterprise.local") =>
         {
-            "sec-fixer-bot"
+            "secops-bot"
         }
         _ => return StatusCode::UNAUTHORIZED.into_response(),
     };
@@ -135,7 +135,7 @@ async fn gitea_api(
     }
     let data = match uri.path() {
         "/api/v1/user" => {
-            json!({"login":"sec-fixer-bot","full_name":"Security Bot","email":"sec-fixer-bot@enterprise.local"})
+            json!({"login":"secops-bot","full_name":"Security Bot","email":"secops-bot@enterprise.local"})
         }
         "/api/v1/repos/security/demo/pulls" => json!([{"title":"Dependency upgrade","number":2}]),
         "/api/v1/repos/security/demo/pulls/2" => json!({"title":"Dependency upgrade","number":2}),
@@ -144,7 +144,7 @@ async fn gitea_api(
             return "diff --git a/Cargo.toml b/Cargo.toml".into_response();
         }
         "/api/v1/repos/security/demo/issues/2/comments" if method == Method::POST => {
-            json!({"body":"Reviewed","user":{"login":"sec-fixer-bot"}})
+            json!({"body":"Reviewed","user":{"login":"secops-bot"}})
         }
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
@@ -572,7 +572,7 @@ async fn gitea_public_version_and_authenticated_account_checks_are_distinct() {
                         axum::response::Html("<html>html-response-token</html>").into_response(),
                     Some("token bad-gateway-token") => StatusCode::BAD_GATEWAY.into_response(),
                     Some(header) if header == format!("token {TEAM_TOKEN}") =>
-                        Json(json!({"login":"sec-fixer-bot","email":"bot@enterprise.local"})).into_response(),
+                        Json(json!({"login":"secops-bot","email":"bot@enterprise.local"})).into_response(),
                     _ => StatusCode::UNAUTHORIZED.into_response(),
                 }
             })),
@@ -610,7 +610,7 @@ async fn gitea_public_version_and_authenticated_account_checks_are_distinct() {
             "access_token": format!(" {TEAM_TOKEN} "), "require_write_approval": true }
     }))).await;
     assert_eq!(saved["connected"], true);
-    assert_eq!(saved["server"]["account_identity"], "@sec-fixer-bot (bot@enterprise.local)");
+    assert_eq!(saved["server"]["account_identity"], "@secops-bot (bot@enterprise.local)");
     assert_eq!(fixture.state.mcp_hub.gitea_git_credentials(TEAM).unwrap().base_url, format!("{mock}/forge"));
     assert!(!saved.to_string().contains(TEAM_TOKEN));
 }
@@ -636,7 +636,7 @@ async fn team_bot_outlook_and_gitea_act_as_independent_employee_and_enforce_admi
     let mailbox = json!({"name":"outlook","spec":{
         "transport":"builtin_outlook","graph_base_url":format!("{graph}/v1.0"),"authority_base_url":graph,
         "pub_auth":{"mode":"client_credentials","tenant_id":"tenant","client_id":"client","client_secret":"team-app-test-secret-X777",
-            "mailbox_email":"sec-fixer-bot@enterprise.local"}
+            "mailbox_email":"secops-bot@enterprise.local"}
     }});
     let git = json!({"name":"gitea","spec":{"transport":"builtin_gitea","base_url":gitea,
         "access_token":TEAM_TOKEN,"default_owner":"security","require_write_approval":true}});
@@ -661,8 +661,8 @@ async fn team_bot_outlook_and_gitea_act_as_independent_employee_and_enforce_admi
     let outlook = fixture.upsert(TEAM, &alice, mailbox).await;
     let gitea = fixture.upsert(TEAM, &carol, git).await;
     for (status, account, count) in [
-        (outlook, "sec-fixer-bot@enterprise.local", 7),
-        (gitea, "@sec-fixer-bot (sec-fixer-bot@enterprise.local)", 13),
+        (outlook, "secops-bot@enterprise.local", 7),
+        (gitea, "@secops-bot (secops-bot@enterprise.local)", 13),
     ] {
         let id = status["server"]["id"].as_str().unwrap();
         let tested: Value =
@@ -718,7 +718,7 @@ async fn team_bot_outlook_and_gitea_act_as_independent_employee_and_enforce_admi
     else {
         unreachable!()
     };
-    assert!(detail.contains("@sec-fixer-bot") && detail.contains("gitea__comment_issue"));
+    assert!(detail.contains("@secops-bot") && detail.contains("gitea__comment_issue"));
     assert!(
         !gitea_seen
             .lock()
@@ -764,7 +764,7 @@ async fn team_bot_outlook_and_gitea_act_as_independent_employee_and_enforce_admi
     assert!(
         graph_seen
             .iter()
-            .all(|(_, path, auth)| path.contains("sec-fixer-bot")
+            .all(|(_, path, auth)| path.contains("secops-bot")
                 && *auth == format!("Bearer {APP_TOKEN}"))
     );
 }

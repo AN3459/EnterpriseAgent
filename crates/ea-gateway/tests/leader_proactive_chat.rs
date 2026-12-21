@@ -42,7 +42,7 @@ async fn seed_active_dept(alice: &Client, base: &str) -> String {
     let dept_id = dept["id"].as_str().unwrap().to_string();
 
     alice
-        .put(format!("{base}/api/departments/{dept_id}/bots/agt_team_sec_fixer"))
+        .put(format!("{base}/api/departments/{dept_id}/bots/agt_team_secops"))
         .json(&json!({ "expected_revision": 1, "job_code": "dev" }))
         .send()
         .await
@@ -50,7 +50,7 @@ async fn seed_active_dept(alice: &Client, base: &str) -> String {
         .error_for_status()
         .unwrap();
     alice
-        .put(format!("{base}/api/departments/{dept_id}/bots/agt_team_release_steward"))
+        .put(format!("{base}/api/departments/{dept_id}/bots/agt_team_sre_ops"))
         .json(&json!({ "expected_revision": 2, "job_code": "qa" }))
         .send()
         .await
@@ -61,7 +61,7 @@ async fn seed_active_dept(alice: &Client, base: &str) -> String {
         .put(format!("{base}/api/departments/{dept_id}/leader"))
         .json(&json!({
             "expected_revision": 3,
-            "agent_id": "agt_team_sec_fixer",
+            "agent_id": "agt_team_secops",
             "reason": "Initial Leader"
         }))
         .send()
@@ -122,7 +122,7 @@ async fn never_chatted_owner_receives_proactive_dm_and_single_notification() {
         "event_key": "evt:sec-101",
         "run_id": "run_sec_101",
         "step_key": "triage",
-        "origin_agent_id": "agt_team_sec_fixer",
+        "origin_agent_id": "agt_team_secops",
         "recipient_rule": {
             "kind": "project_owner",
             "project_id": "proj_alpha",
@@ -147,7 +147,7 @@ async fn never_chatted_owner_receives_proactive_dm_and_single_notification() {
     let msg_id = msg["message_id"].as_str().unwrap().to_string();
     let target_sid = msg["target_session_id"].as_str().unwrap().to_string();
     assert_eq!(msg["recipient_id"], "usr_bob");
-    assert_eq!(msg["speaker_agent_id"], "agt_team_sec_fixer");
+    assert_eq!(msg["speaker_agent_id"], "agt_team_secops");
     assert_eq!(msg["delivery_state"], "delivered");
 
     // Same event_key + recipient is strictly idempotent (returns identical message_id, zero duplicates).
@@ -203,7 +203,7 @@ async fn never_chatted_owner_receives_proactive_dm_and_single_notification() {
         .post(format!("{base}/api/departments/{dept_id}/proactive-messages"))
         .json(&json!({
             "event_key": "evt:missing-owner",
-            "origin_agent_id": "agt_team_sec_fixer",
+            "origin_agent_id": "agt_team_secops",
             "recipient_rule": {
                 "kind": "project_owner",
                 "project_id": "proj_orphan"
@@ -270,7 +270,7 @@ async fn reply_to_resume_multi_item_approval_guard_expiry_and_cross_dept_block()
             "event_key": "evt:flow-b-summary",
             "run_id": "run_flow_b_1",
             "step_key": "weekly_digest",
-            "origin_agent_id": "agt_team_sec_fixer",
+            "origin_agent_id": "agt_team_secops",
             "recipient_rule": {
                 "kind": "project_owner",
                 "project_id": "proj_alpha",
@@ -346,7 +346,7 @@ async fn reply_to_resume_multi_item_approval_guard_expiry_and_cross_dept_block()
     assert!(chat_submit.status().is_success());
 
     let qa_tasks: Value = bob
-        .get(format!("{base}/api/agents/agt_team_release_steward/tasks"))
+        .get(format!("{base}/api/agents/agt_team_sre_ops/tasks"))
         .send()
         .await
         .unwrap()
@@ -405,7 +405,7 @@ async fn reply_to_resume_multi_item_approval_guard_expiry_and_cross_dept_block()
         .post(format!("{base}/api/departments/{dept_id}/proactive-messages"))
         .json(&json!({
             "event_key": "evt:appr-required",
-            "origin_agent_id": "agt_team_sec_fixer",
+            "origin_agent_id": "agt_team_secops",
             "recipient_rule": {
                 "kind": "approved_approver",
                 "principal_id": "usr_alice"
@@ -441,7 +441,7 @@ async fn reply_to_resume_multi_item_approval_guard_expiry_and_cross_dept_block()
         .post(format!("{base}/api/departments/{dept_id}/proactive-messages"))
         .json(&json!({
             "event_key": "evt:expired",
-            "origin_agent_id": "agt_team_sec_fixer",
+            "origin_agent_id": "agt_team_secops",
             "recipient_rule": { "kind": "department_owner" },
             "action_kind": "proactive_action_required",
             "reply_required": true,
@@ -502,7 +502,7 @@ async fn leader_rotation_offline_reconnect_quiet_hours_and_group_to_dm_privacy()
         .post(format!("{base}/api/departments/{dept_id}/proactive-messages"))
         .json(&json!({
             "event_key": "evt:quiet-non-urgent",
-            "origin_agent_id": "agt_team_sec_fixer",
+            "origin_agent_id": "agt_team_secops",
             "recipient_rule": {
                 "kind": "authorized_watcher",
                 "principal_id": "usr_bob"
@@ -528,7 +528,7 @@ async fn leader_rotation_offline_reconnect_quiet_hours_and_group_to_dm_privacy()
         .post(format!("{base}/api/departments/{dept_id}/proactive-messages"))
         .json(&json!({
             "event_key": "evt:quiet-urgent",
-            "origin_agent_id": "agt_team_sec_fixer",
+            "origin_agent_id": "agt_team_secops",
             "recipient_rule": {
                 "kind": "authorized_watcher",
                 "principal_id": "usr_bob"
@@ -555,7 +555,7 @@ async fn leader_rotation_offline_reconnect_quiet_hours_and_group_to_dm_privacy()
         .put(format!("{base}/api/departments/{dept_id}/leader"))
         .json(&json!({
             "expected_revision": 6,
-            "agent_id": "agt_team_release_steward",
+            "agent_id": "agt_team_sre_ops",
             "reason": "Scheduled on-call rotation"
         }))
         .send()
@@ -580,8 +580,8 @@ async fn leader_rotation_offline_reconnect_quiet_hours_and_group_to_dm_privacy()
         .await
         .unwrap();
     assert_eq!(rotated_reply["status"], "handled");
-    assert_eq!(rotated_reply["historical_speaker_agent_id"], "agt_team_sec_fixer");
-    assert_eq!(rotated_reply["routed_leader_agent_id"], "agt_team_release_steward");
+    assert_eq!(rotated_reply["historical_speaker_agent_id"], "agt_team_secops");
+    assert_eq!(rotated_reply["routed_leader_agent_id"], "agt_team_sre_ops");
 
     // Stored message keeps historical author (`speaker_agent_id`) unchanged.
     let list_after: Vec<Value> = bob
@@ -595,15 +595,15 @@ async fn leader_rotation_offline_reconnect_quiet_hours_and_group_to_dm_privacy()
         .await
         .unwrap();
     let orig = list_after.iter().find(|m| m["message_id"] == quiet_id).unwrap();
-    assert_eq!(orig["speaker_agent_id"], "agt_team_sec_fixer");
+    assert_eq!(orig["speaker_agent_id"], "agt_team_secops");
 
     // 3. Group-to-DM privacy split: sanitized summary goes to group room; confidential detail ONLY in Bob's DM.
     let group: AgentProfile = alice
         .post(format!("{base}/api/groups"))
         .json(&json!({
             "name": "Incident Room",
-            "member_agent_ids": ["agt_team_sec_fixer", "agt_team_release_steward"],
-            "primary_agent_id": "agt_team_release_steward",
+            "member_agent_ids": ["agt_team_secops", "agt_team_sre_ops"],
+            "primary_agent_id": "agt_team_sre_ops",
             "human_member_ids": ["usr_alice", "usr_bob"]
         }))
         .send()
@@ -631,7 +631,7 @@ async fn leader_rotation_offline_reconnect_quiet_hours_and_group_to_dm_privacy()
         .post(format!("{base}/api/departments/{dept_id}/proactive-messages"))
         .json(&json!({
             "event_key": "evt:group-privacy-split",
-            "origin_agent_id": "agt_team_release_steward",
+            "origin_agent_id": "agt_team_sre_ops",
             "recipient_rule": {
                 "kind": "project_group",
                 "group_id": group.id,

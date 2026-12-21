@@ -37,7 +37,11 @@ export class GatewayWsManager {
   async openSessionStream(sessionId: string, afterSeq = 0): Promise<void> {
     const existing = this.#subs.get(sessionId);
     if (existing && !existing.closed) {
-      if (existing.socket && existing.socket.readyState === WebSocket.OPEN) {
+      if (
+        existing.socket &&
+        existing.socket.readyState === WebSocket.OPEN &&
+        afterSeq >= existing.lastSeq
+      ) {
         return;
       }
       this.closeSessionStream(sessionId);

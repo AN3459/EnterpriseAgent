@@ -160,6 +160,35 @@ impl ToolProfileStore {
         let mut conn = xai_sqlite_journal::JournalMode::for_db_path(db_path).open(db_path)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("tool_profiles.sql"))?;
+        let seeded_ba: bool = tx
+            .query_row(
+                "SELECT 1 FROM tool_env_migrations WHERE migration_key='seed_builtin_ba_req_analyst_v1'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !seeded_ba {
+            if let Some(tpl) = builtin_for_job("ba") {
+                let now = now_ms();
+                let allowed_json = serde_json::to_string(&tpl.allowed_tools)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO agent_tool_bindings
+                     (agent_id, department_id, job_code, profile_id, profile_version,
+                      selection_mode, allowed_tools_json, denied_tools_json, revision,
+                      updated_by, change_reason, updated_at_ms)
+                     VALUES('agt_team_req_analyst', NULL, 'ba', 'builtin_ba', 1,
+                            'explicit', ?1, '[]', 1,
+                            'system', 'Built-in read-only Requirements & Impact Analyst tool binding', ?2)",
+                    params![allowed_json, now],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO tool_env_migrations(migration_key, raw_value, applied_by, migrated_agents_json, applied_at_ms)
+                 VALUES('seed_builtin_ba_req_analyst_v1', 'builtin_ba', 'system', '[\"agt_team_req_analyst\"]', ?1)",
+                params![now_ms()],
+            )?;
+        }
         tx.commit()?;
         Ok(Self(Mutex::new(conn)))
     }
@@ -1541,6 +1570,11 @@ async fn get_session_effective_tools(
         .unwrap_or_else(|| {
             if matches!(meta.tool_template_version.as_deref(), Some("full-v1" | "legacy_full")) {
                 select_tool_definitions(None).into_iter().map(|d| d.name).collect()
+            } else if matches!(meta.tool_template_version.as_deref(), Some("full-v2")) {
+                ea_core::context::full_v2_tool_definitions()
+                    .into_iter()
+                    .map(|d| d.name)
+                    .collect()
             } else {
                 catalog.iter().map(|c| c.id.clone()).collect()
             }

@@ -138,7 +138,7 @@ async fn seed_maintenance_dept(alice: &Client, base: &str) -> String {
     let dept_id = dept["id"].as_str().unwrap().to_string();
 
     alice
-        .put(format!("{base}/api/departments/{dept_id}/bots/agt_team_sec_fixer"))
+        .put(format!("{base}/api/departments/{dept_id}/bots/agt_team_secops"))
         .json(&json!({ "expected_revision": 1, "job_code": "secops" }))
         .send()
         .await
@@ -149,7 +149,7 @@ async fn seed_maintenance_dept(alice: &Client, base: &str) -> String {
         .put(format!("{base}/api/departments/{dept_id}/leader"))
         .json(&json!({
             "expected_revision": 2,
-            "agent_id": "agt_team_sec_fixer",
+            "agent_id": "agt_team_secops",
             "reason": "OSS triage lead"
         }))
         .send()
@@ -214,7 +214,7 @@ async fn routine_zero_pending_noop_and_trigger_dedup() {
             AgentMode::Execute,
             RoutineTrigger::Interval { seconds: 3600 },
             false,
-            Some("agt_team_sec_fixer".to_string()),
+            Some("agt_team_secops".to_string()),
             Some("usr_alice".to_string()),
             None,
             true,
@@ -227,7 +227,7 @@ async fn routine_zero_pending_noop_and_trigger_dedup() {
             "department_id": dept_id,
             "definition_id": "oss_nightly_scan",
             "definition_version": 1,
-            "agent_id": "agt_team_sec_fixer"
+            "agent_id": "agt_team_secops"
         }))
         .send()
         .await
@@ -318,7 +318,7 @@ async fn flow_b_oss_scheduled_maintenance_two_projects_and_idempotent_prs() {
             AgentMode::Execute,
             RoutineTrigger::Interval { seconds: 3600 },
             false,
-            Some("agt_team_sec_fixer".to_string()),
+            Some("agt_team_secops".to_string()),
             Some("usr_alice".to_string()),
             None,
             true,
@@ -374,7 +374,7 @@ async fn flow_b_oss_scheduled_maintenance_two_projects_and_idempotent_prs() {
             AgentMode::Execute,
             RoutineTrigger::Interval { seconds: 3600 },
             false,
-            Some("agt_team_sec_fixer".to_string()),
+            Some("agt_team_secops".to_string()),
             Some("usr_alice".to_string()),
             None,
             true,
@@ -390,7 +390,7 @@ async fn flow_b_oss_scheduled_maintenance_two_projects_and_idempotent_prs() {
             "department_id": dept_id,
             "definition_id": "flow_b_oss_maint",
             "definition_version": 1,
-            "agent_id": "agt_team_sec_fixer"
+            "agent_id": "agt_team_secops"
         }))
         .send()
         .await
@@ -442,7 +442,7 @@ async fn flow_b_oss_scheduled_maintenance_two_projects_and_idempotent_prs() {
             .is_empty()
     );
     let preview: Vec<Value> = alice_signed
-        .get(format!("{base}/api/routines?agent_id=agt_team_sec_fixer"))
+        .get(format!("{base}/api/routines?agent_id=agt_team_secops"))
         .send()
         .await
         .unwrap()

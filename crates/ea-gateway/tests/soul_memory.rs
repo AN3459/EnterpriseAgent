@@ -178,7 +178,7 @@ async fn soul_creator_context_template_provisioning_and_kickstart_e2e() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|v| v == "security-review"));
+        .any(|v| v == "oss-vuln-remediation"));
     let routines = state.scheduler.list_for_agent(Some(&agent_id)).unwrap();
     assert!(!routines.is_empty(), "template routines should be provisioned");
     let folder: Value = client
@@ -254,10 +254,10 @@ async fn soul_creator_context_template_provisioning_and_kickstart_e2e() {
     assert!(personal.instructions.contains("Alice concisely"));
 
     // Team Bot collaborators are strictly read-only: no SOUL mutation and no review proposal.
-    let team_session = session_for(&client, &base, "agt_team_sec_fixer", BOB).await;
+    let team_session = session_for(&client, &base, "agt_team_secops", BOB).await;
     let before = state
         .agent_store
-        .get("agt_team_sec_fixer")
+        .get("agt_team_secops")
         .unwrap()
         .unwrap();
     submit(
@@ -271,14 +271,14 @@ async fn soul_creator_context_template_provisioning_and_kickstart_e2e() {
     wait_for_completion(data.path(), &team_session.session_id).await;
     let after = state
         .agent_store
-        .get("agt_team_sec_fixer")
+        .get("agt_team_secops")
         .unwrap()
         .unwrap();
     assert_eq!(after.title, before.title);
     assert_eq!(after.instructions, before.instructions);
     let pending = state
         .reviews
-        .list("agt_team_sec_fixer", Some("pending"))
+        .list("agt_team_secops", Some("pending"))
         .unwrap();
     assert!(
         !pending
@@ -288,7 +288,7 @@ async fn soul_creator_context_template_provisioning_and_kickstart_e2e() {
     );
 
     // A Team Bot administrator coaching the same bot in 1:1 can update SOUL directly.
-    let admin_session = session_for(&client, &base, "agt_team_sec_fixer", ALICE).await;
+    let admin_session = session_for(&client, &base, "agt_team_secops", ALICE).await;
     submit(
         &client,
         &base,
@@ -300,7 +300,7 @@ async fn soul_creator_context_template_provisioning_and_kickstart_e2e() {
     wait_for_completion(data.path(), &admin_session.session_id).await;
     let after_admin = state
         .agent_store
-        .get("agt_team_sec_fixer")
+        .get("agt_team_secops")
         .unwrap()
         .unwrap();
     assert_eq!(after_admin.title.as_deref(), Some("Principal Assistant"));
@@ -403,7 +403,7 @@ async fn user_scope_isolation_and_batch_promote_counters_e2e() {
         .post(format!("{base}/api/memories"))
         .header(ALICE.0, ALICE.1)
         .json(&json!({
-            "scope": "user", "agent_id": "agt_team_sec_fixer",
+            "scope": "user", "agent_id": "agt_team_secops",
             "key": "alice_private_pref", "content": "Alice prefers concise reports",
             "tier": "profile", "tags": []
         }))
@@ -415,7 +415,7 @@ async fn user_scope_isolation_and_batch_promote_counters_e2e() {
         .unwrap();
     assert_eq!(alice_fact["scope"], "user");
     let bob_memories: Vec<ea_protocol::MemoryRecord> = client
-        .get(format!("{base}/api/memories?agent_id=agt_team_sec_fixer"))
+        .get(format!("{base}/api/memories?agent_id=agt_team_secops"))
         .header(BOB.0, BOB.1)
         .send()
         .await
@@ -427,7 +427,7 @@ async fn user_scope_isolation_and_batch_promote_counters_e2e() {
         .iter()
         .any(|m| m.key == "alice_private_pref"));
     let alice_memories: Vec<ea_protocol::MemoryRecord> = client
-        .get(format!("{base}/api/memories?agent_id=agt_team_sec_fixer"))
+        .get(format!("{base}/api/memories?agent_id=agt_team_secops"))
         .header(ALICE.0, ALICE.1)
         .send()
         .await
@@ -442,7 +442,7 @@ async fn user_scope_isolation_and_batch_promote_counters_e2e() {
         .post(format!("{base}/api/memories"))
         .header(ALICE.0, ALICE.1)
         .json(&json!({
-            "scope": "agent", "agent_id": "agt_team_sec_fixer",
+            "scope": "agent", "agent_id": "agt_team_secops",
             "key": "already_shared", "content": "Always verify lockfiles"
         }))
         .send()
@@ -459,7 +459,7 @@ async fn user_scope_isolation_and_batch_promote_counters_e2e() {
                 .post(format!("{base}/api/memories"))
                 .header(ALICE.0, ALICE.1)
                 .json(&json!({
-                    "scope": "user", "agent_id": "agt_team_sec_fixer",
+                    "scope": "user", "agent_id": "agt_team_secops",
                     "key": key, "content": content, "tags": tags
                 }))
                 .send()
@@ -480,7 +480,7 @@ async fn user_scope_isolation_and_batch_promote_counters_e2e() {
         .header(ALICE.0, ALICE.1)
         .json(&json!({
             "fact_ids": [new_id, duplicate_id, private_id],
-            "target_agent_id": "agt_team_sec_fixer"
+            "target_agent_id": "agt_team_secops"
         }))
         .send()
         .await
@@ -501,7 +501,7 @@ async fn compaction_without_implicit_writes_dream_consolidation_and_watch_invali
     let (client, base) = start_server(state.clone()).await;
 
     // Conversation text and summaries must not silently become durable facts.
-    let session = session_for(&client, &base, "agt_team_sec_fixer", ALICE).await;
+    let session = session_for(&client, &base, "agt_team_secops", ALICE).await;
     let secret_fact = "Always verify migration rollback steps before deploy";
     submit(
         &client,
@@ -524,7 +524,7 @@ async fn compaction_without_implicit_writes_dream_consolidation_and_watch_invali
     tokio::time::sleep(Duration::from_millis(200)).await;
     let flushed = state
         .memory_store
-        .list_for_context_scoped(None, Some("agt_team_sec_fixer"), Some("usr_alice"), 100)
+        .list_for_context_scoped(None, Some("agt_team_secops"), Some("usr_alice"), 100)
         .unwrap();
     assert!(!flushed.iter().any(|m| m.content.contains("Always verify migration")));
 
@@ -532,17 +532,17 @@ async fn compaction_without_implicit_writes_dream_consolidation_and_watch_invali
         .post(format!("{base}/api/memories"))
         .header(ALICE.0, ALICE.1)
         .json(&json!({
-            "scope": "agent", "agent_id": "agt_team_sec_fixer",
+            "scope": "agent", "agent_id": "agt_team_secops",
             "key": "dream_fact", "content": "Team must run the release checklist"
         }))
         .send()
         .await
         .unwrap();
 
-    let explicit=state.memory_store.list_for_context_scoped(None,Some("agt_team_sec_fixer"),Some("usr_alice"),100).unwrap();
+    let explicit=state.memory_store.list_for_context_scoped(None,Some("agt_team_secops"),Some("usr_alice"),100).unwrap();
     assert_eq!(explicit.iter().filter(|m|m.content=="Team must run the release checklist").count(),1);
     let initial: Value = client
-        .get(format!("{base}/api/agents/agt_team_sec_fixer/memory-summary"))
+        .get(format!("{base}/api/agents/agt_team_secops/memory-summary"))
         .header(ALICE.0, ALICE.1)
         .send()
         .await
@@ -559,7 +559,7 @@ async fn compaction_without_implicit_writes_dream_consolidation_and_watch_invali
     );
     let (mut socket, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
     let summary: Value = client
-        .post(format!("{base}/api/agents/agt_team_sec_fixer/dream"))
+        .post(format!("{base}/api/agents/agt_team_secops/dream"))
         .header(ALICE.0, ALICE.1)
         .json(&json!({ "kind": "manual" }))
         .send()
@@ -591,7 +591,7 @@ async fn compaction_without_implicit_writes_dream_consolidation_and_watch_invali
         if text.contains("\"agent_state_changed\"") {
             let value: Value = serde_json::from_str(&text).unwrap();
             let msg = &value["msg"];
-            assert_eq!(msg["agent_id"], "agt_team_sec_fixer");
+            assert_eq!(msg["agent_id"], "agt_team_secops");
             let families = msg["families"].as_array().unwrap();
             assert!(families.iter().any(|f| f == "memoryFacts"));
             assert!(families.iter().any(|f| f == "teamSummary"));
@@ -609,7 +609,7 @@ async fn isolation_requires_manager_and_exact_preview(){
     let data=tempfile::tempdir().unwrap();
     let state=mock_state(data.path());
     let (client,base)=start_server(state.clone()).await;
-    let bot="agt_team_sec_fixer";
+    let bot="agt_team_secops";
     state.memory_store.upsert_detailed(MemoryScope::Agent,None,Some(bot),Some("usr_alice"),"flush_example","sensitive",vec![],MemoryTier::Log,1).unwrap();
     let url=format!("{base}/api/agents/{bot}/memory-isolation");
     let post=|who:(&str,&str),v:Value|client.post(&url).header(who.0,who.1).json(&v).send();

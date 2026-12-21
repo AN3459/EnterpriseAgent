@@ -41,6 +41,12 @@ fn office_slide_schema() -> serde_json::Value {
 
 /// Returns the fixed-order tool definitions (block 0). Never mutated mid-session to preserve KV cache.
 pub fn static_tool_definitions() -> Vec<ToolDefinition> {
+    let mut tools = full_v2_tool_definitions();
+    tools.push(crate::user_question::definition());
+    tools
+}
+
+pub fn full_v2_tool_definitions() -> Vec<ToolDefinition> {
     let mut tools = base_definitions(true);
     tools.push(crate::task_state::definition());
     tools
@@ -625,6 +631,7 @@ pub(crate) fn fixed_schema(mut tools:Vec<ToolDefinition>,review:bool)->Vec<ToolD
 fn tool_catalog_meta(name: &str) -> (&'static str, ToolRiskLevel, &'static str, &'static [&'static str], &'static [&'static str]) {
     match name {
         "task_state" => ("orchestration", ToolRiskLevel::Governance, "none", &[], &[]),
+        "ask_user_question" => ("orchestration", ToolRiskLevel::ReadOnly, "none", &[], &[]),
         "read_file" | "list_dir" | "search_files" | "code_graph_search" => (
             "workspace_read",
             ToolRiskLevel::ReadOnly,
@@ -805,7 +812,10 @@ pub fn select_tool_definitions(allowed_ids: Option<&[String]>) -> Vec<ToolDefini
     let Some(ids) = allowed_ids else {
         return base_definitions(false);
     };
-    let all = if ids.iter().any(|id| id == "task_state") {
+    let all = if ids
+        .iter()
+        .any(|id| matches!(id.as_str(), "task_state" | "ask_user_question"))
+    {
         static_tool_definitions()
     } else {
         base_definitions(false)
@@ -845,6 +855,9 @@ pub fn system_prompt_for_tools(exposed_tools: &[ToolDefinition], variant: &str) 
         lines.push("6. Communicate across posts using `bot_message_send` / `bot_message_reply` / `shared_publish` / `read_file` according to your department collaboration policy.".to_string());
     }
     lines.push("7. If a `<system-reminder>` specifies `current_mode=plan`, do not attempt any mutating operations.".to_string());
+    if names.contains("ask_user_question") {
+        lines.push("8. When a requirement is underspecified or omits critical edge cases/error handling, inspect relevant workspace code first and then use `ask_user_question` to confirm unstated decisions with selectable options (recommended choice first) before finalizing specs or writing code.".to_string());
+    }
     lines.join("\n")
 }
 
@@ -895,6 +908,8 @@ pub fn builtin_tool_profile_templates() -> Vec<ToolProfileRevision> {
             "leader",
             "Department Leader",
             [
+                "office_inspect",
+                "office_render_preview",
                 "read_file",
                 "list_dir",
                 "search_files",
@@ -902,7 +917,10 @@ pub fn builtin_tool_profile_templates() -> Vec<ToolProfileRevision> {
                 "memory_save",
                 "notify_user",
                 "list_routines",
+                "search_tool",
+                "use_tool",
                 "task_state",
+                "ask_user_question",
                 "bot_list_agents",
                 "bot_search_agents",
                 "bot_send_prompt",
@@ -922,14 +940,53 @@ pub fn builtin_tool_profile_templates() -> Vec<ToolProfileRevision> {
             .collect(),
         ),
         mk(
-            "builtin_dev",
-            "dev",
-            "Software Developer",
+            "builtin_ba",
+            "ba",
+            "Requirements & Impact Analyst",
             [
+                "office_inspect",
+                "office_edit",
+                "office_render_preview",
+                "deliver_file",
                 "read_file",
                 "list_dir",
                 "search_files",
                 "code_graph_search",
+                "render_mermaid",
+                "memory_search",
+                "memory_save",
+                "activate_skill",
+                "search_tool",
+                "use_tool",
+                "task_state",
+                "ask_user_question",
+                "bot_list_agents",
+                "bot_search_agents",
+                "bot_send_prompt",
+                "bot_await_turn",
+                "bot_message_send",
+                "bot_message_reply",
+                "bot_thread_read",
+                "shared_publish",
+                "shared_list",
+                "shared_read",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        ),
+        mk(
+            "builtin_dev",
+            "dev",
+            "Software Developer",
+            [
+                "office_inspect",
+                "deliver_file",
+                "read_file",
+                "list_dir",
+                "search_files",
+                "code_graph_search",
+                "render_mermaid",
                 "edit_file",
                 "apply_patch",
                 "run_shell",
@@ -940,8 +997,10 @@ pub fn builtin_tool_profile_templates() -> Vec<ToolProfileRevision> {
                 "memory_search",
                 "memory_save",
                 "activate_skill",
-                "deliver_file",
+                "search_tool",
+                "use_tool",
                 "task_state",
+                "ask_user_question",
                 "bot_list_agents",
                 "bot_search_agents",
                 "bot_send_prompt",
@@ -972,15 +1031,22 @@ pub fn builtin_tool_profile_templates() -> Vec<ToolProfileRevision> {
             "qa",
             "Independent QA Verifier",
             [
+                "office_inspect",
+                "office_edit",
+                "office_render_preview",
+                "deliver_file",
                 "read_file",
                 "list_dir",
                 "search_files",
                 "code_graph_search",
                 "run_shell",
-                "deliver_file",
                 "memory_search",
+                "memory_save",
                 "activate_skill",
+                "search_tool",
+                "use_tool",
                 "task_state",
+                "ask_user_question",
                 "bot_list_agents",
                 "bot_search_agents",
                 "bot_send_prompt",
@@ -998,10 +1064,98 @@ pub fn builtin_tool_profile_templates() -> Vec<ToolProfileRevision> {
             .collect(),
         ),
         mk(
+            "builtin_secops",
+            "secops",
+            "Security & Vulnerability Responder",
+            [
+                "office_inspect",
+                "office_edit",
+                "office_render_preview",
+                "deliver_file",
+                "read_file",
+                "list_dir",
+                "search_files",
+                "code_graph_search",
+                "scan_oss_vulnerabilities",
+                "edit_file",
+                "apply_patch",
+                "run_shell",
+                "memory_search",
+                "memory_save",
+                "notify_user",
+                "list_routines",
+                "schedule_routine",
+                "manage_routine",
+                "activate_skill",
+                "search_tool",
+                "use_tool",
+                "task_state",
+                "ask_user_question",
+                "bot_list_agents",
+                "bot_search_agents",
+                "bot_send_prompt",
+                "bot_await_turn",
+                "bot_message_send",
+                "bot_message_reply",
+                "bot_thread_read",
+                "shared_publish",
+                "shared_list",
+                "shared_read",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        ),
+        mk(
+            "builtin_sre",
+            "sre",
+            "SRE & Release Operations",
+            [
+                "office_inspect",
+                "office_edit",
+                "office_render_preview",
+                "deliver_file",
+                "read_file",
+                "list_dir",
+                "search_files",
+                "code_graph_search",
+                "render_mermaid",
+                "scan_oss_vulnerabilities",
+                "run_shell",
+                "memory_search",
+                "memory_save",
+                "notify_user",
+                "list_routines",
+                "schedule_routine",
+                "manage_routine",
+                "activate_skill",
+                "search_tool",
+                "use_tool",
+                "task_state",
+                "ask_user_question",
+                "bot_list_agents",
+                "bot_search_agents",
+                "bot_send_prompt",
+                "bot_await_turn",
+                "bot_message_send",
+                "bot_message_reply",
+                "bot_thread_read",
+                "shared_publish",
+                "shared_list",
+                "shared_read",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        ),
+        mk(
             "builtin_maintenance",
             "maintenance",
             "Dependency & Security Maintenance",
             [
+                "office_inspect",
+                "office_edit",
+                "deliver_file",
                 "read_file",
                 "list_dir",
                 "search_files",
@@ -1013,7 +1167,10 @@ pub fn builtin_tool_profile_templates() -> Vec<ToolProfileRevision> {
                 "list_routines",
                 "notify_user",
                 "activate_skill",
+                "search_tool",
+                "use_tool",
                 "task_state",
+                "ask_user_question",
                 "bot_list_agents",
                 "bot_search_agents",
                 "bot_send_prompt",

@@ -21,7 +21,7 @@ use tokio::{net::TcpListener, sync::mpsc, time};
 
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
-const RELEASE_BOT: &str = "agt_team_release_steward";
+const RELEASE_BOT: &str = "agt_team_sre_ops";
 const VISION_REPLY: &str = "Received the red pixel.";
 const TEXT_REPLY: &str = "I can respond from the text metadata.";
 

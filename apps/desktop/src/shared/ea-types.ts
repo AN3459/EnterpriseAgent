@@ -849,6 +849,29 @@ export type DecisionKind =
   | { kind: 'allow_for_session' }
   | { kind: 'deny'; reason?: string | null };
 
+export interface UserQuestionOption {
+  label: string;
+  description: string;
+}
+
+export interface UserQuestionItem {
+  id: string;
+  header: string;
+  question: string;
+  multi_select: boolean;
+  options: UserQuestionOption[];
+}
+
+export interface UserQuestionAnswer {
+  selected_labels: string[];
+  custom_text?: string | null;
+}
+
+export type UserQuestionResponse =
+  | { outcome: 'submitted'; answers: Record<string, UserQuestionAnswer> }
+  | { outcome: 'skipped' }
+  | { outcome: 'superseded_by_chat' };
+
 export type ApprovalCategory = 'shell_command' | 'file_write' | 'network_egress' | 'connector_write' | 'computer_action';
 
 export type AttachmentKind = 'image' | 'text' | 'pdf' | 'spreadsheet' | 'presentation' | 'file';
@@ -1057,6 +1080,12 @@ export type Op =
       client_turn_id?: string | null;
     }
   | { type: 'approval_decision'; approval_id: string; decision: DecisionKind }
+  | {
+      type: 'answer_user_question';
+      request_id: string;
+      response: UserQuestionResponse;
+      answered_by?: MessageAuthor | null;
+    }
   | { type: 'interrupt' }
   | { type: 'undo_to_checkpoint'; checkpoint_id: string }
   | { type: 'compact_now' };
@@ -1211,6 +1240,20 @@ export type EventMsg =
       requested_by?: string | null;
     }
   | { type: 'approval_resolved'; approval_id: string; decision: DecisionKind }
+  | {
+      type: 'user_question_required';
+      request_id: string;
+      call_id: string;
+      questions: UserQuestionItem[];
+      speaker?: MessageAuthor | null;
+      requested_by?: string | null;
+    }
+  | {
+      type: 'user_question_resolved';
+      request_id: string;
+      response: UserQuestionResponse;
+      answered_by?: MessageAuthor | null;
+    }
   | { type: 'group_turn_state_changed'; active_members: GroupMemberActivity[] }
   | {
       type: 'group_member_settlement';

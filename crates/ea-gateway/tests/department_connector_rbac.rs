@@ -139,8 +139,8 @@ async fn reauthorize_at_dispatch_and_bind_approval_to_exact_request() {
     let c = rusqlite::Connection::open(&path).unwrap();
     c.execute_batch("INSERT INTO departments(id,name,owner_principal_id,created_at_ms,updated_at_ms) VALUES('eng','Engineering','usr_alice',1,1),('finance','Finance','usr_alice',1,1);
         INSERT INTO department_members(department_id,principal_id,role) VALUES('eng','usr_alice','admin'),('eng','usr_bob','member');
-        INSERT INTO department_bots(agent_id,department_id,job_code) VALUES('agt_team_sec_fixer','eng','dev'),('agt_team_release_steward','eng','qa');
-        UPDATE departments SET leader_agent_id='agt_team_sec_fixer',status='active' WHERE id='eng';
+        INSERT INTO department_bots(agent_id,department_id,job_code) VALUES('agt_team_secops','eng','dev'),('agt_team_sre_ops','eng','qa');
+        UPDATE departments SET leader_agent_id='agt_team_secops',status='active' WHERE id='eng';
         INSERT INTO projects VALUES('p','eng','usr_alice','repo1','active');
         INSERT INTO project_members VALUES('p','usr_bob','viewer');").unwrap();
     McpStore::open(&path)
@@ -244,11 +244,11 @@ async fn reauthorize_at_dispatch_and_bind_approval_to_exact_request() {
         1
     );
     let grants = format!("{url}/eng/connectors/{cid}/grants");
-    let grant:Value=admin.post(&grants).json(&json!({"agent_id":"agt_team_sec_fixer","action":"update","resource":"repo1","leader_only":true,"expires_at_ms":now_ms()+120000})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let grant:Value=admin.post(&grants).json(&json!({"agent_id":"agt_team_secops","action":"update","resource":"repo1","leader_only":true,"expires_at_ms":now_ms()+120000})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     let gid = grant["grant_id"].as_str().unwrap();
     let ctx = ExecutionContext {
         request_id: "request1".into(),
-        agent_id: "agt_team_sec_fixer".into(),
+        agent_id: "agt_team_secops".into(),
         task_id: "task1".into(),
         project_id: "p".into(),
         source: "human".into(),
@@ -395,7 +395,7 @@ async fn reauthorize_at_dispatch_and_bind_approval_to_exact_request() {
         .unwrap();
     assert!(log.contains("department_connector") && log.contains("request1"));
     assert!(!log.contains("original") && !log.contains("external-receipt"));
-    c.execute("UPDATE departments SET leader_agent_id='agt_team_release_steward',revision=revision+1 WHERE id='eng'",[]).unwrap();
+    c.execute("UPDATE departments SET leader_agent_id='agt_team_sre_ops',revision=revision+1 WHERE id='eng'",[]).unwrap();
     assert!(
         state
             .approve_connector_action(&bob, &alice, &ctx, &args)
@@ -413,7 +413,7 @@ async fn reauthorize_at_dispatch_and_bind_approval_to_exact_request() {
             .len(),
         1
     );
-    c.execute("UPDATE departments SET leader_agent_id='agt_team_sec_fixer',revision=revision+1 WHERE id='eng'",[]).unwrap();
+    c.execute("UPDATE departments SET leader_agent_id='agt_team_secops',revision=revision+1 WHERE id='eng'",[]).unwrap();
     let mut next = ctx.clone();
     next.request_id = "second".into();
     let outstanding = state

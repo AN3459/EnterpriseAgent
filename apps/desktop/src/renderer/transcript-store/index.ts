@@ -19,6 +19,8 @@ import type {
   SessionInputState,
   TeamBotDuplicateTask,
   TurnUsage,
+  UserQuestionItem,
+  UserQuestionResponse,
 } from '../../shared/ea-types.js';
 import { translate } from '../../shared/i18n/index.js';
 import { formatTeamBotDuplicateReply } from '../../shared/i18n/notification-copy.js';
@@ -74,6 +76,17 @@ export interface ApprovalEntry {
   resolvedDecision: DecisionKind | null;
   speaker?: MessageAuthor;
   standingGrantDisabledReason?: string | null;
+}
+
+export interface UserQuestionEntry {
+  requestId: string;
+  callId: string;
+  turnId?: string | null;
+  questions: UserQuestionItem[];
+  resolvedResponse: UserQuestionResponse | null;
+  speaker?: MessageAuthor;
+  requestedBy?: string | null;
+  answeredBy?: MessageAuthor;
 }
 
 export function localizeApproval(approval: ApprovalEntry, t: TranslateFn): { title: string; detail: string } {
@@ -150,6 +163,12 @@ export type TranscriptItem =
       timestampMs?: number;
     }
   | { id: string; kind: 'approval'; approval: ApprovalEntry }
+  | {
+      id: string;
+      kind: 'user-question';
+      questionRequest: UserQuestionEntry;
+      timestampMs?: number;
+    }
   | { id: string; kind: 'steer'; message: string }
   | {
       id: string;
@@ -225,13 +244,14 @@ function withSpeakerAssistantTurn(
   const targetKey = speakerKeyOf(speaker);
 
   // Stop searching at the most recent consumed (or settled legacy) user message boundary
-  // so unconsumed mid-turn user bubbles don't split an earlier step's in-flight assistant reply.
+  // or user-question clarification card so post-clarification assistant replies appear chronologically below the card.
   let lowerBound = 0;
   for (let i = next.length - 1; i >= 0; i -= 1) {
     const cur = next[i];
     if (
-      cur.kind === 'user' &&
-      (cur.deliveryState === undefined || cur.deliveryState === 'consumed')
+      (cur.kind === 'user' &&
+        (cur.deliveryState === undefined || cur.deliveryState === 'consumed')) ||
+      cur.kind === 'user-question'
     ) {
       lowerBound = i + 1;
       break;
@@ -708,6 +728,66 @@ export function reduceSessionEvent(
         ),
       };
 
+    case 'user_question_required': {
+      const existingIdx = prev.items.findIndex(
+        (item) =>
+          item.kind === 'user-question' && item.questionRequest.requestId === msg.request_id,
+      );
+      if (existingIdx !== -1) {
+        const next = [...prev.items];
+        const cur = next[existingIdx] as Extract<TranscriptItem, { kind: 'user-question' }>;
+        next[existingIdx] = {
+          ...cur,
+          questionRequest: {
+            ...cur.questionRequest,
+            questions: msg.questions,
+            speaker: msg.speaker ?? cur.questionRequest.speaker,
+            requestedBy: msg.requested_by ?? cur.questionRequest.requestedBy,
+          },
+        };
+        return { ...prev, maxSeq, items: next };
+      }
+      return {
+        ...prev,
+        maxSeq,
+        items: [
+          ...prev.items,
+          {
+            id: `uq-${msg.request_id}`,
+            kind: 'user-question',
+            questionRequest: {
+              requestId: msg.request_id,
+              callId: msg.call_id,
+              turnId: ev.turn_id ?? prev.activeTurnId,
+              questions: msg.questions,
+              resolvedResponse: null,
+              speaker: msg.speaker ?? undefined,
+              requestedBy: msg.requested_by ?? null,
+            },
+            timestampMs: ev.timestamp_ms,
+          },
+        ],
+      };
+    }
+
+    case 'user_question_resolved':
+      return {
+        ...prev,
+        maxSeq,
+        items: prev.items.map((item) =>
+          item.kind === 'user-question' && item.questionRequest.requestId === msg.request_id
+            ? {
+                ...item,
+                questionRequest: {
+                  ...item.questionRequest,
+                  resolvedResponse: msg.response,
+                  answeredBy: msg.answered_by ?? item.questionRequest.answeredBy,
+                },
+              }
+            : item,
+        ),
+      };
+
     case 'checkpoint_created': {
       const exists = prev.checkpoints.some((c) => c.checkpoint_id === msg.checkpoint_id);
       if (exists) return { ...prev, maxSeq };
@@ -1027,6 +1107,12 @@ export function getConversationPreview(
   }
   for (let i = state.items.length - 1; i >= 0; i -= 1) {
     const item = state.items[i];
+    if (item.kind === 'user-question' && item.questionRequest.resolvedResponse === null) {
+      return {
+        preview: translate(locale, 'chat.userQuestion.previewWaiting'),
+        timestampMs: item.timestampMs ?? null,
+      };
+    }
     if (item.kind === 'assistant-turn') {
       const text = (item.duplicateTask
         ? formatTeamBotDuplicateReply(item.duplicateTask, (key, values) => translate(locale, key, values))

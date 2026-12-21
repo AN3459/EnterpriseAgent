@@ -43,6 +43,15 @@ pub type ApprovalWaiterFn = Arc<
         + Send
         + Sync,
 >;
+pub type UserQuestionWaiterFn = Arc<
+    dyn Fn(
+            String,
+            String,
+            Vec<ea_protocol::UserQuestionItem>,
+        ) -> oneshot::Receiver<ea_protocol::UserQuestionResponse>
+        + Send
+        + Sync,
+>;
 
 #[derive(Debug, Clone, Default)]
 pub struct SoulUpdateRequest {
@@ -185,6 +194,7 @@ pub struct ToolExecEnv {
     pub require_sandbox: bool,
     pub emit: EmitFn,
     pub request_approval: ApprovalWaiterFn,
+    pub request_user_question: Option<UserQuestionWaiterFn>,
     pub pending_input_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub cancel: CancellationToken,
 }
@@ -237,6 +247,9 @@ pub fn summarize_args(args: &Value) -> String {
     }
     if args.get("patch").is_some() {
         return "multi-file patch".to_string();
+    }
+    if let Some(qs) = args.get("questions").and_then(|v| v.as_array()) {
+        return format!("{} question(s)", qs.len());
     }
     String::new()
 }
@@ -575,6 +588,28 @@ async fn dispatch_with_receipt(
             };
             (output,false)
         }
+        "ask_user_question" => {
+            let questions = match crate::user_question::parse_and_normalize_questions(args) {
+                Ok(qs) => qs,
+                Err(err) => {
+                    *confirmed_failure = Some(FailureReceipt::BeforeWrite);
+                    return (format!("ask_user_question validation error: {err}"), false);
+                }
+            };
+            let Some(waiter) = &env.request_user_question else {
+                return (crate::user_question::NO_INTERACTIVE_USER_TEXT.to_string(), false);
+            };
+            let request_id = format!("uq_{}", uuid::Uuid::new_v4());
+            let rx = waiter(request_id, call.id.clone(), questions.clone());
+            let response = tokio::select! {
+                res = rx => res.unwrap_or(ea_protocol::UserQuestionResponse::Skipped),
+                _ = env.cancel.cancelled() => return ("ask_user_question interrupted.".to_string(), false),
+            };
+            (
+                crate::user_question::format_tool_result(&questions, &response),
+                false,
+            )
+        }
         "office_inspect" => office_tools::execute_office_inspect(env, args).await,
         "office_edit" => match office_tools::edit_office(env, &call.id, args, confirmed_failure).await {
             Ok(path) => (json!({"path": path, "modified": true}).to_string(), true),
@@ -734,6 +769,7 @@ pub(crate) mod tests {
             require_sandbox: false,
             emit,
             request_approval: req_apr,
+            request_user_question: None,
             pending_input_check: None,
             cancel: CancellationToken::new(),
         }

@@ -431,6 +431,9 @@ pub fn normalize_branch_ref(raw: &str) -> String {
 pub fn is_protected_branch_ref(raw: &str) -> bool {
     let norm = normalize_branch_ref(raw);
     matches!(norm.as_str(), "refs/heads/main" | "refs/heads/master")
+        || norm.starts_with("refs/heads/release/")
+        || norm.starts_with("refs/heads/hotfix/")
+        || norm.starts_with("refs/tags/")
 }
 
 /// Server-side verification & atomic single-use consumption of a SHA-bound remote Git push ticket.

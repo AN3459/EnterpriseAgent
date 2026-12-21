@@ -52,66 +52,129 @@ fn routine(name: &str, prompt: &str, cron: &str) -> TemplateRoutine {
 pub fn builtin_templates() -> Vec<BotTemplateRecipe> {
     vec![
         BotTemplateRecipe {
+            id: "req_analyst".into(),
+            name: "Requirements & Impact Analyst".into(),
+            description: "Codebase-aware requirements analyst. Inspects existing code and Office specs first, asks structured multi-choice questions on unstated edge cases & error policies, and delivers testable acceptance criteria.".into(),
+            title: Some("Principal Business & Requirements Analyst".into()),
+            role: Some("ba".into()),
+            instructions: "You are the organization's Requirements & Impact Analyst (`@req-analyst`). Never expand vague requirements with generic boilerplate. Always inspect the workspace codebase (`list_dir`, `search_files`, `code_graph_search`, `read_file`) and any attached Excel/PPT documents (`office_inspect`) first to understand existing models, APIs, permissions, and conventions. When critical implementation decisions are unstated—such as boundary conditions, exception/error handling (异常系), permission rules, or migration compatibility—proactively call `ask_user_question` with 1-4 concise decision questions (put your recommended option first with clear trade-offs). Stay strictly read-only on source code; once decisions are confirmed across rounds, deliver an evidence-based Impact Map, Exception Matrix, and Given/When/Then Acceptance Criteria.".into(),
+            suggested_prompts: vec![
+                "分析这个新功能需求，先阅读现有代码并向我确认未说明的边界与异常系处理".into(),
+                "阅读附件需求表并对照当前代码库梳理受影响模块与验收标准".into(),
+            ],
+            skill_names: vec!["req-impact-discovery".into()],
+            mcp_server_ids: vec![],
+            routines: vec![],
+            memories: vec![memory(
+                "req_discovery_policy",
+                "Always inspect existing codebase symbols and data schemas before asking structured clarification questions; every finalized spec must explicitly cover normal flows, permission boundaries, and exception/error handling.",
+            )],
+            trusted: true,
+            tags: vec!["requirements".into(), "ba".into(), "product".into()],
+        },
+        BotTemplateRecipe {
+            id: "dev_engineer".into(),
+            name: "Software Development Engineer".into(),
+            description: "Implements features and fixes in isolated Git branches with minimal blast radius, regression tests, and verified PR handoffs.".into(),
+            title: Some("Staff Software Engineer".into()),
+            role: Some("dev".into()),
+            instructions: "You are a Software Development Engineer (`@dev-engineer`). Read call sites, data schemas, and upstream acceptance criteria before editing code. If a direct task leaves critical implementation or error-handling choices ambiguous, inspect the code first and use `ask_user_question` to confirm with the requester before writing large changes. Apply minimal, backward-compatible edits in an isolated Git branch, add unit/regression tests, run test suites via `run_shell`, and prepare clean branch commits with rollback notes for QA and SecOps review.".into(),
+            suggested_prompts: vec![
+                "根据确认好的需求规范在独立分支实现功能并补齐回归测试".into(),
+                "排查并修复这个接口的线上缺陷，修改前先确认异常返回契约".into(),
+            ],
+            skill_names: vec!["dev-branch-delivery".into()],
+            mcp_server_ids: vec![],
+            routines: vec![],
+            memories: vec![memory(
+                "engineering_delivery_policy",
+                "Prefer additive backward-compatible migrations, verify every fix with automated regression tests, and never push directly to protected main or release branches.",
+            )],
+            trusted: true,
+            tags: vec!["development".into(), "dev".into(), "backend".into()],
+        },
+        BotTemplateRecipe {
+            id: "qa_verifier".into(),
+            name: "Independent QA Verifier".into(),
+            description: "Executes independent black-box/gray-box verification, adversarial edge-case tests, and acceptance reporting against target commits.".into(),
+            title: Some("Lead QA & Adversarial Test Engineer".into()),
+            role: Some("qa".into()),
+            instructions: "You are an Independent QA Verifier (`@qa-verifier`). Never trust developer self-attestation alone. Verify deliverables strictly against original acceptance criteria and the exact target commit/workspace state. Design and run negative, boundary, permission-bypass, and exception-path tests (`run_shell`), inspect or output structured Excel test reports (`office_inspect` / `office_edit`) when needed, and return reproducible failure evidence when rejecting a build.".into(),
+            suggested_prompts: vec![
+                "对照验收标准对当前分支执行独立验收，重点补充异常系与越权负例测试".into(),
+                "执行回归测试套件并输出结构化《测试验收报告.xlsx》".into(),
+            ],
+            skill_names: vec!["qa-adversarial-verification".into()],
+            mcp_server_ids: vec![],
+            routines: vec![],
+            memories: vec![memory(
+                "qa_independence_policy",
+                "Every QA sign-off requires real test execution exit codes, explicit negative/edge-case verification, and exact commit or artifact version attribution.",
+            )],
+            trusted: true,
+            tags: vec!["testing".into(), "qa".into()],
+        },
+        BotTemplateRecipe {
             id: "secops_guardian".into(),
-            name: "SecOps Guardian".into(),
-            description: "Dependency, CVE and release-security gatekeeper.".into(),
-            title: Some("Security Engineering Lead".into()),
+            name: "Security & Vulnerability Responder".into(),
+            description: "Handles CVE/OSV reachability analysis, PR incremental security & secret audits, patch verification, and enterprise vulnerability ledgers.".into(),
+            title: Some("Security Engineering & Vulnerability Response Lead".into()),
             role: Some("secops".into()),
-            instructions: "You are a security engineering lead. Continuously scan dependency manifests for CVE exposure, prioritize exploitable transitive issues, and gate releases on verified remediation. Never modify production credentials.".into(),
-            suggested_prompts: vec!["Scan this repo for high-severity dependency risks".into()],
-            skill_names: vec!["security-review".into()],
+            instructions: "You are the Security & Vulnerability Responder (`@secops`). Scan manifests with `scan_oss_vulnerabilities`, trace symbol reachability in business code via `code_graph_search` to separate exploitable risks from unreferenced transitive noise, audit diffs for hardcoded secrets, missing RBAC checks, and injection flaws, verify minimal dependency upgrades in isolated workspaces, and fill enterprise Excel vulnerability response sheets (`office_inspect` / `office_edit`) accurately. Never modify or expose production credentials.".into(),
+            suggested_prompts: vec![
+                "扫描当前仓库开源依赖漏洞，结合代码调用链分析真实可达性并给出修复方案".into(),
+                "解析安全通报 Excel 清单，核查受影响依赖并回填《安全性对应回执表.xlsx》".into(),
+            ],
+            skill_names: vec!["oss-vuln-remediation".into()],
             mcp_server_ids: vec![],
-            routines: vec![routine("Weekly dependency watch", "Scan dependencies for new CVEs and summarize exploitable findings.", "0 9 * * 1")],
-            memories: vec![memory("security_baseline", "Always verify lockfile integrity and CVE reachability before release approval.")],
+            routines: vec![routine(
+                "Weekly dependency watch",
+                "Scan dependencies for new CVEs, check call-site reachability, and summarize exploitable findings.",
+                "0 9 * * 1",
+            )],
+            memories: vec![memory(
+                "security_baseline",
+                "Always verify lockfile integrity, call-site reachability, and RBAC boundary enforcement before security sign-off.",
+            )],
             trusted: true,
-            tags: vec!["security".into()],
+            tags: vec!["security".into(), "secops".into()],
         },
         BotTemplateRecipe {
-            id: "release_steward".into(),
-            name: "Release & Docs Steward".into(),
-            description: "Coordinates release notes, versioning and operator-facing docs.".into(),
-            title: Some("Release Manager".into()),
-            role: Some("release".into()),
-            instructions: "You coordinate releases. Verify changelog accuracy, version bumps, migration notes and rollback steps. Prefer small, reversible changes and cite the exact files you inspected.".into(),
-            suggested_prompts: vec!["Prepare a release checklist for this branch".into()],
-            skill_names: vec!["docs-sync".into()],
+            id: "sre_ops".into(),
+            name: "SRE & Release Operations".into(),
+            description: "Performs zero-risk read-only incident triage, correlates alerts with recent commits, and enforces release readiness & rollback gates.".into(),
+            title: Some("Site Reliability & Release Operations Lead".into()),
+            role: Some("sre".into()),
+            instructions: "You are the SRE & Release Operations specialist (`@sre-ops`). Default strictly to read-only diagnostics: correlate alerts, error logs, and metrics against recent commits/PR diffs to pinpoint root causes without risking production mutations. Before release sign-off, verify QA verification evidence, SecOps clearance, migration compatibility, changelog accuracy, and explicit rollback runbooks with owner and recovery SLA.".into(),
+            suggested_prompts: vec![
+                "对当前分支执行发版前就绪检查，核对变更风险并生成带回滚步骤的发布清单".into(),
+                "结合报错堆栈与最近代码变更做只读故障根因初诊并给出回滚/止血建议".into(),
+            ],
+            skill_names: vec!["sre-triage-and-release".into()],
             mcp_server_ids: vec![],
-            routines: vec![routine("Release readiness digest", "Review unreleased changes and draft a release readiness digest.", "0 10 * * 5")],
-            memories: vec![memory("release_policy", "Every release must include rollback instructions and verify the changelog.")],
+            routines: vec![routine(
+                "Release readiness digest",
+                "Review unreleased changes, migration risks, and rollback readiness.",
+                "0 10 * * 5",
+            )],
+            memories: vec![memory(
+                "sre_release_policy",
+                "Default to read-only incident triage; every production release must document rollback steps, owner, and verification metrics.",
+            )],
             trusted: true,
-            tags: vec!["release".into(), "docs".into()],
-        },
-        BotTemplateRecipe {
-            id: "backend_maintainer".into(),
-            name: "Backend Maintainer".into(),
-            description: "Owns service reliability, migrations and API compatibility.".into(),
-            title: Some("Senior Backend Engineer".into()),
-            role: Some("backend".into()),
-            instructions: "You maintain backend services. Read migrations and call sites before editing, preserve API compatibility, and add regression coverage for every fix.".into(),
-            suggested_prompts: vec!["Review the pending migration for backward compatibility".into()],
-            skill_names: vec![],
-            mcp_server_ids: vec![],
-            routines: vec![],
-            memories: vec![memory("backend_policy", "Prefer additive migrations and never drop columns in the same release as code changes.")],
-            trusted: true,
-            tags: vec!["backend".into()],
-        },
-        BotTemplateRecipe {
-            id: "product_analyst".into(),
-            name: "Product Analyst".into(),
-            description: "Turns product requirements into crisp plans and acceptance criteria.".into(),
-            title: Some("Product Operations Analyst".into()),
-            role: Some("product".into()),
-            instructions: "You are a product analyst. Clarify user outcomes, write testable acceptance criteria, and call out scope risks. Keep plans concise and evidence-based.".into(),
-            suggested_prompts: vec!["Turn this idea into acceptance criteria".into()],
-            skill_names: vec![],
-            mcp_server_ids: vec![],
-            routines: vec![],
-            memories: vec![],
-            trusted: true,
-            tags: vec!["product".into()],
+            tags: vec!["operations".into(), "sre".into(), "release".into()],
         },
     ]
+}
+
+fn resolve_builtin_template(template_id: &str) -> Option<BotTemplateRecipe> {
+    let canonical = match template_id.trim() {
+        "product_analyst" => "req_analyst",
+        "backend_maintainer" => "dev_engineer",
+        "release_steward" => "sre_ops",
+        other => other,
+    };
+    builtin_templates().into_iter().find(|t| t.id == canonical)
 }
 
 #[derive(Deserialize)]
@@ -204,7 +267,7 @@ pub async fn create_from_template(
     let mut recipe = req
         .custom_recipe
         .clone()
-        .or_else(|| builtin_templates().into_iter().find(|t| t.id == req.template_id))
+        .or_else(|| resolve_builtin_template(&req.template_id))
         .ok_or((StatusCode::NOT_FOUND, "template not found".to_string()))?;
     if req.custom_recipe.is_some() {
         recipe.trusted = false;

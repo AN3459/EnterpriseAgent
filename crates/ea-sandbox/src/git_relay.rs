@@ -36,10 +36,26 @@ pub struct GitRelayConfig {
 impl GitRelayConfig {
     pub fn effective_protected_refs(&self) -> Vec<&str> {
         if self.protected_refs.is_empty() {
-            vec!["refs/heads/main", "refs/heads/master"]
+            vec![
+                "refs/heads/main",
+                "refs/heads/master",
+                "refs/heads/release/*",
+                "refs/heads/hotfix/*",
+                "refs/tags/*",
+            ]
         } else {
             self.protected_refs.iter().map(String::as_str).collect()
         }
+    }
+
+    pub fn is_ref_protected(&self, target_ref: &str) -> bool {
+        self.effective_protected_refs().into_iter().any(|pattern| {
+            if let Some(prefix) = pattern.strip_suffix('*') {
+                target_ref.starts_with(prefix)
+            } else {
+                pattern == target_ref
+            }
+        })
     }
 }
 
@@ -173,13 +189,15 @@ async fn forward(State(remote): State<Arc<GitRemote>>, request: Request) -> Resp
             return StatusCode::PAYLOAD_TOO_LARGE.into_response();
         };
         let (target_ref, old_sha, new_sha) = parse_receive_pack_pktline(&bytes);
-        let is_protected = target_ref.as_deref().is_some_and(|r| {
-            remote
-                .config
-                .effective_protected_refs()
-                .iter()
-                .any(|p| *p == r)
-        });
+        let is_ref_delete = new_sha
+            .as_deref()
+            .is_some_and(|sha| !sha.is_empty() && sha.bytes().all(|b| b == b'0'));
+        let is_protected = target_ref
+            .as_deref()
+            .is_some_and(|r| remote.config.is_ref_protected(r));
+        if is_ref_delete || is_protected {
+            return StatusCode::FORBIDDEN.into_response();
+        }
         let req_meta = GitPushRequest {
             repo: repo.to_string(),
             target_ref,
@@ -190,8 +208,6 @@ async fn forward(State(remote): State<Arc<GitRemote>>, request: Request) -> Resp
             if !approve(req_meta).await.unwrap_or(false) {
                 return StatusCode::FORBIDDEN.into_response();
             }
-        } else if is_protected {
-            return StatusCode::FORBIDDEN.into_response();
         }
         if let Some(limit) = remote.config.max_pushes {
             let prev = remote.pushes_used.fetch_add(1, Ordering::SeqCst);
@@ -507,6 +523,76 @@ mod tests {
                 .status(),
             StatusCode::FORBIDDEN
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn git_relay_unconditionally_blocks_protected_refs_and_deletions_even_with_approval_hook() {
+        async fn mock_ok() -> Response {
+            "ok".into_response()
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = format!("http://{}/gitea", listener.local_addr().unwrap());
+        let app = Router::new().fallback(mock_ok);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let relay = GitRelay::open(GitRelayConfig {
+            base_url: upstream,
+            username: "dev-bot".into(),
+            token: "tok".into(),
+            approve_push: Some(Arc::new(|_req| {
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(true);
+                rx
+            })),
+            allowed_repos: vec!["team/demo".into()],
+            protected_refs: Vec::new(),
+            expires_at_ms: None,
+            max_pushes: None,
+        })
+        .await
+        .unwrap();
+
+        let make_pkt = |old_sha: &str, new_sha: &str, target_ref: &str| -> String {
+            let cmd = format!("{old_sha} {new_sha} {target_ref}\0report-status\n");
+            format!("{:04x}{cmd}0000PACK", cmd.len() + 4)
+        };
+        let zero = "0".repeat(40);
+        let commit_a = "a".repeat(40);
+        let commit_b = "b".repeat(40);
+        let client = reqwest::Client::new();
+        let endpoint = format!("{}team/demo.git/git-receive-pack", relay.local);
+
+        for forbidden_ref in [
+            "refs/heads/main",
+            "refs/heads/master",
+            "refs/heads/release/v2.4",
+            "refs/heads/hotfix/cve-2026-01",
+            "refs/tags/v2.4.0",
+        ] {
+            let pkt = make_pkt(&zero, &commit_a, forbidden_ref);
+            assert_eq!(
+                client.post(&endpoint).body(pkt).send().await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "protected ref {forbidden_ref} must be rejected unconditionally"
+            );
+        }
+
+        // Branch deletion (`new_sha == 0000...`) must also be rejected even on bot/* branch
+        let del_pkt = make_pkt(&commit_a, &zero, "refs/heads/bot/dev-engineer/feat-1");
+        assert_eq!(
+            client.post(&endpoint).body(del_pkt).send().await.unwrap().status(),
+            StatusCode::FORBIDDEN,
+            "remote ref deletion must be rejected unconditionally"
+        );
+
+        // Normal push to `bot/<handle>/<task>` succeeds when approved
+        let ok_pkt = make_pkt(&commit_a, &commit_b, "refs/heads/bot/dev-engineer/feat-1");
+        assert_eq!(
+            client.post(&endpoint).body(ok_pkt).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+
         server.abort();
     }
 }

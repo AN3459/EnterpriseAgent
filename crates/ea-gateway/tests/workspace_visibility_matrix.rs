@@ -41,13 +41,13 @@ async fn private_directory_queue_and_rollout_are_scoped_before_delivery() {
     db.execute_batch("INSERT INTO departments(id,name,owner_principal_id,created_at_ms,updated_at_ms)
         VALUES('eng','Engineering','usr_alice',1,1);
         INSERT INTO department_members(department_id,principal_id,role) VALUES('eng','usr_alice','admin'),('eng','usr_bob','member');
-        INSERT INTO department_bots(agent_id,department_id,job_code) VALUES('agt_team_sec_fixer','eng','dev');
-        UPDATE departments SET leader_agent_id='agt_team_sec_fixer',status='active' WHERE id='eng';").unwrap();
+        INSERT INTO department_bots(agent_id,department_id,job_code) VALUES('agt_team_secops','eng','dev');
+        UPDATE departments SET leader_agent_id='agt_team_secops',status='active' WHERE id='eng';").unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/api", listener.local_addr().unwrap());
     let app = build_router(state.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let bot = format!("{base}/agents/agt_team_sec_fixer");
+    let bot = format!("{base}/agents/agt_team_secops");
     let client = |id: &str| {
         let token = state
             .agent_store
@@ -353,8 +353,8 @@ async fn two_jobs_conflict_then_publish_a_reviewed_merge_and_revoke() {
     db.execute_batch("INSERT INTO departments(id,name,owner_principal_id,created_at_ms,updated_at_ms)
  VALUES('eng','Engineering','usr_alice',1,1),('ops','Operations','usr_carol',1,1);
  INSERT INTO department_members(department_id,principal_id,role) VALUES('eng','usr_alice','admin'),('eng','usr_bob','member'),('ops','usr_carol','admin');
- INSERT INTO department_bots(agent_id,department_id,job_code) VALUES('agt_team_sec_fixer','eng','dev'),('agt_team_release_steward','eng','qa');
- UPDATE departments SET leader_agent_id='agt_team_sec_fixer',status='active' WHERE id='eng';").unwrap();
+ INSERT INTO department_bots(agent_id,department_id,job_code) VALUES('agt_team_secops','eng','dev'),('agt_team_sre_ops','eng','qa');
+ UPDATE departments SET leader_agent_id='agt_team_secops',status='active' WHERE id='eng';").unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/api", listener.local_addr().unwrap());
     let app = build_router(state.clone());
@@ -386,7 +386,7 @@ async fn two_jobs_conflict_then_publish_a_reviewed_merge_and_revoke() {
     let project: Value = alice
         .post(format!("{base}/departments/eng/projects"))
         .json(&json!({
- "resource_id":roots[0]["resource_id"],"agents":["agt_team_sec_fixer","agt_team_release_steward"],
+ "resource_id":roots[0]["resource_id"],"agents":["agt_team_secops","agt_team_sre_ops"],
  "members":[{"principal_id":"usr_alice","role":"owner"}]}))
         .send()
         .await
@@ -403,7 +403,7 @@ async fn two_jobs_conflict_then_publish_a_reviewed_merge_and_revoke() {
     };
     for denied in [&bob, &carol] {
         assert!(
-            start(denied, "agt_team_sec_fixer")
+            start(denied, "agt_team_secops")
                 .send()
                 .await
                 .unwrap()
@@ -411,7 +411,7 @@ async fn two_jobs_conflict_then_publish_a_reviewed_merge_and_revoke() {
                 .is_client_error()
         );
     }
-    let a: SessionMeta = start(&alice, "agt_team_sec_fixer")
+    let a: SessionMeta = start(&alice, "agt_team_secops")
         .send()
         .await
         .unwrap()
@@ -420,7 +420,7 @@ async fn two_jobs_conflict_then_publish_a_reviewed_merge_and_revoke() {
         .json()
         .await
         .unwrap();
-    let b: SessionMeta = start(&alice, "agt_team_release_steward")
+    let b: SessionMeta = start(&alice, "agt_team_sre_ops")
         .send()
         .await
         .unwrap()
@@ -473,7 +473,7 @@ async fn two_jobs_conflict_then_publish_a_reviewed_merge_and_revoke() {
         artifact["artifact_id"].as_str().unwrap()
     );
     assert_eq!(bob.get(&download).send().await.unwrap().status(), 200);
-    let read_only: SessionMeta = start(&bob, "agt_team_sec_fixer")
+    let read_only: SessionMeta = start(&bob, "agt_team_secops")
         .send()
         .await
         .unwrap()
@@ -631,8 +631,8 @@ async fn reviewed_knowledge_is_rechecked_on_each_call_without_copying_into_histo
     db.execute_batch("INSERT INTO departments(id,name,owner_principal_id,created_at_ms,updated_at_ms)
  VALUES('eng','Engineering','usr_alice',1,1);
  INSERT INTO department_members(department_id,principal_id,role) VALUES('eng','usr_alice','admin'),('eng','usr_bob','member');
- INSERT INTO department_bots(agent_id,department_id,job_code) VALUES('agt_team_sec_fixer','eng','dev');
- UPDATE departments SET leader_agent_id='agt_team_sec_fixer',status='active' WHERE id='eng';").unwrap();
+ INSERT INTO department_bots(agent_id,department_id,job_code) VALUES('agt_team_secops','eng','dev');
+ UPDATE departments SET leader_agent_id='agt_team_secops',status='active' WHERE id='eng';").unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/api", listener.local_addr().unwrap());
     let app = build_router(state.clone());
@@ -654,7 +654,7 @@ async fn reviewed_knowledge_is_rechecked_on_each_call_without_copying_into_histo
     let bob = client("usr_bob");
     let session = |client: &reqwest::Client| {
         client
-            .post(format!("{base}/agents/agt_team_sec_fixer/sessions"))
+            .post(format!("{base}/agents/agt_team_secops/sessions"))
             .json(&json!({}))
     };
     let a: SessionMeta = session(&alice)

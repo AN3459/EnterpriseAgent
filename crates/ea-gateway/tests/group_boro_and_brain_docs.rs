@@ -41,7 +41,7 @@ async fn brain_docs_rbac_markdown_round_trip_and_credential_rejection_e2e() {
     let data = tempfile::tempdir().unwrap();
     let state = mock_state(data.path());
     let (client, base) = start_server(state.clone()).await;
-    let bot_id = "agt_team_sec_fixer";
+    let bot_id = "agt_team_secops";
 
     let bob_soul: Value = client
         .get(format!("{base}/api/agents/{bot_id}/soul-doc"))
@@ -143,7 +143,7 @@ async fn group_boro_persona_and_isolated_memory_scope_e2e() {
         .json(&json!({
             "name": "Architecture Guild",
             "description": "Core platform decisions",
-            "member_agent_ids": [boro.id, "agt_team_sec_fixer"],
+            "member_agent_ids": [boro.id, "agt_team_secops"],
             "primary_agent_id": boro.id,
             "human_member_ids": ["usr_alice", "usr_bob"],
             "client_nonce": "brain-group-1"
@@ -177,7 +177,7 @@ async fn group_boro_persona_and_isolated_memory_scope_e2e() {
         .unwrap();
     let team_bot_before = state
         .memory_store
-        .list_agent_scoped_only("agt_team_sec_fixer", 50)
+        .list_agent_scoped_only("agt_team_secops", 50)
         .unwrap();
     let principal = state.agent_store.resolve_principal("usr_alice");
     let original = ea_protocol::InferenceConfig::default();
@@ -218,7 +218,7 @@ async fn group_boro_persona_and_isolated_memory_scope_e2e() {
     assert!(private_records.iter().any(|r| r.key == private_key));
     let team_bot_after = state
         .memory_store
-        .list_agent_scoped_only("agt_team_sec_fixer", 50)
+        .list_agent_scoped_only("agt_team_secops", 50)
         .unwrap();
     assert_eq!(team_bot_before.len(), team_bot_after.len());
     assert_eq!(
@@ -347,7 +347,7 @@ async fn group_boro_worker_evolves_scoped_memory_after_room_turn_e2e() {
 async fn team_bot_memory_is_locked_for_members_and_admin_coaching_is_captured_e2e() {
     let data = tempfile::tempdir().unwrap();
     let state = mock_state(data.path());
-    let bot = "agt_team_sec_fixer";
+    let bot = "agt_team_secops";
     const DIRECT: &str = "记住，在处理OSS任务时，一定要注意版本升级时带来的可能的问题，要查询官方文档之后，变更对应代码之后，再提交PR";
     const CHANGE: &str = "依赖升级的流程改为先查官方迁移指南，再修改调用点，跑完测试才能提交 PR。";
     const NATURAL: &str = "发版说明统一附上回滚步骤。";
@@ -519,7 +519,7 @@ async fn empty_memory_placeholders_and_generated_headings_round_trip_without_pol
     let data = tempfile::tempdir().unwrap();
     let state = mock_state(data.path());
     let (client, base) = start_server(state.clone()).await;
-    let mut bot = state.agent_store.get("agt_team_sec_fixer").unwrap().unwrap();
+    let mut bot = state.agent_store.get("agt_team_secops").unwrap().unwrap();
     bot.id = "agt_empty_memory".to_string();
     bot.handle = "empty-memory".to_string();
     state.agent_store.upsert(&bot).unwrap();
@@ -644,7 +644,7 @@ async fn personal_memory_import_updates_the_document_without_exposing_it_to_othe
     ));
     let denied = client
         .post(format!(
-            "{base}/api/agents/agt_team_sec_fixer/docs/memory/import"
+            "{base}/api/agents/agt_team_secops/docs/memory/import"
         ))
         .header(ALICE.0, ALICE.1)
         .json(&export)
@@ -886,7 +886,7 @@ async fn memory_document_uses_exact_owner_and_never_grants_team_memory_to_member
     let state = mock_state(data.path());
     let (client, base) = start_server(state.clone()).await;
     let personal = "agt_personal_muse";
-    let team = "agt_team_sec_fixer";
+    let team = "agt_team_secops";
     let mut bot = state.agent_store.get(team).unwrap().unwrap();
     bot.managers.push(BOB.1.to_string());
     state.agent_store.upsert(&bot).unwrap();

@@ -18,7 +18,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc};
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMsg};
 use tokio_util::sync::CancellationToken;
 
-const BOT: &str = "agt_team_sec_fixer";
+const BOT: &str = "agt_team_secops";
 const ALICE: &str = "usr_alice";
 const BOB: &str = "usr_bob";
 
@@ -597,6 +597,7 @@ async fn mutating_tool_pauses_before_execution_when_new_user_input_is_pending() 
             let _ = tx.send(DecisionKind::ApproveOnce);
             rx
         }),
+        request_user_question: None,
         pending_input_check: Some(Arc::new(|| true)),
         cancel: CancellationToken::new(),
     };

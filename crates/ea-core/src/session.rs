@@ -215,6 +215,7 @@ pub struct SessionHandle {
     sq_tx: mpsc::UnboundedSender<SessionCommand>,
     eq_tx: broadcast::Sender<Event>,
     pending_approvals: Arc<DashMap<String, oneshot::Sender<DecisionKind>>>,
+    pending_questions: Arc<DashMap<String, (Vec<ea_protocol::UserQuestionItem>, oneshot::Sender<ea_protocol::UserQuestionResponse>)>>,
     active_turn_cancel: Arc<Mutex<Option<CancellationToken>>>,
     interjections: Arc<InterjectionBuffer<AttachmentRef>>,
     live_history: Arc<RwLock<Vec<LlmMessage>>>,
@@ -284,6 +285,13 @@ impl SessionHandle {
         let (sq_tx, sq_rx) = mpsc::unbounded_channel::<SessionCommand>();
         let (eq_tx, _) = broadcast::channel::<Event>(512);
         let pending_approvals = Arc::new(DashMap::<String, oneshot::Sender<DecisionKind>>::new());
+        let pending_questions = Arc::new(DashMap::<
+            String,
+            (
+                Vec<ea_protocol::UserQuestionItem>,
+                oneshot::Sender<ea_protocol::UserQuestionResponse>,
+            ),
+        >::new());
         let active_turn_cancel = Arc::new(Mutex::new(None));
         let interjections = Arc::new(InterjectionBuffer::<AttachmentRef>::new());
         let pty_manager = Arc::new(PtySessionManager::new());
@@ -515,6 +523,7 @@ impl SessionHandle {
             sq_tx,
             eq_tx,
             pending_approvals: pending_approvals.clone(),
+            pending_questions: pending_questions.clone(),
             active_turn_cancel: active_turn_cancel.clone(),
             interjections: interjections.clone(),
             live_history: live_history.clone(),
@@ -580,6 +589,7 @@ impl SessionHandle {
             checkpoint_mgr,
             checkpoints,
             pending_approvals,
+            pending_questions,
             active_turn_cancel,
             interjections,
             live_history,
@@ -731,6 +741,42 @@ impl SessionHandle {
         self.pending_approvals.len()
     }
 
+    pub fn has_pending_question(&self, request_id: &str) -> bool {
+        self.pending_questions
+            .get(request_id)
+            .is_some_and(|entry| !entry.value().1.is_closed())
+    }
+
+    pub fn has_any_pending_question(&self) -> bool {
+        !self.pending_questions.is_empty()
+    }
+
+    /// Looks up an unresolved `UserQuestionRequired` in persisted `rollout.jsonl` (used when
+    /// a user answers a questionnaire card after a daemon restart or turn timeout).
+    pub fn find_unresolved_question_from_rollout(
+        &self,
+        request_id: &str,
+    ) -> Option<Vec<ea_protocol::UserQuestionItem>> {
+        let events = read_rollout_events_after(&self.rollout_path, 0);
+        let mut found = None;
+        for ev in events {
+            match ev.msg {
+                EventMsg::UserQuestionRequired {
+                    request_id: id,
+                    questions,
+                    ..
+                } if id == request_id => {
+                    found = Some(questions);
+                }
+                EventMsg::UserQuestionResolved { request_id: id, .. } if id == request_id => {
+                    found = None;
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
     pub fn list_subagents(&self) -> Vec<SubagentRecord> {
         self.subagents.iter().map(|r| r.value().clone()).collect()
     }
@@ -756,6 +802,7 @@ impl SessionHandle {
     pub fn retire(&self) {
         self.lifetime.cancel();
         self.pending_approvals.clear();
+        self.pending_questions.clear();
         for id in self.pty_manager.list_ids() {
             self.pty_manager.kill(&id);
         }
@@ -871,6 +918,21 @@ impl SessionHandle {
                 });
                 if let Some((_, tx)) = self.pending_approvals.remove(approval_id) {
                     let _ = tx.send(decision.clone());
+                }
+                Ok(())
+            }
+            Op::AnswerUserQuestion {
+                request_id,
+                response,
+                answered_by,
+            } => {
+                (self.emit)(EventMsg::UserQuestionResolved {
+                    request_id: request_id.clone(),
+                    response: response.clone(),
+                    answered_by: answered_by.clone(),
+                });
+                if let Some((_, (_, tx))) = self.pending_questions.remove(request_id) {
+                    let _ = tx.send(response.clone());
                 }
                 Ok(())
             }
@@ -1047,6 +1109,15 @@ async fn run_session_actor(
     checkpoint_mgr: ShadowGitCheckpointManager,
     checkpoints: Arc<Mutex<Vec<CheckpointRecord>>>,
     pending_approvals: Arc<DashMap<String, oneshot::Sender<DecisionKind>>>,
+    pending_questions: Arc<
+        DashMap<
+            String,
+            (
+                Vec<ea_protocol::UserQuestionItem>,
+                oneshot::Sender<ea_protocol::UserQuestionResponse>,
+            ),
+        >,
+    >,
     active_turn_cancel: Arc<Mutex<Option<CancellationToken>>>,
     interjections: Arc<InterjectionBuffer<AttachmentRef>>,
     live_history: Arc<RwLock<Vec<LlmMessage>>>,
@@ -1076,7 +1147,7 @@ async fn run_session_actor(
     let connector_agent_id = meta.lock().agent_id.clone();
     let boot_templates = crate::office::templates::context_summary(&data_dir, connector_agent_id.as_deref());
     // Snapshot the opt-in list once. Execution still uses the live permission checks.
-    let (pinned_ids, saved_tpl, saved_rev, model_id, legacy_full) = {
+    let (pinned_ids, saved_tpl, saved_rev, model_id, legacy_full, legacy_full_v2) = {
         let m = meta.lock();
         (
             pinned_tool_ids.or_else(|| m.pinned_tool_ids.clone()),
@@ -1085,6 +1156,7 @@ async fn run_session_actor(
             m.provider.model.clone(),
             matches!(m.tool_template_version.as_deref(), Some("full-v1" | "legacy_full"))
                 || (m.tool_template_version.is_none() && !live_history.read().is_empty()),
+            matches!(m.tool_template_version.as_deref(), Some("full-v2")),
         )
     };
     let review = pinned_ids.is_none()
@@ -1118,6 +1190,8 @@ async fn run_session_actor(
         let tools = crate::context::fixed_schema(
             if legacy_full {
                 crate::context::select_tool_definitions(None)
+            } else if legacy_full_v2 {
+                crate::context::full_v2_tool_definitions()
             } else {
                 tool_definitions_for_session_with_filter(mcp_hub.as_deref(), allowed_mcp)
             },
@@ -1127,15 +1201,19 @@ async fn run_session_actor(
             "review-v1".to_string()
         } else if legacy_full {
             saved_tpl.unwrap_or_else(|| "full-v1".to_string())
-        } else {
+        } else if legacy_full_v2 {
             "full-v2".to_string()
+        } else {
+            "full-v3".to_string()
         };
         let variant = if review {
             "review_v1".to_string()
         } else if legacy_full {
             "full-v1".to_string()
-        } else {
+        } else if legacy_full_v2 {
             "full-v2".to_string()
+        } else {
+            "full-v3".to_string()
         };
         let prompt = if review {
             crate::context::system_prompt_for_tools(&tools, "review_v1")
@@ -1638,6 +1716,117 @@ async fn run_session_actor(
                     })
                 };
 
+                let is_interactive_human = human_source
+                    && !matches!(
+                        initiator.as_deref(),
+                        Some("routine" | "workflow" | "bot_callback" | "bot_delegation")
+                    )
+                    && turn_caller_id
+                        .as_deref()
+                        .is_some_and(|cid| !cid.starts_with("service:"));
+                let request_user_question: Option<crate::tools::UserQuestionWaiterFn> =
+                    is_interactive_human.then(|| {
+                        let pending_q = pending_questions.clone();
+                        let emit_q = emit.clone();
+                        let spk_q = default_speaker.clone();
+                        let feed_q = input_feed.clone();
+                        let asked_to = turn_caller_id.clone();
+                        let sink_q = notify_sink.clone();
+                        let agent_q = agent_id_snap.clone();
+                        let sid_q = session_id.clone();
+                        Arc::new(
+                            move |request_id: String,
+                                  call_id: String,
+                                  questions: Vec<ea_protocol::UserQuestionItem>| {
+                                let (inner_tx, inner_rx) = oneshot::channel();
+                                let (outer_tx, outer_rx) = oneshot::channel();
+                                pending_q.insert(request_id.clone(), (questions.clone(), inner_tx));
+                                let question_run = ea_llm::Run::current();
+                                let start = std::time::Instant::now();
+                                let feed_wait = feed_q.clone();
+                                let pending_wait = pending_q.clone();
+                                let emit_wait = emit_q.clone();
+                                let req_id_wait = request_id.clone();
+                                tokio::spawn(async move {
+                                    let mut outer_tx = outer_tx;
+                                    let wait_timeout = std::time::Duration::from_secs(30 * 60);
+                                    let res = if let Some(feed) = feed_wait {
+                                        let mut gen_rx = feed.subscribe_generation();
+                                        tokio::select! {
+                                            res = inner_rx => res.ok(),
+                                            _ = outer_tx.closed() => None,
+                                            _ = tokio::time::sleep(wait_timeout) => {
+                                                pending_wait.remove(&req_id_wait);
+                                                Some(ea_protocol::UserQuestionResponse::Skipped)
+                                            }
+                                            _ = async {
+                                                loop {
+                                                    if feed.has_pending() {
+                                                        break;
+                                                    }
+                                                    if gen_rx.changed().await.is_err() {
+                                                        std::future::pending::<()>().await;
+                                                    }
+                                                }
+                                            } => {
+                                                pending_wait.remove(&req_id_wait);
+                                                let superseded = ea_protocol::UserQuestionResponse::SupersededByChat;
+                                                (emit_wait)(EventMsg::UserQuestionResolved {
+                                                    request_id: req_id_wait.clone(),
+                                                    response: superseded.clone(),
+                                                    answered_by: None,
+                                                });
+                                                Some(superseded)
+                                            }
+                                        }
+                                    } else {
+                                        tokio::select! {
+                                            res = inner_rx => res.ok(),
+                                            _ = outer_tx.closed() => None,
+                                            _ = tokio::time::sleep(wait_timeout) => {
+                                                pending_wait.remove(&req_id_wait);
+                                                Some(ea_protocol::UserQuestionResponse::Skipped)
+                                            }
+                                        }
+                                    };
+                                    if let Some(run) = question_run {
+                                        if res.is_some() {
+                                            run.resume_after_approval();
+                                        }
+                                        run.stage(
+                                            "user_question",
+                                            start.elapsed().as_millis() as u64,
+                                            if res.is_some() { "resolved" } else { "cancelled" },
+                                        );
+                                    }
+                                    if let Some(ans) = res {
+                                        let _ = outer_tx.send(ans);
+                                    }
+                                });
+                                if let Some(sink) = &sink_q
+                                    && let Some(first_q) = questions.first()
+                                {
+                                    (sink)(crate::tools::NotifySinkRequest {
+                                        caller_id: asked_to.clone().unwrap_or_default(),
+                                        agent_id: agent_q.clone(),
+                                        session_id: sid_q.clone(),
+                                        title: "Clarification requested".to_string(),
+                                        body: first_q.question.chars().take(180).collect(),
+                                        priority: "info".to_string(),
+                                    });
+                                }
+                                (emit_q)(EventMsg::UserQuestionRequired {
+                                    request_id,
+                                    call_id,
+                                    questions,
+                                    speaker: spk_q.clone(),
+                                    requested_by: asked_to.clone(),
+                                });
+                                outer_rx
+                            },
+                        ) as crate::tools::UserQuestionWaiterFn
+                    });
+
                 let direct=human_source && matches!(initiator.as_deref(),None|Some("user")) && turn_caller_id.is_some();
                 let mut corrected = false;
                 let personal = direct && !is_group_session && mode == AgentMode::Execute
@@ -1769,6 +1958,7 @@ async fn run_session_actor(
                         require_sandbox,
                         emit: emit.clone(),
                         request_approval: request_approval.clone(),
+                        request_user_question: request_user_question.clone(),
                         pending_input_check: input_feed.as_ref().map(|f| {
                             let f = f.clone();
                             Arc::new(move || f.has_pending()) as Arc<dyn Fn() -> bool + Send + Sync>
@@ -2571,6 +2761,7 @@ async fn run_session_actor(
                     // A later turn must never inherit an unresolved decision channel.
                     pending_approvals.clear();
                 }
+                pending_questions.clear();
                 let outcome_label = match &end_status {
                     TurnEndStatus::Completed => TurnOutcomeLabel::Completed,
                     TurnEndStatus::Interrupted => TurnOutcomeLabel::Cancelled,
@@ -2614,7 +2805,8 @@ async fn run_session_actor(
             | Op::Steer { .. }
             | Op::Interrupt
             | Op::AttachmentReady { .. }
-            | Op::SideQuestion { .. } => {}
+            | Op::SideQuestion { .. }
+            | Op::AnswerUserQuestion { .. } => {}
         }
     }
 }

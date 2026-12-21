@@ -147,13 +147,13 @@ impl LlmClient for ProbeLlm {
             .collect::<Vec<_>>()
             .join("\n")
             .to_ascii_lowercase();
-        let tag = if all_prompts.contains("you are `@sec-fixer`") {
+        let tag = if all_prompts.contains("you are `@secops`") {
             "SEC_FIXER_REPLY"
-        } else if all_prompts.contains("you are `@release-steward`") {
+        } else if all_prompts.contains("you are `@sre-ops`") {
             "RELEASE_STEWARD_REPLY"
-        } else if system.to_ascii_lowercase().contains("sec-fixer") {
+        } else if system.to_ascii_lowercase().contains("secops") {
             "SEC_FIXER_REPLY"
-        } else if system.to_ascii_lowercase().contains("release-steward") {
+        } else if system.to_ascii_lowercase().contains("sre-ops") {
             "RELEASE_STEWARD_REPLY"
         } else {
             "BOT_REPLY"
@@ -232,7 +232,7 @@ async fn explicit_specialist_and_group_routing_zero_leader_calls() {
     let dept_id = dept["id"].as_str().unwrap().to_string();
 
     alice_signed
-        .put(format!("{base}/api/departments/{dept_id}/bots/agt_team_sec_fixer"))
+        .put(format!("{base}/api/departments/{dept_id}/bots/agt_team_secops"))
         .json(&json!({ "expected_revision": 1, "job_code": "dev" }))
         .send()
         .await
@@ -241,7 +241,7 @@ async fn explicit_specialist_and_group_routing_zero_leader_calls() {
         .unwrap();
     alice_signed
         .put(format!(
-            "{base}/api/departments/{dept_id}/bots/agt_team_release_steward"
+            "{base}/api/departments/{dept_id}/bots/agt_team_sre_ops"
         ))
         .json(&json!({ "expected_revision": 2, "job_code": "qa" }))
         .send()
@@ -253,7 +253,7 @@ async fn explicit_specialist_and_group_routing_zero_leader_calls() {
         .put(format!("{base}/api/departments/{dept_id}/leader"))
         .json(&json!({
             "expected_revision": 3,
-            "agent_id": "agt_team_sec_fixer",
+            "agent_id": "agt_team_secops",
             "reason": "Leader triage owner"
         }))
         .send()
@@ -276,7 +276,7 @@ async fn explicit_specialist_and_group_routing_zero_leader_calls() {
         .post(format!("{base}/api/departments/{dept_id}/dispatch"))
         .json(&json!({
             "prompt": "Check release checklist",
-            "target_agent_id": "agt_team_release_steward"
+            "target_agent_id": "agt_team_sre_ops"
         }))
         .send()
         .await
@@ -288,7 +288,7 @@ async fn explicit_specialist_and_group_routing_zero_leader_calls() {
         .unwrap();
     assert_eq!(direct["route"], "direct_specialist");
     assert_eq!(direct["leader_calls"], 0);
-    assert_eq!(direct["agent_id"], "agt_team_release_steward");
+    assert_eq!(direct["agent_id"], "agt_team_sre_ops");
     assert_eq!(llm.calls.load(Ordering::SeqCst), calls_before_direct);
 
     // 2. Invalid explicit recipient is rejected cleanly without silent reroute.
@@ -317,11 +317,11 @@ async fn explicit_specialist_and_group_routing_zero_leader_calls() {
         .unwrap();
     assert_eq!(triage["route"], "leader_triage");
     assert_eq!(triage["leader_calls"], 1);
-    assert_eq!(triage["leader_agent_id"], "agt_team_sec_fixer");
+    assert_eq!(triage["leader_agent_id"], "agt_team_secops");
 
     // 4. Deterministic `/status` query answers from `task_runs` with 0 LLM calls.
     let spec_sess: SessionMeta = alice_signed
-        .post(format!("{base}/api/agents/agt_team_release_steward/sessions"))
+        .post(format!("{base}/api/agents/agt_team_sre_ops/sessions"))
         .json(&json!({}))
         .send()
         .await
@@ -402,14 +402,14 @@ async fn explicit_specialist_and_group_routing_zero_leader_calls() {
     );
     assert_eq!(llm.calls.load(Ordering::SeqCst), calls_before_status2);
 
-    // 5. Group routing: Primary (`agt_team_release_steward`, distinct from department Leader `agt_team_sec_fixer`),
+    // 5. Group routing: Primary (`agt_team_sre_ops`, distinct from department Leader `agt_team_secops`),
     // explicit `@mention`, reply-to override, and invalid explicit recipient rejection.
     let group: AgentProfile = alice_signed
         .post(format!("{base}/api/groups"))
         .json(&json!({
             "name": "Engineering Room",
-            "member_agent_ids": ["agt_team_sec_fixer", "agt_team_release_steward"],
-            "primary_agent_id": "agt_team_release_steward",
+            "member_agent_ids": ["agt_team_secops", "agt_team_sre_ops"],
+            "primary_agent_id": "agt_team_sre_ops",
             "human_member_ids": ["usr_alice"]
         }))
         .send()
@@ -432,13 +432,13 @@ async fn explicit_specialist_and_group_routing_zero_leader_calls() {
         .await
         .unwrap();
 
-    // 5a. Explicit `@sec-fixer` routes only to `agt_team_sec_fixer`.
+    // 5a. Explicit `@secops` routes only to `agt_team_secops`.
     alice_signed
         .post(format!("{base}/api/sessions/{}/submit", room_sess.session_id))
         .json(&json!({
             "id": "sub-g-1",
             "session_id": room_sess.session_id,
-            "op": { "type": "user_turn", "prompt": "@sec-fixer inspect audit logs" }
+            "op": { "type": "user_turn", "prompt": "@secops inspect audit logs" }
         }))
         .send()
         .await
@@ -461,7 +461,7 @@ async fn explicit_specialist_and_group_routing_zero_leader_calls() {
         .get(&room_sess.session_id)
         .and_then(|rows| {
             rows.iter()
-                .find(|m| m.speaker_id == "agt_team_sec_fixer")
+                .find(|m| m.speaker_id == "agt_team_secops")
                 .map(|m| m.event_seq)
         })
         .or_else(|| {
@@ -469,13 +469,13 @@ async fn explicit_specialist_and_group_routing_zero_leader_calls() {
                 EventMsg::TurnCompleted {
                     speaker: Some(ea_protocol::MessageAuthor::Agent { agent_id, .. }),
                     ..
-                } if agent_id == "agt_team_sec_fixer" => Some(e.seq),
+                } if agent_id == "agt_team_secops" => Some(e.seq),
                 _ => None,
             })
         })
         .expect("sec_fixer room message event_seq");
 
-    // 5b. Unmentioned message routes to group Primary (`agt_team_release_steward`), independent of `departments.leader_agent_id`.
+    // 5b. Unmentioned message routes to group Primary (`agt_team_sre_ops`), independent of `departments.leader_agent_id`.
     alice_signed
         .post(format!("{base}/api/sessions/{}/submit", room_sess.session_id))
         .json(&json!({
@@ -498,7 +498,7 @@ async fn explicit_specialist_and_group_routing_zero_leader_calls() {
         .collect();
     assert!(post_g1_deltas.contains("RELEASE_STEWARD_REPLY"));
 
-    // 5c. Reply-to overrides Primary and routes back to `agt_team_sec_fixer`.
+    // 5c. Reply-to overrides Primary and routes back to `agt_team_secops`.
     alice_signed
         .post(format!("{base}/api/sessions/{}/submit", room_sess.session_id))
         .json(&json!({
@@ -575,7 +575,7 @@ async fn same_job_self_delegation_blocked_and_independent_qa_enforced() {
     let alice_signed = signed_client(&state, "usr_alice");
     let base = start_server(state.clone()).await;
 
-    // Department initially has ONLY `agt_team_sec_fixer` as `dev` (no distinct `qa` bot yet).
+    // Department initially has ONLY `agt_team_secops` as `dev` (no distinct `qa` bot yet).
     let dept: Value = alice_signed
         .post(format!("{base}/api/departments"))
         .json(&json!({ "name": "SecOps", "owner_principal_id": "usr_alice" }))
@@ -590,7 +590,7 @@ async fn same_job_self_delegation_blocked_and_independent_qa_enforced() {
     let dept_id = dept["id"].as_str().unwrap().to_string();
 
     alice_signed
-        .put(format!("{base}/api/departments/{dept_id}/bots/agt_team_sec_fixer"))
+        .put(format!("{base}/api/departments/{dept_id}/bots/agt_team_secops"))
         .json(&json!({ "expected_revision": 1, "job_code": "dev" }))
         .send()
         .await
@@ -601,7 +601,7 @@ async fn same_job_self_delegation_blocked_and_independent_qa_enforced() {
         .put(format!("{base}/api/departments/{dept_id}/leader"))
         .json(&json!({
             "expected_revision": 2,
-            "agent_id": "agt_team_sec_fixer",
+            "agent_id": "agt_team_secops",
             "reason": "Initial dev leader"
         }))
         .send()
@@ -619,7 +619,7 @@ async fn same_job_self_delegation_blocked_and_independent_qa_enforced() {
         .unwrap();
 
     let sender_sess: SessionMeta = alice_signed
-        .post(format!("{base}/api/agents/agt_team_sec_fixer/sessions"))
+        .post(format!("{base}/api/agents/agt_team_secops/sessions"))
         .json(&json!({}))
         .send()
         .await
@@ -674,17 +674,17 @@ async fn same_job_self_delegation_blocked_and_independent_qa_enforced() {
     };
 
     // 1. Same-agent self-delegation is blocked in scoped department mode.
-    let self_reply = send_delegate("sub-del-1", "agt_team_sec_fixer|async|dev|code").await;
+    let self_reply = send_delegate("sub-del-1", "agt_team_secops|async|dev|code").await;
     assert!(
         self_reply.contains("Unsupported delegation scope")
             || self_reply.contains("Same job must continue"),
         "expected self-delegation error, got: {self_reply}"
     );
 
-    // 2. Bind `agt_team_release_steward` with same `dev` role first -> QA check must reject non-QA target.
+    // 2. Bind `agt_team_sre_ops` with same `dev` role first -> QA check must reject non-QA target.
     alice_signed
         .put(format!(
-            "{base}/api/departments/{dept_id}/bots/agt_team_release_steward"
+            "{base}/api/departments/{dept_id}/bots/agt_team_sre_ops"
         ))
         .json(&json!({ "expected_revision": 4, "job_code": "dev" }))
         .send()
@@ -693,27 +693,27 @@ async fn same_job_self_delegation_blocked_and_independent_qa_enforced() {
         .error_for_status()
         .unwrap();
 
-    let non_qa_reply = send_delegate("sub-del-2", "agt_team_release_steward|async|qa|qa_review").await;
+    let non_qa_reply = send_delegate("sub-del-2", "agt_team_sre_ops|async|qa|qa_review").await;
     assert!(
         non_qa_reply.contains("Independent QA job required"),
         "expected Independent QA guard message, got: {non_qa_reply}"
     );
 
-    // 3. Rebind `agt_team_release_steward` as distinct `qa` job and verify independent QA delegation succeeds
+    // 3. Rebind `agt_team_sre_ops` as distinct `qa` job and verify independent QA delegation succeeds
     // and parent run transitions cleanly through `waiting_child`.
     {
         let conn = rusqlite::Connection::open(dir.path().join("enterprise_agent.db")).unwrap();
         conn.execute(
-            "UPDATE department_bots SET job_code='qa' WHERE department_id=?1 AND agent_id='agt_team_release_steward'",
+            "UPDATE department_bots SET job_code='qa' WHERE department_id=?1 AND agent_id='agt_team_sre_ops'",
             [&dept_id],
         )
         .unwrap();
     }
 
-    let ok_reply = send_delegate("sub-del-3", "agt_team_release_steward|blocking|qa|qa_review").await;
+    let ok_reply = send_delegate("sub-del-3", "agt_team_sre_ops|blocking|qa|qa_review").await;
     assert!(
         ok_reply.contains("\"finished\": true")
-            && ok_reply.contains("agt_team_release_steward")
+            && ok_reply.contains("agt_team_sre_ops")
             && ok_reply.contains("RELEASE_STEWARD_REPLY"),
         "expected independent QA delegation completion, got: {ok_reply}"
     );
@@ -776,11 +776,11 @@ async fn skill_version_scope_and_emergency_revocation() {
     )
     .unwrap();
 
-    // Configure `agt_team_sec_fixer` with explicit `skill_names` allowlist and bind to `secops` job in an active dept.
+    // Configure `agt_team_secops` with explicit `skill_names` allowlist and bind to `secops` job in an active dept.
     let alice_signed = signed_client(&state, "usr_alice");
     let base = start_server(state.clone()).await;
 
-    let mut bot = state.agent_store.get("agt_team_sec_fixer").unwrap().unwrap();
+    let mut bot = state.agent_store.get("agt_team_secops").unwrap().unwrap();
     bot.skill_names = vec!["sec-audit".to_string()];
     state.agent_store.upsert(&bot).unwrap();
 
@@ -798,7 +798,7 @@ async fn skill_version_scope_and_emergency_revocation() {
     let dept_id = dept["id"].as_str().unwrap().to_string();
 
     alice_signed
-        .put(format!("{base}/api/departments/{dept_id}/bots/agt_team_sec_fixer"))
+        .put(format!("{base}/api/departments/{dept_id}/bots/agt_team_secops"))
         .json(&json!({ "expected_revision": 1, "job_code": "secops" }))
         .send()
         .await
@@ -809,7 +809,7 @@ async fn skill_version_scope_and_emergency_revocation() {
         .put(format!("{base}/api/departments/{dept_id}/leader"))
         .json(&json!({
             "expected_revision": 2,
-            "agent_id": "agt_team_sec_fixer",
+            "agent_id": "agt_team_secops",
             "reason": "SecOps lead"
         }))
         .send()
@@ -827,7 +827,7 @@ async fn skill_version_scope_and_emergency_revocation() {
         .unwrap();
 
     let sess: SessionMeta = alice_signed
-        .post(format!("{base}/api/agents/agt_team_sec_fixer/sessions"))
+        .post(format!("{base}/api/agents/agt_team_secops/sessions"))
         .json(&json!({}))
         .send()
         .await

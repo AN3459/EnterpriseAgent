@@ -975,6 +975,7 @@ impl TeamBotWorkCoordinator {
                     let mut timed_out = false;
                     let mut started = false;
                     let mut pending_approvals = HashSet::new();
+                    let mut pending_questions = HashSet::new();
                     loop {
                         tokio::select! {
                             biased;
@@ -1003,7 +1004,7 @@ impl TeamBotWorkCoordinator {
                                             format!("tool:{}", safe_summary(&tool_name)));
                                     }
                                     EventMsg::ApprovalRequired { approval_id, .. } if started => {
-                                        if durable && pending_approvals.is_empty() {
+                                        if durable && pending_approvals.is_empty() && pending_questions.is_empty() {
                                             remaining = Some(deadline.deadline().saturating_duration_since(tokio::time::Instant::now()));
                                         }
                                         pending_approvals.insert(approval_id);
@@ -1011,7 +1012,24 @@ impl TeamBotWorkCoordinator {
                                             "waiting_approval".into());
                                     }
                                     EventMsg::ApprovalResolved { approval_id, .. } if started => {
-                                        if pending_approvals.remove(&approval_id) && pending_approvals.is_empty() {
+                                        if pending_approvals.remove(&approval_id) && pending_approvals.is_empty() && pending_questions.is_empty() {
+                                            if let Some(left) = remaining.take() {
+                                                deadline.as_mut().reset(tokio::time::Instant::now() + left);
+                                            }
+                                            Self::update_step(&state, &agent.id, &queue, TeamBotQueueStatus::Running,
+                                                "thinking".into());
+                                        }
+                                    }
+                                    EventMsg::UserQuestionRequired { request_id, .. } if started => {
+                                        if durable && pending_approvals.is_empty() && pending_questions.is_empty() {
+                                            remaining = Some(deadline.deadline().saturating_duration_since(tokio::time::Instant::now()));
+                                        }
+                                        pending_questions.insert(request_id);
+                                        Self::update_step(&state, &agent.id, &queue, TeamBotQueueStatus::WaitingApproval,
+                                            "waiting_user_input".into());
+                                    }
+                                    EventMsg::UserQuestionResolved { request_id, .. } if started => {
+                                        if pending_questions.remove(&request_id) && pending_approvals.is_empty() && pending_questions.is_empty() {
                                             if let Some(left) = remaining.take() {
                                                 deadline.as_mut().reset(tokio::time::Instant::now() + left);
                                             }
@@ -1021,7 +1039,7 @@ impl TeamBotWorkCoordinator {
                                     }
                                     EventMsg::ReasoningDelta { .. }
                                     | EventMsg::TextDelta { .. } if started && event.turn_id.is_none() => {
-                                        if !handle.has_any_pending_approval() {
+                                        if !handle.has_any_pending_approval() && !handle.has_any_pending_question() {
                                             Self::update_step(&state, &agent.id, &queue, TeamBotQueueStatus::Running,
                                                 "thinking".into());
                                         }

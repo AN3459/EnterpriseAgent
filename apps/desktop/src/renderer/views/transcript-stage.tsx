@@ -52,6 +52,7 @@ import {
   MessageAttachmentGrid,
   RepoPeerActivityBanner,
   TeamBotTeammateIntro,
+  UserQuestionCard,
 } from '../components/index.js';
 import {
   findMatchingTranscriptIds,
@@ -111,6 +112,7 @@ export const TranscriptStage: React.FC = () => {
   const [dismissedPeerSig, setDismissedPeerSig] = useState<string | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [resolvingApprovalIds, setResolvingApprovalIds] = useState<Set<string>>(() => new Set());
+  const [resolvingQuestionIds, setResolvingQuestionIds] = useState<Set<string>>(() => new Set());
 
   // Attachment preview modals (Media Lightbox & FileStage)
   const [lightboxTarget, setLightboxTarget] = useState<{
@@ -350,7 +352,13 @@ export const TranscriptStage: React.FC = () => {
   const activeQueueTask = queueTask?.session_id === state.selectedSessionId ? queueTask : undefined;
   const teamBotWaitingForApproval = Boolean(liveTeamBotTurn) && (
     activeQueueTask?.status === 'waiting_approval' ||
-    visibleItems.some((item) => item.kind === 'approval' && item.approval.turnId === activeTurnId)
+    visibleItems.some((item) => item.kind === 'approval' && item.approval.turnId === activeTurnId) ||
+    visibleItems.some(
+      (item) =>
+        item.kind === 'user-question' &&
+        item.questionRequest.turnId === activeTurnId &&
+        item.questionRequest.resolvedResponse === null,
+    )
   );
   let teamBotActivity: string | null = null;
   if (liveTeamBotTurn?.kind === 'assistant-turn') {
@@ -1499,6 +1507,49 @@ export const TranscriptStage: React.FC = () => {
                           {t('chat.deny')}
                         </button>
                       </div>
+                    </div>
+                  );
+                  break;
+                }
+
+                case 'user-question': {
+                  const uq = item.questionRequest;
+                  const isSubmittingQuestion = resolvingQuestionIds.has(uq.requestId);
+                  const canRespondToQuestion =
+                    activeAgent?.viewer_role !== 'viewer' && Boolean(activeSession);
+                  rowContent = (
+                    <div
+                      ref={(el) => {
+                        if (el) rowRefs.current.set(item.id, el);
+                        else rowRefs.current.delete(item.id);
+                      }}
+                    >
+                      <UserQuestionCard
+                        entry={uq}
+                        submitting={isSubmittingQuestion}
+                        canRespond={canRespondToQuestion}
+                        onRespond={(response) => {
+                          if (!activeSession || isSubmittingQuestion) return;
+                          setResolvingQuestionIds((prev) => {
+                            const next = new Set(prev);
+                            next.add(uq.requestId);
+                            return next;
+                          });
+                          void runtime
+                            .answerUserQuestion(activeSession.session_id, uq.requestId, response)
+                            .catch((err) => {
+                              runtime.setError(err instanceof Error ? err.message : String(err));
+                            })
+                            .finally(() => {
+                              setResolvingQuestionIds((prev) => {
+                                if (!prev.has(uq.requestId)) return prev;
+                                const next = new Set(prev);
+                                next.delete(uq.requestId);
+                                return next;
+                              });
+                            });
+                        }}
+                      />
                     </div>
                   );
                   break;

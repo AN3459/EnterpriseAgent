@@ -465,7 +465,7 @@ async fn only_authenticated_system_admins_can_delete_team_bots() {
     let path = format!("/api/agents/{}", bot.id);
     let group: AgentProfile = server.post("/api/groups", &admin, &json!({
         "name":"Retirement Room",
-        "member_agent_ids":[bot.id,"agt_team_release_steward"],
+        "member_agent_ids":[bot.id,"agt_team_sre_ops"],
         "primary_agent_id":bot.id,
         "visibility":"organization"
     })).await.error_for_status().unwrap().json().await.unwrap();
@@ -510,5 +510,5 @@ async fn only_authenticated_system_admins_can_delete_team_bots() {
     assert!(!server.state.scheduler.get(&routine.id).unwrap().unwrap().enabled);
     let group = server.state.agent_store.get(&group.id).unwrap().unwrap();
     assert!(!group.member_agent_ids.contains(&bot.id));
-    assert_eq!(group.primary_agent_id.as_deref(), Some("agt_team_release_steward"));
+    assert_eq!(group.primary_agent_id.as_deref(), Some("agt_team_sre_ops"));
 }

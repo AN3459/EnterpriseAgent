@@ -188,6 +188,12 @@ export interface CoordinatorSource {
     decision: DecisionKind,
     options?: CallOptions,
   ): Promise<unknown>;
+  answerUserQuestion(
+    sessionId: string,
+    requestId: string,
+    response: import('../../shared/ea-types.js').UserQuestionResponse,
+    options?: CallOptions,
+  ): Promise<unknown>;
   getSessionCheckpoints(sessionId: string, options?: CallOptions): Promise<CheckpointRecord[]>;
   getSessionWorktreeDiff(sessionId: string, options?: CallOptions): Promise<WorktreeDiffPayload>;
   getRepoActiveClaims(
@@ -496,6 +502,8 @@ export function createCoordinatorSource(port: CoordinatorPortClient): Coordinato
     compactConversation: (sessionId, opt) => port.call('compactConversation', { sessionId }, opt),
     resolveLocalToolPermission: (sessionId, approvalId, decision, opt) =>
       port.call('resolveLocalToolPermission', { sessionId, approvalId, decision }, opt),
+    answerUserQuestion: (sessionId, requestId, response, opt) =>
+      port.call('answerUserQuestion', { sessionId, requestId, response }, opt),
     getSessionCheckpoints: (sessionId, opt) =>
       port.call('getSessionCheckpoints', { sessionId }, opt),
     getSessionWorktreeDiff: (sessionId, opt) =>

@@ -194,7 +194,7 @@ async fn workflow_security_cancel_budget_unsupported_and_replay() {
     let dept_id = dept["id"].as_str().unwrap().to_string();
 
     alice_signed
-        .put(format!("{base}/api/departments/{dept_id}/bots/agt_team_sec_fixer"))
+        .put(format!("{base}/api/departments/{dept_id}/bots/agt_team_secops"))
         .json(&json!({ "expected_revision": 1, "job_code": "dev" }))
         .send()
         .await
@@ -203,7 +203,7 @@ async fn workflow_security_cancel_budget_unsupported_and_replay() {
         .unwrap();
     alice_signed
         .put(format!(
-            "{base}/api/departments/{dept_id}/bots/agt_team_release_steward"
+            "{base}/api/departments/{dept_id}/bots/agt_team_sre_ops"
         ))
         .json(&json!({ "expected_revision": 2, "job_code": "qa" }))
         .send()
@@ -215,7 +215,7 @@ async fn workflow_security_cancel_budget_unsupported_and_replay() {
         .put(format!("{base}/api/departments/{dept_id}/leader"))
         .json(&json!({
             "expected_revision": 3,
-            "agent_id": "agt_team_sec_fixer",
+            "agent_id": "agt_team_secops",
             "reason": "Engineering workflow lead"
         }))
         .send()
@@ -539,7 +539,7 @@ async fn flow_a_bulk_employee_import_requirement_to_pr_with_qa_retry() {
     let alice_signed = signed_client(&state, "usr_alice");
     let base = start_server(state.clone()).await;
 
-    // Provision department bots for `pm`, `arch`, `dev` (`agt_team_sec_fixer`), and distinct `qa` (`agt_team_release_steward`).
+    // Provision department bots for `pm`, `arch`, `dev` (`agt_team_secops`), and distinct `qa` (`agt_team_sre_ops`).
     let dept: Value = alice_signed
         .post(format!("{base}/api/departments"))
         .json(&json!({ "name": "Enterprise Delivery", "owner_principal_id": "usr_alice" }))
@@ -607,7 +607,7 @@ async fn flow_a_bulk_employee_import_requirement_to_pr_with_qa_retry() {
         .error_for_status()
         .unwrap();
     alice_signed
-        .put(format!("{base}/api/departments/{dept_id}/bots/agt_team_sec_fixer"))
+        .put(format!("{base}/api/departments/{dept_id}/bots/agt_team_secops"))
         .json(&json!({ "expected_revision": 3, "job_code": "dev" }))
         .send()
         .await
@@ -616,7 +616,7 @@ async fn flow_a_bulk_employee_import_requirement_to_pr_with_qa_retry() {
         .unwrap();
     alice_signed
         .put(format!(
-            "{base}/api/departments/{dept_id}/bots/agt_team_release_steward"
+            "{base}/api/departments/{dept_id}/bots/agt_team_sre_ops"
         ))
         .json(&json!({ "expected_revision": 4, "job_code": "qa" }))
         .send()
@@ -628,7 +628,7 @@ async fn flow_a_bulk_employee_import_requirement_to_pr_with_qa_retry() {
         .put(format!("{base}/api/departments/{dept_id}/leader"))
         .json(&json!({
             "expected_revision": 5,
-            "agent_id": "agt_team_sec_fixer",
+            "agent_id": "agt_team_secops",
             "reason": "Delivery triage lead"
         }))
         .send()

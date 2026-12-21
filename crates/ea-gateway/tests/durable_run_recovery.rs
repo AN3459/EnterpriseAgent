@@ -184,7 +184,7 @@ fn setup(dir: &Path, seed: bool) -> Arc<GatewayState> {
         state.config.write().provider.kind = ea_protocol::ProviderKind::OpenAiCompat;
         let mut agent = state
             .agent_store
-            .get("agt_team_sec_fixer")
+            .get("agt_team_secops")
             .unwrap()
             .unwrap();
         agent.default_security = ea_protocol::SecurityPreset::StrictAsk;
@@ -195,8 +195,8 @@ fn setup(dir: &Path, seed: bool) -> Arc<GatewayState> {
         c.execute_batch("INSERT INTO departments(id,name,owner_principal_id,created_at_ms,updated_at_ms)
  VALUES('eng','Engineering','usr_alice',1,1);
  INSERT INTO department_members(department_id,principal_id,role) VALUES('eng','usr_alice','admin'),('eng','usr_bob','member');
- INSERT INTO department_bots(agent_id,department_id,job_code) VALUES('agt_team_sec_fixer','eng','dev');
- UPDATE departments SET leader_agent_id='agt_team_sec_fixer',status='active' WHERE id='eng';").unwrap();
+ INSERT INTO department_bots(agent_id,department_id,job_code) VALUES('agt_team_secops','eng','dev');
+ UPDATE departments SET leader_agent_id='agt_team_secops',status='active' WHERE id='eng';").unwrap();
     }
     state
 }
@@ -266,7 +266,7 @@ async fn crash_during_running_and_queued_turns() {
         let dir = PathBuf::from(dir);
         let (base, alice, bob) = start(&dir, true).await;
         let session: SessionMeta = alice
-            .post(format!("{base}/agents/agt_team_sec_fixer/sessions"))
+            .post(format!("{base}/agents/agt_team_secops/sessions"))
             .json(&json!({}))
             .send()
             .await
@@ -498,7 +498,7 @@ async fn restart_at_approval_tool_and_outbox() {
         let mode = std::fs::read_to_string(dir.join("strict")).unwrap();
         let (base, alice, bob) = start(&dir, true).await;
         let session: SessionMeta = alice
-            .post(format!("{base}/agents/agt_team_sec_fixer/sessions"))
+            .post(format!("{base}/agents/agt_team_secops/sessions"))
             .json(&json!({}))
             .send()
             .await
@@ -669,8 +669,8 @@ async fn external_acceptance_before_receipt() {
     if child.is_some() {
         db.execute_batch("INSERT INTO departments(id,name,owner_principal_id,created_at_ms,updated_at_ms) VALUES('eng','Engineering','usr_alice',1,1);
         INSERT INTO department_members(department_id,principal_id,role) VALUES('eng','usr_alice','admin'),('eng','usr_bob','member');
-        INSERT INTO department_bots(agent_id,department_id,job_code) VALUES('agt_team_sec_fixer','eng','dev');
-        UPDATE departments SET leader_agent_id='agt_team_sec_fixer',status='active' WHERE id='eng';
+        INSERT INTO department_bots(agent_id,department_id,job_code) VALUES('agt_team_secops','eng','dev');
+        UPDATE departments SET leader_agent_id='agt_team_secops',status='active' WHERE id='eng';
         INSERT INTO projects VALUES('p','eng','usr_alice','repo1','active');
         INSERT INTO project_members VALUES('p','usr_bob','editor');").unwrap();
         ea_mcp::store::McpStore::open(&path)
@@ -694,7 +694,7 @@ async fn external_acceptance_before_receipt() {
         INSERT INTO department_connectors(connector_id,identity_id,department_id,mcp_server_id) VALUES('conn','service','eng','dept_mock');
         INSERT INTO connector_ceiling VALUES('conn','update','repo1',1);
         INSERT INTO connector_grants(grant_id,connector_id,agent_id,action,resource_scope,approval_policy,expires_at_ms)
-        VALUES('grant1','conn','agt_team_sec_fixer','update','repo1','required',9223372036854775807);").unwrap();
+        VALUES('grant1','conn','agt_team_secops','update','repo1','required',9223372036854775807);").unwrap();
     }
     let headers = |who: &str| {
         let mut h = axum::http::HeaderMap::new();
@@ -709,7 +709,7 @@ async fn external_acceptance_before_receipt() {
     let (alice, bob) = (headers("usr_alice"), headers("usr_bob"));
     let ctx = ExecutionContext {
         request_id: "effect1".into(),
-        agent_id: "agt_team_sec_fixer".into(),
+        agent_id: "agt_team_secops".into(),
         task_id: "task1".into(),
         project_id: "p".into(),
         source: "human".into(),
@@ -760,7 +760,7 @@ async fn expired_lease_fences_late_completion_and_unblocks_fifo() {
     let dir = tempfile::tempdir().unwrap();
     let (base, alice, _) = start(dir.path(), true).await;
     let session: SessionMeta = alice
-        .post(format!("{base}/agents/agt_team_sec_fixer/sessions"))
+        .post(format!("{base}/agents/agt_team_secops/sessions"))
         .json(&json!({}))
         .send()
         .await
@@ -849,7 +849,7 @@ async fn steer_receipt_tracks_consumed_and_promoted_inputs() {
         }
         let (base, alice, bob) = start(dir.path(), true).await;
         let session: SessionMeta = alice
-            .post(format!("{base}/agents/agt_team_sec_fixer/sessions"))
+            .post(format!("{base}/agents/agt_team_secops/sessions"))
             .json(&json!({}))
             .send()
             .await
@@ -984,7 +984,7 @@ async fn steer_receipt_tracks_consumed_and_promoted_inputs() {
 async fn task_thread_projects_durable_work_and_private_history() {
     let dir = tempfile::tempdir().unwrap();
     let (base, alice, bob) = start(dir.path(), true).await;
-    let tasks = format!("{base}/agents/agt_team_sec_fixer/tasks");
+    let tasks = format!("{base}/agents/agt_team_secops/tasks");
     let task: Value = alice
         .post(&tasks)
         .json(&json!({"title":"Run history","initial_prompt":"hold until released"}))
@@ -1064,7 +1064,7 @@ async fn exit_after_admission_before_first_dispatch() {
                 None,
                 None,
                 None,
-                Some("agt_team_sec_fixer".into()),
+                Some("agt_team_secops".into()),
                 Some("usr_alice".into()),
                 None,
             )
@@ -1122,7 +1122,7 @@ async fn terminal_race_and_budget_errors_have_one_delivery_each() {
     let dir = tempfile::tempdir().unwrap();
     let (base, alice, _) = start(dir.path(), true).await;
     let session: SessionMeta = alice
-        .post(format!("{base}/agents/agt_team_sec_fixer/sessions"))
+        .post(format!("{base}/agents/agt_team_secops/sessions"))
         .json(&json!({}))
         .send()
         .await
@@ -1186,8 +1186,8 @@ async fn terminal_race_and_budget_errors_have_one_delivery_each() {
 #[tokio::test]
 async fn callbacks_require_a_live_delivery_and_parent() {
     use ea_core::{BotBusyPolicy, BotPromptMode, BotRouter, BotSendPromptRequest};
-    let sender = "agt_team_sec_fixer";
-    let target = "agt_team_release_steward";
+    let sender = "agt_team_secops";
+    let target = "agt_team_sre_ops";
     for mode in ["cancel", "expired", "normal"] {
         let dir = tempfile::tempdir().unwrap();
         let state = setup(dir.path(), true);
@@ -1371,7 +1371,7 @@ async fn reconstructible_approval_metadata_and_baseline_drift() {
     std::fs::write(dir.path().join("strict"), "drift").unwrap();
     let (base, alice, _) = start(dir.path(), true).await;
     let session: SessionMeta = alice
-        .post(format!("{base}/agents/agt_team_sec_fixer/sessions"))
+        .post(format!("{base}/agents/agt_team_secops/sessions"))
         .json(&json!({}))
         .send()
         .await
@@ -1443,7 +1443,7 @@ async fn engineering_and_office_verifiers_and_truncation_guard() {
     let dir = tempfile::tempdir().unwrap();
     let (base, alice, _) = start(dir.path(), true).await;
     let session: SessionMeta = alice
-        .post(format!("{base}/agents/agt_team_sec_fixer/sessions"))
+        .post(format!("{base}/agents/agt_team_secops/sessions"))
         .json(&json!({}))
         .send()
         .await
@@ -1530,7 +1530,7 @@ async fn readonly_plan_work_progresses_during_shared_write_approval() {
     std::fs::write(dir.path().join("strict"), "plan-ro").unwrap();
     let (base, alice, _) = start(dir.path(), true).await;
     let write_sess: SessionMeta = alice
-        .post(format!("{base}/agents/agt_team_sec_fixer/sessions"))
+        .post(format!("{base}/agents/agt_team_secops/sessions"))
         .json(&json!({}))
         .send()
         .await
@@ -1553,7 +1553,7 @@ async fn readonly_plan_work_progresses_during_shared_write_approval() {
     wait_state(&alice, &base, &write_run, "waiting_approval").await;
 
     let plan_sess: SessionMeta = alice
-        .post(format!("{base}/agents/agt_team_sec_fixer/sessions"))
+        .post(format!("{base}/agents/agt_team_secops/sessions"))
         .json(&json!({"mode": "plan"}))
         .send()
         .await
@@ -1595,7 +1595,7 @@ async fn channel_idempotency_and_routine_status_sync() {
     state
         .channels
         .connect(
-            "agt_team_sec_fixer",
+            "agt_team_secops",
             "slack",
             "T_ENG",
             "Engineering",
@@ -1612,7 +1612,7 @@ async fn channel_idempotency_and_routine_status_sync() {
     let (base, alice, _) = serve(state.clone()).await;
 
     let first = alice
-        .post(format!("{base}/channels/slack/agt_team_sec_fixer/events"))
+        .post(format!("{base}/channels/slack/agt_team_secops/events"))
         .json(&json!({
             "event_id": "evt_1001",
             "workspace_id": "T_ENG",
@@ -1629,7 +1629,7 @@ async fn channel_idempotency_and_routine_status_sync() {
         .await
         .unwrap();
     let retry = alice
-        .post(format!("{base}/channels/slack/agt_team_sec_fixer/events"))
+        .post(format!("{base}/channels/slack/agt_team_secops/events"))
         .json(&json!({
             "event_id": "evt_1001",
             "workspace_id": "T_ENG",
@@ -1649,7 +1649,7 @@ async fn channel_idempotency_and_routine_status_sync() {
     assert!(!first["run_id"].as_str().unwrap().is_empty());
 
     let conflict = alice
-        .post(format!("{base}/channels/slack/agt_team_sec_fixer/events"))
+        .post(format!("{base}/channels/slack/agt_team_secops/events"))
         .json(&json!({
             "event_id": "evt_1001",
             "workspace_id": "T_ENG",
@@ -1671,7 +1671,7 @@ async fn channel_idempotency_and_routine_status_sync() {
             AgentMode::Execute,
             RoutineTrigger::Interval { seconds: 3600 },
             true,
-            Some("agt_team_sec_fixer".into()),
+            Some("agt_team_secops".into()),
             Some("usr_alice".into()),
             None,
             true,

@@ -84,7 +84,7 @@ async fn multi_employee_team_bot_1v1_strict_isolation_on_relogin_e2e() {
     let bob_sess: SessionMeta = authed_post(
         &client,
         &base,
-        "/api/agents/agt_team_sec_fixer/sessions",
+        "/api/agents/agt_team_secops/sessions",
         &bob.session_token,
         json!({}),
     )
@@ -140,7 +140,7 @@ async fn multi_employee_team_bot_1v1_strict_isolation_on_relogin_e2e() {
         .json()
         .await
         .unwrap();
-    let sec_fixer = alice_agents.iter().find(|a| a.id == "agt_team_sec_fixer").unwrap();
+    let sec_fixer = alice_agents.iter().find(|a| a.id == "agt_team_secops").unwrap();
     assert_eq!(sec_fixer.viewer_session_id, None);
 
     let alice_sessions: Vec<SessionMeta> = client
@@ -183,7 +183,7 @@ async fn multi_employee_team_bot_1v1_strict_isolation_on_relogin_e2e() {
     let alice_sess: SessionMeta = authed_post(
         &client,
         &base,
-        "/api/agents/agt_team_sec_fixer/sessions",
+        "/api/agents/agt_team_secops/sessions",
         &alice.session_token,
         json!({}),
     )
@@ -291,8 +291,8 @@ async fn group_room_multi_human_distinct_identities_and_current_speaker_e2e() {
         &alice.session_token,
         json!({
             "name": "Identity Room",
-            "member_agent_ids": ["agt_team_sec_fixer", "agt_team_release_steward"],
-            "primary_agent_id": "agt_team_release_steward",
+            "member_agent_ids": ["agt_team_secops", "agt_team_sre_ops"],
+            "primary_agent_id": "agt_team_sre_ops",
             "human_member_ids": ["usr_bob", "usr_alice"]
         }),
     )
@@ -320,7 +320,7 @@ async fn group_room_multi_human_distinct_identities_and_current_speaker_e2e() {
         json!({
             "id": "bob-group-turn",
             "session_id": room.session_id,
-            "op": { "type": "user_turn", "prompt": "@sec-fixer [BOB_TURN] order module audit" }
+            "op": { "type": "user_turn", "prompt": "@secops [BOB_TURN] order module audit" }
         }),
     )
     .await;
@@ -356,7 +356,7 @@ async fn group_room_multi_human_distinct_identities_and_current_speaker_e2e() {
             "session_id": room.session_id,
             "op": {
                 "type": "user_turn",
-                "prompt": "@release-steward [ALICE_TURN] order module audit",
+                "prompt": "@sre-ops [ALICE_TURN] order module audit",
                 "author": { "kind": "human", "principal_id": "usr_bob", "display_name": "Bob Wu" }
             }
         }),
@@ -394,7 +394,7 @@ async fn group_room_multi_human_distinct_identities_and_current_speaker_e2e() {
 
     let worker_key = (
         format!("room_worker:{}", room.session_id),
-        "agt_team_sec_fixer".to_string(),
+        "agt_team_secops".to_string(),
     );
     let worker_sid = state.bot_router.worker_session_id(&worker_key).unwrap();
     let worker_meta = state
@@ -407,7 +407,7 @@ async fn group_room_multi_human_distinct_identities_and_current_speaker_e2e() {
     assert_eq!(worker_meta.caller_id, None);
     let release_key = (
         format!("room_worker:{}", room.session_id),
-        "agt_team_release_steward".to_string(),
+        "agt_team_sre_ops".to_string(),
     );
     let release_sid = state.bot_router.worker_session_id(&release_key).unwrap();
     let release_meta = state
@@ -432,7 +432,7 @@ async fn legacy_agent_sessions_without_owner_are_backfilled_on_initialize() {
             None,
             None,
             None,
-            Some("agt_team_sec_fixer".to_string()),
+            Some("agt_team_secops".to_string()),
             None,
             Some(false),
         )
@@ -484,17 +484,17 @@ async fn department_sessions_require_live_membership_and_server_settings() {
     db.execute_batch("INSERT INTO departments(id,name,owner_principal_id,created_at_ms,updated_at_ms)
         VALUES('eng','Engineering','usr_alice',1,1);
         INSERT INTO department_members(department_id,principal_id,role) VALUES('eng','usr_alice','admin'),('eng','usr_bob','member');
-        INSERT INTO department_bots(agent_id,department_id,job_code) VALUES('agt_team_sec_fixer','eng','dev');
-        UPDATE departments SET leader_agent_id='agt_team_sec_fixer',status='active' WHERE id='eng';").unwrap();
+        INSERT INTO department_bots(agent_id,department_id,job_code) VALUES('agt_team_secops','eng','dev');
+        UPDATE departments SET leader_agent_id='agt_team_secops',status='active' WHERE id='eng';").unwrap();
     let (client, base) = start_server(state.clone()).await;
     let bob = login(&client, &base, "E1003").await;
     let alice = login(&client, &base, "E1001").await;
     let sessions = format!("{base}/api/sessions");
     assert_eq!(client.get(&sessions).header("x-ea-principal","usr_alice").send().await.unwrap().status(),401);
-    let path = "/api/agents/agt_team_sec_fixer/sessions";
+    let path = "/api/agents/agt_team_secops/sessions";
     for (endpoint, body) in [
         (path, json!({"cwd":data.path()})),
-        ("/api/sessions",json!({"agent_id":"agt_team_sec_fixer","use_worktree":true})),
+        ("/api/sessions",json!({"agent_id":"agt_team_secops","use_worktree":true})),
     ] {
         assert_eq!(client.post(format!("{base}{endpoint}")).header("x-ea-session-token",&bob.session_token)
             .json(&body).send().await.unwrap().status(),400);

@@ -25,6 +25,7 @@ const domSuites = [
   'stage-e-bot-collab-shared-artifacts.test.tsx',
   'stage-f-workflows-knowledge-ops.test.tsx',
   'desktop-controls.test.tsx',
+  'user-question-card.test.tsx',
 ];
 const testFiles = [
   ...readdirSync('tests')

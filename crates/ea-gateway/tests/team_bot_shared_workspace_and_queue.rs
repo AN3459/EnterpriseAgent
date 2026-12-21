@@ -15,7 +15,7 @@ use tokio::sync::{Mutex, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-const BOT: &str = "agt_team_sec_fixer";
+const BOT: &str = "agt_team_secops";
 const ALICE: &str = "usr_alice";
 const BOB: &str = "usr_bob";
 const CAROL: &str = "usr_carol";

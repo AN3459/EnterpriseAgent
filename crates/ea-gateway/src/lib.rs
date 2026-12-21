@@ -121,6 +121,8 @@ pub struct GatewayState {
     /// Tracks `approval_id -> worker_session_id` for delegated group chat turns.
     pub group_pending_approvals: DashMap<String, String>,
     pub group_approval_requesters: DashMap<String, String>,
+    /// Tracks `request_id -> (room_session_id, worker_session_id, requested_by_principal_id, agent_id)` for group `ask_user_question`.
+    pub group_pending_questions: DashMap<String, (String, String, String, String)>,
     pub room_shared_messages: DashMap<String, Vec<group_room::RoomSharedMessage>>,
     pub room_member_cursors: DashMap<(String, String), u64>,
     pub room_message_counter: std::sync::atomic::AtomicU64,
@@ -274,6 +276,7 @@ impl GatewayState {
             repo_ledger: Arc::new(RepoTaskLedger::new()),
             group_pending_approvals: DashMap::new(),
             group_approval_requesters: DashMap::new(),
+            group_pending_questions: DashMap::new(),
             room_shared_messages: DashMap::new(),
             room_member_cursors: DashMap::new(),
             room_message_counter: std::sync::atomic::AtomicU64::new(0),
@@ -925,6 +928,8 @@ impl GatewayState {
             if !keep { self.group_approval_requesters.remove(approval_id); }
             keep
         });
+        self.group_pending_questions
+            .retain(|_, (_, worker_sid, _, _)| !removed.contains(worker_sid));
         if let Err(error) = self.scheduler.disable_for_agent(agent_id) {
             tracing::warn!(%error, %agent_id, "Could not disable retired bot routines");
         }
@@ -1457,6 +1462,9 @@ impl GatewayState {
             Op::SideQuestion { author, .. } => {
                 *author = Some(authoritative_author.clone());
             }
+            Op::AnswerUserQuestion { answered_by, .. } => {
+                *answered_by = Some(authoritative_author.clone());
+            }
             _ => {}
         }
 
@@ -1467,6 +1475,7 @@ impl GatewayState {
             Op::UserTurn { .. }
                 | Op::Steer { .. }
                 | Op::SideQuestion { .. }
+                | Op::AnswerUserQuestion { .. }
                 | Op::AttachmentReady { .. }
                 | Op::UndoToCheckpoint { .. }
                 | Op::CompactNow
@@ -1508,7 +1517,10 @@ impl GatewayState {
             let viewer_read_only = role == Some(ea_protocol::BotAccessRole::Viewer);
             let mutating_control = matches!(
                 &sub.op,
-                Op::ConfigureSession { .. } | Op::UndoToCheckpoint { .. } | Op::CompactNow
+                Op::ConfigureSession { .. }
+                    | Op::UndoToCheckpoint { .. }
+                    | Op::CompactNow
+                    | Op::AnswerUserQuestion { .. }
             );
             if viewer_read_only && mutating_control {
                 let msg =
@@ -1619,6 +1631,161 @@ impl GatewayState {
                     is_duplicate: false,
                     duplicate_event: None,
                 });
+            }
+        }
+
+        if let Op::AnswerUserQuestion {
+            request_id,
+            response,
+            answered_by,
+        } = &sub.op
+        {
+            if is_group {
+                if let Some((_, (_, worker_sid, _, _))) =
+                    self.group_pending_questions.remove(request_id)
+                {
+                    handle.emit_event_msg(ea_protocol::EventMsg::UserQuestionResolved {
+                        request_id: request_id.clone(),
+                        response: response.clone(),
+                        answered_by: answered_by.clone(),
+                    });
+                    if let Some(worker_h) = self.sessions.get(&worker_sid) {
+                        worker_h
+                            .submit(Submission {
+                                id: sub.id,
+                                session_id: worker_sid,
+                                op: Op::AnswerUserQuestion {
+                                    request_id: request_id.clone(),
+                                    response: response.clone(),
+                                    answered_by: answered_by.clone(),
+                                },
+                            })
+                            .map_err(|e| {
+                                reject(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "actor_stopped",
+                                    e.to_string(),
+                                )
+                            })?;
+                    }
+                    return Ok(SubmissionReceipt {
+                        accepted: true,
+                        client_turn_id: client_id_hint,
+                        session_id: meta.session_id,
+                        server_seq: None,
+                        state: None,
+                        run_id: None,
+                        reason_code: None,
+                        is_duplicate: false,
+                        duplicate_event: None,
+                    });
+                }
+                let Some(questions) = handle.find_unresolved_question_from_rollout(request_id) else {
+                    return Err(reject(
+                        StatusCode::CONFLICT,
+                        "question_already_resolved",
+                        "This clarification question has already been answered or expired.".into(),
+                    ));
+                };
+                handle.emit_event_msg(ea_protocol::EventMsg::UserQuestionResolved {
+                    request_id: request_id.clone(),
+                    response: response.clone(),
+                    answered_by: answered_by.clone(),
+                });
+                if let Some(continuation_prompt) =
+                    ea_core::user_question::format_fallback_user_turn_prompt(&questions, response)
+                {
+                    sub.op = Op::UserTurn {
+                        prompt: continuation_prompt,
+                        author: Some(authoritative_author.clone()),
+                        mentioned_agent_ids: Vec::new(),
+                        reply_to_seq: None,
+                        attachments: Vec::new(),
+                        client_turn_id: Some(format!("uqr_{request_id}")),
+                        display_text: None,
+                        initiator: None,
+                        delivery_mode: None,
+                        in_reply_to_message_id: None,
+                        client_stream_id: None,
+                        client_seq: None,
+                        pending_attachments: Vec::new(),
+                    };
+                } else {
+                    return Ok(SubmissionReceipt {
+                        accepted: true,
+                        client_turn_id: client_id_hint,
+                        session_id: meta.session_id,
+                        server_seq: None,
+                        state: None,
+                        run_id: None,
+                        reason_code: None,
+                        is_duplicate: false,
+                        duplicate_event: None,
+                    });
+                }
+            } else if handle.has_pending_question(request_id) {
+                handle.submit(sub).map_err(|e| {
+                    reject(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "actor_stopped",
+                        e.to_string(),
+                    )
+                })?;
+                return Ok(SubmissionReceipt {
+                    accepted: true,
+                    client_turn_id: client_id_hint,
+                    session_id: meta.session_id,
+                    server_seq: None,
+                    state: None,
+                    run_id: None,
+                    reason_code: None,
+                    is_duplicate: false,
+                    duplicate_event: None,
+                });
+            } else {
+                let Some(questions) = handle.find_unresolved_question_from_rollout(request_id) else {
+                    return Err(reject(
+                        StatusCode::CONFLICT,
+                        "question_already_resolved",
+                        "This clarification question has already been answered or expired.".into(),
+                    ));
+                };
+                handle.emit_event_msg(ea_protocol::EventMsg::UserQuestionResolved {
+                    request_id: request_id.clone(),
+                    response: response.clone(),
+                    answered_by: answered_by.clone(),
+                });
+                if let Some(continuation_prompt) =
+                    ea_core::user_question::format_fallback_user_turn_prompt(&questions, response)
+                {
+                    sub.op = Op::UserTurn {
+                        prompt: continuation_prompt,
+                        author: Some(authoritative_author.clone()),
+                        mentioned_agent_ids: Vec::new(),
+                        reply_to_seq: None,
+                        attachments: Vec::new(),
+                        client_turn_id: Some(format!("uqr_{request_id}")),
+                        display_text: None,
+                        initiator: None,
+                        delivery_mode: None,
+                        in_reply_to_message_id: None,
+                        client_stream_id: None,
+                        client_seq: None,
+                        pending_attachments: Vec::new(),
+                    };
+                } else {
+                    return Ok(SubmissionReceipt {
+                        accepted: true,
+                        client_turn_id: client_id_hint,
+                        session_id: meta.session_id,
+                        server_seq: None,
+                        state: None,
+                        run_id: None,
+                        reason_code: None,
+                        is_duplicate: false,
+                        duplicate_event: None,
+                    });
+                }
             }
         }
 
@@ -3756,7 +3923,7 @@ mod tests {
             .await
             .unwrap();
         assert!(alice_agents.iter().any(|a| a.id == "agt_personal_muse" && a.kind == AgentKind::Personal));
-        assert!(alice_agents.iter().any(|a| a.id == "agt_team_sec_fixer" && a.kind == AgentKind::TeamBot));
+        assert!(alice_agents.iter().any(|a| a.id == "agt_team_secops" && a.kind == AgentKind::TeamBot));
 
         // Collaborator Bob sees shared Team Bots, NOT Alice's private Personal bot
         let bob_agents: Vec<AgentProfile> = client
@@ -3769,11 +3936,11 @@ mod tests {
             .await
             .unwrap();
         assert!(!bob_agents.iter().any(|a| a.id == "agt_personal_muse"));
-        assert!(bob_agents.iter().any(|a| a.id == "agt_team_sec_fixer"));
+        assert!(bob_agents.iter().any(|a| a.id == "agt_team_secops"));
 
-        // Collaborator Bob cannot modify @sec-fixer blueprint or bot secrets (403 Forbidden)
+        // Collaborator Bob cannot modify @secops blueprint or bot secrets (403 Forbidden)
         let bob_edit = client
-            .put(format!("http://{addr}/api/agents/agt_team_sec_fixer"))
+            .put(format!("http://{addr}/api/agents/agt_team_secops"))
             .header("X-EA-Principal", "usr_bob")
             .json(&serde_json::json!({ "description": "Hijacked" }))
             .send()
@@ -3782,7 +3949,7 @@ mod tests {
         assert_eq!(bob_edit.status(), StatusCode::FORBIDDEN);
 
         let bob_secret = client
-            .post(format!("http://{addr}/api/agents/agt_team_sec_fixer/secrets"))
+            .post(format!("http://{addr}/api/agents/agt_team_secops/secrets"))
             .header("X-EA-Principal", "usr_bob")
             .json(&serde_json::json!({
                 "name": "NPM_TOKEN",
@@ -3797,7 +3964,7 @@ mod tests {
 
         // Owner Alice writes a Bot Secret and list returns redacted preview only
         let alice_secret = client
-            .post(format!("http://{addr}/api/agents/agt_team_sec_fixer/secrets"))
+            .post(format!("http://{addr}/api/agents/agt_team_secops/secrets"))
             .header("X-EA-Principal", "usr_alice")
             .json(&serde_json::json!({
                 "name": "NPM_TOKEN",
@@ -3811,7 +3978,7 @@ mod tests {
             .unwrap();
         assert_eq!(alice_secret.status(), StatusCode::OK);
         let secrets_list: Vec<ea_protocol::BotSecretView> = client
-            .get(format!("http://{addr}/api/agents/agt_team_sec_fixer/secrets"))
+            .get(format!("http://{addr}/api/agents/agt_team_secops/secrets"))
             .header("X-EA-Principal", "usr_bob")
             .send()
             .await
@@ -3823,7 +3990,7 @@ mod tests {
         assert!(!npm.redacted_preview.contains("npm_secret_value_9988"));
         assert!(npm.redacted_preview.contains("••••"));
 
-        // Promote a Global/Personal memory into shared @sec-fixer Team Bot memory
+        // Promote a Global/Personal memory into shared @secops Team Bot memory
         let mem_created: ea_protocol::MemoryRecord = client
             .post(format!("http://{addr}/api/memories"))
             .header("X-EA-Principal", "usr_alice")
@@ -3842,7 +4009,7 @@ mod tests {
         let promoted: ea_protocol::MemoryRecord = client
             .post(format!("http://{addr}/api/memories/{}/promote", mem_created.id))
             .header("X-EA-Principal", "usr_alice")
-            .json(&serde_json::json!({ "agent_id": "agt_team_sec_fixer" }))
+            .json(&serde_json::json!({ "agent_id": "agt_team_secops" }))
             .send()
             .await
             .unwrap()
@@ -3850,7 +4017,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(promoted.scope, ea_protocol::MemoryScope::Agent);
-        assert_eq!(promoted.agent_id.as_deref(), Some("agt_team_sec_fixer"));
+        assert_eq!(promoted.agent_id.as_deref(), Some("agt_team_secops"));
     }
 
     #[tokio::test]
@@ -3909,9 +4076,9 @@ mod tests {
         });
         let client = reqwest::Client::new();
 
-        // Two teammates launch @sec-fixer concurrently against the same repo -> two isolated worktrees!
+        // Two teammates launch @secops concurrently against the same repo -> two isolated worktrees!
         let sess_alice: SessionMeta = client
-            .post(format!("http://{addr}/api/agents/agt_team_sec_fixer/sessions"))
+            .post(format!("http://{addr}/api/agents/agt_team_secops/sessions"))
             .header("X-EA-Principal", "usr_alice")
             .json(&serde_json::json!({ "cwd": repo.path(), "use_worktree": true }))
             .send()
@@ -3921,7 +4088,7 @@ mod tests {
             .await
             .unwrap();
         let sess_bob: SessionMeta = client
-            .post(format!("http://{addr}/api/agents/agt_team_sec_fixer/sessions"))
+            .post(format!("http://{addr}/api/agents/agt_team_secops/sessions"))
             .header("X-EA-Principal", "usr_bob")
             .json(&serde_json::json!({ "cwd": repo.path(), "use_worktree": true }))
             .send()
@@ -3986,7 +4153,7 @@ mod tests {
                 }
             }
         }
-        assert!(patched, "@sec-fixer must patch vulnerable lodash inside isolated worktree");
+        assert!(patched, "@secops must patch vulnerable lodash inside isolated worktree");
 
         // Isolated worktree has the fix, while the original repo checkout remains clean!
         let wt_pkg = std::fs::read_to_string(sess_alice.cwd.join("package.json")).unwrap();
@@ -4026,9 +4193,9 @@ mod tests {
         });
         let client = reqwest::Client::new();
 
-        // Bob starts a Team Bot session on @sec-fixer with StrictAsk so approval escalation is exercised
+        // Bob starts a Team Bot session on @secops with StrictAsk so approval escalation is exercised
         let sess: SessionMeta = client
-            .post(format!("http://{addr}/api/agents/agt_team_sec_fixer/sessions"))
+            .post(format!("http://{addr}/api/agents/agt_team_secops/sessions"))
             .header("X-EA-Principal", "usr_bob")
             .json(&serde_json::json!({
                 "cwd": ws.path(),
@@ -4171,7 +4338,7 @@ mod tests {
         assert!(
             state
                 .agent_store
-                .list_secrets_redacted("agt_team_sec_fixer")
+                .list_secrets_redacted("agt_team_secops")
                 .unwrap()
                 .is_empty()
         );
@@ -4203,7 +4370,7 @@ mod tests {
 
         // 2. Spawn worktree session -> run turn -> verify history.json saved on disk
         let sess: SessionMeta = client
-            .post(format!("http://{addr}/api/agents/agt_team_sec_fixer/sessions"))
+            .post(format!("http://{addr}/api/agents/agt_team_secops/sessions"))
             .header("X-EA-Principal", "usr_dave")
             .json(&serde_json::json!({ "cwd": repo.path(), "use_worktree": true }))
             .send()
@@ -4347,7 +4514,7 @@ mod tests {
                     id: "sub_async".into(),
                     session_id: sess.session_id.clone(),
                     op: Op::UserTurn {
-                        prompt: "[TEST_BOT_ASYNC_DELEGATE] coordinate with @sec-fixer".into(),
+                        prompt: "[TEST_BOT_ASYNC_DELEGATE] coordinate with @secops".into(),
                         author: None,
                         mentioned_agent_ids: Vec::new(),
                         reply_to_seq: None,
@@ -4392,7 +4559,7 @@ mod tests {
                         }
                     }
                     EventMsg::TextDelta { delta, .. } => {
-                        if delta.contains("Async delegation summary: received reply from @sec-fixer") {
+                        if delta.contains("Async delegation summary: received reply from @secops") {
                             saw_callback_summary = true;
                         }
                     }
@@ -4415,7 +4582,7 @@ mod tests {
         }
         let tail = state
             .bot_router
-            .get_transcript_tail("usr_alice", "sec-fixer", 20)
+            .get_transcript_tail("usr_alice", "secops", 20)
             .await
             .unwrap();
         assert!(!tail.is_empty());
@@ -4465,7 +4632,7 @@ mod tests {
                 sender_attempt_id: "turn_att_err".into(),
                 caller_principal_id: "usr_alice".into(),
                 sender_workspace_cwd: ws.path().to_path_buf(),
-                target_agent: "sec-fixer".into(),
+                target_agent: "secops".into(),
                 prompt: "Say MOCK_BOT_B_BLOCKING_ACK".into(),
                 mode: BotPromptMode::Blocking,
                 on_busy: BotBusyPolicy::Queue,
@@ -4488,7 +4655,7 @@ mod tests {
                 sender_attempt_id: "turn_att_ok".into(),
                 caller_principal_id: "usr_alice".into(),
                 sender_workspace_cwd: ws.path().to_path_buf(),
-                target_agent: "sec-fixer".into(),
+                target_agent: "secops".into(),
                 prompt: "Say MOCK_BOT_B_BLOCKING_ACK".into(),
                 mode: BotPromptMode::Blocking,
                 on_busy: BotBusyPolicy::Queue,
@@ -4533,9 +4700,9 @@ mod tests {
         });
         let client = reqwest::Client::new();
 
-        // Switch @sec-fixer to StrictAsk so Case C exercises group-chat standing-grant lock under approval
+        // Switch @secops to StrictAsk so Case C exercises group-chat standing-grant lock under approval
         let _ = client
-            .patch(format!("http://{addr}/api/agents/agt_team_sec_fixer"))
+            .patch(format!("http://{addr}/api/agents/agt_team_secops"))
             .header("X-EA-Principal", "usr_alice")
             .json(&serde_json::json!({ "default_security": "strict_ask" }))
             .send()
@@ -4549,7 +4716,7 @@ mod tests {
             .json(&serde_json::json!({
                 "name": "SecOps & Release Squad",
                 "description": "Shared triage group room",
-                "member_agent_ids": ["agt_personal_muse", "agt_team_sec_fixer"],
+                "member_agent_ids": ["agt_personal_muse", "agt_team_secops"],
                 "primary_agent_id": "agt_personal_muse",
                 "human_member_ids": ["usr_alice", "usr_bob"]
             }))
@@ -4569,8 +4736,8 @@ mod tests {
             .json(&serde_json::json!({
                 "member_agent_ids": [
                     "agt_personal_muse",
-                    "agt_team_sec_fixer",
-                    "agt_team_release_steward"
+                    "agt_team_secops",
+                    "agt_team_sre_ops"
                 ],
                 "primary_agent_id": "agt_personal_muse"
             }))
@@ -4601,7 +4768,7 @@ mod tests {
         );
         let (mut socket, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
 
-        // --- Case A: Unmentioned message routes to Primary Bot (`@boro`), which delegates to `@sec-fixer` ---
+        // --- Case A: Unmentioned message routes to Primary Bot (`@boro`), which delegates to `@secops` ---
         socket
             .send(WsMsg::Text(
                 serde_json::to_string(&Submission {
@@ -4654,7 +4821,7 @@ mod tests {
                     if handle == "boro" {
                         saw_boro = true;
                     }
-                    if handle == "sec-fixer" {
+                    if handle == "secops" {
                         saw_sec_fixer = true;
                     }
                 }
@@ -4664,18 +4831,18 @@ mod tests {
         }
         assert!(saw_group_state, "must emit GroupTurnStateChanged events");
         assert!(saw_boro, "Primary Bot @boro must triage & summarize");
-        assert!(saw_sec_fixer, "@sec-fixer delegation deltas must bubble into group room");
+        assert!(saw_sec_fixer, "@secops delegation deltas must bubble into group room");
 
-        // --- Case B: Explicit `@release-steward` routes directly to specialist WITHOUT waking Primary Bot ---
+        // --- Case B: Explicit `@sre-ops` routes directly to specialist WITHOUT waking Primary Bot ---
         socket
             .send(WsMsg::Text(
                 serde_json::to_string(&Submission {
                     id: "grp_2".into(),
                     session_id: sess.session_id.clone(),
                     op: Op::UserTurn {
-                        prompt: "@release-steward [TEST_GROUP_DIRECT_MENTION]".into(),
+                        prompt: "@sre-ops [TEST_GROUP_DIRECT_MENTION]".into(),
                         author: None,
-                        mentioned_agent_ids: vec!["agt_team_release_steward".into()],
+                        mentioned_agent_ids: vec!["agt_team_sre_ops".into()],
                         reply_to_seq: None,
                         attachments: Vec::new(),
                         client_turn_id: None,
@@ -4709,7 +4876,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(direct_speakers.iter().any(|h| h == "release-steward"));
+        assert!(direct_speakers.iter().any(|h| h == "sre-ops"));
         assert!(!direct_speakers.iter().any(|h| h == "boro"));
 
         // --- Case C: Group standing-grant prohibition (`standing_grant_disabled_reason == "group-chat"`) ---
@@ -4719,9 +4886,9 @@ mod tests {
                     id: "grp_3".into(),
                     session_id: sess.session_id.clone(),
                     op: Op::UserTurn {
-                        prompt: "@sec-fixer Create demo file and run shell check".into(),
+                        prompt: "@secops Create demo file and run shell check".into(),
                         author: None,
-                        mentioned_agent_ids: vec!["agt_team_sec_fixer".into()],
+                        mentioned_agent_ids: vec!["agt_team_secops".into()],
                         reply_to_seq: None,
                         attachments: Vec::new(),
                         client_turn_id: None,
@@ -4830,7 +4997,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unauth_me.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(client.delete(format!("http://{addr}/api/skills/release-readiness-audit"))
+        assert_eq!(client.delete(format!("http://{addr}/api/skills/sre-triage-and-release"))
             .send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
 
         // 2. Wrong password -> 401
@@ -4910,12 +5077,12 @@ mod tests {
         assert_eq!(client.post(format!("http://{addr}/api/skills/import/preview"))
             .header("X-EA-Session-Token", &bob_auth.session_token)
             .json(&upload).send().await.unwrap().status(), StatusCode::FORBIDDEN);
-        assert_eq!(client.delete(format!("http://{addr}/api/skills/release-readiness-audit"))
+        assert_eq!(client.delete(format!("http://{addr}/api/skills/sre-triage-and-release"))
             .header("X-EA-Session-Token", &bob_auth.session_token)
             .send().await.unwrap().status(), StatusCode::FORBIDDEN);
 
         let bob_patch_bot = client
-            .patch(format!("http://{addr}/api/agents/agt_team_sec_fixer"))
+            .patch(format!("http://{addr}/api/agents/agt_team_secops"))
             .header("X-EA-Session-Token", &bob_auth.session_token)
             .json(&serde_json::json!({ "description": "hacked" }))
             .send()
@@ -5003,7 +5170,7 @@ mod tests {
             .json(&skill).send().await.unwrap().status(), StatusCode::CONFLICT);
 
         let carol_patch_bot = client
-            .patch(format!("http://{addr}/api/agents/agt_team_sec_fixer"))
+            .patch(format!("http://{addr}/api/agents/agt_team_secops"))
             .header("X-EA-Session-Token", &carol_auth.session_token)
             .json(&serde_json::json!({
                 "skill_names": ["oss-vuln-remediation", "team-sec-triage"],
@@ -5021,7 +5188,7 @@ mod tests {
             .header("X-EA-Session-Token", &carol_auth.session_token)
             .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
         assert_eq!(removed["deleted"], true);
-        let bot_after_delete = state.agent_store.get("agt_team_sec_fixer").unwrap().unwrap();
+        let bot_after_delete = state.agent_store.get("agt_team_secops").unwrap().unwrap();
         assert_eq!(bot_after_delete.skill_names, ["oss-vuln-remediation"]);
 
         // 6. System Admin E1001 (Alice Chen) can update daemon/model config (200 OK) and logout revokes token
@@ -5039,13 +5206,13 @@ mod tests {
             .unwrap();
         assert!(alice_auth.capabilities.can_configure_system);
 
-        let removed: serde_json::Value = client.delete(format!("http://{addr}/api/skills/release-readiness-audit"))
+        let removed: serde_json::Value = client.delete(format!("http://{addr}/api/skills/sre-triage-and-release"))
             .header("X-EA-Session-Token", &alice_auth.session_token)
             .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
         assert_eq!(removed["deleted"], true);
         let reopened = GatewayState::initialize(data.path().to_path_buf(), None).unwrap();
         let remaining = ea_extensions::SkillRegistry::list_skills(&reopened.data_dir, None);
-        assert!(!remaining.iter().any(|s| s.name == "release-readiness-audit" || s.name == "team-sec-triage"));
+        assert!(!remaining.iter().any(|s| s.name == "sre-triage-and-release" || s.name == "team-sec-triage"));
 
         let alice_cfg = client
             .put(format!("http://{addr}/api/config"))
@@ -5265,7 +5432,7 @@ mod tests {
             .header("X-EA-Session-Token", &alice_auth.session_token)
             .json(&serde_json::json!({
                 "name": "Attach Group",
-                "member_agent_ids": ["agt_personal_muse", "agt_team_release_steward"],
+                "member_agent_ids": ["agt_personal_muse", "agt_team_sre_ops"],
                 "primary_agent_id": "agt_personal_muse"
             }))
             .send()
@@ -5316,9 +5483,9 @@ mod tests {
                     id: "sub_grp_att".into(),
                     session_id: grp_sess.session_id.clone(),
                     op: Op::UserTurn {
-                        prompt: "@release-steward [TEST_GROUP_DIRECT_MENTION] Inspect this attachment".into(),
+                        prompt: "@sre-ops [TEST_GROUP_DIRECT_MENTION] Inspect this attachment".into(),
                         author: None,
-                        mentioned_agent_ids: vec!["agt_team_release_steward".into()],
+                        mentioned_agent_ids: vec!["agt_team_sre_ops".into()],
                         reply_to_seq: None,
                         attachments: vec![group_attachment],
                         client_turn_id: None,
@@ -5849,7 +6016,7 @@ mod tests {
             .header("X-EA-Principal", "usr_alice")
             .json(&serde_json::json!({
                 "name": "Queue Isolation Room",
-                "member_agent_ids": ["agt_personal_muse", "agt_team_release_steward"],
+                "member_agent_ids": ["agt_personal_muse", "agt_team_sre_ops"],
                 "primary_agent_id": "agt_personal_muse"
             }))
             .send()
@@ -5883,9 +6050,9 @@ mod tests {
                     id: "sub_g_1".into(),
                     session_id: sess.session_id.clone(),
                     op: Op::UserTurn {
-                        prompt: "@release-steward TURN_ONE_MARKER".into(),
+                        prompt: "@sre-ops TURN_ONE_MARKER".into(),
                         author: None,
-                        mentioned_agent_ids: vec!["agt_team_release_steward".into()],
+                        mentioned_agent_ids: vec!["agt_team_sre_ops".into()],
                         reply_to_seq: None,
                         attachments: Vec::new(),
                         client_turn_id: None,
@@ -5915,9 +6082,9 @@ mod tests {
                     id: "sub_g_2".into(),
                     session_id: sess.session_id.clone(),
                     op: Op::UserTurn {
-                        prompt: "@release-steward TURN_TWO_MARKER".into(),
+                        prompt: "@sre-ops TURN_TWO_MARKER".into(),
                         author: None,
-                        mentioned_agent_ids: vec!["agt_team_release_steward".into()],
+                        mentioned_agent_ids: vec!["agt_team_sre_ops".into()],
                         reply_to_seq: None,
                         attachments: Vec::new(),
                         client_turn_id: None,
@@ -6149,7 +6316,7 @@ mod tests {
 
         // Alice & Bob each start isolated worktree sessions against the same repo
         let sess_alice: SessionMeta = client
-            .post(format!("http://{addr}/api/agents/agt_team_sec_fixer/sessions"))
+            .post(format!("http://{addr}/api/agents/agt_team_secops/sessions"))
             .header("X-EA-Principal", "usr_alice")
             .json(&serde_json::json!({
                 "cwd": canon_repo,
@@ -6164,7 +6331,7 @@ mod tests {
             .unwrap();
 
         let sess_bob: SessionMeta = client
-            .post(format!("http://{addr}/api/agents/agt_team_sec_fixer/sessions"))
+            .post(format!("http://{addr}/api/agents/agt_team_secops/sessions"))
             .header("X-EA-Principal", "usr_bob")
             .json(&serde_json::json!({
                 "cwd": canon_repo,

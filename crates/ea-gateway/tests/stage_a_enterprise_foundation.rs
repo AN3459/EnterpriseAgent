@@ -178,8 +178,8 @@ async fn proactive_prefs_filter_cold_session_qa_child_run_and_draining() {
         &base,
         "Platform",
         "usr_alice",
-        "agt_team_sec_fixer",
-        Some("agt_team_release_steward"),
+        "agt_team_secops",
+        Some("agt_team_sre_ops"),
         "usr_bob",
     )
     .await;
@@ -351,7 +351,7 @@ async fn proactive_prefs_filter_cold_session_qa_child_run_and_draining() {
             AgentMode::Execute,
             RoutineTrigger::Interval { seconds: 3600 },
             false,
-            Some("agt_team_sec_fixer".to_string()),
+            Some("agt_team_secops".to_string()),
             Some("usr_alice".to_string()),
             None,
             true,
@@ -376,7 +376,7 @@ async fn delivery_outbox_consumer_deduplicates_root_and_quiets_child_runs() {
         &base,
         "OutboxDept",
         "usr_alice",
-        "agt_team_sec_fixer",
+        "agt_team_secops",
         None,
         "usr_alice",
     )
@@ -388,7 +388,7 @@ async fn delivery_outbox_consumer_deduplicates_root_and_quiets_child_runs() {
             None,
             None,
             None,
-            Some("agt_team_sec_fixer".into()),
+            Some("agt_team_secops".into()),
             Some("usr_alice".into()),
             None,
             None,
@@ -403,13 +403,13 @@ async fn delivery_outbox_consumer_deduplicates_root_and_quiets_child_runs() {
     // Seed parent root run and child delegation run, then transition both to completed to trigger delivery_outbox.
     conn.execute(
         "INSERT INTO task_runs(run_id, root_run_id, task_id, session_id, requester_id, agent_id, department_id, project_id, source, request_key, input_digest, payload_json, state, revision, deadline, created_at_ms, updated_at_ms, result_json)
-         VALUES(?1, ?1, NULL, ?2, 'usr_alice', 'agt_team_sec_fixer', ?3, NULL, 'chat', 'req_root', 'dig_1', '{}', 'running', 1, ?4, ?5, ?5, NULL)",
+         VALUES(?1, ?1, NULL, ?2, 'usr_alice', 'agt_team_secops', ?3, NULL, 'chat', 'req_root', 'dig_1', '{}', 'running', 1, ?4, ?5, ?5, NULL)",
         params!["run_root_1", root_meta.session_id, dept_id, now + 60_000, now - 10],
     )
     .unwrap();
     conn.execute(
         "INSERT INTO task_runs(run_id, root_run_id, task_id, session_id, requester_id, agent_id, department_id, project_id, source, request_key, input_digest, payload_json, state, revision, deadline, created_at_ms, updated_at_ms, result_json)
-         VALUES('run_child_1', 'run_root_1', NULL, 'sess_child', 'usr_alice', 'agt_team_release_steward', ?1, NULL, 'delegation', 'req_child', 'dig_2', '{\"parent_run_id\":\"run_root_1\",\"callback_target\":\"leader\"}', 'running', 1, ?2, ?3, ?3, NULL)",
+         VALUES('run_child_1', 'run_root_1', NULL, 'sess_child', 'usr_alice', 'agt_team_sre_ops', ?1, NULL, 'delegation', 'req_child', 'dig_2', '{\"parent_run_id\":\"run_root_1\",\"callback_target\":\"leader\"}', 'running', 1, ?2, ?3, ?3, NULL)",
         params![dept_id, now + 60_000, now - 10],
     )
     .unwrap();
@@ -452,7 +452,7 @@ async fn ops_overview_scopes_by_department_and_reports_exact_per_dept_counters()
         &base,
         "AlphaDept",
         "usr_bob",
-        "agt_team_sec_fixer",
+        "agt_team_secops",
         None,
         "usr_bob",
     )
@@ -462,7 +462,7 @@ async fn ops_overview_scopes_by_department_and_reports_exact_per_dept_counters()
         &base,
         "BetaDept",
         "usr_alice",
-        "agt_team_release_steward",
+        "agt_team_sre_ops",
         None,
         "usr_alice",
     )
@@ -473,9 +473,9 @@ async fn ops_overview_scopes_by_department_and_reports_exact_per_dept_counters()
     // DeptA: 1 queued, 1 waiting_approval (+ 1 pending approval_request), 1 completed
     conn.execute(
         "INSERT INTO task_runs(run_id, root_run_id, task_id, session_id, requester_id, agent_id, department_id, project_id, source, request_key, input_digest, payload_json, state, revision, deadline, created_at_ms, updated_at_ms, result_json)
-         VALUES('ra_q', 'ra_q', NULL, 's_a1', 'usr_bob', 'agt_team_sec_fixer', ?1, NULL, 'chat', 'ka1', 'd', '{}', 'queued', 1, ?2, ?3, ?3, NULL),
-               ('ra_wa', 'ra_wa', NULL, 's_a2', 'usr_bob', 'agt_team_sec_fixer', ?1, NULL, 'chat', 'ka2', 'd', '{}', 'waiting_approval', 1, ?2, ?3, ?3, NULL),
-               ('ra_done', 'ra_done', NULL, 's_a3', 'usr_bob', 'agt_team_sec_fixer', ?1, NULL, 'chat', 'ka3', 'd', '{}', 'completed', 1, ?2, ?3, ?3, NULL)",
+         VALUES('ra_q', 'ra_q', NULL, 's_a1', 'usr_bob', 'agt_team_secops', ?1, NULL, 'chat', 'ka1', 'd', '{}', 'queued', 1, ?2, ?3, ?3, NULL),
+               ('ra_wa', 'ra_wa', NULL, 's_a2', 'usr_bob', 'agt_team_secops', ?1, NULL, 'chat', 'ka2', 'd', '{}', 'waiting_approval', 1, ?2, ?3, ?3, NULL),
+               ('ra_done', 'ra_done', NULL, 's_a3', 'usr_bob', 'agt_team_secops', ?1, NULL, 'chat', 'ka3', 'd', '{}', 'completed', 1, ?2, ?3, ?3, NULL)",
         params![dept_a, now + 60_000, now - 1000],
     )
     .unwrap();
@@ -489,9 +489,9 @@ async fn ops_overview_scopes_by_department_and_reports_exact_per_dept_counters()
     // DeptB: 2 waiting_child, 1 failed
     conn.execute(
         "INSERT INTO task_runs(run_id, root_run_id, task_id, session_id, requester_id, agent_id, department_id, project_id, source, request_key, input_digest, payload_json, state, revision, deadline, created_at_ms, updated_at_ms, result_json)
-         VALUES('rb_wc1', 'rb_wc1', NULL, 's_b1', 'usr_alice', 'agt_team_release_steward', ?1, NULL, 'chat', 'kb1', 'd', '{}', 'waiting_child', 1, ?2, ?3, ?3, NULL),
-               ('rb_wc2', 'rb_wc2', NULL, 's_b2', 'usr_alice', 'agt_team_release_steward', ?1, NULL, 'chat', 'kb2', 'd', '{}', 'waiting_child', 1, ?2, ?3, ?3, NULL),
-               ('rb_fail', 'rb_fail', NULL, 's_b3', 'usr_alice', 'agt_team_release_steward', ?1, NULL, 'chat', 'kb3', 'd', '{}', 'failed', 1, ?2, ?3, ?3, NULL)",
+         VALUES('rb_wc1', 'rb_wc1', NULL, 's_b1', 'usr_alice', 'agt_team_sre_ops', ?1, NULL, 'chat', 'kb1', 'd', '{}', 'waiting_child', 1, ?2, ?3, ?3, NULL),
+               ('rb_wc2', 'rb_wc2', NULL, 's_b2', 'usr_alice', 'agt_team_sre_ops', ?1, NULL, 'chat', 'kb2', 'd', '{}', 'waiting_child', 1, ?2, ?3, ?3, NULL),
+               ('rb_fail', 'rb_fail', NULL, 's_b3', 'usr_alice', 'agt_team_sre_ops', ?1, NULL, 'chat', 'kb3', 'd', '{}', 'failed', 1, ?2, ?3, ?3, NULL)",
         params![dept_b, now + 60_000, now - 500],
     )
     .unwrap();
@@ -560,7 +560,7 @@ async fn connector_test_and_delegations_enforce_rbac_and_lifecycle() {
         &base,
         "ConnectorsDept",
         "usr_alice",
-        "agt_team_sec_fixer",
+        "agt_team_secops",
         None,
         "usr_bob",
     )
@@ -657,7 +657,7 @@ async fn connector_test_and_delegations_enforce_rbac_and_lifecycle() {
             "{base}/api/departments/{dept_id}/connectors/{connector_id}/grants"
         ))
         .json(&json!({
-            "agent_id": "agt_team_sec_fixer",
+            "agent_id": "agt_team_secops",
             "action": "issues_list",
             "resource": "org_repo",
             "leader_only": true,

@@ -100,9 +100,128 @@ impl LlmClient for MockLlmClient {
             });
         }
 
+        let had_recent_clarification = messages.iter().rev().take(4).any(|m| {
+            matches!(
+                m,
+                LlmMessage::Tool { name, content, .. }
+                    if name == "ask_user_question"
+                        && content.contains("User replied directly in the conversation")
+            )
+        });
+        if had_recent_clarification {
+            let text = format!(
+                "已结合代码检查与您的补充回复完成需求定版：\n- 用户补充策略：{current_user_text}"
+            );
+            let _ = chunk_tx.send(StreamChunk::Text(text.clone()));
+            return Ok(LlmResponse {
+                content: text,
+                reasoning_content: Some(
+                    "Incorporated user's direct chat clarification into finalized specification."
+                        .to_string(),
+                ),
+                tool_calls: Vec::new(),
+                usage: LlmUsage {
+                    prompt_tokens: 430,
+                    completion_tokens: 42,
+                    cached_tokens: 240,
+                },
+            });
+        }
+
+        // Interactive requirement clarification test pattern: read code first -> ask_user_question -> finalize spec.
+        if current_user_text.contains("[TEST_ASK_CLARIFICATION]") {
+            if step_count == 0 {
+                return Ok(LlmResponse {
+                    content: String::new(),
+                    reasoning_content: Some("Inspecting workspace files before asking clarification questions.".to_string()),
+                    tool_calls: vec![ToolCallSpec {
+                        id: "mock_clarify_list_1".to_string(),
+                        name: "list_dir".to_string(),
+                        arguments: json!({ "path": "." }).to_string(),
+                    }],
+                    usage: LlmUsage {
+                        prompt_tokens: 220,
+                        completion_tokens: 20,
+                        cached_tokens: 100,
+                    },
+                });
+            }
+            if step_count == 1 {
+                return Ok(LlmResponse {
+                    content: String::new(),
+                    reasoning_content: Some("Found workspace structure; asking user about unstated duplicate and error-handling behavior.".to_string()),
+                    tool_calls: vec![ToolCallSpec {
+                        id: "mock_clarify_ask_1".to_string(),
+                        name: "ask_user_question".to_string(),
+                        arguments: json!({
+                            "questions": [
+                                {
+                                    "id": "conflict_policy",
+                                    "header": "异常系处理",
+                                    "question": "当批量操作遇到重复工号或权限冲突时应如何处理？",
+                                    "multi_select": false,
+                                    "options": [
+                                        {
+                                            "label": "整批回滚并返回冲突明细 (推荐)",
+                                            "description": "保证事务一致性，避免出现部分成功脏状态。"
+                                        },
+                                        {
+                                            "label": "跳过冲突项并继续处理其余记录",
+                                            "description": "适合幂等同步场景，在回执中单独列出失败行。"
+                                        }
+                                    ]
+                                },
+                                {
+                                    "id": "notify_channels",
+                                    "header": "审计与通知",
+                                    "question": "执行完成后需要同步触发哪些审计或通知渠道？",
+                                    "multi_select": true,
+                                    "options": [
+                                        {
+                                            "label": "写入审计日志并通知发起人 (推荐)",
+                                            "description": "记录完整操作前后变更明细并推送应用内回执。"
+                                        },
+                                        {
+                                            "label": "抄送部门负责人邮箱",
+                                            "description": "仅在涉及跨部门权限或批量变更超过阈值时发送。"
+                                        }
+                                    ]
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    }],
+                    usage: LlmUsage {
+                        prompt_tokens: 310,
+                        completion_tokens: 55,
+                        cached_tokens: 180,
+                    },
+                });
+            }
+            let last_tool_out = tool_results_since_last_user
+                .last()
+                .map(|(_, c)| c.split("<system-reminder>").next().unwrap_or(*c).trim())
+                .unwrap_or_default();
+            let text = format!(
+                "已结合代码检查与您的确认完成需求定版：\n{}",
+                last_tool_out
+            );
+            let _ = chunk_tx.send(StreamChunk::Text(text.clone()));
+            return Ok(LlmResponse {
+                content: text,
+                reasoning_content: Some("Finalized specification incorporating user's clarification.".to_string()),
+                tool_calls: Vec::new(),
+                usage: LlmUsage {
+                    prompt_tokens: 420,
+                    completion_tokens: 48,
+                    cached_tokens: 240,
+                },
+            });
+        }
+
         // Composite Group Chat triage / direct @mention / delegation test patterns.
         if current_user_text.contains("[TEST_GROUP_SEC_CHECK]") {
-            let text = "@sec-fixer specialist report: zero critical CVEs found.".to_string();
+            let text = "@secops specialist report: zero critical CVEs found.".to_string();
             let _ = chunk_tx.send(StreamChunk::Text(text.clone()));
             return Ok(LlmResponse {
                 content: text,
@@ -116,11 +235,11 @@ impl LlmClient for MockLlmClient {
             });
         }
         if current_user_text.contains("[TEST_GROUP_DIRECT_MENTION]") {
-            let text = "Direct specialist response from @release-steward without Primary Bot.".to_string();
+            let text = "Direct specialist response from @sre-ops without Primary Bot.".to_string();
             let _ = chunk_tx.send(StreamChunk::Text(text.clone()));
             return Ok(LlmResponse {
                 content: text,
-                reasoning_content: Some("Replying directly to explicit @release-steward mention.".to_string()),
+                reasoning_content: Some("Replying directly to explicit @sre-ops mention.".to_string()),
                 tool_calls: Vec::new(),
                 usage: LlmUsage {
                     prompt_tokens: 260,
@@ -135,12 +254,12 @@ impl LlmClient for MockLlmClient {
                     .unwrap_or_default();
                 return Ok(LlmResponse {
                     content: String::new(),
-                    reasoning_content: Some("Primary Lead delegating specialist audit to @sec-fixer.".to_string()),
+                    reasoning_content: Some("Primary Lead delegating specialist audit to @secops.".to_string()),
                     tool_calls: vec![ToolCallSpec {
                         id: "mock_grp_del_1".to_string(),
                         name: "bot_send_prompt".to_string(),
                         arguments: json!({
-                            "agent_id": "agt_team_sec_fixer",
+                            "agent_id": "agt_team_secops",
                             "prompt": "Run [TEST_GROUP_SEC_CHECK]",
                             "mode": "blocking",
                             "on_busy": "queue",
@@ -155,7 +274,7 @@ impl LlmClient for MockLlmClient {
                     },
                 });
             }
-            let text = "Primary Lead @boro summary: @sec-fixer completed audit cleanly.".to_string();
+            let text = "Primary Lead @boro summary: @secops completed audit cleanly.".to_string();
             let _ = chunk_tx.send(StreamChunk::Text(text.clone()));
             return Ok(LlmResponse {
                 content: text,
@@ -173,7 +292,7 @@ impl LlmClient for MockLlmClient {
         if current_user_text.contains("<bot_reply") && current_user_text.contains("[TEST_BOT_ASYNC_DELEGATE]")
             || current_user_text.contains("<bot_reply") && current_user_text.contains("MOCK_BOT_B_ASYNC_ACK")
         {
-            let text = "Async delegation summary: received reply from @sec-fixer.".to_string();
+            let text = "Async delegation summary: received reply from @secops.".to_string();
             let _ = chunk_tx.send(StreamChunk::Text(text.clone()));
             return Ok(LlmResponse {
                 content: text,
@@ -190,12 +309,12 @@ impl LlmClient for MockLlmClient {
             if step_count == 0 {
                 return Ok(LlmResponse {
                     content: String::new(),
-                    reasoning_content: Some("Delegating asynchronously to @sec-fixer.".to_string()),
+                    reasoning_content: Some("Delegating asynchronously to @secops.".to_string()),
                     tool_calls: vec![ToolCallSpec {
                         id: "mock_bot_async_1".to_string(),
                         name: "bot_send_prompt".to_string(),
                         arguments: json!({
-                            "agent_id": "agt_team_sec_fixer",
+                            "agent_id": "agt_team_secops",
                             "prompt": "Execute MOCK_BOT_B_ASYNC_ACK task.",
                             "mode": "async",
                             "on_busy": "queue"
@@ -209,7 +328,7 @@ impl LlmClient for MockLlmClient {
                     },
                 });
             }
-            let text = "Dispatched async task to @sec-fixer; waiting for completion callback.".to_string();
+            let text = "Dispatched async task to @secops; waiting for completion callback.".to_string();
             let _ = chunk_tx.send(StreamChunk::Text(text.clone()));
             return Ok(LlmResponse {
                 content: text,
@@ -285,8 +404,9 @@ impl LlmClient for MockLlmClient {
             return mock_personal_briefing_workflow(step_count, &chunk_tx);
         }
 
-        if in_plan_mode && step_count == 0 {
-            let reason = "Session is in read-only Plan Mode. Inspecting directory first without mutating files.";
+        let can_apply_patch = tools.iter().any(|t| t.name == "apply_patch");
+        if (in_plan_mode || !can_apply_patch) && step_count == 0 {
+            let reason = "Session is in read-only mode. Inspecting directory first without mutating files.";
             let _ = chunk_tx.send(StreamChunk::Reasoning(reason.to_string()));
             return Ok(LlmResponse {
                 content: String::new(),
@@ -304,7 +424,7 @@ impl LlmClient for MockLlmClient {
             });
         }
 
-        if in_plan_mode {
+        if in_plan_mode || !can_apply_patch {
             let plan = "## Execution Plan (Mock)\n1. Inspect workspace layout.\n2. Switch to Execute mode to create `ea_demo.txt` and verify via shell.";
             let _ = chunk_tx.send(StreamChunk::Text(plan.to_string()));
             return Ok(LlmResponse {

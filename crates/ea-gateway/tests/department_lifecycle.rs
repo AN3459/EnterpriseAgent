@@ -87,7 +87,7 @@ async fn organization_changes_are_scoped_and_revision_checked() {
             .status(),
         StatusCode::CONFLICT
     );
-    let agents = ["agt_team_sec_fixer", "agt_team_release_steward"];
+    let agents = ["agt_team_secops", "agt_team_sre_ops"];
     for (i, agent) in agents.iter().enumerate() {
         sys.put(format!("{dept}/bots/{agent}"))
             .json(&json!({"expected_revision":i+1,"job_code":agent}))

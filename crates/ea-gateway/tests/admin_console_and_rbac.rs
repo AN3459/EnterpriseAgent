@@ -48,7 +48,7 @@ async fn system_admin_overview_sees_all_users_private_bots_and_restricted_groups
 
     let mut draft = state
         .agent_store
-        .get("agt_team_sec_fixer")
+        .get("agt_team_secops")
         .unwrap()
         .unwrap();
     draft.id = "agt_private_draft".to_string();
@@ -67,8 +67,8 @@ async fn system_admin_overview_sees_all_users_private_bots_and_restricted_groups
         .json(&json!({
             "name": "Secret Ops Group",
             "description": "Restricted Carol project",
-            "member_agent_ids": ["agt_team_sec_fixer"],
-            "primary_agent_id": "agt_team_sec_fixer",
+            "member_agent_ids": ["agt_team_secops"],
+            "primary_agent_id": "agt_team_secops",
             "human_member_ids": ["usr_carol"],
             "visibility": "restricted",
             "client_nonce": "admin-console-secret-1"
@@ -138,8 +138,8 @@ async fn admin_pulls_user_into_restricted_group_and_pushes_permissions_e2e() {
         .json(&json!({
             "name": "Project Titan",
             "description": "Restricted launch group",
-            "member_agent_ids": ["agt_team_sec_fixer"],
-            "primary_agent_id": "agt_team_sec_fixer",
+            "member_agent_ids": ["agt_team_secops"],
+            "primary_agent_id": "agt_team_secops",
             "human_member_ids": ["usr_alice"],
             "visibility": "restricted",
             "client_nonce": "admin-console-titan-1"
@@ -162,8 +162,8 @@ async fn admin_pulls_user_into_restricted_group_and_pushes_permissions_e2e() {
         .put(format!("{base}/api/groups/{}/members", group.id))
         .header(ALICE.0, ALICE.1)
         .json(&json!({
-            "member_agent_ids": ["agt_team_sec_fixer"],
-            "primary_agent_id": "agt_team_sec_fixer",
+            "member_agent_ids": ["agt_team_secops"],
+            "primary_agent_id": "agt_team_secops",
             "human_member_ids": ["usr_alice", "usr_bob"],
             "managers": []
         }))
@@ -231,8 +231,8 @@ async fn admin_pulls_user_into_restricted_group_and_pushes_permissions_e2e() {
         .json(&json!({
             "name": "Project Assignments",
             "description": "Assignments path",
-            "member_agent_ids": ["agt_team_sec_fixer"],
-            "primary_agent_id": "agt_team_sec_fixer",
+            "member_agent_ids": ["agt_team_secops"],
+            "primary_agent_id": "agt_team_secops",
             "human_member_ids": ["usr_alice"],
             "visibility": "restricted",
             "client_nonce": "admin-console-assignments-1"
@@ -279,10 +279,10 @@ async fn admin_promotes_scoped_bot_manager_and_global_bot_admin_with_last_admin_
         .put(format!("{base}/api/admin/users/usr_bob/assignments"))
         .header(ALICE.0, ALICE.1)
         .json(&json!({
-            "managed_bot_ids": ["agt_team_sec_fixer"],
+            "managed_bot_ids": ["agt_team_secops"],
             "joined_group_ids": [],
             "managed_group_ids": [],
-            "approver_agent_ids": ["agt_team_sec_fixer"]
+            "approver_agent_ids": ["agt_team_secops"]
         }))
         .send()
         .await
@@ -295,7 +295,7 @@ async fn admin_promotes_scoped_bot_manager_and_global_bot_admin_with_last_admin_
             && u["managed_bot_ids"]
                 .as_array()
                 .unwrap()
-                .contains(&json!("agt_team_sec_fixer"))
+                .contains(&json!("agt_team_secops"))
     }));
     let bob = state.agent_store.resolve_principal("usr_bob");
     let capabilities = state.agent_store.compute_capabilities(&bob);
@@ -303,10 +303,10 @@ async fn admin_promotes_scoped_bot_manager_and_global_bot_admin_with_last_admin_
         capabilities
             .managed_team_bot_ids
             .iter()
-            .any(|id| id == "agt_team_sec_fixer")
+            .any(|id| id == "agt_team_secops")
     );
     let soul_ok = client
-        .put(format!("{base}/api/agents/agt_team_sec_fixer/soul-doc"))
+        .put(format!("{base}/api/agents/agt_team_secops/soul-doc"))
         .header(BOB.0, BOB.1)
         .json(&json!({ "markdown": "# SOUL.md\n\n## Instructions\nBob scoped manager rule." }))
         .send()
@@ -314,7 +314,7 @@ async fn admin_promotes_scoped_bot_manager_and_global_bot_admin_with_last_admin_
         .unwrap();
     assert_eq!(soul_ok.status(), reqwest::StatusCode::OK);
     let soul_denied = client
-        .put(format!("{base}/api/agents/agt_team_release_steward/soul-doc"))
+        .put(format!("{base}/api/agents/agt_team_sre_ops/soul-doc"))
         .header(BOB.0, BOB.1)
         .json(&json!({ "markdown": "# SOUL.md\n\n## Instructions\nBob hijack." }))
         .send()
@@ -356,7 +356,7 @@ async fn owner_transfer_and_viewer_collaborator_approver_grants_e2e() {
     let state = mock_state(data.path());
     let (client, base) = start_server(state.clone()).await;
     let transferred: Value = client
-        .post(format!("{base}/api/agents/agt_team_sec_fixer/owner"))
+        .post(format!("{base}/api/agents/agt_team_secops/owner"))
         .header(ALICE.0, ALICE.1)
         .json(&json!({ "new_owner_id": "usr_carol", "keep_previous_as_manager": true }))
         .send()
@@ -373,7 +373,7 @@ async fn owner_transfer_and_viewer_collaborator_approver_grants_e2e() {
         .header(ALICE.0, ALICE.1)
         .json(&json!({
             "managed_bot_ids": [],
-            "approver_agent_ids": ["agt_team_sec_fixer"]
+            "approver_agent_ids": ["agt_team_secops"]
         }))
         .send()
         .await
@@ -386,10 +386,10 @@ async fn owner_transfer_and_viewer_collaborator_approver_grants_e2e() {
             && u["approver_agent_ids"]
                 .as_array()
                 .unwrap()
-                .contains(&json!("agt_team_sec_fixer"))
+                .contains(&json!("agt_team_secops"))
     }));
 
-    let mut agent = state.agent_store.get("agt_team_release_steward").unwrap().unwrap();
+    let mut agent = state.agent_store.get("agt_team_sre_ops").unwrap().unwrap();
     agent.access_grants.push(ea_protocol::BotAccessGrant {
         subject_kind: ea_protocol::GrantSubjectKind::User,
         subject_id: "usr_bob".to_string(),
@@ -398,7 +398,7 @@ async fn owner_transfer_and_viewer_collaborator_approver_grants_e2e() {
     agent.updated_at_ms = ea_protocol::now_ms();
     state.agent_store.upsert(&agent).unwrap();
     let viewer_session: ea_protocol::SessionMeta = client
-        .post(format!("{base}/api/agents/agt_team_release_steward/sessions"))
+        .post(format!("{base}/api/agents/agt_team_sre_ops/sessions"))
         .header(BOB.0, BOB.1)
         .json(&json!({ "mode": "execute" }))
         .send()
@@ -416,7 +416,7 @@ async fn owner_transfer_and_viewer_collaborator_approver_grants_e2e() {
     .unwrap();
     assert_eq!(projected.viewer_role, Some(BotAccessRole::Viewer));
 
-    if let Some(mut collaborator) = state.agent_store.get("agt_team_release_steward").unwrap() {
+    if let Some(mut collaborator) = state.agent_store.get("agt_team_sre_ops").unwrap() {
         collaborator.access_grants = collaborator
             .access_grants
             .into_iter()
@@ -431,7 +431,7 @@ async fn owner_transfer_and_viewer_collaborator_approver_grants_e2e() {
         state.agent_store.upsert(&collaborator).unwrap();
     }
     let collaborator_session: ea_protocol::SessionMeta = client
-        .post(format!("{base}/api/agents/agt_team_release_steward/sessions"))
+        .post(format!("{base}/api/agents/agt_team_sre_ops/sessions"))
         .header(BOB.0, BOB.1)
         .json(&json!({ "mode": "execute" }))
         .send()

@@ -26,7 +26,11 @@ const colors = [
 ] as const;
 
 const templateLabels = {
+  req_analyst: 'reqAnalyst',
+  dev_engineer: 'devEngineer',
+  qa_verifier: 'qaVerifier',
   secops_guardian: 'secops',
+  sre_ops: 'sreOps',
   release_steward: 'release',
   backend_maintainer: 'backend',
   product_analyst: 'product',
@@ -226,6 +230,12 @@ export function CreateTeamBotModal() {
     setManualHandle(false);
     setError(null);
     setServerConflict(false);
+    if (recipe?.role) {
+      setJobCode(recipe.role);
+      if (!manualWorkspaceKind) {
+        setWorkspaceKind(defaultWorkspaceKindForJob(recipe.role));
+      }
+    }
     setDraft(
       recipe
         ? {

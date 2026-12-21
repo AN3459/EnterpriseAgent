@@ -66,17 +66,23 @@ export class LocalDaemonSupervisor {
       const debug = path.join(this.#repoRoot, 'target', 'debug', binaryName);
       if (fs.existsSync(debug)) return debug;
     }
-    const candidates = [
-      ...(process.resourcesPath ? [path.join(process.resourcesPath, 'bin', binaryName)] : []),
+    if (process.resourcesPath) {
+      const bundled = path.join(process.resourcesPath, 'bin', binaryName);
+      if (fs.existsSync(bundled)) return bundled;
+    }
+    const workspaceBins = [
       path.join(this.#repoRoot, 'target', 'release', binaryName),
       path.join(this.#repoRoot, 'target', 'debug', binaryName),
-    ];
-    for (const candidate of candidates) {
-      if (fs.existsSync(candidate)) {
-        return candidate;
+    ].filter((candidate) => fs.existsSync(candidate));
+    if (workspaceBins.length === 0) return null;
+    workspaceBins.sort((a, b) => {
+      try {
+        return fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs;
+      } catch {
+        return 0;
       }
-    }
-    return null;
+    });
+    return workspaceBins[0] ?? null;
   }
 
   async checkHealth(): Promise<HealthStatus | null> {

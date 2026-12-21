@@ -48,7 +48,7 @@ export function defaultHostSettings(
     theme: 'dark',
     locale,
     sidebarCollapsed: false,
-    pinnedAgentIds: ['agt_personal_muse', 'agt_team_sec_fixer'],
+    pinnedAgentIds: ['agt_personal_muse', 'agt_team_req_analyst', 'agt_team_dev_engineer'],
     sidebarSections: [],
     windowBounds: {
       width: 1440,

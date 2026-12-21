@@ -8,6 +8,7 @@ mod team_memory;
 mod response_recovery;
 mod task_checkpoint;
 pub mod task_state;
+pub mod user_question;
 pub mod office;
 pub mod pty_manager;
 pub mod repo_ledger;

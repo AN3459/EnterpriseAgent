@@ -49,7 +49,10 @@ export function resolveAssistantActivityLabel(
   const latestTool = turn.tools.at(-1);
   if (latestTool) {
     const name = latestTool.toolName.toLowerCase();
-    if (name === 'read_file' || name === 'list_dir' || name === 'search_files') {
+    if (name === 'ask_user_question') {
+      return translate(locale, 'chat.userQuestion.waitingStatus');
+    }
+    if (name === 'read_file' || name === 'list_dir' || name === 'search_files' || name === 'code_graph_search') {
       return translate(locale, 'activity.reading');
     }
     if (name === 'memory_search' || name === 'memory_save') {

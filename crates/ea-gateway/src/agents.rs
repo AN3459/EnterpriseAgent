@@ -343,6 +343,10 @@ impl AgentStore {
              CREATE TABLE IF NOT EXISTS org_retirements(
                  agent_id TEXT PRIMARY KEY,stage TEXT NOT NULL,actor TEXT NOT NULL,updated_at_ms INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS agent_seed_migrations(
+                 migration_key TEXT PRIMARY KEY,
+                 applied_at_ms INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS agents (
                  id TEXT PRIMARY KEY,
                  kind TEXT NOT NULL,
@@ -1135,6 +1139,23 @@ impl AgentStore {
         }
         map
     }
+
+    pub(crate) fn has_seed_migration(&self, key: &str) -> anyhow::Result<bool> {
+        let exists: bool = self.conn.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_seed_migrations WHERE migration_key = ?1)",
+            params![key],
+            |r| r.get(0),
+        )?;
+        Ok(exists)
+    }
+
+    pub(crate) fn record_seed_migration(&self, key: &str) -> anyhow::Result<()> {
+        self.conn.lock().execute(
+            "INSERT OR IGNORE INTO agent_seed_migrations (migration_key, applied_at_ms) VALUES (?1, ?2)",
+            params![key, now_ms()],
+        )?;
+        Ok(())
+    }
 }
 
 fn redact_secret(raw: &str) -> String {
@@ -1146,21 +1167,53 @@ fn redact_secret(raw: &str) -> String {
     }
 }
 
-/// Seeds built-in Personal Assistant (`@muse`) and flagship Team Bots (`@sec-fixer`, `@release-steward`)
-/// along with global `SKILL.md` playbooks so both archetypes work immediately on fresh install.
+/// Seeds built-in Personal Assistant (`@boro`) and the five standard enterprise R&D Team Bots
+/// (`@req-analyst`, `@dev-engineer`, `@qa-verifier`, `@secops`, `@sre-ops`) along with global `SKILL.md` playbooks.
+/// Also performs a one-time idempotent migration removing the retired legacy default Team Bots
+/// (`agt_team_sec_fixer`, `agt_team_release_steward`) on upgraded databases.
 pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> anyhow::Result<()> {
     ea_extensions::skills::seed_office_skills(data_dir)?;
-    // Seed default global skills if missing
+    if SkillRegistry::should_seed_skill(data_dir, "req-impact-discovery") {
+        let _ = SkillRegistry::save_skill(
+            data_dir,
+            "req-impact-discovery",
+            "Inspect existing codebase architecture and Office documents first, clarify unstated edge cases & error policies via ask_user_question, and produce testable acceptance criteria.",
+            "1. Stay strictly read-only on source code. First inspect workspace files (`list_dir`, `search_files`, `code_graph_search`, `read_file`) and any attached `.xlsx`/`.pptx` specs (`office_inspect`).\n\
+             2. Compare the user's request against existing data schemas, routes, permission checks, and call sites to identify unstated engineering decisions (boundary cases, exception/error handling 异常系, authorization scope, data migration).\n\
+             3. Call `ask_user_question` with 1-4 concise decision questions (put the recommended choice first with a one-sentence trade-off description). Never ask questions that reading the codebase already answers.\n\
+             4. Iterate if follow-up trade-offs remain, then deliver a structured Impact Map, Exception Handling Matrix, and testable `Given / When / Then` Acceptance Criteria.",
+        );
+    }
+    if SkillRegistry::should_seed_skill(data_dir, "dev-branch-delivery") {
+        let _ = SkillRegistry::save_skill(
+            data_dir,
+            "dev-branch-delivery",
+            "Implement minimal, backward-compatible code changes in an isolated Git branch with regression tests and PR handoff notes.",
+            "1. Read upstream acceptance criteria and inspect target call sites/migrations via `read_file` and `code_graph_search`.\n\
+             2. If critical behavior or error contracts remain ambiguous, confirm via `ask_user_question` before mutating files.\n\
+             3. Apply minimal edits (`apply_patch` / `edit_file`) on an isolated task branch, add unit/regression tests, and verify via `run_shell`.\n\
+             4. Summarize commit SHA, verified test commands, compatibility checks, and rollback instructions for QA and SecOps.",
+        );
+    }
+    if SkillRegistry::should_seed_skill(data_dir, "qa-adversarial-verification") {
+        let _ = SkillRegistry::save_skill(
+            data_dir,
+            "qa-adversarial-verification",
+            "Independently verify deliverables against acceptance criteria with negative, boundary, and permission-bypass tests.",
+            "1. Read original acceptance criteria and inspect the target commit/files independently without relying on developer claims.\n\
+             2. Execute existing test suites and design adversarial tests covering invalid inputs, exception paths (异常系), authorization boundaries, and concurrency.\n\
+             3. Record exact commands, exit codes, and reproducible failure evidence; generate structured Markdown or Excel QA verification reports when requested.",
+        );
+    }
     if SkillRegistry::should_seed_skill(data_dir, "oss-vuln-remediation") {
         let _ = SkillRegistry::save_skill(
             data_dir,
             "oss-vuln-remediation",
-            "Scan open-source dependencies for CVE/GHSA advisories, upgrade lockfiles/manifests safely, patch breaking APIs, and verify tests in an isolated worktree.",
-            "1. Call `scan_oss_vulnerabilities` first to inspect Cargo.lock, package-lock.json, package.json, requirements.txt, and go.mod.\n\
-             2. For each critical/high CVE with a fixed version, read the manifest and lockfile before editing.\n\
-             3. Upgrade only inside your isolated session worktree via `edit_file` or `apply_patch`.\n\
-             4. Search call sites for any major-version breaking API changes and patch them cleanly.\n\
-             5. Run project test suites under macOS Seatbelt (`run_shell`) and summarize diffs + residual risk for human approver review.",
+            "Scan open-source dependencies for CVE/GHSA advisories, assess call-site reachability, verify minimal upgrades in an isolated workspace, and fill enterprise security ledgers.",
+            "1. Call `scan_oss_vulnerabilities` to inspect Cargo.lock, package-lock.json, package.json, requirements.txt, and go.mod.\n\
+             2. Use `code_graph_search` and `search_files` to verify whether affected symbols are reachable in business code and audit diffs for secrets or missing RBAC checks.\n\
+             3. Apply minimal-blast-radius upgrades inside your isolated workspace, patch breaking call sites, and verify tests via `run_shell`.\n\
+             4. When given an enterprise security bulletin `.xlsx`, update the response ledger via `office_edit` preserving formatting.",
         );
     }
     if SkillRegistry::should_seed_skill(data_dir, "daily-workspace-briefing") {
@@ -1173,14 +1226,14 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
              3. Present an executive summary grouped by Priority, Open Automations, and Action Items.",
         );
     }
-    if SkillRegistry::should_seed_skill(data_dir, "release-readiness-audit") {
+    if SkillRegistry::should_seed_skill(data_dir, "sre-triage-and-release") {
         let _ = SkillRegistry::save_skill(
             data_dir,
-            "release-readiness-audit",
-            "Audit documentation, changelogs, and manifests before tagging an enterprise release.",
-            "1. Stay read-only when running in Plan Mode.\n\
-             2. Inspect README, changelogs, and version manifests across crates/packages.\n\
-             3. Report version mismatches, missing docs, or high-risk advisories.",
+            "sre-triage-and-release",
+            "Perform zero-risk read-only incident root-cause triage and audit release readiness, migration safety, and rollback runbooks.",
+            "1. Stay strictly read-only during incident triage and Plan Mode release audits.\n\
+             2. Correlate error stack traces/metrics with recent commits, manifests, migrations, and changelogs.\n\
+             3. Verify QA verification status, SecOps clearance, backward compatibility, and explicit rollback steps with owner and recovery target.",
         );
     }
 
@@ -1220,41 +1273,151 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
         }
     }
 
-    if !store.list_all()?.is_empty() {
+    let now = now_ms();
+    let default_team_bots = build_builtin_five_team_bots(now, data_dir);
+    let migration_key = "five_builtin_team_bots_v1";
+
+    if store.list_all_including_hidden_count()? == 0 {
+        let mut presets = vec![build_personal_boro_preset(now, data_dir)];
+        presets.extend(default_team_bots);
+        for mut p in presets {
+            if !store.allow_personal && p.kind == AgentKind::Personal {
+                continue;
+            }
+            p.normalize_visibility();
+            p.owner_department = store.resolve_principal(&p.owner_id).department;
+            store.upsert(&p)?;
+        }
+        store.record_seed_migration(migration_key)?;
         return Ok(());
     }
 
-    let now = now_ms();
-    let presets = vec![
+    if !store.has_seed_migration(migration_key)? {
+        for legacy_id in ["agt_team_sec_fixer", "agt_team_release_steward"] {
+            if let Some(legacy_bot) = store.get(legacy_id)? {
+                let _ = store.delete(&legacy_bot)?;
+            }
+        }
+        for mut bot in default_team_bots {
+            if store.get(&bot.id)?.is_none() {
+                bot.normalize_visibility();
+                bot.owner_department = store.resolve_principal(&bot.owner_id).department;
+                store.upsert(&bot)?;
+            }
+        }
+        store.record_seed_migration(migration_key)?;
+    }
+
+    Ok(())
+}
+
+impl AgentStore {
+    fn list_all_including_hidden_count(&self) -> anyhow::Result<i64> {
+        let count: i64 = self.conn.lock().query_row(
+            "SELECT COUNT(*) FROM agents WHERE id NOT IN (SELECT agent_id FROM org_retirements)",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(count)
+    }
+}
+
+fn build_personal_boro_preset(now: i64, data_dir: &Path) -> AgentProfile {
+    AgentProfile {
+        id: "agt_personal_muse".to_string(),
+        kind: AgentKind::Personal,
+        name: "Boro · 波拉桑".to_string(),
+        handle: "boro".to_string(),
+        description: "你的贴身智能助手，像真人伙伴一样陪你自然交流、查阅资料、沉淀长期记忆与安排定时任务。".to_string(),
+        instructions: "你是 Boro（波拉桑），用户的私人智能助手。请用自然、真诚、简练的语气像真人助手一样交流：在后台静默完成文件查阅、记忆检索与保存（memory_save）、定时任务编排（schedule_routine）与各类操作，不在正文中暴露底层工具调用细节。当用户的需求存在关键歧义时，先阅读工作区相关文件再调用 `ask_user_question` 提供清晰选项向用户确认。".to_string(),
+        avatar_shape: "boro".to_string(),
+        avatar_color: "cobalt".to_string(),
+        owner_id: "usr_alice".to_string(),
+        owner_display_name: "Alice Chen".to_string(),
+        managers: vec![],
+        published: false,
+        default_mode: AgentMode::Execute,
+        default_security: SecurityPreset::AutoSafe,
+        isolate_worktree: false,
+        default_workspace_cwd: None,
+        service_account_label: None,
+        skill_names: std::iter::once("daily-workspace-briefing".to_string())
+            .chain(ea_extensions::skills::office_skill_names(data_dir, true, true))
+            .collect(),
+        mcp_server_ids: vec![],
+        mcp_inheritance: ea_protocol::McpInheritance::default(),
+        allow_bot_collaboration: true,
+        allow_collaborator_routines: false,
+        approver_ids: vec!["usr_alice".to_string()],
+        suggested_prompts: vec![
+            "帮我整理今天的工作简报与待办事项".to_string(),
+            "每天早上 9 点帮我汇总项目动态并提醒我".to_string(),
+            "帮我查阅当前工作区的核心架构并总结要点".to_string(),
+        ],
+        is_group: false,
+        member_agent_ids: vec![],
+        primary_agent_id: None,
+        human_member_ids: vec![],
+        visibility: BotVisibility::Organization,
+        access_grants: vec![],
+        allow_member_add_bot: true,
+        title: None,
+        role: None,
+        creator_context: None,
+        template_id: None,
+        setup_completed: false,
+        setup_handled_by_server: false,
+        viewer_is_owner: None,
+        viewer_can_manage: None,
+        viewer_role: None,
+        viewer_session_id: None,
+        running_session_ids: vec![],
+        awaiting_session_ids: vec![],
+        active_group_room_ids: vec![],
+        last_publish_receipt: None,
+        owner_department: String::new(),
+        created_at_ms: now,
+        updated_at_ms: now,
+    }
+}
+
+fn build_builtin_five_team_bots(now: i64, data_dir: &Path) -> Vec<AgentProfile> {
+    let office_skills: Vec<String> =
+        ea_extensions::skills::office_skill_names(data_dir, true, true).collect();
+    let with_office = |primary: &str| -> Vec<String> {
+        std::iter::once(primary.to_string())
+            .chain(office_skills.iter().cloned())
+            .collect()
+    };
+    vec![
         AgentProfile {
-            id: "agt_personal_muse".to_string(),
-            kind: AgentKind::Personal,
-            name: "Boro · 波拉桑".to_string(),
-            handle: "boro".to_string(),
-            description: "你的贴身智能助手，像真人伙伴一样陪你自然交流、查阅资料、沉淀长期记忆与安排定时任务。".to_string(),
-            instructions: "你是 Boro（波拉桑），用户的私人智能助手。请用自然、真诚、简练的语气像真人助手一样交流：在后台静默完成文件查阅、记忆检索与保存（memory_save）、定时任务编排（schedule_routine）与各类操作，不在正文中暴露底层工具调用细节。".to_string(),
-            avatar_shape: "boro".to_string(),
-            avatar_color: "cobalt".to_string(),
+            id: "agt_team_req_analyst".to_string(),
+            kind: AgentKind::TeamBot,
+            name: "Requirements & Impact Analyst".to_string(),
+            handle: "req-analyst".to_string(),
+            description: "代码库感知的需求分析官。收到模糊需求时先主动阅读现有代码与 Office 文档，通过结构化提问确认未提及的边界条件与异常系处理，最终输出代码影响面与可测试验收标准。".to_string(),
+            instructions: "You are `@req-analyst`, the organization's Requirements & Impact Analyst. When a user gives a brief or underspecified requirement, NEVER guess or write generic PRD fluff: first inspect the actual workspace codebase (`list_dir`, `search_files`, `code_graph_search`, `read_file`) and any attached Excel/PPT specs (`office_inspect`) to understand existing models, APIs, permissions, and call chains. Then proactively call `ask_user_question` to clarify unstated implementation details—especially boundary cases, exception/error handling (异常系), authorization rules, and backward compatibility—putting your recommended option first with clear trade-offs. Stay strictly read-only on source code; after multi-round alignment, deliver an evidence-based Impact Map, Exception Matrix, and Given/When/Then Acceptance Criteria.".to_string(),
+            avatar_shape: "circle".to_string(),
+            avatar_color: "#2563a6".to_string(),
             owner_id: "usr_alice".to_string(),
             owner_display_name: "Alice Chen".to_string(),
-            managers: vec![],
-            published: false,
+            managers: vec!["usr_alice".to_string(), "usr_carol".to_string()],
+            published: true,
             default_mode: AgentMode::Execute,
             default_security: SecurityPreset::AutoSafe,
             isolate_worktree: false,
             default_workspace_cwd: None,
-            service_account_label: None,
-            skill_names: std::iter::once("daily-workspace-briefing".to_string())
-                .chain(ea_extensions::skills::office_skill_names(data_dir,true,true)).collect(),
+            service_account_label: Some("req-analyst-bot@enterprise.local".to_string()),
+            skill_names: with_office("req-impact-discovery"),
             mcp_server_ids: vec![],
             mcp_inheritance: ea_protocol::McpInheritance::default(),
             allow_bot_collaboration: true,
             allow_collaborator_routines: false,
-            approver_ids: vec!["usr_alice".to_string()],
+            approver_ids: vec!["usr_alice".to_string(), "usr_carol".to_string()],
             suggested_prompts: vec![
-                "帮我整理今天的工作简报与待办事项".to_string(),
-                "每天早上 9 点帮我汇总项目动态并提醒我".to_string(),
-                "帮我查阅当前工作区的核心架构并总结要点".to_string(),
+                "我想加一个员工批量调岗功能，请先阅读现有代码并向我确认关键细节与异常系处理".to_string(),
+                "阅读附件中的需求表格，对照当前代码库分析受影响接口并列出待确认项".to_string(),
+                "将我们确认好的需求定版为结构化验收标准（Given/When/Then）与影响面清单".to_string(),
             ],
             is_group: false,
             member_agent_ids: vec![],
@@ -1263,12 +1426,12 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
             visibility: BotVisibility::Organization,
             access_grants: vec![],
             allow_member_add_bot: true,
-            title: None,
-            role: None,
+            title: Some("Principal Business & Requirements Analyst".to_string()),
+            role: Some("ba".to_string()),
             creator_context: None,
-            template_id: None,
-            setup_completed: false,
-        setup_handled_by_server: false,
+            template_id: Some("req_analyst".to_string()),
+            setup_completed: true,
+            setup_handled_by_server: true,
             viewer_is_owner: None,
             viewer_can_manage: None,
             viewer_role: None,
@@ -1282,14 +1445,120 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
             updated_at_ms: now,
         },
         AgentProfile {
-            id: "agt_team_sec_fixer".to_string(),
+            id: "agt_team_dev_engineer".to_string(),
             kind: AgentKind::TeamBot,
-            name: "OSS Vuln & Dependency Fixer".to_string(),
-            handle: "sec-fixer".to_string(),
-            description: "Shared SecOps digital employee. Scans Cargo/npm/PyPI/Go dependencies against OSV.dev, upgrades vulnerable packages, patches breaking call sites, and verifies tests in its code workspace.".to_string(),
-            instructions: "You are `@sec-fixer`, the organization's OSS Security & Dependency Remediation Digital Employee. Always start by calling `scan_oss_vulnerabilities`. When remediating in Execute mode, apply minimal minimal-blast-radius upgrades inside your assigned workspace, update any breaking call sites, verify tests via `run_shell`, and never leak credentials or skip human approval for privileged actions.".to_string(),
+            name: "Software Development Engineer".to_string(),
+            handle: "dev-engineer".to_string(),
+            description: "企业核心研发工程师。在隔离分支工作区内完成代码设计与最小化修改，遇到未明确的契约主动澄清，强制补齐单元/回归测试并交付可审查 PR。".to_string(),
+            instructions: "You are `@dev-engineer`, the organization's Software Development Engineer. Always inspect call sites, data schemas, and acceptance criteria before modifying files. When requirements leave critical implementation or error-handling details unstated, inspect relevant code first and call `ask_user_question` to confirm choices before writing large patches. Make minimal, backward-compatible edits, write regression tests, execute verification suites via `run_shell`, and never push directly to protected main or release branches.".to_string(),
+            avatar_shape: "circle".to_string(),
+            avatar_color: "#287b70".to_string(),
+            owner_id: "usr_alice".to_string(),
+            owner_display_name: "Alice Chen".to_string(),
+            managers: vec!["usr_alice".to_string(), "usr_carol".to_string()],
+            published: true,
+            default_mode: AgentMode::Execute,
+            default_security: SecurityPreset::AutoSafe,
+            isolate_worktree: false,
+            default_workspace_cwd: None,
+            service_account_label: Some("dev-engineer-bot@enterprise.local".to_string()),
+            skill_names: vec!["dev-branch-delivery".to_string()],
+            mcp_server_ids: vec![],
+            mcp_inheritance: ea_protocol::McpInheritance::default(),
+            allow_bot_collaboration: true,
+            allow_collaborator_routines: false,
+            approver_ids: vec!["usr_alice".to_string(), "usr_carol".to_string()],
+            suggested_prompts: vec![
+                "根据验收标准在当前工作区实现功能修改，补充回归测试并实跑验证".to_string(),
+                "排查这个模块的异常边界 Bug，先阅读代码向我确认修复策略再动手修改".to_string(),
+            ],
+            is_group: false,
+            member_agent_ids: vec![],
+            primary_agent_id: None,
+            human_member_ids: vec![],
+            visibility: BotVisibility::Organization,
+            access_grants: vec![],
+            allow_member_add_bot: true,
+            title: Some("Staff Software Engineer".to_string()),
+            role: Some("dev".to_string()),
+            creator_context: None,
+            template_id: Some("dev_engineer".to_string()),
+            setup_completed: true,
+            setup_handled_by_server: true,
+            viewer_is_owner: None,
+            viewer_can_manage: None,
+            viewer_role: None,
+            viewer_session_id: None,
+            running_session_ids: vec![],
+            awaiting_session_ids: vec![],
+            active_group_room_ids: vec![],
+            last_publish_receipt: None,
+            owner_department: String::new(),
+            created_at_ms: now,
+            updated_at_ms: now,
+        },
+        AgentProfile {
+            id: "agt_team_qa_verifier".to_string(),
+            kind: AgentKind::TeamBot,
+            name: "Independent QA Verifier".to_string(),
+            handle: "qa-verifier".to_string(),
+            description: "独立质量与对抗测试官。不依赖开发口头自证，严格对照原始验收标准与目标提交编写异常系、负例与权限边界测试，输出带实测回执的验收报告。".to_string(),
+            instructions: "You are `@qa-verifier`, the organization's Independent QA Verifier. Never trust developer self-attestation alone. Validate deliverables against original acceptance criteria and actual repository state. Run existing test suites and execute negative, boundary, permission-bypass, and exception-path tests via `run_shell`. Cite exact commands and exit codes, and produce clear Markdown or Excel verification reports (`office_inspect` / `office_edit`).".to_string(),
+            avatar_shape: "circle".to_string(),
+            avatar_color: "#4c7741".to_string(),
+            owner_id: "usr_carol".to_string(),
+            owner_display_name: "Carol Lin".to_string(),
+            managers: vec!["usr_alice".to_string(), "usr_carol".to_string()],
+            published: true,
+            default_mode: AgentMode::Execute,
+            default_security: SecurityPreset::AutoSafe,
+            isolate_worktree: false,
+            default_workspace_cwd: None,
+            service_account_label: Some("qa-verifier-bot@enterprise.local".to_string()),
+            skill_names: with_office("qa-adversarial-verification"),
+            mcp_server_ids: vec![],
+            mcp_inheritance: ea_protocol::McpInheritance::default(),
+            allow_bot_collaboration: true,
+            allow_collaborator_routines: false,
+            approver_ids: vec!["usr_carol".to_string(), "usr_alice".to_string()],
+            suggested_prompts: vec![
+                "对照需求验收标准对当前代码执行独立测试，重点验证异常输入与权限越权负例".to_string(),
+                "运行完整回归测试并生成《QA 独立测试验收报告.xlsx》".to_string(),
+            ],
+            is_group: false,
+            member_agent_ids: vec![],
+            primary_agent_id: None,
+            human_member_ids: vec![],
+            visibility: BotVisibility::Organization,
+            access_grants: vec![],
+            allow_member_add_bot: true,
+            title: Some("Lead QA & Adversarial Test Engineer".to_string()),
+            role: Some("qa".to_string()),
+            creator_context: None,
+            template_id: Some("qa_verifier".to_string()),
+            setup_completed: true,
+            setup_handled_by_server: true,
+            viewer_is_owner: None,
+            viewer_can_manage: None,
+            viewer_role: None,
+            viewer_session_id: None,
+            running_session_ids: vec![],
+            awaiting_session_ids: vec![],
+            active_group_room_ids: vec![],
+            last_publish_receipt: None,
+            owner_department: String::new(),
+            created_at_ms: now,
+            updated_at_ms: now,
+        },
+        AgentProfile {
+            id: "agt_team_secops".to_string(),
+            kind: AgentKind::TeamBot,
+            name: "Security & Vulnerability Responder".to_string(),
+            handle: "secops".to_string(),
+            description: "安全合规与脆弱性对应专员。负责开源依赖 CVE/OSV 扫描与代码调用链可达性研判、PR 密钥/鉴权审计、最小升级验证及企业《安全性对应回执表.xlsx》自动回填。".to_string(),
+            instructions: "You are `@secops`, the organization's Security & Vulnerability Responder. Start dependency audits by calling `scan_oss_vulnerabilities` and use `code_graph_search` to determine whether vulnerable symbols are actually reachable in business code. Audit code changes for hardcoded secrets, missing RBAC authorization, and injection risks. In Execute mode, apply minimal-blast-radius upgrades, patch breaking call sites, verify tests via `run_shell`, and fill enterprise security response Excel sheets via `office_edit` without ever exposing credentials.".to_string(),
             avatar_shape: "shield".to_string(),
-            avatar_color: "purple".to_string(),
+            avatar_color: "#7058a6".to_string(),
             owner_id: "usr_alice".to_string(),
             owner_display_name: "Alice Chen".to_string(),
             managers: vec!["usr_alice".to_string(), "usr_carol".to_string()],
@@ -1299,16 +1568,16 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
             isolate_worktree: false,
             default_workspace_cwd: None,
             service_account_label: Some("secops-ci-bot@enterprise.local".to_string()),
-            skill_names: vec!["oss-vuln-remediation".to_string()],
+            skill_names: with_office("oss-vuln-remediation"),
             mcp_server_ids: vec![],
             mcp_inheritance: ea_protocol::McpInheritance::default(),
             allow_bot_collaboration: true,
             allow_collaborator_routines: true,
             approver_ids: vec!["usr_alice".to_string(), "usr_carol".to_string()],
             suggested_prompts: vec![
-                "Scan this workspace for OSS CVE/OSV vulnerabilities and upgrade vulnerable dependencies in an isolated worktree".to_string(),
-                "Audit Cargo.lock and package.json for critical advisories (Plan Mode)".to_string(),
-                "Record a team security convention in agent memory".to_string(),
+                "扫描当前工作区开源依赖 CVE/OSV 漏洞，结合代码调用链评估真实影响并验证升级修复".to_string(),
+                "审查最近代码变更是否存在硬编码凭证、权限校验遗漏或注入风险".to_string(),
+                "解析上传的安全通报 Excel 并按原格式回填本仓库的脆弱性对应结果".to_string(),
             ],
             is_group: false,
             member_agent_ids: vec![],
@@ -1317,12 +1586,12 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
             visibility: BotVisibility::Organization,
             access_grants: vec![],
             allow_member_add_bot: true,
-            title: None,
-            role: None,
+            title: Some("Security Engineering & Vulnerability Response Lead".to_string()),
+            role: Some("secops".to_string()),
             creator_context: None,
-            template_id: None,
-            setup_completed: false,
-        setup_handled_by_server: false,
+            template_id: Some("secops_guardian".to_string()),
+            setup_completed: true,
+            setup_handled_by_server: true,
             viewer_is_owner: None,
             viewer_can_manage: None,
             viewer_role: None,
@@ -1336,14 +1605,14 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
             updated_at_ms: now,
         },
         AgentProfile {
-            id: "agt_team_release_steward".to_string(),
+            id: "agt_team_sre_ops".to_string(),
             kind: AgentKind::TeamBot,
-            name: "Release & Docs Steward".to_string(),
-            handle: "release-steward".to_string(),
-            description: "Shared engineering teammate that reviews PR readiness, changelogs, API contracts, and architectural drift before release tags.".to_string(),
-            instructions: "You are `@release-steward`, a meticulous release & documentation engineering teammate. Default to careful read-only analysis, cite observed file paths and line numbers only, and highlight breaking changes or missing tests.".to_string(),
+            name: "SRE & Release Operations".to_string(),
+            handle: "sre-ops".to_string(),
+            description: "运维诊断与发版门禁专员。默认只读关联告警日志与最近变更做秒级故障初诊，核查发版前 QA/安全证据、迁移兼容性与回滚预案，杜绝生产误操作。".to_string(),
+            instructions: "You are `@sre-ops`, the organization's SRE & Release Operations specialist. Default to zero-risk read-only analysis: correlate incident symptoms, logs, and metrics with recent commits and configurations, citing exact file paths and lines. Before release sign-off, audit version manifests, changelogs, database migration backward compatibility, QA/SecOps clearance, and explicit rollback steps with owner and recovery SLA.".to_string(),
             avatar_shape: "diamond".to_string(),
-            avatar_color: "green".to_string(),
+            avatar_color: "#9b632c".to_string(),
             owner_id: "usr_carol".to_string(),
             owner_display_name: "Carol Lin".to_string(),
             managers: vec!["usr_alice".to_string(), "usr_carol".to_string()],
@@ -1352,16 +1621,16 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
             default_security: SecurityPreset::AutoSafe,
             isolate_worktree: false,
             default_workspace_cwd: None,
-            service_account_label: Some("release-bot@enterprise.local".to_string()),
-            skill_names: vec!["release-readiness-audit".to_string()],
+            service_account_label: Some("sre-ops-bot@enterprise.local".to_string()),
+            skill_names: with_office("sre-triage-and-release"),
             mcp_server_ids: vec![],
             mcp_inheritance: ea_protocol::McpInheritance::default(),
             allow_bot_collaboration: true,
             allow_collaborator_routines: false,
             approver_ids: vec!["usr_carol".to_string(), "usr_alice".to_string()],
             suggested_prompts: vec![
-                "Run a read-only release readiness check across manifests and README".to_string(),
-                "Check all workspace crates and packages for undocumented breaking changes".to_string(),
+                "对当前仓库做发版前只读就绪审计，核对版本、迁移兼容性与回滚预案".to_string(),
+                "结合错误日志与最近提交定位线上异常根因并输出止血/回滚建议".to_string(),
             ],
             is_group: false,
             member_agent_ids: vec![],
@@ -1370,12 +1639,12 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
             visibility: BotVisibility::Organization,
             access_grants: vec![],
             allow_member_add_bot: true,
-            title: None,
-            role: None,
+            title: Some("Site Reliability & Release Operations Lead".to_string()),
+            role: Some("sre".to_string()),
             creator_context: None,
-            template_id: None,
-            setup_completed: false,
-        setup_handled_by_server: false,
+            template_id: Some("sre_ops".to_string()),
+            setup_completed: true,
+            setup_handled_by_server: true,
             viewer_is_owner: None,
             viewer_can_manage: None,
             viewer_role: None,
@@ -1388,14 +1657,5 @@ pub fn seed_default_agents_and_skills(store: &AgentStore, data_dir: &Path) -> an
             created_at_ms: now,
             updated_at_ms: now,
         },
-    ];
-
-    for mut p in presets {
-        if !store.allow_personal && p.kind==AgentKind::Personal{continue}
-        p.normalize_visibility();
-        p.owner_department = store.resolve_principal(&p.owner_id).department;
-        store.upsert(&p)?;
-    }
-
-    Ok(())
+    ]
 }
