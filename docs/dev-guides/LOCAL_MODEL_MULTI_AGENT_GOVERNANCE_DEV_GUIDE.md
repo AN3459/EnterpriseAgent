@@ -1,263 +1,224 @@
-# EnterpriseAgent Local Open-Source Model Multi-Agent Governance & Scaling Development Guide (Phase 3 + Phase 1/2 Canonical Spec)
+# EnterpriseAgent 面向本地开源模型算力的多智能体治理与受控扩展开发指南（第三阶段 + 第一、二阶段符号对齐规范）
 
-Baseline commit: `14676a5` (`main`, 2026-12-25).  
-Status: **Implementation-ready specification** (authored in English to maximize execution precision for automated coding agents). Current live behavior remains governed by [SYSTEM_DESIGN.md](SYSTEM_DESIGN.md) until each batch lands with matching code, tests, and `SYSTEM_DESIGN.md` updates in the same commit.
-
----
-
-## 0. Core Deployment Premise & Architectural Constraints
-
-### 0.1 Primary Compute Premise: On-Premise Local Open-Source Models
-
-`EnterpriseAgent` targets **internal enterprise deployments** powered primarily by **locally hosted open-source weights** (`OpenAiCompat` endpoints such as Mac Studio 256 GB `mlx-lm` / `llama.cpp`, or on-premise GPU servers running `vLLM` / `SGLang` with models in the 14B–70B dense or 30B–235B MoE class, with `enterprise.cloud_fallback_enabled = false` in [deploy/enterprise.example.toml](../../deploy/enterprise.example.toml)).
-
-Empirical findings from Anthropic's *Evidence from scaling agents at Anthropic* (2026-12-15) and *The political economy of multi-agent governance* (2026-12-09, Appendices A–D) interact sharply with local open-source hardware realities:
-
-1. **Physical Slot Scarcity (`max_in_flight = 1..4`) & Delayed Power Law ($T(N) = t_0 + W / N^\lambda$)**:
-   - Local GPU/Unified-Memory pools operate like the "single microscope" hardware bottleneck: spawning multiple pure-LLM agents concurrently on a 1-slot pool yields **zero wall-clock LLM speedup**, pays **2.5x early setup token overhead**, evicts KV prefix caches, and starves interactive human turns (`short Q&A TTFT P95 <= 10s`).
-   - **Rule**: Allocate VRAM to **one stronger local model at low concurrency (`1..2`)** rather than swarming smaller models. Only parallelize across **CPU/Disk Tool I/O vs. GPU Inference** (e.g., `@qa-verifier` running `run_shell` tests on CPU while `@secops` runs audit inference on GPU), and gate pure-LLM fan-out strictly by `inference.max_in_flight`.
-2. **KV Prefix Cache Preservation Is Mandatory**:
-   - Prefill latency dominates local TTFT. Static tool definitions (`full-v1`, `full-v2`, `full-v3` in [crates/ea-core/src/session.rs](../../crates/ea-core/src/session.rs#L1157)) and `STATIC_SYSTEM_PROMPT` **must remain byte-identical**. All collaboration state, pinned specs, blind-review scopes, and evidence envelopes must enter via dynamic user/tool messages at the prompt tail.
-3. **Zero Reliance on Prompt-Level Multi-Agent Etiquette (The "Haiku Table B3" Failure Mode)**:
-   - Mid-sized open-source models exhibit weak multi-agent theory-of-mind. Under uncoordinated group channels or simple timeout locks, smaller models duplicate irreversible actions **97%–100% of the time** and frequently disobey soft instructions like *"Do not reply to this notice"*.
-   - **Rule**: Enforce coordination in **Rust + SQLite transactions**, never via prompt politeness. Pure `notice`/`result` deliveries must invoke **0 LLM turns**; expired work leases must assign **1 deterministic specialist per epoch** after side-effect reconciliation; multi-`@mention` group turns must designate **1 `primary_actor`** while forcing peers into read-only `Advisory` mode.
-4. **Compact Context Windows (`16K–32K`) Amplify Rule Proliferation & Information Cascades**:
-   - `interactive_context_tokens = 16384` and `task_context_tokens = 32768` leave zero room for unbounded rule accumulation (`20:1` add-to-delete ratio) or chatty peer rationalizations (which caused **69%–92% consensus error rates** on shared message boards, even when models quoted raw signals alongside commentary).
-   - **Rule**: Enforce hard rule caps + Sunset TTL (`expires_at_ms`), strip peer/developer narrative prose during first-pass verification (**Blind Evidence-First Review**), and run **0-Token deterministic Rust pre-gates** before waking local LLM reviewers.
-5. **Reasoning-Token (`<think>`) & Ceremony Circuit Breakers**:
-   - Local open-source thinking models (e.g., DeepSeek-R1 / Qwen3 thinking) emit `reasoning_content` tokens that consume decode time and output budgets. Accounting must track `reasoning_tokens` and `pool_wait_ms` explicitly, and a **Progress-Anchored Circuit Breaker** must halt multi-bot loops that fail to advance `head_commit`, `shared_versions`, or human `ask_user_question` state within bounded hops.
+基线提交：`14676a5`（`main`，2026-12-25）。  
+英文同步版：[en/LOCAL_MODEL_MULTI_AGENT_GOVERNANCE_DEV_GUIDE.md](en/LOCAL_MODEL_MULTI_AGENT_GOVERNANCE_DEV_GUIDE.md)。  
+状态：**待实施开发规范**。当前线上生效行为仍以 [系统关键设计](SYSTEM_DESIGN.md) 与基线代码为准；每个批次实际改变运行行为时，须在同一提交同步更新 `SYSTEM_DESIGN.md`、实现代码与回归测试。
 
 ---
 
-### 0.2 Non-Negotiable Repository Invariants ([SYSTEM_DESIGN.md](SYSTEM_DESIGN.md) & [DEVELOPMENT_CONVENTIONS.md](../../DEVELOPMENT_CONVENTIONS.md))
+## 0. 核心部署前提与架构约束
 
-Every implementation commit MUST preserve these invariants:
+### 0.1 首要算力前提：企业内网私有化部署 + 本地开源模型算力优先
 
-1. **Frozen Protocol Digests**: `full-v1` (`legacy_full`) and `full-v2` static tool digests and prompt snapshots are frozen (`cargo test --locked -p ea-core --test desktop_legacy` must pass). `full-v3` remains backward-compatible.
-2. **Server-Side Authorization & Compartments**: Gateway resolves authenticated principals (`PrincipalRecord`) and checks visibility, invocation, management, approval, and memory-write permissions independently. Model-generated claims carry zero authority. Personal Boro (`Personal`), Team Bot (`TeamBot`), and Group Boro (`group_boro:<group_id>`) compartments never cross-pollinate private facts.
-3. **Protected Git Refs & Single-Hop Desktop Origin**: `GitRelay` ([crates/ea-sandbox/src/git_relay.rs](../../crates/ea-sandbox/src/git_relay.rs)) unconditionally blocks pushes/deletes to `main`, `master`, `release/*`, `hotfix/*`, and `refs/tags/*`. Single-hop desktop authorization ([crates/ea-gateway/src/desktop_origin.rs](../../crates/ea-gateway/src/desktop_origin.rs#L85)) is never widened by `collab_root_id`, group messages, or workflow tags.
-4. **SQLite Lock Ordering**: Multiple stores open the same SQLite file via separate connections ([crates/ea-gateway/src/lib.rs](../../crates/ea-gateway/src/lib.rs#L217)). Never acquire a second store's write lock or await network/LLM/session I/O while holding a write transaction (`BEGIN IMMEDIATE`). Prepare external state first, re-verify versions/permissions inside one transaction, commit, then emit invalidation broadcasts.
-5. **Desktop UI & Trilingual i18n Mandate** (whenever `apps/desktop` is touched):
-   - Zero hardcoded UI strings; every key must exist in `en-US.ts`, `zh-CN.ts`, and `ja-JP.ts` with matching `{placeholder}` variables.
-   - **Zero emoji** anywhere in UI components, status badges, icons, or locale strings (use SVG, CSS shapes, or localized text).
-   - Foreground notification toasts stay anchored at bottom-left of main content without an `"X"` icon button.
-   - Must pass `cd apps/desktop && npm test && npm run smoke`.
+`EnterpriseAgent` 面向**企业内部私有化落地**，算力底座优先采用**本地部署的开源权重模型**（通过 `OpenAiCompat` 对接 Mac Studio 256 GB `mlx-lm` / `llama.cpp`，或企业内网 GPU 服务器上的 `vLLM` / `SGLang`，主力模型通常为 14B–70B 稠密模型或 30B–235B MoE 模型，且 [deploy/enterprise.example.toml](../../deploy/enterprise.example.toml) 中 `enterprise.cloud_fallback_enabled = false`）。
+
+将 Anthropic 两篇多智能体报告（*Evidence from scaling agents at Anthropic*，2026-12-15；*The political economy of multi-agent governance*，2026-12-09 含附录 A–D）的实证结论映射到**本地开源算力物理边界**，必须遵守以下五条硬法则：
+
+1. **物理并发槽位稀缺（`max_in_flight = 1..4`）与延迟幂律（$T(N) = t_0 + W / N^\lambda$）**：
+   - 本地 GPU / 统一内存推理池等同于报告中的“单台共享显微镜”硬件瓶颈：在 `max_in_flight = 1` 的单槽池上并发拉起多个纯推理智能体，**LLM 墙钟加速为零**，反而要白付 **2.5 倍前期建上下文（$t_0$）Token 开销**、反复驱逐 KV Prefix Cache，并饿死员工前台短问答（违反 `TTFT P95 <= 10s` 指标）。
+   - **设计法则**：显存预算优先保障**单个更强的本地主力模型低并发运行（`1..2` 槽）**，绝不用海量小模型盲目组群。并行度仅用于**重叠 CPU/磁盘工具 I/O 与本地 GPU 推理**（例如 `@qa-verifier` 在后台跑 `run_shell` 编译测试期间不占 GPU，`@secops` 同时利用空闲本地 GPU 完成安全审计推理），纯推理分支严格受 `inference.max_in_flight` 限制。
+2. **强制保护本地 KV Prefix Cache 命中率**：
+   - 本地推理的首字延迟（Prefill TTFT）高度依赖前缀缓存。静态工具定义（[crates/ea-core/src/session.rs](../../crates/ea-core/src/session.rs#L1157) 中的 `full-v1`、`full-v2`、`full-v3`）与 `STATIC_SYSTEM_PROMPT` **必须保持字节级冻结一致**。所有动态协作状态、锁定规格 `shared/specs/*@vN`、盲评范围与证据信封一律置于用户/工具消息尾部注入。
+3. **零提示词礼仪依赖（防范附录 B“Haiku Table B3”并发重做故障）**：
+   - 中量级本地开源模型的多方心智理论（Theory of Mind）较弱。在无硬约束的群聊或简单超时锁下，小模型重复执行不可逆外部动作的比例高达 **97%–100%**，且极易违背 *“Do not reply to this notice”* 等软提示词引发无限礼貌回复循环。
+   - **设计法则**：一切协调必须由 **Rust + SQLite 事务状态机**强制执行。纯通知（`notice`）与终态结果（`result`）必须 **0 次 LLM 调用**直接落库；租约超时的工作项必须在核对外部动作回执后，按 `owner_epoch` **确定性单推给 1 名候选岗位**；群聊同时 `@mention` 多个岗位时，必须指定 **1 名主责执行人（`primary_actor`）**，其余同轮成员强制降为只读会诊态（`Advisory`）。
+4. **紧凑上下文窗口（`16K–32K`）放大规则膨胀与信息级联危害**：
+   - `interactive_context_tokens = 16384` 与 `task_context_tokens = 32768` 无法承受无上限的规则堆积（报告实测 `20:1` 只增不删）或冗长的前序智能体辩解点评（共享讨论板曾导致 **69%–92%** 的从众错误率，即便原文引用加点评仍高达 **68%–91%** 错误）。
+   - **设计法则**：强制实施规则条数/字节硬上限与日落有效期（Sunset TTL，`expires_at_ms`）；首轮独立验收采用**盲评采证隔离（Blind Evidence-First Review）**剥离开发者自述与同伴点评；并在唤醒本地 LLM 评审前先跑 **0-Token Rust 确定性预检门禁**。
+5. **思考推理 Token（`<think>`）独立计量与反官僚进展熔断**：
+   - 本地开源推理模型（如 DeepSeek-R1 / Qwen3 Thinking 等）输出的 `reasoning_content` 会消耗大量解码时间与生成配额。账本必须显式记录 `reasoning_tokens` 与本地池排队耗时 `pool_wait_ms`，并通过**进展锚定熔断器（Progress-Anchored Circuit Breaker）**拦截无实质进展（`head_commit`、`shared_versions`、人类澄清均未推进）的多岗空转循环与审批风暴。
 
 ---
 
-## 1. Unified Execution Roadmap & Batch Dependencies
+### 0.2 不可突破的仓库级红线（[SYSTEM_DESIGN.md](SYSTEM_DESIGN.md) & [DEVELOPMENT_CONVENTIONS.md](../../DEVELOPMENT_CONVENTIONS.md)）
 
-Because [MULTI_AGENT_COLLABORATION_PHASE_1_2_DEV_GUIDE.md](MULTI_AGENT_COLLABORATION_PHASE_1_2_DEV_GUIDE.md) (`1A–2C`) has not yet been implemented in Rust at baseline `14676a5`, while [crates/ea-gateway/src/rd_pipeline.rs](../../crates/ea-gateway/src/rd_pipeline.rs) (`14676a5`) is already live, execute in the following dependency-safe order:
+1. **冻结协议字节摘要**：`full-v1`（`legacy_full`）与 `full-v2` 静态工具摘要及提示词快照严格冻结（`cargo test --locked -p ea-core --test desktop_legacy` 必须通过），`full-v3` 保持向后兼容。
+2. **服务端鉴权与三级记忆分舱**：网关解析认证主体（`PrincipalRecord`），可见、可调用、可管理、可审批、可写记忆分别校验；模型文本无任何授权效力。个人 Boro、Team Bot、群聊 Boro（`group_boro:<group_id>`）严格隔离。
+3. **受保护 Git 引用与桌面单跳来源**：`GitRelay`（[crates/ea-sandbox/src/git_relay.rs](../../crates/ea-sandbox/src/git_relay.rs)）无条件拦截向 `main`、`master`、`release/*`、`hotfix/*`、`refs/tags/*` 的推送与远端删除；桌面单跳授权（[crates/ea-gateway/src/desktop_origin.rs](../../crates/ea-gateway/src/desktop_origin.rs#L85)）绝不因 `collab_root_id`、群聊或工作流标签而放宽。
+4. **SQLite 单写事务锁序**：各存储通过不同连接打开同一 SQLite 文件（[crates/ea-gateway/src/lib.rs](../../crates/ea-gateway/src/lib.rs#L217)）。持有写事务（`BEGIN IMMEDIATE`）期间严禁再拿第二把存储写锁或等待网络、LLM、会话加载 I/O；先在事务外准备外部信息，事务内复核版本与权限，提交后再发失效广播。
+5. **桌面端 UI 与三语国际化规范**（凡触及 `apps/desktop`）：
+   - 严禁硬编码任何可见文本；所有新增/修改词条必须同步覆盖 `en-US.ts`、`zh-CN.ts`、`ja-JP.ts` 且占位符严格一致；
+   - 界面组件、状态胶囊、图标与三语词条**严禁使用任何 Emoji**（使用 SVG、CSS 图形或本地化文字）；
+   - 前台通知 Toast 固定在主内容左下角，不使用 `"X"` 关闭符号；
+   - 提交前必须通过 `cd apps/desktop && npm test && npm run smoke`。
 
-| Stage / Batch | Scope | Prerequisite | Key Deliverable |
+---
+
+## 1. 统一演进批次与依赖顺序
+
+鉴于当前 `14676a5` 基线上 [MULTI_AGENT_COLLABORATION_PHASE_1_2_DEV_GUIDE.md](MULTI_AGENT_COLLABORATION_PHASE_1_2_DEV_GUIDE.md)（`1A–2C`）尚未合入代码，而研发门禁流水线 [crates/ea-gateway/src/rd_pipeline.rs](../../crates/ea-gateway/src/rd_pipeline.rs)（[RD_PIPELINE_SHARED_SPECS_AND_GITEA_PR_GATES_DEV_GUIDE.md](RD_PIPELINE_SHARED_SPECS_AND_GITEA_PR_GATES_DEV_GUIDE.md)）已经上线，按以下无环依赖顺序分 5 批交付：
+
+| 批次 | 实施范围 | 前置依赖 | 核心交付价值 |
 | --- | --- | --- | --- |
-| **Batch 1 (`1A + 1B + 1C`)** | Reliable message routing, `_new` idempotency, delivery/run/verification 3-state reconciliation | Baseline `14676a5` | Exact reply routing (incl. human origin), `bot_message_requests` dedup/409, `bot_delivery_projection.rs` |
-| **Batch 2 (`3A` — Local Compute Shield)** | Zero-LLM `notice`/`result` delivery, subagent `worktree` fail-closed, `rd_pipeline` 0-token pre-gate, exact `target_commit_sha` check, superseded-PR cancel, Gitea high-priority write lane | Batch 1 (`1C`) | Immediate local GPU & connector protection on live `bot_conversations` and `rd_pipeline` |
-| **Batch 3 (`2A + 2B + 2C` — Local-Calibrated)** | `TrustedOrigin` (`collab_roots`), single-candidate atomic `collab_work_items` + `collab_operations` receipts, persistent `CollabMeter` (`collab_model_attempts` incl. `reasoning_tokens` & `pool_wait_ms`) | Batch 1 & 2 | Cross-entrypoint ownership, zero duplicate external side effects, local-pool-aware fanout & token reservation |
-| **Batch 4 (`3B` — Anti-Cascade & Rule Hygiene)** | Blind Evidence-First review sessions & raw signal envelopes; `team_memory` + `group_boro` rule caps (`12` rules / `3200` bytes), Sunset TTL (`expires_at_ms`), idle-only non-Profile bot group consolidation | Batch 2 | Eliminates 69%–92% message-board cascade & `16K–32K` context bloat from monotonic rule growth |
-| **Batch 5 (`3C` — I/O-Inference Overlap & Org Governance)** | Bounded concurrent `SpawnAgent` in `workflow.rs` + `local_heavy_tool_slots`, `parallel([qa_gate, secops_gate])` on detached SHA worktrees, Group `Primary Actor + Advisory`, Duty Roster, `report_shared_finding`, Typed Disputes, Progress Circuit Breaker & $\lambda/t_0$ metrics | Batch 3 & 4 | Real wall-clock speedup on 1–4 local GPU slots without KV thrashing, plus anti-bureaucracy circuit breakers |
+| **批次 1（`1A + 1B + 1C`）** | 三方精确回复、`_new` 首发幂等、投递/运行/验收三态分离对账 | 基线 `14676a5` | 精确路由（含人类来源回信）、`bot_message_requests` 去重与 409 冲突、`bot_delivery_projection.rs` |
+| **批次 2（`3A` 本地算力护盾）** | 纯 `notice`/`result` 零推理落库、子智能体 `worktree` 失败关闭、`rd_pipeline` 0-Token 预检、精确 `target_commit_sha` 校验、同 PR 旧 SHA 抢占取消、Gitea 高优回写保留通道 | 批次 1（`1C`） | 立即保护已上线的协作收件箱与研发门禁，消除本地单槽 GPU 空耗与远端配额挤占 |
+| **批次 3（`2A + 2B + 2C` 本地校准版）** | `TrustedOrigin`（`collab_roots`）、单候选原子认领 `collab_work_items` + `collab_operations` 回执对账、含 `reasoning_tokens` 与 `pool_wait_ms` 的持久 `CollabMeter` | 批次 1 & 2 | 跨入口可信溯源、零重复外部写、适配本地思考模型与紧槽位池的持久预算控制 |
+| **批次 4（`3B` 防级联与规则治理）** | 盲评采证隔离会话与原始证据信封；`team_memory` + `group_boro` 规则硬上限（`12` 条 / `3200` 字节）、Sunset TTL（`expires_at_ms`）、空闲执行且防 Bot 升格的群记忆整理 | 批次 2 | 消除共享讨论板 69%–92% 从众级联，防止规则只增不减撑爆本地 `16K–32K` 窗口 |
+| **批次 5（`3C` I/O-推理重叠与组织协同）** | `workflow.rs` 有界并发 `SpawnAgent` + 本地重测试信号量、`parallel([qa_gate, secops_gate])`、群聊 `Primary Actor + Advisory`、部门轮值表、`report_shared_finding`、争议三分类直通、进展熔断与 $\lambda/t_0$ 遥测 | 批次 3 & 4 | 在 1–4 槽本地 GPU 上通过 CPU 测试与 GPU 推理重叠获得真实提速，杜绝官僚死循环 |
 
 ---
 
-## 2. Canonical English Symbol & Transaction Map for Phase 1 & Phase 2 (`1A–2C`)
+## 2. 第一、第二阶段（`1A–2C`）符号与事务对齐摘要（本地算力校准）
 
-This section provides the exact Rust/SQL translation of [MULTI_AGENT_COLLABORATION_PHASE_1_2_DEV_GUIDE.md](MULTI_AGENT_COLLABORATION_PHASE_1_2_DEV_GUIDE.md), calibrated for baseline `14676a5` and local open-source models:
+本节将 [MULTI_AGENT_COLLABORATION_PHASE_1_2_DEV_GUIDE.md](MULTI_AGENT_COLLABORATION_PHASE_1_2_DEV_GUIDE.md) 的设计精确锚定到 `14676a5` 代码符号与本地开源算力约束：
 
-### 2.1 Phase 1 (`1A`, `1B`, `1C`) — Exact Routing, Pre-Thread Idempotency & Delivery Reconciliation
+### 2.1 第一阶段（`1A`、`1B`、`1C`）—— 精确路由、建会话前幂等与投递对账
 
-1. **`1A` Exact Reply Resolution (`resolve_reply_destination_tx` in [crates/ea-gateway/src/bot_conversations.rs](../../crates/ea-gateway/src/bot_conversations.rs))**:
-   - Currently `reply_bot_message` (`#L1756`) passes an empty target and `send_bot_message` (`#L1373-L1383`) falls back to `ORDER BY joined_at_ms ASC LIMIT 1`, misrouting 3-party replies (e.g., Dev -> QA, Dev -> SRE, SRE -> QA, QA replies to SRE -> wrongly delivered to Dev).
-   - **Fix**: When `reply_to_message_id` is present, query `bot_messages` + `bot_deliveries` for `(conversation_id, reply_to_message_id)` and verify the replier was an actual recipient of that message (within `visible_from_seq` and active membership).
-     - Route strictly to the referenced message's `sender_id`. Compute `depth = parent_delivery.depth + 1` (never fall back to depth `1` or earliest member).
-     - If explicit `target` is also supplied and resolves to a different ID than `sender_id`, return `409 Conflict`.
-     - If original sender was an archived/disabled Team Bot, preserve its ID and transition delivery to `needs_human_review` (never auto-substitute another bot with the same `job_code`).
-     - If original sender was a human employee (`sender_type == "principal"`), persist the reply in the thread with optional `destination_kind = Some("thread")`, `target_job_code = "human"`, `delivery_id = ""`, `target_agent_id = ""`, `status = "persisted"` (no `bot_deliveries` row or `bcw_` session created; no widening of `shared_grants`).
-   - Enforce `visible_from_seq` consistently in thread reads (`#L1782`) so bots cannot read messages/artifacts prior to their join sequence.
+1. **`1A` 精确回复目标解析（[crates/ea-gateway/src/bot_conversations.rs](../../crates/ea-gateway/src/bot_conversations.rs) `resolve_reply_destination_tx`）**：
+   - 修复当前 `reply_bot_message`（`#L1756`）传空目标、`send_bot_message`（`#L1373-L1383`）按 `ORDER BY joined_at_ms ASC LIMIT 1` 猜测收件人导致的三方错投问题。
+   - 携带 `reply_to_message_id` 时，严格按同线程被引用消息的 `sender_id` 路由，核验答复者确为原消息受众且在 `visible_from_seq` 可见范围内，`depth = parent_delivery.depth + 1`。
+   - 显式 `target` 与被引用发送者不一致返回 `409 Conflict`；原发件 Bot 已归档/停用时保留原 ID 并转 `needs_human_review`（严禁自动替补同岗其他 Bot）；原发件人为人类员工（`sender_type == "principal"`）时仅在原协作线程落库答复（`destination_kind = Some("thread")`、`target_job_code = "human"`、`delivery_id = ""`、`target_agent_id = ""`、`status = "persisted"`，不建 `bot_deliveries` 或 `bcw_` 会话，不扩大附件授权）。
+   - 线程读取（`#L1782`）严格按成员 `visible_from_seq` 过滤消息与附件。
 
-2. **`1B` Pre-Conversation Request Identity (`bot_message_requests` in [crates/ea-gateway/src/bot_conversations.sql](../../crates/ea-gateway/src/bot_conversations.sql))**:
-   - Add table `bot_message_requests(scope_key TEXT NOT NULL, request_key TEXT NOT NULL CHECK(length(request_key) > 0), request_digest TEXT NOT NULL, request_version INTEGER NOT NULL CHECK(request_version IN (1, 2)), message_id TEXT NOT NULL REFERENCES bot_messages(message_id) ON DELETE CASCADE, created_at_ms INTEGER NOT NULL, PRIMARY KEY(scope_key, request_key))`.
-   - Add optional `request_version: Option<u8>` (`1` or `2`) on `HttpSendMessageReq` (`#L2551`).
-   - `scope_key` is a versioned canonical tuple of `(department_id, project_id, caller_kind, caller_id, sender_id, origin_scope, "_new" | conversation_id)`. On `_new` creation, insert **both** the `"_new"` scope row and the new `conversation_id` scope row in the same `BEGIN IMMEDIATE` transaction so retries against either `_new` or the returned `conversation_id` deduplicate cleanly (`deduplicated = true`).
-   - **Compatibility**: Keep legacy `v1` behavior on existing threads where existing test `bot_conversations_shared_artifacts.rs#L1024` asserts same-key different-body returns the original message; enforce `409 Conflict` (`request_key_conflict`) for different `request_digest` on **all `_new` keyed requests** and **all `request_version = 2` requests**. Reject `_new` + non-empty `conversation_id` in `v2` with `400 Bad Request`.
+2. **`1B` 建会话前请求身份表（`bot_message_requests`，[crates/ea-gateway/src/bot_conversations.sql](../../crates/ea-gateway/src/bot_conversations.sql)）**：
+   - 新增 `bot_message_requests(scope_key, request_key, request_digest, request_version, message_id, created_at_ms, PRIMARY KEY(scope_key, request_key))`，`HttpSendMessageReq`（`#L2551`）支持可选 `request_version`（`1` 或 `2`）。
+   - `_new` 首发成功在同一 `BEGIN IMMEDIATE` 事务内同时写入 `"_new"` 作用域与新 `conversation_id` 作用域两条键映射，跨重启与换线程 ID 重试均返回 `deduplicated = true`。
+   - 兼容策略：已知线程在旧协议 `v1` 下保留既有测试（[crates/ea-gateway/tests/bot_conversations_shared_artifacts.rs](../../crates/ea-gateway/tests/bot_conversations_shared_artifacts.rs#L1024)）同键换正文返回旧消息的行为；**所有带键 `_new` 首发**及 **`v2` 请求**在 `request_digest` 不一致时均返回 `409 Conflict`（`request_key_conflict`）；`v2` 拒绝 `_new` 混传已有 `conversation_id`（`400 Bad Request`）。
 
-3. **`1C` Atomic Delivery-to-Run Binding & Three-Fact Projection (`crates/ea-gateway/src/bot_delivery_projection.rs`)**:
-   - Separate three distinct facts: (a) **Delivery transport status** (`bot_deliveries.status`), (b) **Execution run state** (`task_runs.state` + `revision`), and (c) **Domain verification status** (`pending | passed | needs_review | failed | not_required | unknown`).
-   - Pass an internal `InboxAdmission { delivery_id, worker_session_id, lease_epoch, target_agent_id, message_id }` into `TeamBotQueues::submit_inner_with_ids` ([crates/ea-gateway/src/team_bot_queue.rs](../../crates/ea-gateway/src/team_bot_queue.rs#L717)) so `task_runs`, `queue_entries`, and `bot_deliveries.run_id` commit atomically (`WHERE delivery_id=? AND status='processing' AND lease_epoch=? AND (run_id IS NULL OR run_id=?)`).
-   - Never treat `waiting_approval`, `waiting_input`, `waiting_child`, or `verifying` as failed/expired when the 300s turn watcher ends; `reconcile_delivery` syncs terminal facts from `ExecutionStore`.
-   - If a bot merely replies *"Acknowledged"* without required tool verification evidence, `bot_deliveries.status` may settle to `completed`, while `BotDeliveryReceiptView` projects `run_state: "needs_review"`, `verification_status: "needs_review"`, `reason_code: "missing_verification"`, `can_retry: false`.
+3. **`1C` 投递与运行原子绑定及三态投影（`crates/ea-gateway/src/bot_delivery_projection.rs`）**：
+   - 严格区分**投递状态**（`bot_deliveries.status`）、**执行状态**（`task_runs.state` + `revision`）与**业务验收状态**（`pending | passed | needs_review | failed | not_required | unknown`）。
+   - 通过内部 `InboxAdmission` 在 `TeamBotQueues::submit_inner_with_ids`（[crates/ea-gateway/src/team_bot_queue.rs](../../crates/ea-gateway/src/team_bot_queue.rs#L717)）同一写事务中插入 `task_runs`、`queue_entries` 并条件绑定 `bot_deliveries.run_id`。
+   - 300 秒监听结束不代表运行失败；`waiting_approval / waiting_input / waiting_child / verifying` 保持在途跟踪。若模型仅口头回复“收到”而无工具验证证据，`BotDeliveryReceiptView` 返回 `status: "completed"`, `run_state: "needs_review"`, `verification_status: "needs_review"`, `reason_code: "missing_verification"`, `can_retry: false`。
 
 ---
 
-### 2.2 Phase 2 (`2A`, `2B`, `2C`) — Trusted Roots, Single-Candidate Work Ownership & Local Token Accounting
+### 2.2 第二阶段（`2A`、`2B`、`2C`）—— 可信根任务、单候选认领与本地推理计量
 
-Create `crates/ea-gateway/src/collaboration/{mod.rs, schema.sql, origin.rs, work.rs, effects.rs, budget.rs, projection.rs}`:
+新增 `crates/ea-gateway/src/collaboration/{mod.rs, schema.sql, origin.rs, work.rs, effects.rs, budget.rs, projection.rs}`：
 
-1. **`2A` `TrustedOrigin` & `collab_roots`**:
-   - Derive `collab_root_id` exclusively from server-verified live parent runs (`Run::current()`), authenticated employee sessions, published workflow runs, or deduplicated `department_routines` (`routine_id + schedule_key`). Reject forged/expired parent UUIDs.
-   - Persist `collab_root_id` and `work_id` on `bot_messages` / `workflow_runs` so background inbox workers (`drain_bot_deliveries_once`) restore accurate accounting lineage without fabricating `task_runs` parent links or widening `desktop_origin.rs`.
-
-2. **`2B` Single-Candidate Work Claiming & Side-Effect Reconciliation (Local Open-Source Model Rule)**:
-   - Use `collab_work_items`, `collab_dependencies` (with recursive CTE cycle rejection), `collab_work_runs` (`UNIQUE(work_id, owner_epoch) WHERE role='executor'`), `collab_operations(operation_key)`, and `collab_operation_events`.
-   - **Local Model Anti-Collision Rule**: Unlike cloud setups where multiple agents might poll a shared board, `try_assign_tx` **must never wake multiple local bots concurrently for the same `work_id`**. When a lease expires or a bot goes offline, gateway reconciliation first inspects `collab_operations`: if any external write is `in_flight` or `unknown`, transition `work_id` to `review` (`needs_human_review`) instead of re-dispatching to a second bot.
-   - User preemption (`record_session_input` in [crates/ea-gateway/src/execution_store.rs](../../crates/ea-gateway/src/execution_store.rs#L552)): when the employee submits a superseding constraint (e.g., *"Hold the release"*), increment `collab_roots.revision` in the same transaction and freeze pending `EffectPermit` issues under stale `root_revision`.
-
-3. **`2C` Persistent Root Budgets Calibrated for Local Inference (`CollabMeter`)**:
-   - Protect `PUT /api/departments/{dept}/collab-policies` with `collab_policy_revisions` + `ETag` / `If-Match` (`412 Precondition Failed` on stale admin edits; fix hardcoded `4` and `200000` overwrite in [apps/desktop/src/renderer/views/modals/admin-console-panel.tsx](../../apps/desktop/src/renderer/views/modals/admin-console-panel.tsx#L208)).
-   - **Local Concurrency Defaults**: Add `[collaboration]` to `DaemonConfig` (`work_enabled: bool`, `budget_mode: "off" | "observe" | "enforce"`, `max_active_work_items_per_root: u32`). When `inference.max_in_flight == 1`, cap pure-LLM active fan-out per root to `1` (allowing `2` only for I/O-overlapped workflow verification steps in `3C`); otherwise default to `min(4, inference.max_in_flight)`.
-   - **Local Thinking-Model Accounting (`collab_model_attempts`)**: Extend `(call_id, attempt_no)` ledger columns with `reasoning_tokens INTEGER NOT NULL DEFAULT 0` (measured or estimated from `LlmResponse.reasoning_content` when local `OpenAiCompat` servers omit a separate usage breakdown) and `pool_wait_ms INTEGER NOT NULL DEFAULT 0`. Enforce reservation invariant before network send:
-     `settled_completion_tokens + SUM(reserved_limit FOR state IN ('reserved','sent','unknown')) + requested_max_tokens <= effective_max_tokens_per_task`.
+1. **`2A` `TrustedOrigin` 与 `collab_roots`**：
+   - 仅从服务端核验的在途父运行（`Run::current()`）、已认证员工会话、已发布工作流运行或按 `routine_id + schedule_key` 去重的部门例程派生 `collab_root_id`，拒绝伪造或过期父 UUID。后台收件从持久消息绑定恢复计量归属，绝不伪造 `task_runs` 父行或放宽 `desktop_origin.rs`。
+2. **`2B` 单候选原子认领与副作用对账（本地小模型防冲锋约束）**：
+   - 建立 `collab_work_items`、`collab_dependencies`（递归 CTE 拒环）、`collab_work_runs`（每代次唯一 `executor`）、`collab_operations` 与 `collab_operation_events`。
+   - **本地算力硬约束**：`try_assign_tx` 每次 `owner_epoch` **仅向 1 名确定性有效候选推送**，严禁广播唤醒多个本地 Bot 争抢。租约过期或岗位离线时先查 `collab_operations`：凡存在 `in_flight` 或 `unknown` 外部写操作，一律留在 `review` 待人工或只读对账，禁止直接换人重做。员工新输入（`record_session_input`）推进 `collab_roots.revision` 并即时冻结旧代次 `EffectPermit`。
+3. **`2C` 适配本地推理池的持久预算账本（`CollabMeter`）**：
+   - 为部门协作策略增加 `collab_policy_revisions` 与 `ETag` / `If-Match` 并发保护（修复桌面管理台 [admin-console-panel.tsx](../../apps/desktop/src/renderer/views/modals/admin-console-panel.tsx#L208) 硬编码写回 `4` 和 `200000` 的覆盖问题）。
+   - `DaemonConfig` 新增 `[collaboration]`：`inference.max_in_flight == 1` 时纯推理活跃分支默认上限为 `1`（仅允许 `3C` 含重工具 I/O 的门禁步骤重叠至 `2`），多槽本地池默认 `min(4, inference.max_in_flight)`。
+   - `collab_model_attempts` 除预留/结算生成量外，独立持久化 `reasoning_tokens`（从本地推理模型 `reasoning_content` 提取或统计）与 `pool_wait_ms`（本地 `ScheduledLlmClient` 排队耗时）。
 
 ---
 
-## 3. Phase 3 Specification: Local Open-Source Model Governance & Scaling (`3A`, `3B`, `3C`)
+## 3. 第三阶段详细设计：面向本地开源模型的多智能体治理与受控扩展（`3A`、`3B`、`3C`）
 
-### 3.1 Batch `3A` — Local Compute Shield, Fail-Closed Worktrees & `rd_pipeline` Commons Protection
+### 3.1 批次 `3A` —— 本地算力零浪费护盾、Worktree 失败关闭与研发门禁公地防耗尽
 
-#### 3.1.1 Zero-LLM State Transitions for Informational `notice` & Terminal `result` Messages
-- **Current bottleneck**: [crates/ea-gateway/src/bot_conversations.rs](../../crates/ea-gateway/src/bot_conversations.rs#L2432-L2493) dispatches `kind IN ('notice', 'result')` into `TeamBotQueues` as a full `Op::UserTurn`, burning a local GPU turn just to instruct *"Do not call bot_message_reply"*. Smaller local open-source models frequently reply anyway, causing runaway ping-pong loops.
-- **Required change**:
-  1. Audit and update producers/fixtures (including [crates/ea-gateway/tests/bot_conversations_shared_artifacts.rs](../../crates/ea-gateway/tests/bot_conversations_shared_artifacts.rs#L146)): any message expecting recipient execution or an answer must use `kind = "delegation"` or `kind = "question"`.
-  2. Add optional `action_required: Option<bool>` to internal `BotMessageSendRequest` (default `false` for `notice` and `result` on new threads / `request_version >= 2`; preserve legacy opt-in flag only if an upgraded v1 thread explicitly requires turn wake-up).
-  3. In `drain_bot_deliveries_once`, when `kind IN ("notice", "result")` and `!action_required`:
-     - Atomically update `bot_deliveries.status = 'completed'`, append a compact structured receipt event to the target's `task_state` / conversation projection if linked, emit `bot_conversations` invalidation, and **make 0 calls to `ScheduledLlmClient` / `TeamBotQueues`**.
+#### 3.1.1 纯通知（`notice`）与终态结果（`result`）零推理落库
+- **现状痛点**：[crates/ea-gateway/src/bot_conversations.rs](../../crates/ea-gateway/src/bot_conversations.rs#L2432-L2493) 将 `notice` 和 `result` 送入 `TeamBotQueues` 发起完整模型轮次，仅用提示词要求“不要回复”。在单槽本地 GPU 上既阻塞前台用户，又常因中量级开源模型违背禁令礼貌回信而引发死循环。
+- **改造要求**：
+  1. 清理生产者与测试夹具（含 [crates/ea-gateway/tests/bot_conversations_shared_artifacts.rs](../../crates/ea-gateway/tests/bot_conversations_shared_artifacts.rs#L146)）：凡需对方执行或答复的消息统一改发 `delegation` 或 `question`。
+  2. `BotMessageSendRequest` 增加内部 `action_required: Option<bool>`（新线程 / `v2` 下 `notice` 与 `result` 默认 `false`）。
+  3. `drain_bot_deliveries_once` 对 `!action_required` 的 `notice` / `result` 仅在事务内将 `bot_deliveries.status` 置为 `completed`、同步关联的 `task_state` 摘要引用并发出 `bot_conversations` 失效广播，**0 次调用 `ScheduledLlmClient` 或 `TeamBotQueues`**。
 
-#### 3.1.2 Fail-Closed Subagent Worktree Isolation
-- **Current bug**: In [crates/ea-core/src/tools/enterprise.rs](../../crates/ea-core/src/tools/enterprise.rs#L931-L940), when `isolation == "worktree"` and `env.mode == AgentMode::Execute`, if `WorktreeGuard::create(&env.workspace_cwd, &env.data_dir)` returns `Err`, `sub_cwd` silently falls back to `env.workspace_cwd` while `use_worktree` remains `true` (`#L986`), allowing unisolated writes directly into the parent working tree!
-- **Required change**:
-  - When `use_worktree` is requested and `WorktreeGuard::create` fails, emit `EventMsg::SubagentUpdate { status: "failed", .. }` and immediately return `(format!("subagent worktree isolation failed: {err}; refusing unisolated write access"), true)` (`is_error = true`) with **0 LLM calls and 0 file writes**.
-  - Before `WorktreeGuard` drops, archive any non-empty candidate diff (`git diff HEAD`) into `<data_dir>/subagent_patches/<sub_id>.patch` if requested or referenceable, and assert parent `env.workspace_cwd` `git status --porcelain` is unchanged in regression tests.
+#### 3.1.2 本地子智能体 Worktree 隔离失败关闭（Fail-Closed）
+- **现状缺陷**：[crates/ea-core/src/tools/enterprise.rs](../../crates/ea-core/src/tools/enterprise.rs#L931-L940) 在请求 `isolation == "worktree"` 且 `WorktreeGuard::create` 失败时，静默回退至父工作区 `env.workspace_cwd`，但 `use_worktree` 仍为 `true`（`#L986` 仍开放写文件），破坏隔离边界。
+- **改造要求**：
+  - 当请求 `use_worktree` 而 `WorktreeGuard::create` 失败时，立即发送 `EventMsg::SubagentUpdate { status: "failed", .. }` 并返回工具错误（`is_error = true`），**0 次模型调用、0 次文件写入**。
+  - `WorktreeGuard` 清理前将非空候选差异（`git diff HEAD`）归档至 `<data_dir>/subagent_patches/<sub_id>.patch` 备查，并在回归测试中断言父目录 `git status --porcelain` 零变化。
 
-#### 3.1.3 `rd_pipeline` 0-Token Deterministic Pre-Gate, Exact-SHA Verification, Superseded-PR Cancellation & Connector Lanes
-Modify [crates/ea-gateway/src/rd_pipeline.rs](../../crates/ea-gateway/src/rd_pipeline.rs), [crates/ea-gateway/src/rd_pipeline.sql](../../crates/ea-gateway/src/rd_pipeline.sql), and [crates/ea-gateway/src/run_verifiers.rs](../../crates/ea-gateway/src/run_verifiers.rs):
+#### 3.1.3 `rd_pipeline` 0-Token 确定性预检、精确 SHA 核验、同 PR 旧提交抢占取消与连接器保留通道
+修改 [crates/ea-gateway/src/rd_pipeline.rs](../../crates/ea-gateway/src/rd_pipeline.rs)、[crates/ea-gateway/src/rd_pipeline.sql](../../crates/ea-gateway/src/rd_pipeline.sql) 与 [crates/ea-gateway/src/run_verifiers.rs](../../crates/ea-gateway/src/run_verifiers.rs)：
 
-1. **Superseded-PR / Branch Preemption (`Supersede-and-Cancel`)**:
-   - Track active `CancellationToken`s per `pipeline_id` in `GatewayState` (e.g., `rd_pipeline_cancels: DashMap<String, CancellationToken>`).
-   - When `POST /api/webhooks/gitea/{department_id}` or `POST /api/departments/{id}/rd-pipeline/runs` admits a new run for `(department_id, repo, branch)` (or same `pr_number`) with a newer `target_commit_sha`:
-     - Query any existing `rd_pipeline_runs` for the same `(department_id, repo, branch)` (and matching `pr_number` if present) whose workflow is still `queued` or `running` on a different `target_commit_sha`.
-     - Mark those stale runs `verdict = 'superseded'` (and cancel their `workflow_runs` + queued `TeamBotQueues` entries via `CancellationToken`), immediately freeing the local inference queue!
-2. **Detached `target_commit_sha` Worktree & Exact-SHA Evidence Match**:
-   - Provision an isolated worktree checked out at exact `target_commit_sha` (when `target_commit_sha != "HEAD"` and resolvable in the managed repo/mirror; fail closed to `needs_review` with reason `missing_target_commit` if the commit does not exist locally after fetch).
-   - In `hydrate_pipeline_run_view` (`rd_pipeline.rs#L902-L990`) and `verify_engineering_delivery` (`run_verifiers.rs#L64-L147`): when `row.target_commit_sha` is a concrete SHA (not `"HEAD"`), verify that the step ledger's recorded `head_commit` matches `row.target_commit_sha` (prefix/full hex match). If `qa_gate` ran tests against a drifted commit, downgrade `qa_stage.status` to `"needs_review"` (`reason: "commit_sha_mismatch"`), never `"ready_for_merge"`.
-3. **0-Token Deterministic Rust Pre-Gate (Before Waking Local LLM Specialists)**:
-   - Before invoking `qa_gate` and `secops_gate` LLM sessions, run a deterministic host pre-check (`run_deterministic_rd_pregate`) on the `target_commit_sha` diff/worktree:
-     - Incremental credential/private-key scan (`scan_artifact_for_secrets` over added lines in `target_commit_sha`);
-     - Built-in deterministic dependency vulnerability scan (`ea_core::vuln_scan` / `scan_oss_vulnerabilities` logic directly in Rust);
-     - Optional department-configured fast syntax/compile check if configured.
-   - If the deterministic pre-gate detects a leaked secret or critical reachable vulnerability with deterministic certainty (configurable `pregate_short_circuit = true` by default for secret leaks), record the machine evidence in `workflow_step_ledger`, set `verdict = "changes_requested"`, sync to Gitea, and **skip waking `@qa-verifier` / `@secops` on the local LLM (0 tokens spent)**. Otherwise, pass the compact pre-gate JSON receipt into `@secops` so `@secops` doesn't waste tool turns re-running identical scans from scratch.
-4. **Prescriptive Local-Snapshot Reads & Gitea Outbound Reserved Write Lane**:
-   - During `qa_gate` and `secops_gate`, exclude live remote Gitea PR-read MCP tools from the temporary workflow session when the local `target_commit_sha` worktree and pinned `shared/specs/*@vN` are mounted (preventing redundant live API polling).
-   - Wrap outbound Gitea API calls (`crates/ea-gateway/src/rd_pipeline.rs#L1291` `sync_verdict_to_gitea` vs. general `BuiltinGitea` reads) in a per-`(department_id, gitea_host)` two-lane rate governor: reserve at least `40%` of the configured hourly/burst budget (or dedicated high-priority semaphore + 3-attempt exponential backoff on HTTP `429`/`502`/`503`) exclusively for `statuses/{sha}` and `pulls/{pr}/reviews` write-backs.
-   - Classify headless webhook-triggered `rd_pipeline` LLM calls under non-interactive scheduler priority so foreground employee chat turns preempt between steps in `ScheduledLlmClient`.
+1. **同分支/同 PR 新提交自动抢占取消（`Supersede-and-Cancel`）**：
+   - 在 `GatewayState` 维护活跃流水线的 `CancellationToken` 映射（`rd_pipeline_cancels`）。
+   - 当同一 `(department_id, repo, branch)`（或同一 `pr_number`）收到更新 `target_commit_sha` 的触发请求时，自动查找仍处于 `queued` 或 `running` 的旧 SHA 流水线，将其标记为 `verdict = 'superseded'` 并触发取消令牌，立即从本地推理池与岗位队列回收算力。
+2. **精确 `target_commit_sha` 检出与账本 SHA 一致性校验**：
+   - 为门禁准备精确检出到 `target_commit_sha` 的隔离只读/临时 Worktree（无法解析该提交时直接返回 `needs_review`，原因码 `missing_target_commit`）。
+   - 在 `hydrate_pipeline_run_view`（`rd_pipeline.rs#L902-L990`）与 `verify_engineering_delivery`（`run_verifiers.rs#L64-L147`）中，当 `row.target_commit_sha != "HEAD"` 时强制核对步骤账本实测 `head_commit` 与 `target_commit_sha` 一致；若测试在漂移提交上运行，降级为 `needs_review`（`commit_sha_mismatch`），绝不放行 `ready_for_merge`。
+3. **唤醒本地 LLM 前的 0-Token Rust 确定性预检（`run_deterministic_rd_pregate`）**：
+   - 在启动 `qa_gate` 与 `secops_gate` 模型会话前，宿主直接对 `target_commit_sha` 增量变更执行纯 Rust 确定性检查：增量硬编码凭证扫描（`scan_artifact_for_secrets`）、内置依赖漏洞可达性扫描（`ea_core::vuln_scan`）及可选部门快速编译预检。
+   - 若确定性发现私钥/Token 泄露（默认开启短路 `pregate_short_circuit = true`），直接将机器证据写入 `workflow_step_ledger`、裁决 `changes_requested` 并回写 Gitea，**0 次本地 LLM 唤醒**；通过时将紧凑 JSON 预检回执注入 `@secops`，避免模型重复浪费工具轮次。
+4. **强制本地 Git 快照读与 Gitea 高优回写保留通道**：
+   - 门禁评审会话挂载本地 `target_commit_sha` Worktree 与锁定规格后，默认屏蔽远端 Gitea PR Diff 读取类 MCP 工具（消除模型重复请求远端 API）。
+   - 为出站 Gitea 调用（`sync_verdict_to_gitea` vs 普通 `BuiltinGitea` 读取）建立按 `(department_id, gitea_host)` 隔离的双通道限流器：为 `statuses/{sha}` 与 `pulls/{pr}/reviews` 回写预留至少 `40%` 配额（配专用高优信号量与 HTTP `429/502/503` 三次指数退避重试）；同时将无头 Webhook 门禁推理归入非交互调度优先级，保障员工前台聊天优先抢占。
 
 ---
 
-### 3.2 Batch `3B` — Anti-Cascade Blind Evidence Protocol & Local-Context Rule Lifecycle
+### 3.2 批次 `3B` —— 防信息级联盲评协议与本地紧凑上下文规则生命周期治理
 
-> **Conflict & Preservation Notice against [SYSTEM_DESIGN.md](SYSTEM_DESIGN.md) (§2, §3.1, §4)**:
-> - **Existing behavior**: (1) `workflow_host.rs#L658` caches `wfs_` sessions per `{agent_id}:{ro|rw}` across steps; (2) `team_memory.rs#L115` inspects `.take(24)` `admin_coaching` entries with no rule-count cap or TTL expiry; (3) `group_room.rs#L418` runs `spawn_group_llm_consolidation` after every non-Mock group turn, passing `bot_replies` and allowing the LLM consolidator to upsert `MemoryTier::Profile` facts.
-> - **Preserved boundaries**: Authenticated `SystemAdmin` / `TeamBotAdmin` 1:1 DM remains the sole source of Team Bot coaching; models still cannot invent coaching rule text or hard-delete manual records; `group_boro:<group_id>` remains strictly isolated from personal Boro profiles; `full-v1`/`v2`/`v3` static tool bytes stay frozen.
-> - **Updated behavior (must be updated in `SYSTEM_DESIGN.md` §2, §3.1, §4 in the same commit as Batch `3B`)**: Independent verification runs in blind evidence-first sessions; `admin_coaching` and `group_boro` `Profile` rules enforce hard count/byte caps and optional `expires_at_ms` Sunset TTL with automatic summary rebuild on expiry/revocation; group consolidation runs idle-only and cannot promote unconfirmed `bot_replies` to `MemoryTier::Profile`.
+> **与 [SYSTEM_DESIGN.md](SYSTEM_DESIGN.md)（§2、§3.1、§4）的冲突核对与保留边界**：
+> - **原约定**：(1) `workflow_host.rs#L658` 在同一工作流运行内按 `{agent_id}:{ro|rw}` 复用 `wfs_` 会话；(2) `team_memory.rs#L115` 仅读取前 24 条 `admin_coaching` 且无总量上限与自动到期；(3) `group_room.rs#L418` 每轮非 Mock 群聊后启动单 LLM 整理 `bot_replies` 并允许写入 `MemoryTier::Profile`。
+> - **严格保留的边界**：仅认证 `SystemAdmin` / `TeamBotAdmin` 本人私聊可触发 Team Bot 教学；模型仍无权自拟规则正文或删除手工记录；`group_boro:<group_id>` 与个人 Boro 档案严格隔离；`full-v1/v2/v3` 静态工具字节摘要不变。
+> - **替代与扩展约定（随批次 `3B` 代码同提交更新 `SYSTEM_DESIGN.md` §2、§3.1、§4）**：独立核验岗位采用首轮盲评最小上下文；`admin_coaching` 与群 `Profile` 规则实施硬条数/字节上限及可选 `expires_at_ms` 日落过期，过期或撤回时立即确定性重建摘要；群记忆后台整理改为空闲触发且严禁将未确认的 `bot_replies` 升格为 `Profile` 规则。
 
-#### 3.2.1 Blind Evidence-First Verification & Structured Signal Envelopes
-1. **Fresh Blind Sessions for Verification Gates ([crates/ea-gateway/src/workflow_host.rs](../../crates/ea-gateway/src/workflow_host.rs#L652-L686))**:
-   - When spawning `qa` or `secops` verification steps (or when `AgentOpts` / step phase marks a verification gate), do **not** reuse a prior `wfs_` session containing earlier narrative verdicts, and do **not** inject `@dev-engineer`'s free-text `summary` into the reviewer's prompt.
-   - Supply a **minimal, KV-cache-friendly prompt tail** containing only:
-     1. Exact `shared/specs/<slug>.md@v<N>` reference (and extracted `impact_map`, `exception_matrix`, `Given/When/Then` items);
-     2. Isolated `target_commit_sha` workspace path + deterministic `git diff --stat` / changed file list against base;
-     3. Deterministic pre-gate machine receipt from `3A`.
-2. **Quotes-Only Raw Signal Envelope (`EvidenceEnvelope`)**:
-   - In `workflow_step_ledger` and `bot_messages` (`kind == "result"`), structure verification payloads into:
-     - `raw_signals`: machine-extracted `head_commit`, `tool_executions` (`tool`, `input_digest`, `output_digest`, `category_hint`, `reported_error`), failing check identifiers, and `reachable_vulns` / `secret_findings` counts;
-     - `commentary`: bounded human-readable summary (hard-capped at `1,024` UTF-8 bytes when forwarded into downstream agent contexts so `16K–32K` local windows never drown in peer essays).
-   - **Evidence Deduplication**: When evaluating multi-agent sign-off, deduplicate tool receipts by `(tool, input_digest, output_digest, head_commit)`—two bots citing the same test run count as **1** evidence source, not 2 independent checks.
+#### 3.2.1 盲评采证隔离与原始证据信封（`EvidenceEnvelope`）
+1. **核验门禁独立盲评会话（[crates/ea-gateway/src/workflow_host.rs](../../crates/ea-gateway/src/workflow_host.rs#L652-L686)）**：
+   - 执行 `qa` 或 `secops` 门禁步骤时，不再跨评审轮次复用含旧结论的 `wfs_` 会话，且**严禁在首轮提示词中注入 `@dev-engineer` 的自评陈述（`summary`）或另一评审岗的主观点评**。
+   - 首轮动态尾部仅注入：(a) 锁定规格 `shared/specs/<slug>.md@v<N>` 及结构化验收条目；(b) `target_commit_sha` 隔离工作区路径与确定性 `git diff --stat` 变更清单；(c) `3A` 机器预检回执。
+2. **原始信号与点评物理分栏（Quotes-Only Evidence Envelope）**：
+   - 在 `workflow_step_ledger` 与 `result` 类协作消息中拆分 `raw_signals`（`head_commit`、工具输入输出摘要、退出码、失败检查项 ID、漏洞/密钥计数）与 `commentary`（转发给下游智能体时硬截断至 `1,024` UTF-8 字节以内，防止撑爆本地 `16K–32K` 上下文）。
+   - 多智能体联合验收时按 `(tool, input_digest, output_digest, head_commit)` 去重，重复引用同一条测试回执只计 **1** 份证据源。
 
-#### 3.2.2 Rule Proliferation Governance: Hard Caps, Sunset TTL & Group Consolidation Quarantine
-1. **Hard Rulebook Caps (`12` Rules / `3,200` Bytes) in [crates/ea-core/src/team_memory.rs](../../crates/ea-core/src/team_memory.rs) & [crates/ea-extensions/src/memory/](../../crates/ea-extensions/src/memory/)**:
-   - Replace `.take(24)` in `team_memory::classify` (`#L115`) with loading all active (non-expired) `admin_coaching` records up to the configured cap (`MAX_ACTIVE_COACHING_RULES = 12`, `MAX_ACTIVE_COACHING_BYTES = 3200`).
-   - If the Team Bot is already at the cap:
-     - `Selection::Revise { index }` remains allowed (replacing/merging an existing rule in-place);
-     - `Selection::Add {}` is rejected before storage with a deterministic status `Status::CapReached` whose system reminder instructs the assistant to inform the admin in their language that the Team Bot's active rulebook is full (`12/12`) and ask which old rule in `MEMORY.md` to replace or archive (making rule addition explicitly bounded, matching Anthropic's Figure 5 cap + costly-creation result).
-2. **Sunset TTL (`expires_at_ms`) & Deterministic Summary Purge on Expiry/Revocation**:
-   - Add nullable `expires_at_ms INTEGER` column (via safe `ALTER TABLE memories ADD COLUMN expires_at_ms INTEGER` migration if absent) on `memories`.
-   - Extend `team_memory::CLASSIFIER` `Selection` with optional `ttl_days: Option<u16>` on `Add` / `Revise` **only** as an enum choice (`null` for permanent engineering standards vs `7` or `14` when the admin message explicitly contains temporary/freeze markers like *"本周"*, *"节前"*, *"暂时"*, *"先别"*, *"until Friday"*, *"for this sprint"*, *"temporarily"* — validated by a deterministic Rust regex check so the classifier still cannot invent arbitrary prose or keys!).
-   - Filter out `expires_at_ms <= now_ms()` in prompt memory recall and `render_deterministic_summary` / `upsert_team_context_summary`. Whenever any rule expires, is revised, or is deleted via `MEMORY.md` edit, immediately rebuild `team_context_summary` so withdrawn rules vanish from future prompts.
-3. **Group Boro Consolidation Guard ([crates/ea-gateway/src/group_room.rs](../../crates/ea-gateway/src/group_room.rs#L405-L598))**:
-   - Schedule `spawn_group_llm_consolidation` strictly under idle background rules: skip/coalesce into `group_batches` while `ScheduledLlmClient::snapshot().running > 0` when `background_idle_only = true`.
-   - Pass **only authenticated human turns** (or human-confirmed decisions) as eligible sources for `MemoryTier::Profile` (`group_rule_*`), capped at `12` active `Profile` entries. `bot_replies` may only be summarized into `MemoryTier::Log` (`max 10` rolling entries, `7-day` TTL) tagged `[bot_hypothesis]` so speculative bot claims never harden into permanent group law.
+#### 3.2.2 规则膨胀治理：硬容量上限、日落 TTL 与群共识防污染
+1. **规则簿硬上限（`12` 条 / `3,200` 字节，[crates/ea-core/src/team_memory.rs](../../crates/ea-core/src/team_memory.rs) & [crates/ea-extensions/src/memory/](../../crates/ea-extensions/src/memory/)）**：
+   - 将 `team_memory::classify`（`#L115`）的 `.take(24)` 改为读取当前全部未过期活跃 `admin_coaching` 记录（上限 `MAX_ACTIVE_COACHING_RULES = 12`，`MAX_ACTIVE_COACHING_BYTES = 3200`）。
+   - 达到上限时：允许 `Selection::Revise { index }` 原地合并替换旧规则；对新增 `Selection::Add {}` 返回确定性 `Status::CapReached`，由系统提醒引导智能体如实告知管理员“当前岗位活跃规则已满（12/12），请指定要替换或归档的旧规则”。
+2. **临时规则日落有效期（`expires_at_ms`）与撤回级联重算**：
+   - `memories` 表幂等迁移新增可空列 `expires_at_ms INTEGER`。
+   - `team_memory::Selection` 在 `Add` / `Revise` 上仅支持可选枚举 `ttl_days: Option<u16>`（长期规范为 `null`；仅当管理员原文经服务端确定性正则确认包含*“本周 / 节前 / 暂时 / 先别 / temporarily / this sprint / until Friday”*等时效词时允许取 `7` 或 `14`，模型依然无法自拟任何存储文本或键）。
+   - 召回与摘要生成自动过滤 `expires_at_ms <= now_ms()` 的过期规则；任何规则发生过期、修订或删除时，立即调用 `render_deterministic_summary` 刷新 `team_context_summary`，阻止撤回规则残留在缓存摘要中。
+3. **群聊 Boro 记忆整理护栏（[crates/ea-gateway/src/group_room.rs](../../crates/ea-gateway/src/group_room.rs#L405-L598)）**：
+   - `spawn_group_llm_consolidation` 严格遵守 `background_idle_only`：本地推理池有在途任务时仅合并入 `group_batches`，待空闲时再整理。
+   - **仅经认证人类群主/管理员发言确认的决定**可写入 `MemoryTier::Profile`（上限 `12` 条）；`bot_replies` 仅允许写入带 `[bot_hypothesis]` 标记、最多滚动保留 `10` 条且默认 `7` 天过期的 `MemoryTier::Log`，彻底阻断智能体猜测在群内自我强化为永久群规。
 
 ---
 
-### 3.3 Batch `3C` — Local-Slot-Aware I/O–Inference Overlap, Primary-Actor Group Governance & Anti-Bureaucracy Circuit Breakers
+### 3.3 批次 `3C` —— 本地槽位感知的 I/O–推理重叠并行、群聊单主责/轮值表与反官僚熔断
 
-#### 3.3.1 Unlocking `xai-workflow` `parallel([...])` for CPU/Disk I/O vs. Local GPU Overlap
-- **Current bottleneck**: [vendor/grok-build/xai-workflow/src/engine.rs](../../vendor/grok-build/xai-workflow/src/engine.rs#L50-L101) already implements deterministic `parallel([...])` with pre-reserved sequence numbers (`reserve_seqs`), but [crates/ea-core/src/workflow.rs](../../crates/ea-core/src/workflow.rs#L163-L180) awaits `h.spawn_agent(opts).await` inline inside the single `host_rx.recv()` loop, serializing all parallel branches. Furthermore, [crates/ea-gateway/src/workflow_host.rs](../../crates/ea-gateway/src/workflow_host.rs#L744) uses arrival-order `self.step_counter.fetch_add(1)` for `step_key`.
-- **Required change**:
-  1. Pass deterministic call sequence / slot identity from `WorkflowHostRequest::SpawnAgent` (or deterministic `(phase, job_code, label, call_index)`) into `WorkflowHost::spawn_agent` so `step_key` in `workflow_step_ledger` is 100% independent of async completion order.
-  2. In `crates/ea-core/src/workflow.rs`, dispatch `WorkflowHostRequest::SpawnAgent` via bounded `tokio::spawn` tasks guarded by `workflow_parallel_semaphore`:
-     - Effective workflow parallelism = `2` for mixed I/O verification gates (`qa_gate` + `secops_gate`) even when `inference.max_in_flight == 1`, and `min(4, max(2, inference.max_in_flight))` on multi-slot pools; pure read/reasoning fan-out without tool I/O stays bounded by `inference.max_in_flight`.
-  3. Add a host-level `heavy_test_runner_semaphore` (default `1` on single-host daemon, configurable `1..4`) around heavy build/test `run_shell` invocations inside background workflow gates so concurrent `cargo test` / `npm test` runs do not thrash local RAM/swap, while `@secops` seamlessly utilizes the free local GPU slot during `@qa-verifier`'s test execution.
-  4. Upgrade `standard_rd_gate_script` (`v2` in `rd_pipeline.rs`, keeping `v1` replayable for historical runs) to execute `qa_gate` and `secops_gate` via `parallel([...])` on separate read-only/ephemeral worktrees pinned to `target_commit_sha`.
+#### 3.3.1 打通 `xai-workflow` 确定性 `parallel([...])` 实现 CPU 测试与本地 GPU 推理重叠
+- **现状瓶颈**：底层 [vendor/grok-build/xai-workflow/src/engine.rs](../../vendor/grok-build/xai-workflow/src/engine.rs#L50-L101) 已原生实现序号预留（`reserve_seqs`）的 `parallel([...])`，但 [crates/ea-core/src/workflow.rs](../../crates/ea-core/src/workflow.rs#L163-L180) 在单个 `host_rx.recv()` 循环内同步 `.await` 了 `h.spawn_agent(opts)`，且 [crates/ea-gateway/src/workflow_host.rs](../../crates/ea-gateway/src/workflow_host.rs#L744) 用运行期到达序 `step_counter.fetch_add(1)` 生成 `step_key`。
+- **改造要求**：
+  1. 将 `xai-workflow` 的确定性调用序号传入 `WorkflowHost::spawn_agent` 生成确定性 `step_key`，消除异步完成顺序对重放账本的影响。
+  2. `crates/ea-core/src/workflow.rs` 使用有界信号量 `workflow_parallel_semaphore` 并发 `tokio::spawn` 处理 `SpawnAgent`：对含工具 I/O 的门禁步骤（`qa_gate` + `secops_gate`）在 `max_in_flight == 1` 时也允许并发度 `2`（使 CPU 测试与 GPU 推理重叠），纯推理无 I/O 分支则严格不超过 `inference.max_in_flight`。
+  3. 增加宿主机 `heavy_test_runner_semaphore`（单机默认 `1`，可配 `1..4`）包裹门禁后台重型编译测试 `run_shell`，防止并发 `cargo test` / `npm test` 打爆本地内存与磁盘，同时允许 `@secops` 在 `@qa-verifier` 跑测试期间顺畅使用空闲本地 GPU。
+  4. `rd_pipeline.rs` 注册 `standard_rd_gate_script` `v2`（保留 `v1` 历史重放兼容），让 `qa_gate` 与 `secops_gate` 在各自独立的精确 `target_commit_sha` Worktree 上通过 `parallel([...])` 执行。
 
-#### 3.3.2 Group Multi-`@mention` Primary Actor, Department Duty Roster & `report_shared_finding`
-1. **`Primary Actor + Advisory Peers` in Group Rooms ([crates/ea-gateway/src/dispatch.rs](../../crates/ea-gateway/src/dispatch.rs#L29-L81) & [crates/ea-gateway/src/group_room.rs](../../crates/ea-gateway/src/group_room.rs#L988-L1152))**:
-   - When `GroupDispatchPlan::DirectMentions { targets }` contains `targets.len() > 1`:
-     - Designate `targets[0]` (or explicit `reply_target` if among `targets`) as `GroupTurnRole::PrimaryActor`.
-     - Designate `targets[1..]` as `GroupTurnRole::Advisory` for this turn: override their per-turn execution envelope to read-only (`AgentMode::Plan` / no external write `EffectPermit`), and inject a compact dynamic header `<group_turn_assignment primary_actor="@{handle}" your_role="primary_actor|advisory_readonly" />`.
-     - Expose `role: Option<"primary" | "advisory">` on `GroupMemberActivity` (`ea-protocol` + Desktop `en-US`/`zh-CN`/`ja-JP` capsules, zero emoji) so employees clearly see who owns execution vs. who is providing specialist review.
-2. **Deterministic Department Duty Roster (`duty_roster`)**:
-   - Allow `department_routines` ([crates/ea-gateway/src/proactive.rs](../../crates/ea-gateway/src/proactive.rs)) to specify an ordered `rotation_agent_ids: Vec<String>` (or job-pool rotation). Each scheduled firing deterministically assigns `rotation_agent_ids[fire_index % len]`; if that specialist is disabled/archived, advance to the next active specialist after verifying `0` unconfirmed external operations exist for that schedule key.
-3. **Side-Channel Shared Defect Reporting (`POST /api/departments/{id}/shared-findings` + Controlled Collab Action)**:
-   - Without mutating frozen `full-v1`/`v2`/`v3` static tool byte digests, add an authenticated gateway endpoint `POST /api/departments/{id}/shared-findings` (and expose it via existing `bot_message_send` structured `payload_ref` `kind = "finding"` or `full-v4` opt-in profile) deduplicated by `(department_id, repo, file_path, symptom_digest)` so `@dev-engineer` / `@qa-verifier` can record out-of-scope flaky tests or baseline defects with `target_commit_sha` + tool digest without polluting their isolated delivery branch.
+#### 3.3.2 群聊多 `@mention` 单主责制、部门值班轮值表与公共缺陷旁路上报
+1. **群聊 `Primary Actor + Advisory Peers`（[crates/ea-gateway/src/dispatch.rs](../../crates/ea-gateway/src/dispatch.rs#L29-L81) & [crates/ea-gateway/src/group_room.rs](../../crates/ea-gateway/src/group_room.rs#L988-L1152)）**：
+   - 当单轮显式点名 `targets.len() > 1` 时，网关确定性指定 `targets[0]`（或被引用回复目标）为本轮 `PrimaryActor`，其余 `targets[1..]` 本轮强制覆写为只读会诊态（`AgentMode::Plan`、不签发外部写 `EffectPermit`），动态注入 `<group_turn_assignment primary_actor="@{handle}" your_role="primary_actor|advisory_readonly" />`，并在 `GroupMemberActivity` 与桌面端三语无 Emoji 状态胶囊中区分“主责执行 / 会诊建议”。
+2. **部门例程确定性轮值表（`duty_roster`）**：
+   - 支持在 `department_routines`（[crates/ea-gateway/src/proactive.rs](../../crates/ea-gateway/src/proactive.rs)）配置有序轮值岗位列表 `rotation_agent_ids`，按触发序号确定性轮转；当值岗位停用/离线时，在确认该周期无未决外部写操作后自动顺延至下一活跃岗位。
+3. **零副作用公共缺陷旁路上报（`POST /api/departments/{id}/shared-findings`）**：
+   - 在不触碰 `full-v1/v2/v3` 冻结静态工具摘要的前提下，新增鉴权接口 `POST /api/departments/{id}/shared-findings`（并支持通过协作消息结构化 `payload_ref` `kind = "finding"` 或可选 `full-v4` 暴露），按 `(department_id, repo, file_path, symptom_digest)` 幂等归并专职岗位在锁定规格任务中顺带发现的基线缺陷或脆弱测试，既不污染当前交付分支，也不遗漏隐患。
 
-#### 3.3.3 Typed Dispute Escalation, Anti-Bureaucracy Circuit Breaker & Local $\lambda / t_0$ Telemetry
-1. **Three-Way Dispute Routing (No 6-Turn Local GPU Arguments)**:
-   - Support optional `dispute_kind: Option<"evidence_mismatch" | "spec_ambiguity" | "policy_block">` on `bot_messages` / review rejections:
-     - `evidence_mismatch`: routes back to executor with mandatory machine `raw_signals` receipt;
-     - `spec_ambiguity`: **immediately pauses automatic bot-to-bot forwarding on Turn 1** (`collab_roots.state = 'held'`) and surfaces a structured `ask_user_question` prompt in the originating employee session so human Authority decides and pins `shared/specs/*@v(N+1)`;
-     - `policy_block`: routes directly to `run_approvals` / department admin review.
-2. **Progress-Anchored Anti-Bureaucracy Circuit Breaker**:
-   - Track `(handoff_hops_since_progress, last_progress_fingerprint)` on `collab_roots`, where `progress_fingerprint` hashes `(latest_head_commit, latest_shared_version_digest, latest_human_input_seq)`.
-   - If `handoff_hops_since_progress >= 3` without fingerprint change, OR if a single `work_id` triggers `> 5` approval requests within `10` minutes, trip circuit breaker `reason_code = "no_progress_ceremony_loop"` / `"approval_storm_throttled"`, transition work to `review` (`needs_human_review`), and halt further automatic bot wakes.
-3. **Local Compute Scaling Telemetry ($t_0$, $T_{\text{pool\_wait}}$, $T_{\text{exec}}$, $T_{\text{verify}}$, KV Cache Hit %)**:
-   - Expose per-department / per-pipeline telemetry in `GET /api/departments/{id}/rd-pipeline/status` (or admin ops overview) breaking down:
-     - `setup_ms` ($t_0$: clarification + spec pinning),
-     - `pool_wait_ms` (local `ScheduledLlmClient` queue wait),
-     - `tool_io_ms` (deterministic pre-gate + shell test wall time),
-     - `llm_decode_ms` & `verification_token_share_pct` (target healthy band: `15%–35%`),
-     - `kv_cache_hit_pct` (`cached_tokens / prompt_tokens`),
-     - `reasoning_token_share_pct` (`reasoning_tokens / completion_tokens`).
+#### 3.3.3 争议三分类一轮直通、反官僚进展熔断与本地扩展因子（$\lambda / t_0$）遥测
+1. **争议三分类直通（禁止本地 GPU 跑 6 轮空口辩论）**：
+   - 协作退回与评审拒绝支持可选 `dispute_kind`：`evidence_mismatch`（附机器 `raw_signals` 退回执行岗修复）、`spec_ambiguity`（**第 1 轮立即暂停 Bot 间自动转发**，在原人类会话弹出 `ask_user_question` 交由员工拍板并升版 `shared/specs/*@v(N+1)`）、`policy_block`（直转审批或管理员）。
+2. **进展锚定反官僚熔断器（Progress-Anchored Circuit Breaker）**：
+   - 在 `collab_roots` 跟踪 `(handoff_hops_since_progress, last_progress_fingerprint)`（对最新 `head_commit`、`shared_versions` 摘要与人类输入序号求指纹）。连续 `>= 3` 跳无指纹推进，或单工作项 `10` 分钟内触发 `> 5` 次细粒度审批请求时，立即熔断为 `needs_human_review`（`no_progress_ceremony_loop` / `approval_storm_throttled`）。
+3. **本地算力效能分解指标**：
+   - 在部门研发门禁状态与管理台运维视图输出 `setup_ms`（$t_0$）、`pool_wait_ms`（本地推理池排队）、`tool_io_ms`（预检与测试耗时）、`llm_decode_ms`、`verification_token_share_pct`（健康区间 `15%–35%`）、`kv_cache_hit_pct` 与 `reasoning_token_share_pct`。
 
 ---
 
-## 4. Regression Matrix & Exit Criteria
+## 4. 回归测试矩阵与准出条件
 
-Add dedicated integration suites under `crates/ea-gateway/tests/` alongside existing suites:
+在 `crates/ea-gateway/tests/` 补充覆盖以下确定性断言的集成测试套件：
 
-| Test ID | Scenario / Fault Injection | Required Deterministic Assertion |
+| 用例编号 | 场景与故障注入 | 必须满足的确定性断言 |
 | --- | --- | --- |
-| `1A-01..03` | 3-party Dev/QA/SRE reply routing, forged cross-thread reply, human-origin reply, archived sender bot | Only referenced sender receives delivery; `depth = parent + 1`; Dev gets `0` extra turns; human reply creates `0` `bot_deliveries`; archived bot -> `needs_human_review` |
-| `1B-01..04` | Concurrent `_new` retries with same `request_key`, restart + retry via thread ID, same-key different-body (`v1` vs `v2`) | Exactly 1 thread, 1 message, 1 delivery; `_new` and `v2` body mismatch -> `409 request_key_conflict`; legacy `v1` existing-thread test (`#L1024`) still passes |
-| `1C-01..04` | Verbal `"received"` reply with no tool evidence; >300s approval/queue wait; crash before memory enqueue | `bot_deliveries.status = completed` while `verification_status = needs_review` (`missing_verification`, `can_retry = false`); >300s wait never dead-letters live runs |
-| `3A-01` | Pure `notice` and terminal `result` messages on `max_in_flight = 1` local mock pool | `bot_deliveries.status = completed` with **0 LLM calls**; action-bearing `delegation`/`question` still runs normally |
-| `3A-02` | `spawn_subagent` with `isolation = "worktree"` when git worktree creation fails | Returns error immediately (`is_error = true`), **0 LLM calls**, parent `workspace_cwd` untouched |
-| `3A-03` | Rapid Gitea PR webhooks (`SHA_1` then `SHA_2` 50ms later) + drifted worktree SHA + deterministic secret leak in diff | `SHA_1` pipeline cancelled as `superseded`; secret leak short-circuits to `changes_requested` with **0 QA/SecOps LLM calls**; mismatched test `head_commit != target_commit_sha` downgraded to `needs_review` (`commit_sha_mismatch`) |
-| `3A-04` | Simulated Gitea `429` burst from exploratory reads during `sync_verdict_to_gitea` | High-priority write lane + backoff succeeds in writing commit status & PR review without starvation |
-| `2A..2C` | Forged parent UUID; expired work lease with `unknown` external operation; `1000/600/300` token reservation race with local `reasoning_content` tokens | Forged parent rejected; `unknown` side effect enters `review` (0 duplicate external writes, 0 multi-bot wakeup race); token reservation prevents overrun across restarts |
-| `3B-01` | `@dev-engineer` outputs misleading `"all tests passed"` prose while an edge case fails; `@qa-verifier` runs blind review | `@qa-verifier` prompt contains **0 bytes** of Dev prose; fresh `wfs_` session used; duplicate citation of same tool digest counted once |
-| `3B-02` | Admin adds 13th coaching rule; temporary 7-day freeze rule expires; Group Room turn with speculative `bot_replies` while pool busy | 13th `Add` rejected with `CapReached` (`Revise` works); advancing clock past `expires_at_ms` purges rule from recall & `team_context_summary`; `bot_replies` never create `Profile` rules and consolidation defers while pool busy |
-| `3C-01` | `rd_branch_delivery_gate` (`v2`) `parallel([qa_gate, secops_gate])` on `max_in_flight = 1` with simulated 500ms `qa` shell test | `secops` LLM call overlaps `qa` shell I/O wall-clock time; `workflow_step_ledger` `step_key` deterministic under reversed completion order; `heavy_test_runner_semaphore` prevents concurrent shell thrash |
-| `3C-02` | Group `@dev-engineer @secops @sre-ops` turn; 4-hop no-progress bot ping-pong; `spec_ambiguity` dispute | `@dev-engineer` is `PrimaryActor`, peers enforced `Advisory` read-only; `spec_ambiguity` halts bot debate on Turn 1; 4th no-progress hop trips `no_progress_ceremony_loop` |
+| `1A-01..03` | Dev/QA/SRE 三方引用回复、跨线程伪造引用、人类发信回复、原发件 Bot 归档 | 仅被引用发送者收到投递且 `depth = parent + 1`；Dev 零额外唤醒；人类回信零 `bot_deliveries`；归档目标转 `needs_human_review` |
+| `1B-01..04` | 并发 `_new` 同键重试、重启后换线程 ID 重试、同键异正文（`v1` vs `v2`） | 仅 1 个线程、1 条消息、1 条投递；`_new` 与 `v2` 异正文返回 `409 request_key_conflict`；既有 `v1` 已知线程测试（`#L1024`）继续通过 |
+| `1C-01..04` | 模型仅口头回复“收到”无工具实证；排队/审批跨过 300 秒；受理后内存入队前退出 | 投递可 `completed` 但验收为 `needs_review`（`missing_verification`, `can_retry = false`）；跨 300 秒在途运行绝不误判死信 |
+| `3A-01` | `max_in_flight = 1` 本地模拟池下发送纯 `notice` 与终态 `result` | 投递直接收敛 `completed`，**LLM 调用次数为 0**；`delegation`/`question` 正常唤醒 |
+| `3A-02` | `spawn_subagent` 请求 `isolation = "worktree"` 时注入创建失败 | 立即返回工具失败（`is_error = true`），**0 次 LLM 调用**，父工作区零修改 |
+| `3A-03` | 同 PR 连续推送 `SHA_1` 与 `SHA_2` + 工作区 SHA 漂移 + 增量硬编码密钥泄露 | `SHA_1` 自动取消为 `superseded`；密钥泄露短路判定 `changes_requested` 且 **QA/SecOps 零 LLM 调用**；`head_commit != target_commit_sha` 降级 `needs_review`（`commit_sha_mismatch`） |
+| `3A-04` | 普通读取打满 Gitea `429` 期间执行 `sync_verdict_to_gitea` | 高优保留写通道 + 退避重试成功回写提交状态与 PR 评审，不被只读流量饿死 |
+| `2A..2C` | 伪造父 UUID；租约过期且存在 `unknown` 外部动作；含 `reasoning_content` 的 `1000/600/300` 并发额度预留竞争 | 伪造父被拒；`unknown` 动作进 `review`（零重复外部写、零多 Bot 冲锋）；持久额度预留跨重启零超发 |
+| `3B-01` | `@dev-engineer` 输出误导性“全部通过”自评但边界失败，`@qa-verifier` 盲评 | `@qa-verifier` 输入中 Dev 自评字节数为 **0** 且使用全新盲评会话；重复引用同一工具摘要仅计 1 次 |
+| `3B-02` | 管理员写入第 13 条教学规则；7 天临时封版规则到期；繁忙池下群聊产生猜测性 `bot_replies` | 第 13 条新增返回 `CapReached`（`Revise` 正常）；推进时钟过期后自动移出召回与 `team_context_summary`；`bot_replies` 永不生成 `Profile` 规则且繁忙时延后整理 |
+| `3C-01` | `max_in_flight = 1` 下运行 `rd_branch_delivery_gate` `v2` `parallel([qa_gate, secops_gate])`（含 500ms shell 测试） | `secops` 推理与 `qa` Shell I/O 实现墙钟重叠；逆序完成下 `step_key` 完全确定；重测试信号量阻止双份并发编译抖动 |
+| `3C-02` | 群聊同时 `@dev-engineer @secops @sre-ops`；4 跳无进展乒乓委派；`spec_ambiguity` 分歧 | 首位为 `PrimaryActor`、其余强制只读 `Advisory`；`spec_ambiguity` 第 1 轮即停辩论转人类澄清；第 4 跳无进展触发 `no_progress_ceremony_loop` 熔断 |
 
-### Mandatory Verification Commands Before Commit & Push
+### 提交与推送前必跑验证命令
 
 ```bash
 export NO_PROXY="localhost,127.0.0.1,::1${NO_PROXY:+,$NO_PROXY}"
 
-# 1. Frozen static tool & prompt digest compatibility check
+# 1. 冻结静态工具与提示词字节摘要兼容校验
 cargo test --locked -p ea-core --test desktop_legacy
 cargo test --locked -p ea-core --lib
 
-# 2. Targeted collaboration, R&D gate, workflow, scheduler & memory integration suites
+# 2. 协作、研发门禁、工作流、调度器与记忆治理定向集成套件
 cargo test --locked -p ea-gateway \
   --test bot_conversations_shared_artifacts \
   --test rd_pipeline_shared_specs_and_gitea_gates \
@@ -269,9 +230,9 @@ cargo test --locked -p ea-gateway \
   --test inference_accounting \
   --test inference_scheduler_e2e
 
-# 3. Full Rust workspace test suite (use --features notify/macos_kqueue on macOS if FSEvents hits OS watcher registration limits)
+# 3. Rust 全工作区测试（macOS 并发测试若遇系统 FSEvents 注册上限可加 --features notify/macos_kqueue 并记录输出）
 cargo test --workspace --locked -j 4
 
-# 4. Desktop typecheck, unit/DOM suites (incl. 3-locale & zero-emoji checks), bundle build, and Electron smoke test
+# 4. 桌面端类型检查、三语与零 Emoji 单测/DOM 测试、打包构建与 Electron 冒烟测试
 cd apps/desktop && npm test && npm run smoke
 ```

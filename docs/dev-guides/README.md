@@ -1,6 +1,6 @@
 # EnterpriseAgent 增量开发文档目录
 
-本目录集中存放 `EnterpriseAgent` 历次架构设计与增量功能开发指南，后续新增的所有开发文档统一存放于此：
+本目录集中存放 `EnterpriseAgent` 历次架构设计与增量功能开发指南，后续新增的所有开发文档统一存放于此。自第 29 篇起，所有新增或修订的开发文档一律同步维护**中英文双份**：中文版存放于本目录（`docs/dev-guides/`），同名英文版存放于 [`docs/dev-guides/en/`](en/README.md) 子目录：
 
 1. [GROK_BOT_DEV_GUIDE.md](GROK_BOT_DEV_GUIDE.md) — 基础 Grok Bot 架构、多 Bot 协同与群聊主责调度基线
 2. [MULTI_USER_CONCURRENCY_DEV_GUIDE.md](MULTI_USER_CONCURRENCY_DEV_GUIDE.md) — 多员工并发会话、Worktree 隔离、文件上传单点托管与服务端工作区发现
@@ -30,7 +30,7 @@
 26. [FIVE_RD_TEAM_BOTS_AND_INTERACTIVE_CLARIFICATION_DEV_GUIDE.md](FIVE_RD_TEAM_BOTS_AND_INTERACTIVE_CLARIFICATION_DEV_GUIDE.md) — 五大标准研发内置 Team Bot（需求分析/开发/测试/安全/运维）、受管 Git 保护分支硬约束与代码库感知的多轮结构化主动询问（`ask_user_question`）开发指南
 27. [MULTI_AGENT_COLLABORATION_PHASE_1_2_DEV_GUIDE.md](MULTI_AGENT_COLLABORATION_PHASE_1_2_DEV_GUIDE.md) — 多智能体协作第一、第二阶段的消息路由、首发幂等、执行对账、工作项认领、动作回执与根任务预算
 28. [RD_PIPELINE_SHARED_SPECS_AND_GITEA_PR_GATES_DEV_GUIDE.md](RD_PIPELINE_SHARED_SPECS_AND_GITEA_PR_GATES_DEV_GUIDE.md) — 企业研发落地第二阶段：结构化需求规格版本锁定（`shared/specs/*` + `task_state`）、研发→独立测试→安全审计门禁流水线与真实 Gitea Webhook/PR 评审回写闭环开发指南
-29. [LOCAL_MODEL_MULTI_AGENT_GOVERNANCE_DEV_GUIDE.md](LOCAL_MODEL_MULTI_AGENT_GOVERNANCE_DEV_GUIDE.md) — 面向企业内网本地开源模型算力的多智能体治理与受控扩展开发指南（全英文高精度执行规范：含 Phase 1/2 符号事务映射、零推理通知、确定性门禁预检与旧 SHA 抢占、防级联盲评信封、规则容量上限与 Sunset TTL、I/O–推理重叠并行、群聊单主责/轮值表与反官僚进展熔断）
+29. [LOCAL_MODEL_MULTI_AGENT_GOVERNANCE_DEV_GUIDE.md](LOCAL_MODEL_MULTI_AGENT_GOVERNANCE_DEV_GUIDE.md)（[English](en/LOCAL_MODEL_MULTI_AGENT_GOVERNANCE_DEV_GUIDE.md)） — 面向企业内网本地开源模型算力的多智能体治理与受控扩展开发指南（含 Phase 1/2 符号事务映射、零推理通知、确定性门禁预检与旧 SHA 抢占、防级联盲评信封、规则容量上限与 Sunset TTL、I/O–推理重叠并行、群聊单主责/轮值表与反官僚进展熔断）
 
 ## 开发指南交接
 

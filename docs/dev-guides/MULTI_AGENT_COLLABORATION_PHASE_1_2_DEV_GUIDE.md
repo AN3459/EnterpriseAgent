@@ -1,6 +1,6 @@
 # EnterpriseAgent 多智能体协作增量开发指南 · 第一、第二阶段
 
-源码基线 `86bd180`（2026-12-24 编写），并与 `14676a5`（`rd_pipeline` 研发规格与 Gitea 门禁闭环）兼容对齐。本文是待实施方案；面向**企业内网私有化部署、优先使用本地开源模型算力**的完整英文执行规范、符号映射及第三阶段治理扩展（零推理通知、防信息级联盲评、规则上限与 Sunset TTL、连接器保留通道、受控 I/O-推理重叠并行与反官僚熔断）统一见 [LOCAL_MODEL_MULTI_AGENT_GOVERNANCE_DEV_GUIDE.md](LOCAL_MODEL_MULTI_AGENT_GOVERNANCE_DEV_GUIDE.md)。表中的新增接口、表名、开关与回归编号均为设计约定。当前行为以[系统关键设计](SYSTEM_DESIGN.md)与基线代码为准。
+源码基线 `86bd180`（2026-12-24 编写），并与 `14676a5`（`rd_pipeline` 研发规格与 Gitea 门禁闭环）兼容对齐。本文是待实施方案；面向**企业内网私有化部署、优先使用本地开源模型算力**的第三阶段治理扩展与第一、二阶段符号映射见 [LOCAL_MODEL_MULTI_AGENT_GOVERNANCE_DEV_GUIDE.md](LOCAL_MODEL_MULTI_AGENT_GOVERNANCE_DEV_GUIDE.md)（英文同步版见 [en/LOCAL_MODEL_MULTI_AGENT_GOVERNANCE_DEV_GUIDE.md](en/LOCAL_MODEL_MULTI_AGENT_GOVERNANCE_DEV_GUIDE.md)）。表中的新增接口、表名、开关与回归编号均为设计约定。当前行为以[系统关键设计](SYSTEM_DESIGN.md)与基线代码为准。
 
 **第一阶段先让一条消息可追溯。第二阶段再让一项工作可认领、可恢复、可限额。** 两期都复用现有网关、SQLite、Team Bot 队列和工作流主机。无需新增常驻智能体或独立任务服务。
 
