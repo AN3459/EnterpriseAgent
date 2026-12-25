@@ -2866,6 +2866,12 @@ fn classify_tool_evidence(
         }
         .to_string());
     }
+    if tool_name == "scan_oss_vulnerabilities"
+        && !is_err
+        && !output.starts_with("scan_oss_vulnerabilities error:")
+    {
+        return Some("security_scan_pass".to_string());
+    }
     if (tool_name.contains("create_pr") || tool_name.contains("create_pull_request")) && !is_err {
         return Some("pr_created".to_string());
     }

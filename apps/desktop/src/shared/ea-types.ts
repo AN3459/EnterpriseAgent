@@ -2204,6 +2204,73 @@ export interface KnowledgeProposalReceipt {
   digest: string;
 }
 
+export interface PinnedSharedSpecView {
+  entry_id: string;
+  path: string;
+  version: number;
+  digest: string;
+  byte_size: number;
+  task_id?: string | null;
+  session_id?: string | null;
+  sections: string[];
+  acceptance_criteria: string[];
+  pinned_by: string;
+  pinned_at_ms: number;
+}
+
+export interface RdPipelineGateStageView {
+  stage_id: string;
+  job_code: string;
+  status: string;
+  agent_id?: string | null;
+  verified_evidence: boolean;
+  summary: string;
+  findings: string[];
+  tokens_used: number;
+  duration_ms: number;
+}
+
+export interface RdPipelineRunView {
+  pipeline_id: string;
+  workflow_run_id: string;
+  department_id: string;
+  trigger_source: string;
+  repo: string;
+  branch: string;
+  target_commit_sha: string;
+  pr_number?: number | null;
+  pr_url?: string | null;
+  pinned_spec?: PinnedSharedSpecView | null;
+  verdict: string;
+  workflow_state: string;
+  gitea_sync_status: string;
+  gitea_review_event?: string | null;
+  stages: RdPipelineGateStageView[];
+  requester_id: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface RdDepartmentStatusView {
+  ready: boolean;
+  department_id?: string | null;
+  department_name?: string | null;
+  workflow_definition_id: string;
+  workflow_registered: boolean;
+  webhook_configured: boolean;
+  active_jobs: string[];
+  pinned_specs: PinnedSharedSpecView[];
+  recent_runs: RdPipelineRunView[];
+}
+
+export interface RdWebhookConfigReceipt {
+  department_id: string;
+  webhook_path: string;
+  configured: boolean;
+  auto_post_pr_review: boolean;
+  updated_at_ms: number;
+}
+
 export type DesktopEvent = { tool?:string|null; event_id:string; run_id:string; event_seq:number; phase:string; at:number; revision:number; allowed_commands:string[] };
 export type DesktopDevice = {maintenance?:boolean;id:string; state:string; department:string; revision:number;seen:number};
 export type DesktopRule = {scope:string;host:string;target:string;resource:string;identity:string;enabled:boolean;mode:string;actions:string[];expires_ms:number;max_steps:number};

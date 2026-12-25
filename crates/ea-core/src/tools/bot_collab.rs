@@ -255,7 +255,10 @@ pub(crate) async fn execute_bot_tool(
                 task_id: args
                     .get("task_id")
                     .and_then(|v| v.as_str())
-                    .map(ToString::to_string),
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| env.task.as_ref().map(|t| t.lock().active_task_id())),
             };
             match router.send_bot_message(req).await {
                 Ok(res) => (
@@ -415,7 +418,10 @@ pub(crate) async fn execute_bot_tool(
                 task_id: args
                     .get("task_id")
                     .and_then(|v| v.as_str())
-                    .map(ToString::to_string),
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| env.task.as_ref().map(|t| t.lock().active_task_id())),
                 recipient_agent_ids,
                 commit_sha: args
                     .get("commit_sha")
@@ -446,6 +452,8 @@ pub(crate) async fn execute_bot_tool(
                 task_id: args
                     .get("task_id")
                     .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(ToString::to_string),
             };
             match router.shared_list(req).await {

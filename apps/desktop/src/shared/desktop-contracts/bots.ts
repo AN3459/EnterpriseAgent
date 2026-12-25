@@ -73,6 +73,10 @@ import type {
   DepartmentDispatchPreview,
   KnowledgeEntryView,
   KnowledgeProposalReceipt,
+  PinnedSharedSpecView,
+  RdDepartmentStatusView,
+  RdPipelineRunView,
+  RdWebhookConfigReceipt,
 } from '../ea-types.js';
 import {
   agentIdField,
@@ -844,6 +848,44 @@ export function createBotMethods() {
       entryId: nonBlankString,
       action: rpcEnum('knowledge_decision_action', ['publish', 'revoke'] as const),
       digest: nonBlankString,
+    }),
+    getRdPipelineStatus: rpcMethod<RdDepartmentStatusView>().args({
+      departmentId: rpcOptional(rpcString()),
+      sessionId: rpcOptional(rpcString()),
+    }),
+    bootstrapRdPipeline: rpcMethod<RdDepartmentStatusView>().args({
+      departmentId: rpcOptional(rpcString()),
+    }),
+    publishSessionRdSpec: rpcMethod<PinnedSharedSpecView>().args({
+      sessionId: nonBlankString,
+      logical_path: rpcOptional(rpcString()),
+      slug: rpcOptional(rpcString()),
+      content: rpcOptional(rpcString()),
+      turn_id: rpcOptional(rpcString()),
+      expected_version: rpcOptional(rpcNumber()),
+      department_id: rpcOptional(rpcString()),
+    }),
+    configureRdWebhook: rpcMethod<RdWebhookConfigReceipt>().args({
+      departmentId: nonBlankString,
+      hmac_secret: rpcOptional(rpcString()),
+      gitea_base_url: rpcOptional(rpcString()),
+      gitea_access_token: rpcOptional(rpcString()),
+      default_owner: rpcOptional(rpcString()),
+      auto_post_pr_review: rpcOptional(rpcBoolean()),
+    }),
+    startRdPipelineRun: rpcMethod<RdPipelineRunView>().args({
+      departmentId: nonBlankString,
+      repo: rpcOptional(rpcString()),
+      branch: rpcOptional(rpcString()),
+      target_commit_sha: rpcOptional(rpcString()),
+      session_id: rpcOptional(rpcString()),
+      pr_number: rpcOptional(rpcNumber()),
+      pr_url: rpcOptional(rpcString()),
+      spec_entry_id: rpcOptional(rpcString()),
+      spec_path: rpcOptional(rpcString()),
+      spec_version: rpcOptional(rpcNumber()),
+      run_dev_stage: rpcOptional(rpcBoolean()),
+      trigger_source: rpcOptional(rpcString()),
     }),
   };
 }

@@ -93,6 +93,10 @@ import type {
   SharedEntryView,
   SharedReadResponse,
   WorkflowDefinitionRecord,
+  PinnedSharedSpecView,
+  RdDepartmentStatusView,
+  RdPipelineRunView,
+  RdWebhookConfigReceipt,
   WorkflowRunRecord,
   MaintenanceItemRecord,
   RoutineBindingRecord,
@@ -1382,14 +1386,16 @@ export class AppRuntime {
 
   async refreshAgentInspectorData(agentId: string): Promise<void> {
     const coord = this.requireCoordinator();
-    const activeSession = this.appStore
-      .get()
-      .sessions.find((s) => s.session_id === this.appStore.get().selectedSessionId);
+    const snapshot = this.appStore.get();
+    const activeSession = snapshot.sessions.find(
+      (s) => s.session_id === snapshot.selectedSessionId && s.agent_id === agentId,
+    );
+    const workspaceCwd = activeSession?.department_id ? activeSession.cwd : undefined;
     const [routines, memories, secrets] = await Promise.all([
       coord.getAgentAutomations(agentId),
       this.mainRpc.listGrokBotMemories({
         agentId,
-        workspace_cwd: activeSession?.cwd ?? this.appStore.get().defaultWorkspace,
+        workspace_cwd: workspaceCwd,
       }),
       this.mainRpc.listGrokBotSecrets({ agentId }).catch(() => []),
     ]);
@@ -2780,6 +2786,46 @@ export class AppRuntime {
     return this.mainRpc.searchSessionKnowledge({ sessionId, q });
   }
 
+  async getRdPipelineStatus(payload?: {
+    departmentId?: string;
+    sessionId?: string;
+  }): Promise<RdDepartmentStatusView> {
+    return this.mainRpc.getRdPipelineStatus({
+      departmentId: payload?.departmentId,
+      sessionId: payload?.sessionId,
+    });
+  }
+
+  async bootstrapRdPipeline(departmentId?: string): Promise<RdDepartmentStatusView> {
+    const res = await this.mainRpc.bootstrapRdPipeline({ departmentId });
+    this.handleAgentStateChanged('*', ['departments', 'workflows', 'rd_pipeline']);
+    return res;
+  }
+
+  async publishSessionRdSpec(
+    payload: MainArguments<'publishSessionRdSpec'>,
+  ): Promise<PinnedSharedSpecView> {
+    const res = await this.mainRpc.publishSessionRdSpec(payload);
+    this.handleAgentStateChanged('*', ['shared_artifacts', 'rd_pipeline', 'tasks']);
+    return res;
+  }
+
+  async configureRdWebhook(
+    payload: MainArguments<'configureRdWebhook'>,
+  ): Promise<RdWebhookConfigReceipt> {
+    const res = await this.mainRpc.configureRdWebhook(payload);
+    this.handleAgentStateChanged('*', ['rd_pipeline']);
+    return res;
+  }
+
+  async startRdPipelineRun(
+    payload: MainArguments<'startRdPipelineRun'>,
+  ): Promise<RdPipelineRunView> {
+    const res = await this.mainRpc.startRdPipelineRun(payload);
+    this.handleAgentStateChanged('*', ['workflows', 'rd_pipeline']);
+    return res;
+  }
+
   async proposeSessionKnowledge(
     payload: MainArguments<'proposeSessionKnowledge'>,
   ): Promise<KnowledgeProposalReceipt> {
@@ -3073,7 +3119,8 @@ export class AppRuntime {
   handleAgentStateChanged(agentId: string, families: string[]): void {
     const known = new Set([
       'routines', 'memoryFacts', 'teamSummary', 'memoryDoc', 'soulProfile', 'soulDoc',
-      'skills', 'secrets', 'reviews', 'tasks', 'artifacts', 'sessions', 'integrations', 'connectors', 'work', 'queue', 'agentCatalog',
+      'skills', 'secrets', 'reviews', 'tasks', 'artifacts', 'shared_artifacts', 'bot_conversations',
+      'rd_pipeline', 'sessions', 'integrations', 'connectors', 'work', 'queue', 'agentCatalog',
       'departments', 'workflows', 'proactiveMessages', 'ops',
     ]);
     const supported = [...new Set(families.filter((family) => known.has(family)))];
@@ -3166,7 +3213,17 @@ export class AppRuntime {
     }
     if (supported.includes('reviews')) bump({ reviews: 1 });
     if (supported.includes('tasks')) bump({ tasks: 1 });
-    if (supported.includes('artifacts')) bump({ artifacts: 1 });
+    if (
+      supported.includes('artifacts') ||
+      supported.includes('shared_artifacts') ||
+      supported.includes('bot_conversations') ||
+      supported.includes('rd_pipeline')
+    ) {
+      bump({ artifacts: 1 });
+    }
+    if (supported.includes('rd_pipeline')) {
+      bump({ workflows: 1, work: 1 });
+    }
     if (supported.includes('sessions')) {
       void this.refreshSessionsSilently();
     }

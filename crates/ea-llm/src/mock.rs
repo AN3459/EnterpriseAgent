@@ -219,6 +219,138 @@ impl LlmClient for MockLlmClient {
             });
         }
 
+        // Enterprise R&D Phase 2: Spec publishing + Dev -> Independent QA -> SecOps gate mock patterns.
+        if current_user_text.contains("[RD_GATE_DEV]") {
+            let reply = json!({
+                "delivered": true,
+                "summary": "Implemented isolated branch patch and local unit checks against pinned shared/specs contract."
+            })
+            .to_string();
+            let _ = chunk_tx.send(StreamChunk::Text(reply.clone()));
+            return Ok(LlmResponse {
+                content: reply,
+                reasoning_content: Some("Completed isolated branch implementation step.".to_string()),
+                tool_calls: Vec::new(),
+                usage: LlmUsage {
+                    prompt_tokens: 280,
+                    completion_tokens: 34,
+                    cached_tokens: 140,
+                },
+            });
+        }
+        if current_user_text.contains("[RD_GATE_QA]") {
+            let can_shell = tools.iter().any(|t| t.name == "run_shell");
+            if step_count == 0 && can_shell {
+                return Ok(LlmResponse {
+                    content: String::new(),
+                    reasoning_content: Some("Executing independent verification suite via run_shell against pinned acceptance criteria.".to_string()),
+                    tool_calls: vec![ToolCallSpec {
+                        id: "mock_rd_qa_shell_1".to_string(),
+                        name: "run_shell".to_string(),
+                        arguments: json!({
+                            "command": r#"mkdir -p verify && cd verify && printf '%s' '{"scripts":{"test":"node < check.js"}}' > package.json && printf '%s' 'const assert = require("node:assert"); assert.deepStrictEqual("id,name".split(","), ["id","name"]);' > check.js && npm test --offline"#
+                        })
+                        .to_string(),
+                    }],
+                    usage: LlmUsage {
+                        prompt_tokens: 310,
+                        completion_tokens: 26,
+                        cached_tokens: 160,
+                    },
+                });
+            }
+            if step_count == 0 {
+                return Ok(LlmResponse {
+                    content: String::new(),
+                    reasoning_content: Some("Inspecting workspace files independently.".to_string()),
+                    tool_calls: vec![ToolCallSpec {
+                        id: "mock_rd_qa_list_1".to_string(),
+                        name: "list_dir".to_string(),
+                        arguments: json!({ "path": "." }).to_string(),
+                    }],
+                    usage: LlmUsage {
+                        prompt_tokens: 290,
+                        completion_tokens: 22,
+                        cached_tokens: 150,
+                    },
+                });
+            }
+            let reply = json!({
+                "approved": true,
+                "summary": "Independent QA verified all Given/When/Then acceptance criteria and exception-matrix negative cases.",
+                "checks": [
+                    "Pinned shared/specs contract verified",
+                    "Acceptance and boundary test suite exited 0"
+                ],
+                "blocking_defects": []
+            })
+            .to_string();
+            let _ = chunk_tx.send(StreamChunk::Text(reply.clone()));
+            return Ok(LlmResponse {
+                content: reply,
+                reasoning_content: Some("Independent QA gate passed with verified tool execution.".to_string()),
+                tool_calls: Vec::new(),
+                usage: LlmUsage {
+                    prompt_tokens: 360,
+                    completion_tokens: 46,
+                    cached_tokens: 200,
+                },
+            });
+        }
+        if current_user_text.contains("[RD_GATE_SECOPS]") {
+            let can_scan = tools.iter().any(|t| t.name == "scan_oss_vulnerabilities");
+            if step_count == 0 && can_scan {
+                return Ok(LlmResponse {
+                    content: String::new(),
+                    reasoning_content: Some("Scanning repository lockfiles for reachable vulnerabilities and auditing diff for secrets.".to_string()),
+                    tool_calls: vec![ToolCallSpec {
+                        id: "mock_rd_secops_scan_1".to_string(),
+                        name: "scan_oss_vulnerabilities".to_string(),
+                        arguments: json!({ "path": "." }).to_string(),
+                    }],
+                    usage: LlmUsage {
+                        prompt_tokens: 300,
+                        completion_tokens: 24,
+                        cached_tokens: 150,
+                    },
+                });
+            }
+            if step_count == 0 {
+                return Ok(LlmResponse {
+                    content: String::new(),
+                    reasoning_content: Some("Inspecting workspace files for secrets and RBAC boundaries.".to_string()),
+                    tool_calls: vec![ToolCallSpec {
+                        id: "mock_rd_secops_list_1".to_string(),
+                        name: "list_dir".to_string(),
+                        arguments: json!({ "path": "." }).to_string(),
+                    }],
+                    usage: LlmUsage {
+                        prompt_tokens: 280,
+                        completion_tokens: 20,
+                        cached_tokens: 140,
+                    },
+                });
+            }
+            let reply = json!({
+                "approved": true,
+                "summary": "Dependency reachability scan and incremental secret/RBAC diff audit passed with zero blocking findings.",
+                "reachable_vulns": [],
+                "secret_or_auth_findings": []
+            })
+            .to_string();
+            let _ = chunk_tx.send(StreamChunk::Text(reply.clone()));
+            return Ok(LlmResponse {
+                content: reply,
+                reasoning_content: Some("SecOps gate passed with verified scan evidence.".to_string()),
+                tool_calls: Vec::new(),
+                usage: LlmUsage {
+                    prompt_tokens: 340,
+                    completion_tokens: 42,
+                    cached_tokens: 190,
+                },
+            });
+        }
+
         // Composite Group Chat triage / direct @mention / delegation test patterns.
         if current_user_text.contains("[TEST_GROUP_SEC_CHECK]") {
             let text = "@secops specialist report: zero critical CVEs found.".to_string();

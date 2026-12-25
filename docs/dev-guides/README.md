@@ -29,6 +29,7 @@
 25. [STRUCTURED_TASK_STATE_DEV_GUIDE.md](STRUCTURED_TASK_STATE_DEV_GUIDE.md) — 跨轮任务、版本关系、协作与恢复
 26. [FIVE_RD_TEAM_BOTS_AND_INTERACTIVE_CLARIFICATION_DEV_GUIDE.md](FIVE_RD_TEAM_BOTS_AND_INTERACTIVE_CLARIFICATION_DEV_GUIDE.md) — 五大标准研发内置 Team Bot（需求分析/开发/测试/安全/运维）、受管 Git 保护分支硬约束与代码库感知的多轮结构化主动询问（`ask_user_question`）开发指南
 27. [MULTI_AGENT_COLLABORATION_PHASE_1_2_DEV_GUIDE.md](MULTI_AGENT_COLLABORATION_PHASE_1_2_DEV_GUIDE.md) — 多智能体协作第一、第二阶段的消息路由、首发幂等、执行对账、工作项认领、动作回执与根任务预算
+28. [RD_PIPELINE_SHARED_SPECS_AND_GITEA_PR_GATES_DEV_GUIDE.md](RD_PIPELINE_SHARED_SPECS_AND_GITEA_PR_GATES_DEV_GUIDE.md) — 企业研发落地第二阶段：结构化需求规格版本锁定（`shared/specs/*` + `task_state`）、研发→独立测试→安全审计门禁流水线与真实 Gitea Webhook/PR 评审回写闭环开发指南
 
 ## 开发指南交接
 

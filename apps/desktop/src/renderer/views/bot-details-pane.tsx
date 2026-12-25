@@ -39,6 +39,7 @@ import {
   useSidebarState,
 } from '../app-runtime/index.js';
 import { GitRequests, PublishShared, SharedDiff } from '../components/delivery-controls.js';
+import { RdPipelineBoard } from '../components/rd-pipeline-board.js';
 import { canApproveAgentAction, canConfigureSystem, canManageTeamBot } from '../bot-config-navigation/index.js';
 import {
   formatAttachmentBytes,
@@ -347,6 +348,16 @@ export const BotDetailsPane: React.FC = () => {
   const sessionImages = sessionFiles.filter((f) => f.kind === 'image');
 
   const isRunning = Boolean(transcript?.turnActive);
+  let lastAssistantText: string | undefined;
+  if (transcript?.items) {
+    for (let i = transcript.items.length - 1; i >= 0; i--) {
+      const it = transcript.items[i];
+      if (it?.kind === 'assistant-turn' && it.text.trim().length > 0) {
+        lastAssistantText = it.text;
+        break;
+      }
+    }
+  }
   const lastItem = transcript?.items.at(-1);
   const hasStreamingText = Boolean(
     isRunning && lastItem?.kind === 'assistant-turn' && lastItem.text.trim().length > 0,
@@ -1793,6 +1804,18 @@ export const BotDetailsPane: React.FC = () => {
               </div>
             )}
           </div>
+
+          <RdPipelineBoard
+            activeAgent={activeAgent}
+            activeSession={activeSession}
+            latestAssistantText={lastAssistantText}
+            departmentId={activeBotDepartment?.id ?? null}
+            isSystemAdmin={isSysAdmin}
+            canManageDepartment={Boolean(activeBotDepartment?.can_manage || canTuneTeamBot)}
+            revisionTrigger={`${state.stateRevisions.artifacts}:${state.stateRevisions.workflows}:${state.stateRevisions.work}`}
+            onPreviewShared={(res) => setSharedPreview(res)}
+            onReloadPanels={loadAgentPanels}
+          />
 
           <div className="sand-collab-card" data-testid="bot-shared-deliverables-card">
             <div className="sand-workspace-meta-row">

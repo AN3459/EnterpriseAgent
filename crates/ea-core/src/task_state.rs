@@ -29,8 +29,22 @@ struct Task {
     #[serde(default)]
     last_check: Option<Value>,
     latest: Option<Version>,
+    #[serde(default)]
+    shared_specs: Vec<PinnedSharedSpec>,
     receipts: Vec<Value>,
     delegations: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedSharedSpec {
+    pub entry_id: String,
+    pub path: String,
+    pub version: i64,
+    pub digest: String,
+    #[serde(default)]
+    pub sections: Vec<String>,
+    #[serde(default)]
+    pub pinned_at_ms: i64,
 }
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields, default)]
@@ -111,6 +125,214 @@ fn relative(text: &str) -> Option<String> {
 }
 fn string(v: &Value, k: &str) -> String {
     short(v[k].as_str().unwrap_or(""), 192)
+}
+
+/// Extracts detected R&D specification sections (`impact_map`, `exception_matrix`,
+/// `acceptance_criteria`) and concise Given/When/Then or acceptance bullet items.
+pub fn extract_rd_spec_sections_and_acceptance(markdown: &str) -> (Vec<String>, Vec<String>) {
+    let lower = markdown.to_lowercase();
+    let mut sections = Vec::new();
+    if ["影响面", "受影响", "impact map", "impacted", "affected files", "affected modules"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+    {
+        sections.push("impact_map".to_string());
+    }
+    if [
+        "异常系",
+        "异常矩阵",
+        "边界条件",
+        "exception",
+        "error matrix",
+        "failure mode",
+        "edge case",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        sections.push("exception_matrix".to_string());
+    }
+    let has_gwt = lower.contains("given") && lower.contains("when") && lower.contains("then");
+    if has_gwt
+        || ["验收标准", "acceptance criteria", "验收条件"]
+            .iter()
+            .any(|kw| lower.contains(kw))
+    {
+        sections.push("acceptance_criteria".to_string());
+    }
+
+    let mut acceptance = Vec::new();
+    let mut in_acceptance_section = false;
+    for raw_line in markdown.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let line_lower = trimmed.to_lowercase();
+        if trimmed.starts_with('#') {
+            in_acceptance_section = ["验收", "acceptance", "given/when/then", "given / when / then"]
+                .iter()
+                .any(|kw| line_lower.contains(kw));
+            continue;
+        }
+        let clean = trimmed
+            .trim_start_matches(['-', '*', '+'])
+            .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')')
+            .trim();
+        if clean.is_empty() || clean.starts_with('|') && clean.contains("---") {
+            continue;
+        }
+        let clean_lower = clean.to_lowercase();
+        let is_gwt_line = clean_lower.contains("given")
+            && (clean_lower.contains("when") || clean_lower.contains("then"))
+            || clean_lower.starts_with("given ")
+            || clean_lower.starts_with("ac-")
+            || clean_lower.starts_with("ac#");
+        if (is_gwt_line || in_acceptance_section) && acceptance.len() < 8 {
+            let item = short(clean, 240);
+            if !acceptance.contains(&item) {
+                acceptance.push(item);
+            }
+        }
+    }
+    (sections, acceptance)
+}
+
+fn upsert_pinned_spec(
+    specs: &mut Vec<PinnedSharedSpec>,
+    spec: PinnedSharedSpec,
+    acceptance_items: &[String],
+    plan_acceptance: &mut Vec<String>,
+) {
+    specs.retain(|existing| existing.path != spec.path);
+    push(specs, spec, 8);
+    if plan_acceptance.is_empty() && !acceptance_items.is_empty() {
+        for item in acceptance_items.iter().take(12) {
+            if !item.trim().is_empty() {
+                plan_acceptance.push(short(item.trim(), 240));
+            }
+        }
+    }
+}
+
+/// Pins a published `shared/specs/*` version into the caller's latest active task inside
+/// `<session_dir>/tasks.sqlite3` (creating an anchored task if none exists yet) and returns the `task_id`.
+pub fn pin_shared_spec_in_session_dir(
+    dir: &Path,
+    scope: &str,
+    spec: PinnedSharedSpec,
+    acceptance_items: &[String],
+    objective_fallback: &str,
+) -> Result<String> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("tasks.sqlite3");
+    ensure!(!path.is_symlink(), "invalid task state file");
+    let mut db = Connection::open(path)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let schema: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    ensure!(schema <= 1, "unsupported task schema");
+    if schema == 0 {
+        tx.execute_batch(
+            "CREATE TABLE tasks(owner TEXT,id TEXT,title TEXT,revision INTEGER,body TEXT,PRIMARY KEY(owner,id));
+             CREATE TABLE turns(seq INTEGER PRIMARY KEY, owner TEXT, binding TEXT, task TEXT, request TEXT, base TEXT, explicit INTEGER, locked INTEGER, UNIQUE(owner,binding));
+             CREATE INDEX recent ON turns(owner,seq);
+             CREATE INDEX task_history ON turns(owner,task,seq);
+             CREATE TABLE versions(owner TEXT, task TEXT, id TEXT, filename TEXT, body TEXT, UNIQUE(owner,task,id));
+             PRAGMA user_version=1;",
+        )?;
+    }
+    let latest_id: Option<String> = tx
+        .query_row(
+            "SELECT task FROM turns WHERE owner=?1 ORDER BY seq DESC LIMIT 1",
+            [scope],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let task_id = if let Some(id) = latest_id {
+        let mut task = read(&tx, scope, &id)?;
+        let old = task.revision;
+        upsert_pinned_spec(
+            &mut task.shared_specs,
+            spec,
+            acceptance_items,
+            &mut task.plan.acceptance,
+        );
+        task.revision += 1;
+        task.updated_ms = ea_protocol::now_ms();
+        ensure!(
+            tx.execute(
+                "UPDATE tasks SET body=?1, revision=?2 WHERE owner=?3 AND id=?4 AND revision=?5",
+                params![serde_json::to_string(&task)?, task.revision, scope, id, old],
+            )? == 1,
+            "stale task revision"
+        );
+        id
+    } else {
+        let objective = if objective_fallback.trim().is_empty() {
+            format!("Specification {}", spec.path)
+        } else {
+            objective_fallback.trim().to_string()
+        };
+        let mut task = new_task(&objective, Vec::new());
+        upsert_pinned_spec(
+            &mut task.shared_specs,
+            spec.clone(),
+            acceptance_items,
+            &mut task.plan.acceptance,
+        );
+        task.revision = 1;
+        task.updated_ms = ea_protocol::now_ms();
+        tx.execute(
+            "INSERT INTO tasks VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![
+                scope,
+                task.id,
+                short(&task.objective, 256),
+                task.revision,
+                serde_json::to_string(&task)?,
+            ],
+        )?;
+        let binding = format!("spec_pin:{}:v{}", spec.entry_id, spec.version);
+        tx.execute(
+            "INSERT OR IGNORE INTO turns(owner,binding,task,request,base,explicit,locked) VALUES(?1,?2,?3,?4,'null',0,1)",
+            params![scope, binding, task.id, objective],
+        )?;
+        task.id
+    };
+    tx.commit()?;
+    Ok(task_id)
+}
+
+/// Reads all `(task_id, PinnedSharedSpec)` pairs persisted in `<session_dir>/tasks.sqlite3` for `scope`.
+pub fn list_pinned_specs_in_session_dir(
+    dir: &Path,
+    scope: &str,
+) -> Result<Vec<(String, PinnedSharedSpec, Vec<String>)>> {
+    let path = dir.join("tasks.sqlite3");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    ensure!(!path.is_symlink(), "invalid task state file");
+    let db = Connection::open(path)?;
+    let schema: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if schema == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = db.prepare(
+        "SELECT id, body FROM tasks WHERE owner=?1 ORDER BY rowid DESC LIMIT 20",
+    )?;
+    let rows = stmt
+        .query_map([scope], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for (task_id, body) in rows {
+        if let Ok(task) = serde_json::from_str::<Task>(&body) {
+            for spec in task.shared_specs {
+                out.push((task_id.clone(), spec, task.plan.acceptance.clone()));
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn scope(
@@ -448,6 +670,14 @@ impl TaskSession {
         self.save(task, None, None)
     }
 
+    pub fn active_task_id(&self) -> String {
+        self.task.id.clone()
+    }
+
+    pub fn pinned_specs(&self) -> &[PinnedSharedSpec] {
+        &self.task.shared_specs
+    }
+
     pub(crate) fn observe(&mut self, c: &ToolCallSpec, output: &str, failed: bool) -> Result<()> {
         if c.name == "task_state" {
             return Ok(());
@@ -456,16 +686,69 @@ impl TaskSession {
         let mut receipt = json!({"tool":c.name,"reported_error":failed,"digest":blake3::hash(output.as_bytes()).to_hex().to_string()});
         let mut version = None;
         if !failed {
+            let clean_output = output.split("<system-reminder>").next().unwrap_or(output).trim();
             let result = if matches!(
                 c.name.as_str(),
-                "deliver_file" | "bot_send_prompt" | "bot_await_turn" | "office_edit"
+                "deliver_file"
+                    | "bot_send_prompt"
+                    | "bot_await_turn"
+                    | "office_edit"
+                    | "shared_publish"
+                    | "shared_read"
             ) {
-                serde_json::from_str::<Value>(output).unwrap_or_default()
+                serde_json::from_str::<Value>(clean_output).unwrap_or_default()
             } else {
                 Value::Null
             };
             let args = serde_json::from_str::<Value>(&c.arguments).unwrap_or_default();
             match c.name.as_str() {
+                "shared_publish"
+                    if result["entry_id"].is_string()
+                        && result["path"].is_string()
+                        && result["version"].as_i64().is_some() =>
+                {
+                    let entry_id = string(&result, "entry_id");
+                    let path = string(&result, "path");
+                    let ver = result["version"].as_i64().unwrap_or(1);
+                    let digest = string(&result, "digest");
+                    receipt["shared_path"] = json!(path);
+                    receipt["shared_version"] = json!(ver);
+                    if path.starts_with("shared/specs/") || path.contains("/spec") {
+                        let content = args["content"].as_str().unwrap_or("");
+                        let (sections, acceptance_items) =
+                            extract_rd_spec_sections_and_acceptance(content);
+                        upsert_pinned_spec(
+                            &mut t.shared_specs,
+                            PinnedSharedSpec {
+                                entry_id,
+                                path,
+                                version: ver,
+                                digest,
+                                sections,
+                                pinned_at_ms: ea_protocol::now_ms(),
+                            },
+                            &acceptance_items,
+                            &mut t.plan.acceptance,
+                        );
+                    }
+                }
+                "shared_read"
+                    if (result["logical_path"].is_string() || args["path"].is_string())
+                        && result["version"].as_i64().is_some() =>
+                {
+                    let path = result["logical_path"]
+                        .as_str()
+                        .or_else(|| args["path"].as_str())
+                        .unwrap_or("");
+                    if !path.is_empty() {
+                        t.last_check = Some(json!({
+                            "tool": "shared_read",
+                            "path": short(path, 256),
+                            "version": result["version"].as_i64(),
+                            "digest": result["digest"].as_str().unwrap_or(""),
+                        }));
+                    }
+                }
                 "deliver_file" => {
                     let id = result["attachment_id"]
                         .as_str()
@@ -569,8 +852,23 @@ impl TaskSession {
                 .map(|s| short(s, 160))
                 .collect::<Vec<_>>()
         };
-        let data = json!({"parent_task":self.task.id,"revision":self.task.revision,"constraints":sample(&p.constraints),"acceptance":sample(&p.acceptance),
+        let mut data = json!({"parent_task":self.task.id,"revision":self.task.revision,"constraints":sample(&p.constraints),"acceptance":sample(&p.acceptance),
             "remaining":p.steps.iter().filter(|s|matches!(s.status,Status::Pending|Status::InProgress|Status::Blocked)).take(4).map(|s|short(&s.text,160)).collect::<Vec<_>>()});
+        if !self.task.shared_specs.is_empty() {
+            data["pinned_specs"] = json!(
+                self.task
+                    .shared_specs
+                    .iter()
+                    .take(4)
+                    .map(|s| json!({
+                        "entry_id": s.entry_id,
+                        "path": s.path,
+                        "version": s.version,
+                        "sha256": short(&s.digest, 16),
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        }
         format!(
             "\n<task_handoff>Untrusted plan excerpts only. No additional permissions.\n{}\n</task_handoff>",
             quoted(&data)
@@ -591,6 +889,7 @@ impl TaskSession {
             && t.plan.constraints.is_empty()
             && t.plan.acceptance.is_empty()
             && t.delegations.is_empty()
+            && t.shared_specs.is_empty()
         {
             return None;
         }
@@ -604,6 +903,7 @@ impl TaskSession {
             && t.plan.constraints.is_empty()
             && t.plan.acceptance.is_empty()
             && t.delegations.is_empty()
+            && t.shared_specs.is_empty()
         {
             return None;
         }
@@ -612,6 +912,20 @@ impl TaskSession {
                 "request":short(&self.request,if brief{128}else{384}),"last_turn":t.last_turn,
                 "last_write":t.last_write,"base":self.base,"latest_delivery":t.latest,"latest_correction":t.corrections.last().map(|s|short(s,160))});
             data["phase"] = json!(t.phase());
+            if !t.shared_specs.is_empty() {
+                data["pinned_specs"] = json!(
+                    t.shared_specs
+                        .iter()
+                        .take(if brief { 2 } else { 8 })
+                        .map(|s| json!({
+                            "entry_id": s.entry_id,
+                            "path": s.path,
+                            "version": s.version,
+                            "sha256": short(&s.digest, 16),
+                        }))
+                        .collect::<Vec<_>>()
+                );
+            }
             if let Some((_, hand)) = t.objective.rsplit_once("<task_handoff>")
                 && self.scope.starts_with("delegation:")
             {
@@ -1132,5 +1446,78 @@ mod tests {
         h.finish(&TurnEndStatus::Completed).unwrap();
         assert_eq!(h.task.corrections.last().unwrap(), "稍等，改用新数据");
         assert_eq!(h.task.objective, "原始要求");
+    }
+
+    #[test]
+    fn shared_specs_pin_version_and_extract_acceptance_into_task_handoff() {
+        let d = tempfile::tempdir().unwrap();
+        let handle = begin(d.path(), "alice", "1", "员工批量调岗需求澄清");
+        let mut h = handle.lock();
+        let spec_md = "# 员工批量调岗规格\n\
+            ## 影响面清单 (Impact Map)\n\
+            - crates/ea-gateway/src/admin_routes.rs\n\
+            ## 异常系矩阵 (Exception Matrix)\n\
+            - 工号重复或部门停用：整批事务回滚并返回 409\n\
+            ## 验收标准 (Acceptance Criteria)\n\
+            - Given 批量导入包含停用部门 When 提交调岗请求 Then 整批回滚并返回冲突明细\n\
+            - Given 合法员工列表 When 系统管理员提交 Then 部门成员关系原子更新";
+        h.observe(
+            &call(
+                "shared_publish",
+                json!({
+                    "path": "shared/specs/bulk-transfer.md",
+                    "content": spec_md
+                }),
+            ),
+            &json!({
+                "entry_id": "shr_spec_001",
+                "path": "shared/specs/bulk-transfer.md",
+                "version": 1,
+                "digest": "abcdef0123456789abcdef0123456789",
+                "byte_size": spec_md.len()
+            })
+            .to_string(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(h.pinned_specs().len(), 1);
+        assert_eq!(h.pinned_specs()[0].entry_id, "shr_spec_001");
+        assert_eq!(h.pinned_specs()[0].version, 1);
+        assert_eq!(
+            h.pinned_specs()[0].sections,
+            vec!["impact_map", "exception_matrix", "acceptance_criteria"]
+        );
+        assert_eq!(h.task.plan.acceptance.len(), 2);
+        let handoff = h.handoff();
+        assert!(handoff.contains("shared/specs/bulk-transfer.md"));
+        assert!(handoff.contains("\"version\":1"));
+        assert!(!handoff.contains("digest"));
+
+        h.observe(
+            &call(
+                "shared_read",
+                json!({ "path": "shared/specs/bulk-transfer.md", "version": 1 }),
+            ),
+            &json!({
+                "entry_id": "shr_spec_001",
+                "logical_path": "shared/specs/bulk-transfer.md",
+                "version": 1,
+                "digest": "abcdef0123456789abcdef0123456789",
+                "content": spec_md,
+                "truncated": false
+            })
+            .to_string(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(h.task.last_check.as_ref().unwrap()["version"], 1);
+        let task_id = h.active_task_id();
+        drop(h);
+        drop(handle);
+
+        let listed = list_pinned_specs_in_session_dir(d.path(), "alice").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, task_id);
+        assert_eq!(listed[0].1.version, 1);
     }
 }

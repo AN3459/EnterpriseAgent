@@ -81,7 +81,7 @@ pub struct MaintenanceItemRecord {
 }
 
 pub struct WorkflowStore {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
     active_cancels: DashMap<String, CancellationToken>,
 }
 
@@ -91,6 +91,7 @@ impl WorkflowStore {
         conn.pragma_update(None, "foreign_keys", true)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("workflow.sql"))?;
+        tx.execute_batch(include_str!("rd_pipeline.sql"))?;
         for alter in [
             "ALTER TABLE workflow_runs ADD COLUMN parent_workflow_run_id TEXT",
             "ALTER TABLE workflow_step_ledger ADD COLUMN model_turn_status TEXT",
@@ -1251,6 +1252,24 @@ pub async fn execute_published_workflow_with_parent(
         .active_cancels
         .insert(workflow_run_id.clone(), cancel.clone());
 
+    let initial_dev_agent = args
+        .get("dev_agent_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            if args.get("skip_dev").and_then(|v| v.as_bool()) == Some(true) {
+                state
+                    .departments
+                    .active_bot_by_job(department_id, "dev", None)
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            }
+        });
+
     let host = Arc::new(GatewayWorkflowHost {
         state: Arc::downgrade(state),
         workflow_run_id: workflow_run_id.clone(),
@@ -1258,7 +1277,7 @@ pub async fn execute_published_workflow_with_parent(
         definition: def.clone(),
         requester_id: requester_id.to_string(),
         step_counter: AtomicU64::new(0),
-        last_dev_agent_id: parking_lot::Mutex::new(None),
+        last_dev_agent_id: parking_lot::Mutex::new(initial_dev_agent),
         worker_sessions: DashMap::new(),
         cancel: cancel.clone(),
     });

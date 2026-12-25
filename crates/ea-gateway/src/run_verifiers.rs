@@ -84,6 +84,13 @@ fn verify_engineering_delivery(evidence: &RunEvidence, cwd: &Path) -> Verificati
                 has_test_pass = true;
                 tests_executed.push(format!("test_pass:{}", short_digest(&tool.input_digest, 8)));
             }
+            Some("security_scan_pass") => {
+                has_test_pass = true;
+                tests_executed.push(format!(
+                    "security_scan_pass:{}",
+                    short_digest(&tool.input_digest, 8)
+                ));
+            }
             Some("test_fail") => {
                 has_test_fail = true;
                 tests_executed.push(format!("test_fail:{}", short_digest(&tool.input_digest, 8)));
@@ -227,7 +234,10 @@ pub(crate) fn evaluate_run_verification(
         t.modified_files
             || matches!(
                 t.category_hint.as_deref(),
-                Some("test_pass") | Some("test_fail") | Some("pr_created")
+                Some("test_pass")
+                    | Some("test_fail")
+                    | Some("pr_created")
+                    | Some("security_scan_pass")
             )
     });
     if is_engineering {

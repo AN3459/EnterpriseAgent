@@ -131,16 +131,24 @@ pub(crate) fn socket_identity(
 
 // A daemon hosting department jobs cannot use implicit local identities.
 // WS endpoints authenticate during upgrade. PTY requires signed headers itself.
+// External Gitea webhook deliveries (`POST /api/webhooks/gitea/{department_id}`)
+// authenticate via constant-time HMAC-SHA256 (`X-Gitea-Signature`) inside `rd_pipeline`.
 pub(crate) async fn employee_boundary(
     axum::extract::State(state): axum::extract::State<std::sync::Arc<GatewayState>>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Result<axum::response::Response, StatusCode> {
     let path = request.uri().path();
-    if !matches!(
-        path,
-        "/api/health" | "/api/readiness" | "/api/admin/drain" | "/api/auth/login" | "/ws" | "/ws/user"
-    ) && (state.config.read().enterprise.mode != ea_protocol::DeploymentMode::Legacy
+    let is_hmac_gitea_webhook = request.method() == axum::http::Method::POST
+        && path
+            .strip_prefix("/api/webhooks/gitea/")
+            .is_some_and(|dept| !dept.is_empty() && !dept.contains('/'));
+    if !is_hmac_gitea_webhook
+        && !matches!(
+            path,
+            "/api/health" | "/api/readiness" | "/api/admin/drain" | "/api/auth/login" | "/ws" | "/ws/user"
+        )
+        && (state.config.read().enterprise.mode != ea_protocol::DeploymentMode::Legacy
             || state.departments.has_jobs())
     {
         signed(&state, request.headers()).map_err(|e| e.0)?;

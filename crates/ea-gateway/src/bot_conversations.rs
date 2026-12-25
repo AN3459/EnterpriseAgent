@@ -746,6 +746,24 @@ pub async fn publish_shared_artifact(
         "publish",
         &format!("published {logical_path} v{version}"),
     );
+    if logical_path.starts_with("shared/specs/")
+        && let Ok(text_content) = std::str::from_utf8(&bytes)
+    {
+        crate::rd_pipeline::record_published_rd_spec_index(
+            state,
+            &dept_id,
+            (!req.session_id.is_empty()).then_some(req.session_id.as_str()),
+            req.task_id.as_deref(),
+            &entry_id,
+            &logical_path,
+            version,
+            &digest,
+            byte_size,
+            text_content,
+            &publisher_id,
+        );
+        state.notify_agent_state_changed("*", &["rd_pipeline"]);
+    }
     if let Some(aid) = &session_agent_id {
         state.notify_agent_state_changed(aid, &["shared_artifacts"]);
     }

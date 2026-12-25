@@ -26,6 +26,7 @@ const domSuites = [
   'stage-f-workflows-knowledge-ops.test.tsx',
   'desktop-controls.test.tsx',
   'user-question-card.test.tsx',
+  'rd-pipeline-board.test.tsx',
 ];
 const testFiles = [
   ...readdirSync('tests')

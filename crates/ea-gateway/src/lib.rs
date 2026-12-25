@@ -39,6 +39,7 @@ mod department_routes;
 mod departments;
 mod dispatch;
 pub mod workflow_host;
+pub mod rd_pipeline;
 mod workspace_resolver;
 mod project_workspace;
 pub mod workspace_provisioner;
@@ -2694,6 +2695,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .merge(department_routes::routes())
         .merge(dispatch::routes())
         .merge(workflow_host::routes())
+        .merge(rd_pipeline::routes())
         .merge(proactive::routes())
         .merge(artifacts::routes())
         .merge(bot_conversations::routes())

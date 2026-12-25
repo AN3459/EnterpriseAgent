@@ -3077,6 +3077,92 @@ pub struct SharedReadResponse {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedSharedSpecView {
+    pub entry_id: String,
+    pub path: String,
+    pub version: i64,
+    pub digest: String,
+    #[serde(default)]
+    pub byte_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub sections: Vec<String>,
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+    #[serde(default)]
+    pub pinned_by: String,
+    #[serde(default)]
+    pub pinned_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdPipelineGateStageView {
+    pub stage_id: String,
+    pub job_code: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub verified_evidence: bool,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub findings: Vec<String>,
+    #[serde(default)]
+    pub tokens_used: u64,
+    #[serde(default)]
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdPipelineRunView {
+    pub pipeline_id: String,
+    pub workflow_run_id: String,
+    pub department_id: String,
+    pub trigger_source: String,
+    pub repo: String,
+    pub branch: String,
+    pub target_commit_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_spec: Option<PinnedSharedSpecView>,
+    pub verdict: String,
+    pub workflow_state: String,
+    pub gitea_sync_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gitea_review_event: Option<String>,
+    #[serde(default)]
+    pub stages: Vec<RdPipelineGateStageView>,
+    pub requester_id: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdDepartmentStatusView {
+    pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub department_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub department_name: Option<String>,
+    pub workflow_definition_id: String,
+    pub workflow_registered: bool,
+    pub webhook_configured: bool,
+    #[serde(default)]
+    pub active_jobs: Vec<String>,
+    #[serde(default)]
+    pub pinned_specs: Vec<PinnedSharedSpecView>,
+    #[serde(default)]
+    pub recent_runs: Vec<RdPipelineRunView>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetSnapshot {
     #[serde(default)]
     pub previous_calls: u32,

@@ -68,6 +68,10 @@ import type {
   DepartmentDispatchPreview,
   KnowledgeEntryView,
   KnowledgeProposalReceipt,
+  PinnedSharedSpecView,
+  RdDepartmentStatusView,
+  RdPipelineRunView,
+  RdWebhookConfigReceipt,
 } from '../../shared/ea-types.js';
 import type { MainHandlerHost } from './types.js';
 
@@ -889,5 +893,50 @@ export function createBotHandlers(host: MainHandlerHost) {
       );
       return { ok: true };
     },
+
+    getRdPipelineStatus: async ({
+      departmentId,
+      sessionId,
+    }: MainArguments<'getRdPipelineStatus'>) => {
+      const qs = new URLSearchParams();
+      if (departmentId?.trim()) qs.set('department_id', departmentId.trim());
+      if (sessionId?.trim()) qs.set('session_id', sessionId.trim());
+      const suffix = qs.size > 0 ? `?${qs.toString()}` : '';
+      return http.get<RdDepartmentStatusView>(`/api/rd-pipeline/status${suffix}`);
+    },
+
+    bootstrapRdPipeline: async ({
+      departmentId,
+    }: MainArguments<'bootstrapRdPipeline'>) =>
+      http.post<RdDepartmentStatusView>('/api/rd-pipeline/bootstrap', {
+        department_id: departmentId,
+      }),
+
+    publishSessionRdSpec: async ({
+      sessionId,
+      ...body
+    }: MainArguments<'publishSessionRdSpec'>) =>
+      http.post<PinnedSharedSpecView>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/rd-specs/publish`,
+        body,
+      ),
+
+    configureRdWebhook: async ({
+      departmentId,
+      ...body
+    }: MainArguments<'configureRdWebhook'>) =>
+      http.put<RdWebhookConfigReceipt>(
+        `/api/departments/${encodeURIComponent(departmentId)}/rd-pipeline/webhook-config`,
+        body,
+      ),
+
+    startRdPipelineRun: async ({
+      departmentId,
+      ...body
+    }: MainArguments<'startRdPipelineRun'>) =>
+      http.post<RdPipelineRunView>(
+        `/api/departments/${encodeURIComponent(departmentId)}/rd-pipeline/runs`,
+        body,
+      ),
   };
 }
