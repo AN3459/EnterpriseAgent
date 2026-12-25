@@ -132,6 +132,11 @@ fn attachment_hashes(sid:&str,items:&[AttachmentRef])->anyhow::Result<String>{
     }
     Ok(hash.finalize().to_hex().to_string())
 }
+pub(crate) enum Acceptance {
+    Created(String),
+    Existing(String),
+}
+
 impl ExecutionStore {
 
     pub fn open(path: &std::path::Path) -> anyhow::Result<Self> {
@@ -267,7 +272,8 @@ impl ExecutionStore {
         source: &str,
         parent: Option<&str>,
         delegation: Option<&crate::run_deliveries::Delegation<'_>>,
-    ) -> anyhow::Result<bool> {
+        inbox: Option<&crate::bot_delivery_projection::InboxAdmission<'_>>,
+    ) -> anyhow::Result<Acceptance> {
         let key = request_key(sub).ok_or_else(|| anyhow::anyhow!("Missing request key"))?;
         anyhow::ensure!(
             !key.trim().is_empty() && key.len() <= 256,
@@ -278,13 +284,15 @@ impl ExecutionStore {
             .to_string();
         let mut db = self.db.lock();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(previous) = tx.query_row(
-            "SELECT input_digest FROM task_runs WHERE session_id=? AND requester_id=? AND source=? AND request_key=?",
+        if let Some((previous,id)) = tx.query_row(
+            "SELECT input_digest,run_id FROM task_runs WHERE session_id=? AND requester_id=? AND source=? AND request_key=?",
             params![meta.session_id,caller,source,key],
-            |r|r.get::<_,String>(0)
+            |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))
         ).optional()? {
             anyhow::ensure!(previous==digest,"request_key_conflict");
-            return Ok(false);
+            if let Some(inbox)=inbox { inbox.bind(&tx,&id,sub)?; }
+            tx.commit()?;
+            return Ok(Acceptance::Existing(id));
         }
         let id = run.context.run_id.to_string();
         let now = now_ms();
@@ -294,6 +302,7 @@ impl ExecutionStore {
             "INSERT INTO queue_entries(queue_id,run_id,lane_id) VALUES(?,?,?)",
             params![queue, id, Self::lane_id_for(meta)],
         )?;
+        if let Some(inbox)=inbox {inbox.bind(&tx,&id,sub)?;}
         if let Some(link) = delegation {
             link.bind(&tx, &id, &self.owner)?;
         } else if source == "callback" {
@@ -308,13 +317,19 @@ impl ExecutionStore {
             anyhow::ensure!(linked == 1, "Steer target is no longer active");
         }
         tx.commit()?;
-        Ok(true)
+        Ok(Acceptance::Created(id))
     }
     pub fn claim(&self, queue: &str) -> rusqlite::Result<Option<i64>> {
         let mut db = self.db.lock();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now_ms();
         if tx.execute("UPDATE task_runs SET state='running',revision=revision+1,updated_at_ms=?1 WHERE run_id=(SELECT run_id FROM queue_entries WHERE queue_id=?2) AND state='queued' AND deadline>?1 AND run_id NOT IN (SELECT run_id FROM unresolved_computer_runs)",params![now,queue])?!=1{return Ok(None)}
+        if let Some(id) = tx.query_row(
+            "SELECT d.delivery_id FROM queue_entries q JOIN bot_deliveries d USING(run_id)
+             WHERE q.queue_id=?", [queue],|r| r.get::<_,String>(0)).optional()?
+            && crate::bot_conversations::check_dispatch_tx(&tx,&id).is_err() {
+            return Ok(None);
+        }
         if !crate::run_deliveries::claim_callback(&tx, queue)? {
             return Ok(None);
         }

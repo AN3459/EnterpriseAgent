@@ -4,6 +4,8 @@ Baseline commit: `14676a5` (`main`, 2026-12-25).
 Chinese counterpart: [../LOCAL_MODEL_MULTI_AGENT_GOVERNANCE_DEV_GUIDE.md](../LOCAL_MODEL_MULTI_AGENT_GOVERNANCE_DEV_GUIDE.md).  
 Status: **Implementation-ready specification** (English canonical edition for automated coding agents). Current live behavior remains governed by [SYSTEM_DESIGN.md](../SYSTEM_DESIGN.md) until each batch lands with matching code, tests, and `SYSTEM_DESIGN.md` updates in the same commit.
 
+**Batch 1 implementation** (`1A-01..03`, `1B-01..04`, `1C-01..04`). Section 2.1 supersedes the unconditional same-key conflict rule in the earlier collaboration guide §7.2. The gateway advertises `bot_message_requests_v2` and `bot_delivery_projection_v1`. Both historical employee origins, `human` and `principal`, receive thread-only replies. Existing-thread v1 requests retain receipt replay semantics. First sends and requests with either side at v2 require matching digests. Legacy first sends with unknown provenance are never matched across threads. Recovery reuses only revalidated, never-started queue rows and never recreates an accepted inbox task. See [bot_delivery_reconciliation](../../../crates/ea-gateway/tests/bot_delivery_reconciliation.rs).
+
 ---
 
 ## 0. Core Deployment Premise & Architectural Constraints

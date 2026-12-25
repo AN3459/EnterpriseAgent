@@ -7,6 +7,7 @@ impl GatewayState {
         self.executions
             .recovered
             .get_or_try_init(|| async {
+                crate::bot_conversations::recover_bot_deliveries_on_startup(self)?;
                 let pending = {
                     let db = self.executions.db.lock();
                     let mut stmt = db.prepare(
@@ -152,12 +153,15 @@ impl GatewayState {
     }
 
     async fn try_replay(self: &Arc<Self>, id: &str) -> anyhow::Result<()> {
-        let (sid,owner,agent,payload,digest,department,project)=self.executions.db.lock().query_row(
-            "SELECT r.session_id,r.requester_id,r.agent_id,r.payload_json,r.input_digest,r.department_id,r.project_id
+        let (sid,owner,agent,payload,digest,department,project,inbox)=self.executions.db.lock().query_row(
+            "SELECT r.session_id,r.requester_id,r.agent_id,r.payload_json,r.input_digest,r.department_id,r.project_id,d.message_id
              FROM task_runs r JOIN queue_entries q USING(run_id)
-             WHERE q.queue_id=? AND r.state='queued' AND q.lease_epoch=0 AND r.source='human'",
+             LEFT JOIN bot_deliveries d ON d.run_id=r.run_id AND r.request_key='bc_deliv_'||d.delivery_id
+                 AND d.status='processing' AND d.worker_session_id=r.session_id AND d.caller_principal_id=r.requester_id
+                 AND d.target_agent_id=r.agent_id AND r.source='delegation'
+             WHERE q.queue_id=? AND r.state='queued' AND q.lease_epoch=0 AND (r.source='human' OR d.delivery_id IS NOT NULL)",
             [id],|r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
-            r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?)))?;
+            r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,Option<String>>(7)?)))?;
         let sub: Submission = serde_json::from_str(&payload)?;
         anyhow::ensure!(
             blake3::hash(&serde_json::to_vec(&sub.op)?)
@@ -192,7 +196,11 @@ impl GatewayState {
             "Access revoked"
         );
         anyhow::ensure!(
-            matches!(&sub.op,Op::UserTurn{attachments,author:Some(_),initiator:None,..} if attachments.is_empty()),
+            match inbox {
+                None=>matches!(&sub.op,Op::UserTurn{attachments,author:Some(_),initiator:None,..} if attachments.is_empty()),
+                Some(mid)=>sid.starts_with("bcw_") && matches!(&sub.op,Op::UserTurn{attachments,author:None,initiator:Some(source),in_reply_to_message_id:Some(reply),..}
+                    if source=="bot_delegation" && reply==&mid && attachments.is_empty()),
+            },
             "Review attached inputs before replay"
         );
         let handle = self

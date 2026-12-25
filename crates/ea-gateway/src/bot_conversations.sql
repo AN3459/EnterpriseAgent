@@ -48,6 +48,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_messages_idempotency
     ON bot_messages(conversation_id, sender_id, request_key)
     WHERE request_key IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS bot_message_requests (
+    scope_key TEXT NOT NULL,
+    request_key TEXT NOT NULL CHECK(length(request_key) > 0),
+    request_digest TEXT NOT NULL,
+    request_version INTEGER NOT NULL CHECK(request_version IN (1, 2)),
+    message_id TEXT NOT NULL REFERENCES bot_messages(message_id) ON DELETE CASCADE,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY(scope_key, request_key)
+);
+CREATE INDEX IF NOT EXISTS bot_message_requests_by_message
+    ON bot_message_requests(message_id);
+
 CREATE TABLE IF NOT EXISTS bot_deliveries (
     delivery_id TEXT PRIMARY KEY,
     message_id TEXT NOT NULL REFERENCES bot_messages(message_id) ON DELETE CASCADE,

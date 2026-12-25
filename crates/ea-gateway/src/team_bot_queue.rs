@@ -613,7 +613,7 @@ impl TeamBotWorkCoordinator {
                 run.context.principal_id=Some(caller.id.clone());
                 run.context.department_id=meta.department_id.clone();
                 run.context.session_id=Some(meta.session_id.clone());
-                if !state.executions.accept(&meta,&caller.id,&input,&steer_id,&run,"human",Some(&active_queue_id),None)? {
+                if let crate::execution_store::Acceptance::Existing(_) = state.executions.accept(&meta,&caller.id,&input,&steer_id,&run,"human",Some(&active_queue_id),None,None)? {
                     return Ok(true);
                 }
                 Some((steer_id.clone(),run,input))
@@ -683,6 +683,7 @@ impl TeamBotWorkCoordinator {
             None,
             None,
             None,
+            None,
             Some((queue_id.clone(), run)),
         )?;
         Ok((queue_id, run_id))
@@ -710,11 +711,12 @@ impl TeamBotWorkCoordinator {
             replay,
             delegation,
             None,
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn submit_inner_with_ids(
+    pub(crate) fn submit_inner_with_ids(
         &self,
         state: &Arc<GatewayState>,
         agent: &AgentProfile,
@@ -724,6 +726,7 @@ impl TeamBotWorkCoordinator {
         summary_prompt: Option<&str>,
         replay: Option<&str>,
         delegation: Option<&crate::run_deliveries::Delegation<'_>>,
+        inbox: Option<&crate::bot_delivery_projection::InboxAdmission<'_>>,
         preset: Option<(String, ea_llm::Run)>,
     ) -> anyhow::Result<()> {
         let meta = handle.meta.lock().clone();
@@ -744,6 +747,11 @@ impl TeamBotWorkCoordinator {
         }
         run.context.department_id=state.departments.department_of(&agent.id)?.or_else(|| Some(caller.department.clone()));
         run.context.principal_id=Some(caller.id.clone());
+        if inbox.is_some() {
+            anyhow::ensure!(agent.kind==AgentKind::TeamBot && meta.department_id.is_some()
+                && meta.source_repo_cwd.is_none() && replay.is_none() && delegation.is_none()
+                && matches!(submission.op,Op::UserTurn{..}),"Inbox requires a durable Team Bot queue");
+        }
         if agent.kind != AgentKind::TeamBot || meta.source_repo_cwd.is_some() {
             return run.enter(|| handle.submit(submission));
         }
@@ -825,8 +833,13 @@ impl TeamBotWorkCoordinator {
             let mut bot = queue.lock();
             anyhow::ensure!(state.agent_store.get(&agent.id)?.is_some(), "This Team Bot was deleted");
             if task.durable && replay.is_none() {
-                if !state.executions.accept(&meta,&caller.id,&task.submission,&task.view.queue_id,&task.run,source,None,delegation)? {
-                    return Ok(());
+                use crate::execution_store::Acceptance;
+                match state.executions.accept(&meta,&caller.id,&task.submission,&task.view.queue_id,&task.run,source,None,delegation,inbox)? {
+                    Acceptance::Existing(id) => {
+                        tracing::debug!(run_id=%id, "Reused durable queue admission");
+                        return Ok(());
+                    }
+                    Acceptance::Created(id) => debug_assert_eq!(id,task.run.context.run_id.to_string()),
                 }
                 if matches!(task.submission.op,Op::UserTurn{delivery_mode:Some(DeliveryMode::InterruptAndSend),..})
                     && bot.active.as_ref().is_some_and(|a|a.view.session_id==meta.session_id) {handle.shutdown();}

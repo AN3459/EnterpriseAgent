@@ -18,9 +18,9 @@ use ea_core::bot_router::{
 };
 use ea_protocol::{
     AgentKind, BotCollabPolicyView, BotConversationDetailView, BotConversationMemberView,
-    BotConversationMessageView, BotConversationView, BotDeliveryReceiptView, BotMessageKind,
-    Event, EventMsg, Op, SharedArtifactRef, SharedEntryView, SharedReadResponse,
-    SharedVersionView, Submission, SystemRole, TurnEndStatus, now_ms,
+    BotConversationMessageView, BotConversationView, BotDeliveryReceiptView, BotMessageKind, Event,
+    EventMsg, Op, SharedArtifactRef, SharedEntryView, SharedReadResponse, SharedVersionView,
+    Submission, SystemRole, now_ms,
 };
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -32,6 +32,7 @@ use uuid::Uuid;
 
 use crate::GatewayState;
 use crate::authz::signed;
+use crate::bot_delivery_projection as projection;
 
 const MAX_SHARED_ARTIFACT_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_LEASE_MS: i64 = 120_000;
@@ -188,8 +189,7 @@ fn write_blob_atomic(
         f.sync_all()
             .map_err(|e| BotRouterError::Internal(e.to_string()))?;
     }
-    std::fs::rename(&tmp_path, &final_path)
-        .map_err(|e| BotRouterError::Internal(e.to_string()))?;
+    std::fs::rename(&tmp_path, &final_path).map_err(|e| BotRouterError::Internal(e.to_string()))?;
     Ok(rel)
 }
 
@@ -703,7 +703,11 @@ pub async fn publish_shared_artifact(
         if let Some(aid) = &session_agent_id {
             grants.push(("agent", aid.clone()));
         }
-        if let Some(cid) = req.conversation_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(cid) = req
+            .conversation_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
             grants.push(("conversation", cid.to_string()));
         }
         for target_agent in &req.recipient_agent_ids {
@@ -788,7 +792,12 @@ pub async fn list_shared_artifacts(
     state: &Arc<GatewayState>,
     req: SharedListRequest,
 ) -> Result<Vec<SharedEntryView>, BotRouterError> {
-    let prefix = match req.prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let prefix = match req
+        .prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) if raw == "shared" || raw == "shared/" => Some("shared/".to_string()),
         Some(raw) => {
             let trimmed = raw.trim_end_matches('/');
@@ -870,11 +879,13 @@ pub async fn list_shared_artifacts(
                         SELECT 1 FROM message_artifacts ma
                         JOIN bot_messages m ON m.message_id = ma.message_id
                         WHERE m.conversation_id = ?1 AND ma.entry_id = ?2
+                        AND (?3 IS NULL OR EXISTS(SELECT 1 FROM bot_conversation_members b
+                            WHERE b.conversation_id=?1 AND b.agent_id=?3 AND b.left_at_ms IS NULL AND b.visible_from_seq<=m.seq))
                     ) OR EXISTS(
                         SELECT 1 FROM shared_grants
-                        WHERE entry_id = ?2 AND subject_kind = 'conversation' AND subject_id = ?1 AND revoked = 0
+                        WHERE ?3 IS NULL AND entry_id = ?2 AND subject_kind = 'conversation' AND subject_id = ?1 AND revoked = 0
                     )",
-                    params![cid, entry.entry_id],
+                    params![cid, entry.entry_id,session_agent_id.as_deref().or(scope.service_agent_id.as_deref())],
                     |r| r.get(0),
                 )
                 .unwrap_or(false);
@@ -953,7 +964,9 @@ async fn read_shared_artifact_inner(
             )
             .optional()
             .map_err(|e| BotRouterError::Internal(e.to_string()))?
-            .ok_or_else(|| BotRouterError::AttachmentError("Shared artifact unavailable".to_string()))?
+            .ok_or_else(|| {
+                BotRouterError::AttachmentError("Shared artifact unavailable".to_string())
+            })?
         } else {
             let lp = logical_path_opt.as_deref().unwrap_or("");
             let mut candidates = conn
@@ -1016,21 +1029,27 @@ async fn read_shared_artifact_inner(
         }
 
         let mut target_version = req.version;
-        if target_version.is_none()
-            && let Some(conv_id) = req.conversation_id.as_deref().filter(|s| !s.trim().is_empty())
+        if let Some(conv_id) = req
+            .conversation_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
         {
-            target_version = conn
-                .query_row(
-                    "SELECT ma.version
-                     FROM message_artifacts ma
-                     JOIN bot_messages m ON m.message_id = ma.message_id
-                     WHERE m.conversation_id = ?1 AND ma.entry_id = ?2
-                     ORDER BY m.seq DESC LIMIT 1",
-                    params![conv_id, entry.entry_id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| BotRouterError::Internal(e.to_string()))?;
+            let viewer = session_agent_id
+                .as_deref()
+                .or(scope.service_agent_id.as_deref());
+            let pin=conn.query_row(
+                "SELECT ma.version FROM message_artifacts ma JOIN bot_messages m USING(message_id)
+                 WHERE m.conversation_id=?1 AND ma.entry_id=?2 AND (?3 IS NULL OR ma.version=?3)
+                 AND (?4 IS NULL OR EXISTS(SELECT 1 FROM bot_conversation_members b
+                     WHERE b.conversation_id=?1 AND b.agent_id=?4 AND b.left_at_ms IS NULL AND b.visible_from_seq<=m.seq))
+                 ORDER BY m.seq DESC LIMIT 1",params![conv_id,entry.entry_id,target_version,viewer],|r|r.get(0))
+                .optional().map_err(storage)?;
+            if pin.is_none() && viewer.is_some() {
+                return Err(BotRouterError::TargetNotFound(
+                    "Shared artifact unavailable".into(),
+                ));
+            }
+            target_version = target_version.or(pin);
         }
         if target_version.is_none() && !req.session_id.trim().is_empty() {
             target_version = conn
@@ -1039,7 +1058,8 @@ async fn read_shared_artifact_inner(
                      FROM bot_deliveries d
                      JOIN bot_messages m ON m.message_id = d.message_id
                      JOIN message_artifacts ma ON ma.message_id = d.message_id
-                     WHERE d.worker_session_id = ?1 AND ma.entry_id = ?2
+                     JOIN bot_conversation_members b ON b.conversation_id=d.conversation_id AND b.agent_id=d.target_agent_id
+                     WHERE d.worker_session_id = ?1 AND ma.entry_id = ?2 AND b.left_at_ms IS NULL AND m.seq>=b.visible_from_seq
                      ORDER BY CASE WHEN d.status = 'processing' THEN 0 ELSE 1 END,
                               m.seq DESC, d.updated_at_ms DESC
                      LIMIT 1",
@@ -1145,7 +1165,10 @@ fn find_agent_in_department(
     }
 
     // 2. Lookup by handle or name (from agents table joined with department_bots).
-    let handle_needle = trimmed.strip_prefix('@').unwrap_or(trimmed).to_ascii_lowercase();
+    let handle_needle = trimmed
+        .strip_prefix('@')
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
     let mut handle_stmt = conn
         .prepare(
             "SELECT b.agent_id, b.job_code, b.status,
@@ -1171,10 +1194,9 @@ fn find_agent_in_department(
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|e| BotRouterError::Internal(e.to_string()))?;
 
-    if let Some((aid, jc, st, _, _)) = all_rows
-        .iter()
-        .find(|(_, _, _, h, n)| h.eq_ignore_ascii_case(&handle_needle) || n.eq_ignore_ascii_case(trimmed))
-    {
+    if let Some((aid, jc, st, _, _)) = all_rows.iter().find(|(_, _, _, h, n)| {
+        h.eq_ignore_ascii_case(&handle_needle) || n.eq_ignore_ascii_case(trimmed)
+    }) {
         return Ok(Some((aid.clone(), jc.clone(), st.clone())));
     }
 
@@ -1214,11 +1236,179 @@ fn kind_from_db(raw: &str) -> BotMessageKind {
     }
 }
 
+mod requests;
+
+fn storage(error: rusqlite::Error) -> BotRouterError {
+    BotRouterError::Internal(error.to_string())
+}
+
+/// Use the same connection as the mutation. In particular, a previously resolved
+/// principal or a loaded worker handle does not prove a grant is still current.
+fn authorize_bot_tx(
+    tx: &Connection,
+    dept: &str,
+    project: Option<&str>,
+    agent: &str,
+    caller: &str,
+    allow_archived: bool,
+) -> Result<bool, BotRouterError> {
+    use ea_protocol::{BotAccessRole, BotVisibility};
+    let denied = || BotRouterError::Unauthorized("Bot collaboration unavailable".into());
+    let (raw, status): (String, String) = tx
+        .query_row(
+            "SELECT a.profile_json,b.status FROM agents a JOIN department_bots b ON b.agent_id=a.id
+         JOIN departments d ON d.id=b.department_id AND d.status='active'
+         WHERE b.department_id=? AND a.id=?",
+            params![dept, agent],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(storage)?
+        .ok_or_else(denied)?;
+    let bot: ea_protocol::AgentProfile =
+        serde_json::from_str(&raw).map_err(|e| BotRouterError::Internal(e.to_string()))?;
+    if bot.kind != AgentKind::TeamBot || bot.id != agent {
+        return Err(denied());
+    }
+    let active = status == "active" && bot.published && bot.allow_bot_collaboration;
+    if !active && !allow_archived {
+        return Err(denied());
+    }
+    if caller.starts_with("service:") {
+        let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM department_bots WHERE department_id=? AND status='active'
+            AND 'service:'||department_id||':'||agent_id=?)", params![dept,caller],|r|r.get(0)).map_err(storage)?;
+        if !valid || project.is_some() {
+            return Err(denied());
+        }
+    } else {
+        let principal=tx.query_row("SELECT p.id,employee_id,display_name,email,role_title,department,location,manager_name,system_role
+            FROM principals p JOIN department_members m ON m.principal_id=p.id AND m.department_id=? AND m.status='active'
+            WHERE p.id=?",params![dept,caller],crate::agents::AgentStore::row_to_principal).optional().map_err(storage)?.ok_or_else(denied)?;
+        // Department placements use the actual membership above, not an HR display label.
+        match bot.effective_role_for(&principal) {
+            Some(BotAccessRole::Viewer) => return Err(denied()),
+            None if active && bot.visibility != BotVisibility::Department => return Err(denied()),
+            _ => {}
+        }
+        if let Some(project) = project {
+            let permitted:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM projects p JOIN project_members m ON p.id=m.project_id
+                JOIN project_bots b ON b.project_id=p.id WHERE p.status='active' AND p.department_id=? AND p.id=?
+                AND b.agent_id=? AND m.principal_id=? AND m.role IN ('owner','editor'))",
+                params![dept,project,agent,caller],|r|r.get(0)).map_err(storage)?;
+            if !permitted {
+                return Err(denied());
+            }
+        }
+    }
+    Ok(active)
+}
+
+struct Destination {
+    agent_id: String,
+    job: String,
+    depth: i64,
+    thread_only: bool,
+}
+
+fn resolve_reply_destination_tx(
+    tx: &Connection,
+    req: &BotMessageSendRequest,
+    dept: &str,
+    sender: &str,
+    cid: Option<&str>,
+    caller: &str,
+) -> Result<Destination, BotRouterError> {
+    let invalid = || BotRouterError::AttachmentError("Invalid message reference or target".into());
+    let conflict = || BotRouterError::Conflict {
+        reason_code: "reply_target_conflict".into(),
+    };
+    let target = req.target.trim();
+    if let Some(mid) = req.reply_to_message_id.as_deref() {
+        let cid = cid.filter(|_| !mid.trim().is_empty()).ok_or_else(invalid)?;
+        let (kind,id,job,depth):(String,String,String,i64)=tx.query_row(
+            "SELECT m.sender_type,m.sender_id,m.sender_job_code,d.depth
+             FROM bot_messages m JOIN bot_deliveries d ON d.message_id=m.message_id AND d.conversation_id=m.conversation_id
+             JOIN bot_conversation_members b ON b.conversation_id=m.conversation_id AND b.agent_id=d.target_agent_id
+             WHERE m.conversation_id=?1 AND m.message_id=?2 AND d.target_agent_id=?3 AND d.caller_principal_id=?4
+             AND b.left_at_ms IS NULL AND b.visible_from_seq<=m.seq AND (m.expires_at_ms IS NULL OR m.expires_at_ms>?5)
+             AND (m.sender_type IN ('principal','human') OR EXISTS(
+                 SELECT 1 FROM bot_conversation_members s WHERE s.conversation_id=m.conversation_id
+                 AND s.agent_id=m.sender_id AND s.left_at_ms IS NULL AND s.visible_from_seq<=m.seq))",
+            params![cid,mid,sender,caller,now_ms()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))
+            .optional().map_err(storage)?.ok_or_else(||BotRouterError::TargetNotFound("Reply reference unavailable".into()))?;
+        let depth = depth.checked_add(1).ok_or_else(invalid)?;
+        if matches!(kind.as_str(), "principal" | "human") {
+            if id != caller || (!target.is_empty() && target != id) {
+                return Err(conflict());
+            }
+            return Ok(Destination {
+                agent_id: String::new(),
+                job: "human".into(),
+                depth,
+                thread_only: true,
+            });
+        }
+        if kind != "bot" {
+            return Err(invalid());
+        }
+        if !target.is_empty()
+            && target != id
+            && !find_agent_in_department(tx, dept, target, Some(sender))?.is_some_and(|t| t.0 == id)
+        {
+            return Err(conflict());
+        }
+        let job = tx
+            .query_row(
+                "SELECT job_code FROM department_bots WHERE department_id=? AND agent_id=?",
+                params![dept, id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage)?
+            .unwrap_or(job);
+        return Ok(Destination {
+            agent_id: id,
+            job,
+            depth,
+            thread_only: false,
+        });
+    }
+    if target.is_empty() {
+        return Err(invalid());
+    }
+    let (agent_id, job, _) = find_agent_in_department(tx, dept, target, Some(sender))?
+        .ok_or_else(|| BotRouterError::TargetNotFound("Target Bot unavailable".into()))?;
+    let depth = tx
+        .query_row(
+            "SELECT COALESCE(MAX(depth)+1,0) FROM bot_deliveries WHERE conversation_id=?",
+            [cid],
+            |r| r.get(0),
+        )
+        .map_err(storage)?;
+    Ok(Destination {
+        agent_id,
+        job,
+        depth,
+        thread_only: false,
+    })
+}
+
 /// Sends a new cross-Bot message or replies inside an existing Bot conversation with durable inbox persistence.
 pub async fn send_bot_message(
     state: &Arc<GatewayState>,
     req: BotMessageSendRequest,
 ) -> Result<BotMessageSendResult, BotRouterError> {
+    if req.reply_to_message_id.as_deref().is_some_and(|mid| {
+        mid.trim().is_empty()
+            || req
+                .conversation_id
+                .as_deref()
+                .is_none_or(|c| c.trim().is_empty())
+    }) {
+        return Err(BotRouterError::AttachmentError(
+            "Invalid reply reference".into(),
+        ));
+    }
     if req.body.trim().is_empty() {
         return Err(BotRouterError::AttachmentError(
             "bot message body cannot be empty".to_string(),
@@ -1233,9 +1423,9 @@ pub async fn send_bot_message(
     )?;
     let scope = resolve_caller_scope(state, &req.caller_principal_id, session_agent_id.as_deref())?;
 
+    let session_agent_id = session_agent_id.or_else(|| scope.service_agent_id.clone());
     let sender_id = session_agent_id
         .clone()
-        .or_else(|| scope.service_agent_id.clone())
         .unwrap_or_else(|| scope.actor_id.clone());
 
     let mut escalated_to_owner: Option<(String, String, String)> = None;
@@ -1245,7 +1435,9 @@ pub async fn send_bot_message(
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| BotRouterError::Internal(e.to_string()))?;
 
-        let (dept_id, sender_type, sender_job): (String, String, String) = if let Some(aid) = &session_agent_id {
+        let (dept_id, sender_type, sender_job): (String, String, String) = if let Some(aid) =
+            &session_agent_id
+        {
             let info: Option<(String, String, String)> = tx
                 .query_row(
                     "SELECT b.department_id, b.job_code, d.status
@@ -1272,7 +1464,11 @@ pub async fn send_bot_message(
                 ));
             }
             (dept, "bot".to_string(), job)
-        } else if let Some(cid) = req.conversation_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        } else if let Some(cid) = req
+            .conversation_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
             let dept: String = tx
                 .query_row(
                     "SELECT department_id FROM bot_conversations WHERE conversation_id = ?1",
@@ -1311,95 +1507,68 @@ pub async fn send_bot_message(
             return Err(BotRouterError::Unauthorized("Department mismatch".into()));
         }
         check_conversation(&tx, existing_conv_id, &dept_id, project.as_deref())?;
-        if let (Some(cid), Some(rk)) = (
-            existing_conv_id,
-            req.request_key.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-        ) && let Some((msg_id, seq, mstatus, did, dstatus, t_agent, t_job)) = tx
-            .query_row(
-                "SELECT m.message_id, m.seq, m.status, d.delivery_id, d.status, d.target_agent_id, d.target_job_code
-                 FROM bot_messages m
-                 LEFT JOIN bot_deliveries d ON d.message_id = m.message_id
-                 WHERE m.conversation_id = ?1 AND m.sender_id = ?2 AND m.request_key = ?3
-                 LIMIT 1",
-                params![cid, sender_id, rk],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                        r.get::<_, Option<String>>(5)?,
-                        r.get::<_, Option<String>>(6)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|e| BotRouterError::Internal(e.to_string()))?
-        {
-            return Ok(BotMessageSendResult {
-                conversation_id: cid.to_string(),
-                message_id: msg_id,
-                seq,
-                delivery_id: did.unwrap_or_default(),
-                target_agent_id: t_agent.unwrap_or_default(),
-                target_job_code: t_job.unwrap_or_default(),
-                status: dstatus.unwrap_or(mstatus),
-                deduplicated: true,
-            });
-        }
-
-        let (inferred_target_id, parent_depth): (Option<String>, i64) =
+        if let Some(agent) = &session_agent_id {
+            if req.sender_session_id.is_empty()
+                && scope.service_agent_id.as_ref().is_some_and(|s| s != agent)
+            {
+                return Err(BotRouterError::Unauthorized(
+                    "Invalid service sender".into(),
+                ));
+            }
+            authorize_bot_tx(
+                &tx,
+                &dept_id,
+                project.as_deref(),
+                agent,
+                &scope.actor_id,
+                false,
+            )?;
             if let Some(cid) = existing_conv_id {
-                let reply_depth: i64 = if let Some(reply_mid) = req
-                    .reply_to_message_id
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    tx.query_row(
-                        "SELECT COALESCE((SELECT depth + 1 FROM bot_deliveries WHERE message_id = ?1 AND target_agent_id = ?2 LIMIT 1), 1)",
-                        params![reply_mid, sender_id],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(1)
-                } else {
-                    tx.query_row(
-                        "SELECT COALESCE(MAX(depth) + 1, 0) FROM bot_deliveries WHERE conversation_id = ?1",
-                        [cid],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0)
-                };
-                let inferred: Option<String> = if req.target.trim().is_empty() {
-                    tx.query_row(
-                        "SELECT agent_id FROM bot_conversation_members
-                         WHERE conversation_id = ?1 AND agent_id != ?2 AND left_at_ms IS NULL
-                         ORDER BY joined_at_ms ASC LIMIT 1",
-                        params![cid, sender_id],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| BotRouterError::Internal(e.to_string()))?
-                } else {
-                    None
-                };
-                (inferred, reply_depth)
-            } else {
-                (None, 0)
-            };
-
-        let target_lookup = if req.target.trim().is_empty() {
-            inferred_target_id.unwrap_or_default()
-        } else {
-            req.target.trim().to_string()
-        };
-        let resolved_target =
-            find_agent_in_department(&tx, &dept_id, &target_lookup, Some(&sender_id))?;
-        let (target_agent_id, target_job_code, target_status) = resolved_target.ok_or_else(|| {
-            BotRouterError::TargetNotFound(format!(
-                "Target Bot `{target_lookup}` not found in department `{dept_id}`"
-            ))
-        })?;
+                let member:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM bot_conversation_members WHERE conversation_id=? AND agent_id=? AND left_at_ms IS NULL)",
+                    params![cid,agent],|r|r.get(0)).map_err(storage)?;
+                if !member {
+                    return Err(BotRouterError::TargetNotFound(
+                        "Conversation unavailable".into(),
+                    ));
+                }
+            }
+        }
+        let identity =
+            requests::Identity::new(&req, &scope, &dept_id, &sender_id, project.as_deref())?;
+        if let Some(key) = &identity
+            && let Some(result) = key.replay(
+                &tx,
+                existing_conv_id,
+                &sender_id,
+                &scope,
+                &dept_id,
+                project.as_deref(),
+            )?
+        {
+            return Ok(result);
+        }
+        let Destination {
+            agent_id: target_agent_id,
+            job: target_job_code,
+            depth: parent_depth,
+            thread_only,
+        } = resolve_reply_destination_tx(
+            &tx,
+            &req,
+            &dept_id,
+            &sender_id,
+            existing_conv_id,
+            &scope.actor_id,
+        )?;
+        let target_is_active = !thread_only
+            && authorize_bot_tx(
+                &tx,
+                &dept_id,
+                project.as_deref(),
+                &target_agent_id,
+                &scope.actor_id,
+                true,
+            )?;
         if target_agent_id == sender_id {
             return Err(BotRouterError::AttachmentError(
                 "Sender Bot cannot message itself".to_string(),
@@ -1523,32 +1692,37 @@ pub async fn send_bot_message(
             tx.execute(
                 "INSERT INTO bot_conversation_members (conversation_id, agent_id, job_code, role, joined_at_ms, left_at_ms, visible_from_seq)
                  VALUES (?1, ?2, ?3, 'initiator', ?4, NULL, 1)
-                 ON CONFLICT(conversation_id, agent_id) DO UPDATE SET left_at_ms = NULL",
+                 ON CONFLICT(conversation_id, agent_id) DO NOTHING",
                 params![conversation_id, sender_id, sender_job, now],
             )
             .map_err(|e| BotRouterError::Internal(e.to_string()))?;
         }
-        tx.execute(
+        if target_is_active {
+            tx.execute(
             "INSERT INTO bot_conversation_members (conversation_id, agent_id, job_code, role, joined_at_ms, left_at_ms, visible_from_seq)
              VALUES (?1, ?2, ?3, 'participant', ?4, NULL, ?5)
-             ON CONFLICT(conversation_id, agent_id) DO UPDATE SET left_at_ms = NULL",
+             ON CONFLICT(conversation_id, agent_id) DO UPDATE SET left_at_ms = NULL,
+                visible_from_seq=excluded.visible_from_seq,joined_at_ms=excluded.joined_at_ms
+                WHERE bot_conversation_members.left_at_ms IS NOT NULL",
             params![conversation_id, target_agent_id, target_job_code, now, seq],
         )
         .map_err(|e| BotRouterError::Internal(e.to_string()))?;
-
+        }
         let mut pinned_artifacts: Vec<SharedArtifactRef> = Vec::new();
         let mut seen_entries: HashSet<String> = HashSet::new();
         for art in &req.artifacts {
             let lp = normalize_shared_logical_path(&art.path)?;
-            let resolved: Option<(String, String, i64, String, i64, Option<String>, i64)> =
-                if art.version > 0 {
-                    tx.query_row(
+            let resolved: Option<(String, String, i64, String, i64, Option<String>, i64)> = if art
+                .version
+                > 0
+            {
+                tx.query_row(
                         "SELECT e.entry_id, e.department_id, v.version, v.digest, v.byte_size, v.commit_sha,
-                                (e.revoked != 0 OR v.revoked != 0)
+                                (e.revoked != 0 OR v.revoked != 0 OR COALESCE(v.expires_at_ms,9223372036854775807)<=?5)
                          FROM shared_entries e
                          JOIN shared_versions v ON v.entry_id = e.entry_id AND v.version = ?2
                          WHERE e.department_id = ?3 AND e.logical_path = ?1 AND NULLIF(e.project_id,'') IS ?4",
-                        params![lp, art.version, dept_id,project],
+                        params![lp, art.version, dept_id,project,now],
                         |r| {
                             Ok((
                                 r.get(0)?,
@@ -1563,14 +1737,14 @@ pub async fn send_bot_message(
                     )
                     .optional()
                     .map_err(|e| BotRouterError::Internal(e.to_string()))?
-                } else {
-                    tx.query_row(
+            } else {
+                tx.query_row(
                         "SELECT e.entry_id, e.department_id, v.version, v.digest, v.byte_size, v.commit_sha,
-                                (e.revoked != 0 OR v.revoked != 0)
+                                (e.revoked != 0 OR v.revoked != 0 OR COALESCE(v.expires_at_ms,9223372036854775807)<=?4)
                          FROM shared_entries e
                          JOIN shared_versions v ON v.entry_id = e.entry_id AND v.version = e.latest_version
                          WHERE e.department_id = ?2 AND e.logical_path = ?1 AND NULLIF(e.project_id,'') IS ?3",
-                        params![lp, dept_id,project],
+                        params![lp, dept_id,project,now],
                         |r| {
                             Ok((
                                 r.get(0)?,
@@ -1585,9 +1759,9 @@ pub async fn send_bot_message(
                     )
                     .optional()
                     .map_err(|e| BotRouterError::Internal(e.to_string()))?
-                };
-            let (entry_id, entry_dept, ver, digest, byte_size, commit_sha, revoked) =
-                resolved.ok_or_else(|| {
+            };
+            let (entry_id, entry_dept, ver, digest, byte_size, commit_sha, revoked) = resolved
+                .ok_or_else(|| {
                     BotRouterError::AttachmentError(format!(
                         "Referenced shared artifact `{lp}` not found"
                     ))
@@ -1596,6 +1770,29 @@ pub async fn send_bot_message(
                 return Err(BotRouterError::AttachmentError(format!(
                     "Referenced shared artifact `{lp}` is unavailable or revoked"
                 )));
+            }
+            let publisher: String = tx
+                .query_row(
+                    "SELECT publisher_id FROM shared_entries WHERE entry_id=?",
+                    [&entry_id],
+                    |r| r.get(0),
+                )
+                .map_err(storage)?;
+            if !can_access_shared_entry(
+                &tx,
+                &scope,
+                &dept_id,
+                &entry_id,
+                &publisher,
+                session_agent_id.as_deref(),
+            )? || (thread_only
+                && !can_access_shared_entry(&tx, &scope, &dept_id, &entry_id, &publisher, None)?)
+                || (!art.entry_id.is_empty() && art.entry_id != entry_id)
+                || (!art.digest.is_empty() && art.digest != digest)
+            {
+                return Err(BotRouterError::Unauthorized(
+                    "Attachment unavailable".into(),
+                ));
             }
             if seen_entries.insert(format!("{entry_id}@{ver}")) {
                 pinned_artifacts.push(SharedArtifactRef {
@@ -1612,8 +1809,9 @@ pub async fn send_bot_message(
         let message_id = format!("bmsg_{}", &Uuid::new_v4().simple().to_string()[..14]);
         let payload_hash = sha256_hex(req.body.as_bytes());
         let delivery_id = format!("bdel_{}", &Uuid::new_v4().simple().to_string()[..14]);
-        let target_is_active = target_status == "active";
-        let delivery_status = if target_is_active {
+        let delivery_status = if thread_only {
+            "persisted"
+        } else if target_is_active {
             "queued"
         } else {
             "needs_human_review"
@@ -1636,7 +1834,10 @@ pub async fn send_bot_message(
                 req.reply_to_message_id,
                 kind_to_db(req.kind),
                 req.body,
-                req.request_key.as_deref().filter(|s| !s.trim().is_empty()),
+                req.request_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
                 payload_hash,
                 now,
             ],
@@ -1651,6 +1852,15 @@ pub async fn send_bot_message(
         )
         .map_err(|e| BotRouterError::Internal(e.to_string()))?;
 
+        if let Some(identity) = identity {
+            identity.register(
+                &tx,
+                existing_conv_id.is_none(),
+                &conversation_id,
+                &message_id,
+                now,
+            )?;
+        }
         for art in &pinned_artifacts {
             tx.execute(
                 "INSERT INTO message_artifacts (message_id, entry_id, version, digest, logical_path, byte_size)
@@ -1666,8 +1876,13 @@ pub async fn send_bot_message(
             )
             .map_err(|e| BotRouterError::Internal(e.to_string()))?;
 
-            for (sub_kind, sub_id) in [("agent", &target_agent_id), ("conversation", &conversation_id)]
-            {
+            if !target_is_active {
+                continue;
+            }
+            for (sub_kind, sub_id) in [
+                ("agent", &target_agent_id),
+                ("conversation", &conversation_id),
+            ] {
                 tx.execute(
                     "INSERT INTO shared_grants (grant_id, entry_id, version, subject_kind, subject_id, permission, granted_by, expires_at_ms, revoked, created_at_ms)
                      VALUES (?1, ?2, ?3, ?4, ?5, 'read', ?6, NULL, 0, ?7)",
@@ -1685,46 +1900,52 @@ pub async fn send_bot_message(
             }
         }
 
-        tx.execute(
-            "INSERT INTO bot_deliveries (
+        if !thread_only {
+            tx.execute(
+                "INSERT INTO bot_deliveries (
                 delivery_id, message_id, conversation_id, target_agent_id, target_job_code,
                 caller_principal_id, depth, status, attempts, max_attempts, lease_epoch,
                 lease_until_ms, run_id, worker_session_id, last_error, created_at_ms, updated_at_ms
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 3, 0, NULL, NULL, NULL, ?9, ?10, ?10)",
-            params![
-                delivery_id,
-                message_id,
-                conversation_id,
-                target_agent_id,
-                target_job_code,
-                scope.actor_id,
-                parent_depth,
-                delivery_status,
-                last_error,
-                now,
-            ],
-        )
-        .map_err(|e| BotRouterError::Internal(e.to_string()))?;
-
-        if !target_is_active {
-            let owner: String = tx
-                .query_row(
-                    "SELECT owner_principal_id FROM departments WHERE id = ?1",
-                    [&dept_id],
-                    |r| r.get(0),
-                )
-                .unwrap_or_else(|_| scope.actor_id.clone());
-            escalated_to_owner = Some((owner, conversation_id.clone(), target_agent_id.clone()));
-        }
-
-        tx.commit()
+                params![
+                    delivery_id,
+                    message_id,
+                    conversation_id,
+                    target_agent_id,
+                    target_job_code,
+                    scope.actor_id,
+                    parent_depth,
+                    delivery_status,
+                    last_error,
+                    now,
+                ],
+            )
             .map_err(|e| BotRouterError::Internal(e.to_string()))?;
 
+            if !target_is_active {
+                let owner: String = tx
+                    .query_row(
+                        "SELECT owner_principal_id FROM departments WHERE id = ?1",
+                        [&dept_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_else(|_| scope.actor_id.clone());
+                escalated_to_owner =
+                    Some((owner, conversation_id.clone(), target_agent_id.clone()));
+            }
+        }
+        tx.commit().map_err(storage)?;
+
         BotMessageSendResult {
+            destination_kind: Some(if thread_only { "thread" } else { "bot" }.into()),
             conversation_id,
             message_id,
             seq,
-            delivery_id,
+            delivery_id: if thread_only {
+                String::new()
+            } else {
+                delivery_id
+            },
             target_agent_id,
             target_job_code,
             status: delivery_status.to_string(),
@@ -1766,7 +1987,9 @@ pub async fn send_bot_message(
     if let Some(aid) = &session_agent_id {
         state.notify_agent_state_changed(aid, &["bot_conversations"]);
     }
-    state.notify_agent_state_changed(&outcome.target_agent_id, &["bot_conversations"]);
+    if !outcome.target_agent_id.is_empty() {
+        state.notify_agent_state_changed(&outcome.target_agent_id, &["bot_conversations"]);
+    }
 
     Ok(outcome)
 }
@@ -1789,11 +2012,80 @@ pub async fn reply_bot_message(
             reply_to_message_id: Some(req.reply_to_message_id),
             artifacts: req.artifacts,
             request_key: req.request_key,
+            request_version: req.request_version,
             root_run_id: req.root_run_id,
             task_id: None,
         },
     )
     .await
+}
+
+/// Check the durable edge, including its current grants and department policy.
+/// Callers doing admission or retry hold their own immediate transaction.
+pub(crate) fn check_dispatch_tx(tx: &Connection, did: &str) -> Result<(), BotRouterError> {
+    let denied = || BotRouterError::Unauthorized("Delivery authorization expired".into());
+    let (dept,project,target,caller,src,dst,sender,kind,depth):(String,Option<String>,String,String,String,String,String,String,i64)=tx.query_row(
+        "SELECT c.department_id,NULLIF(c.project_id,''),d.target_agent_id,d.caller_principal_id,
+                m.sender_job_code,d.target_job_code,m.sender_id,m.sender_type,d.depth
+         FROM bot_deliveries d JOIN bot_messages m USING(message_id)
+         JOIN bot_conversations c ON c.conversation_id=d.conversation_id AND c.conversation_id=m.conversation_id
+         JOIN department_bots b ON b.agent_id=d.target_agent_id AND b.job_code=d.target_job_code
+         WHERE d.delivery_id=? AND c.status='open' AND (m.expires_at_ms IS NULL OR m.expires_at_ms>?)
+         AND (m.sender_type IN ('human','principal') OR EXISTS(
+             SELECT 1 FROM bot_conversation_members sm JOIN department_bots sb ON sb.agent_id=sm.agent_id
+             WHERE sm.conversation_id=c.conversation_id AND sm.agent_id=m.sender_id AND sb.job_code=m.sender_job_code
+             AND sm.left_at_ms IS NULL AND sm.visible_from_seq<=m.seq))
+         AND NOT EXISTS(SELECT 1 FROM bot_conversation_members x WHERE x.conversation_id=c.conversation_id
+             AND x.agent_id=d.target_agent_id AND (x.left_at_ms IS NOT NULL OR x.visible_from_seq>m.seq))
+         AND NOT EXISTS(SELECT 1 FROM message_artifacts a LEFT JOIN shared_entries e USING(entry_id)
+             LEFT JOIN shared_versions v ON v.entry_id=a.entry_id AND v.version=a.version
+             WHERE a.message_id=d.message_id AND (e.revoked IS NOT 0 OR v.revoked IS NOT 0
+             OR v.digest<>a.digest OR v.expires_at_ms<=? OR e.department_id<>c.department_id
+             OR NULLIF(e.project_id,'') IS NOT NULLIF(c.project_id,'')))",
+        params![did,now_ms(),now_ms()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)))
+        .optional().map_err(storage)?.ok_or_else(denied)?;
+    authorize_bot_tx(tx, &dept, project.as_deref(), &target, &caller, false)?;
+    if kind == "bot" {
+        authorize_bot_tx(tx, &dept, project.as_deref(), &sender, &caller, false)?;
+    } else if sender != caller {
+        return Err(denied());
+    }
+    let policy = resolve_collab_policy(tx, &dept, &src, &dst)?;
+    if !policy.allowed
+        || (caller.starts_with("service:") && !policy.allow_service_trigger)
+        || depth > policy.max_depth
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+fn retry_allowed_tx(
+    tx: &Connection,
+    did: &str,
+    scope: &CallerScope,
+) -> Result<bool, BotRouterError> {
+    let (dept,caller,status,attempts,max,bound,reason):(String,String,String,i64,i64,bool,Option<String>)=tx.query_row(
+        "SELECT c.department_id,d.caller_principal_id,d.status,d.attempts,d.max_attempts,
+          d.run_id IS NOT NULL OR EXISTS(SELECT 1 FROM task_runs r WHERE r.source='delegation' AND r.request_key='bc_deliv_'||d.delivery_id),
+          d.last_error FROM bot_deliveries d JOIN bot_conversations c USING(conversation_id) WHERE d.delivery_id=?",
+        [did],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).map_err(storage)?;
+    let operator:bool=tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM department_members m JOIN principals p ON p.id=m.principal_id
+         WHERE m.principal_id=?1 AND m.department_id=?2 AND m.status='active'
+         AND (m.principal_id=?3 OR m.role='admin' OR p.system_role='system_admin'))",
+        params![scope.actor_id,dept,caller],|r|r.get(0)).map_err(storage)?;
+    if !operator {
+        return Ok(false);
+    }
+    if !projection::retryable(&status, attempts, max, bound, reason.as_deref()) {
+        return Ok(false);
+    }
+    match check_dispatch_tx(tx, did) {
+        Ok(()) => Ok(true),
+        Err(BotRouterError::Unauthorized(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Reads a single Bot conversation thread including members, messages, pinned artifacts, and deliveries.
@@ -1814,7 +2106,8 @@ pub async fn read_bot_thread(
         req.caller_agent_id.as_deref(),
     )?;
 
-    let conn = state.departments.database();
+    let mut db = state.departments.database();
+    let conn = db.transaction().map_err(storage)?;
     let mut conversation: BotConversationView = conn
         .query_row(
             "SELECT conversation_id, department_id, project_id, root_task_id, root_run_id,
@@ -1883,15 +2176,42 @@ pub async fn read_bot_thread(
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|e| BotRouterError::Internal(e.to_string()))?;
 
-    let message_count: i64 = conn
+    let viewer = req
+        .caller_agent_id
+        .as_deref()
+        .or(scope.service_agent_id.as_deref());
+    let visible_from = if let Some(agent) = viewer {
+        authorize_bot_tx(
+            &conn,
+            &conversation.department_id,
+            project.as_deref(),
+            agent,
+            &scope.actor_id,
+            false,
+        )?;
+        members
+            .iter()
+            .find(|m| m.agent_id == agent)
+            .ok_or_else(|| BotRouterError::TargetNotFound("Conversation unavailable".into()))?
+            .visible_from_seq
+    } else {
+        1
+    };
+    let limit = req.limit.unwrap_or(100).clamp(1, 500) as i64;
+    let after_seq = req
+        .after_seq
+        .unwrap_or(0)
+        .max(visible_from.saturating_sub(1));
+    conversation.members = members;
+    conversation.message_count = conn
         .query_row(
-            "SELECT count(*) FROM bot_messages WHERE conversation_id = ?1",
-            [&req.conversation_id],
+            "SELECT count(*) FROM bot_messages WHERE conversation_id=? AND seq>?",
+            params![req.conversation_id, after_seq],
             |r| r.get(0),
         )
-        .unwrap_or(0);
-    conversation.members = members;
-    conversation.message_count = message_count;
+        .map_err(storage)?;
+    let last_seq:i64=conn.query_row("SELECT COALESCE(MAX(seq),0) FROM (SELECT seq FROM bot_messages WHERE conversation_id=? AND seq>? ORDER BY seq LIMIT ?)",
+        params![req.conversation_id,after_seq,limit],|r|r.get(0)).map_err(storage)?;
 
     let mut artifact_map: HashMap<String, Vec<SharedArtifactRef>> = HashMap::new();
     let art_rows = conn
@@ -1900,11 +2220,11 @@ pub async fn read_bot_thread(
              FROM message_artifacts ma
              JOIN bot_messages m ON m.message_id = ma.message_id
              LEFT JOIN shared_versions v ON v.entry_id = ma.entry_id AND v.version = ma.version
-             WHERE m.conversation_id = ?1
+             WHERE m.conversation_id = ?1 AND m.seq>?2 AND m.seq<=?3
              ORDER BY ma.logical_path ASC, ma.version DESC",
         )
         .map_err(|e| BotRouterError::Internal(e.to_string()))?
-        .query_map([&req.conversation_id], |r| {
+        .query_map(params![req.conversation_id,after_seq,last_seq], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 SharedArtifactRef {
@@ -1924,8 +2244,6 @@ pub async fn read_bot_thread(
         artifact_map.entry(mid).or_default().push(aref);
     }
 
-    let limit = req.limit.unwrap_or(100).clamp(1, 500) as i64;
-    let after_seq = req.after_seq.unwrap_or(0);
     let mut messages = conn
         .prepare(
             "SELECT message_id, conversation_id, seq, sender_type, sender_id, sender_job_code,
@@ -1965,36 +2283,49 @@ pub async fn read_bot_thread(
         }
     }
 
-    let deliveries = conn
-        .prepare(
-            "SELECT delivery_id, message_id, conversation_id, target_agent_id, target_job_code,
-                    status, attempts, max_attempts, lease_epoch, run_id, last_error,
-                    created_at_ms, updated_at_ms
-             FROM bot_deliveries
-             WHERE conversation_id = ?1
-             ORDER BY created_at_ms ASC",
-        )
-        .map_err(|e| BotRouterError::Internal(e.to_string()))?
-        .query_map([&req.conversation_id], |r| {
-            Ok(BotDeliveryReceiptView {
-                delivery_id: r.get(0)?,
-                message_id: r.get(1)?,
-                conversation_id: r.get(2)?,
-                target_agent_id: r.get(3)?,
-                target_job_code: r.get(4)?,
-                status: r.get(5)?,
-                attempts: r.get(6)?,
-                max_attempts: r.get(7)?,
-                lease_epoch: r.get(8)?,
-                run_id: r.get(9)?,
-                last_error: r.get(10)?,
-                created_at_ms: r.get(11)?,
-                updated_at_ms: r.get(12)?,
+    let mut deliveries=conn.prepare(
+        "SELECT d.delivery_id,d.message_id,d.conversation_id,d.target_agent_id,d.target_job_code,
+            d.status,d.attempts,d.max_attempts,d.lease_epoch,d.run_id,d.last_error,d.created_at_ms,d.updated_at_ms,
+            d.caller_principal_id,r.state,r.revision,r.result_json
+         FROM bot_deliveries d JOIN bot_messages m USING(message_id,conversation_id)
+         JOIN bot_conversations c USING(conversation_id)
+         LEFT JOIN task_runs r ON r.run_id=d.run_id AND r.requester_id=d.caller_principal_id
+            AND r.session_id=d.worker_session_id AND r.agent_id=d.target_agent_id
+            AND r.source='delegation' AND r.request_key='bc_deliv_'||d.delivery_id
+            AND r.department_id=c.department_id AND NULLIF(r.project_id,'') IS NULLIF(c.project_id,'')
+         WHERE m.conversation_id=? AND m.seq>? AND m.seq<=? ORDER BY m.seq").map_err(storage)?
+        .query_map(params![req.conversation_id,after_seq,last_seq],|r|{
+            let caller:String=r.get(13)?;
+            let run_id:Option<String>=r.get(9)?;
+            let status:String=r.get(5)?;
+            let error:Option<String>=r.get(10)?;
+            let visible=scope.actor_id==caller && viewer.is_none();
+            let projected=projection::project(r.get::<_,Option<String>>(14)?.as_deref(),r.get::<_,Option<String>>(16)?.as_deref(),run_id.is_some());
+            let reason=error.as_deref().filter(|s|matches!(*s,"target_bot_archived"|"transport_failed"|"binding_conflict"|"target_bot_missing"));
+            let verification=if run_id.is_none() && !matches!(status.as_str(),"queued"|"processing") {"unknown"}else{projected.verification};
+            Ok(BotDeliveryReceiptView{
+                delivery_id:r.get(0)?, message_id:r.get(1)?,conversation_id:r.get(2)?,target_agent_id:r.get(3)?,target_job_code:r.get(4)?,
+                status,attempts:r.get(6)?,max_attempts:r.get(7)?,lease_epoch:r.get(8)?,
+                run_id:if visible {run_id}else{None},last_error:reason.map(str::to_owned),
+                created_at_ms:r.get(11)?,updated_at_ms:r.get(12)?,
+                run_state:if visible{projected.state}else{None},
+                run_revision:if visible{r.get(15)?}else{None},
+                verification_status:visible.then(||verification.to_owned()),
+                reason_code:if visible {projected.reason.or(reason).map(str::to_owned)}else{None},
+                can_retry:Some(false),
             })
-        })
-        .map_err(|e| BotRouterError::Internal(e.to_string()))?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|e| BotRouterError::Internal(e.to_string()))?;
+        }).map_err(storage)?.collect::<rusqlite::Result<Vec<_>>>().map_err(storage)?;
+    if viewer.is_none() {
+        for d in &mut deliveries {
+            if matches!(
+                d.status.as_str(),
+                "failed" | "dead_letter" | "needs_human_review"
+            ) && d.run_id.is_none()
+            {
+                d.can_retry = Some(retry_allowed_tx(&conn, &d.delivery_id, &scope)?);
+            }
+        }
+    }
 
     Ok(BotConversationDetailView {
         conversation,
@@ -2003,13 +2334,15 @@ pub async fn read_bot_thread(
     })
 }
 
-/// Resets stale in-flight deliveries after a daemon restart so uncompleted inbox items re-run safely.
+/// Only unaccepted deliveries return to the inbox. The queue owns accepted work.
 pub fn recover_bot_deliveries_on_startup(state: &GatewayState) -> anyhow::Result<usize> {
+    projection::reconcile_pending(state)?;
     let conn = state.departments.database();
     let changed = conn.execute(
         "UPDATE bot_deliveries
          SET status = 'queued', lease_until_ms = NULL, updated_at_ms = ?1
-         WHERE status = 'processing'",
+         WHERE status = 'processing' AND run_id IS NULL AND NOT EXISTS(
+            SELECT 1 FROM task_runs r WHERE r.source='delegation' AND r.request_key='bc_deliv_'||bot_deliveries.delivery_id)",
         [now_ms()],
     )?;
     Ok(changed)
@@ -2044,7 +2377,7 @@ fn release_busy_delivery(state: &GatewayState, delivery_id: &str, lease_epoch: i
              attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
              lease_until_ms = NULL,
              updated_at_ms = ?3
-         WHERE delivery_id = ?1 AND lease_epoch = ?2 AND status = 'processing'",
+         WHERE delivery_id = ?1 AND lease_epoch = ?2 AND status = 'processing' AND run_id IS NULL",
         params![delivery_id, lease_epoch, now_ms()],
     );
 }
@@ -2060,7 +2393,7 @@ fn finish_delivery_status(
     let _ = conn.execute(
         "UPDATE bot_deliveries
          SET status = ?3, lease_until_ms = NULL, last_error = ?4, updated_at_ms = ?5
-         WHERE delivery_id = ?1 AND lease_epoch = ?2 AND status = 'processing'",
+         WHERE delivery_id = ?1 AND lease_epoch = ?2 AND status = 'processing' AND run_id IS NULL",
         params![delivery_id, lease_epoch, new_status, last_error, now_ms()],
     );
 }
@@ -2070,86 +2403,53 @@ async fn watch_delivery_turn(
     delivery_id: String,
     target_agent_id: String,
     lease_epoch: i64,
-    attempts: i64,
-    max_attempts: i64,
-    client_turn_id: String,
     mut rx: broadcast::Receiver<Event>,
 ) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
-    let mut final_error: Option<String> = None;
-    let mut completed = false;
     let mut active = None;
+    let key = format!("bc_deliv_{delivery_id}");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
     let mut renew = tokio::time::interval(std::time::Duration::from_millis(
         DEFAULT_LEASE_MS as u64 / 3,
     ));
     loop {
-        let recv = tokio::select! {
+        tokio::select! {
+            _=tokio::time::sleep_until(deadline)=>break,
             _=renew.tick()=>{
                 let now=now_ms();
                 if state.departments.database().execute("UPDATE bot_deliveries SET lease_until_ms=?3,updated_at_ms=?4
-                    WHERE delivery_id=?1 AND lease_epoch=?2 AND status='processing' AND lease_until_ms>?4",
-                    params![delivery_id,lease_epoch,now+DEFAULT_LEASE_MS,now])!=Ok(1){return;}
-                continue;
+                    WHERE delivery_id=?1 AND lease_epoch=?2 AND status='processing' AND run_id IS NOT NULL",
+                    params![delivery_id,lease_epoch,now+DEFAULT_LEASE_MS,now])!=Ok(1){break}
             }
-            result=tokio::time::timeout_at(deadline,rx.recv())=>result,
-        };
-        match recv {
-            Ok(Ok(ev)) => match ev.msg {
-                EventMsg::TurnStarted {
-                    turn_id,
-                    client_turn_id: Some(key),
-                    ..
-                } if key == client_turn_id => active = Some(turn_id),
-                EventMsg::TurnCompleted { turn_id, end, .. }
-                    if active.as_ref() == Some(&turn_id) =>
-                {
-                    if end == TurnEndStatus::Completed {
-                        completed = true;
-                    } else {
-                        final_error = Some(format!("turn ended with status {end:?}"));
+            event=rx.recv()=>match event {
+                Ok(Event{msg:EventMsg::TurnStarted{client_turn_id:Some(k),turn_id,..},..}) if k==key=>active=Some(turn_id),
+                Ok(Event{msg:EventMsg::TurnCompleted{turn_id,..},..})
+                |Ok(Event{msg:EventMsg::Error{..},turn_id:Some(turn_id),..}) if active.as_ref()==Some(&turn_id)=>{
+                    // The queue may persist the result just after the broadcast.
+                    for delay in [0,10,50,200] {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        if matches!(projection::observe(&state,&delivery_id,lease_epoch),Ok(true)){
+                            state.notify_agent_state_changed(&target_agent_id,&["bot_conversations"]);
+                            return
+                        }
                     }
-                    break;
                 }
-                EventMsg::Error { message } if active.is_some() && ev.turn_id == active => {
-                    final_error = Some(message);
-                    break;
-                }
-                _ => {}
-            },
-            Ok(Err(broadcast::error::RecvError::Closed)) => {
-                final_error = Some("worker session closed".to_string());
-                break;
-            }
-            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-            Err(_) => {
-                final_error = Some(format!("delivery turn `{client_turn_id}` timed out"));
-                break;
+                Err(broadcast::error::RecvError::Closed)=>break,
+                Err(broadcast::error::RecvError::Lagged(_))=>{let _=projection::observe(&state,&delivery_id,lease_epoch);}
+                _=>{}
             }
         }
     }
-
-    if completed {
-        finish_delivery_status(&state, &delivery_id, lease_epoch, "completed", None);
-    } else {
-        let next_status = if attempts >= max_attempts {
-            "dead_letter"
-        } else {
-            "queued"
-        };
-        finish_delivery_status(
-            &state,
-            &delivery_id,
-            lease_epoch,
-            next_status,
-            final_error.as_deref(),
-        );
-    }
+    let _ = projection::observe(&state, &delivery_id, lease_epoch);
     state.notify_agent_state_changed(&target_agent_id, &["bot_conversations"]);
 }
 
 /// Claims due queued Bot inbox deliveries and dispatches them to isolated worker sessions.
 pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
     if state.is_draining() {
+        return 0;
+    }
+    if let Err(error) = projection::reconcile_pending(state) {
+        tracing::warn!(%error,"Inbox reconciliation failed");
         return 0;
     }
     let claimed: Vec<ClaimedDelivery> = {
@@ -2163,7 +2463,8 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
             "UPDATE bot_deliveries
              SET status = 'dead_letter', lease_until_ms = NULL, updated_at_ms = ?1
              WHERE (status = 'queued' OR (status = 'processing' AND lease_until_ms IS NOT NULL AND lease_until_ms < ?1))
-               AND attempts >= max_attempts",
+               AND attempts >= max_attempts AND run_id IS NULL
+               AND NOT EXISTS(SELECT 1 FROM task_runs r WHERE r.source='delegation' AND r.request_key='bc_deliv_'||bot_deliveries.delivery_id)",
             [now],
         );
 
@@ -2177,7 +2478,8 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
              JOIN bot_conversations c ON c.conversation_id = d.conversation_id
              WHERE c.status = 'open'
                AND (d.status = 'queued' OR (d.status = 'processing' AND d.lease_until_ms IS NOT NULL AND d.lease_until_ms < ?1))
-               AND d.attempts < d.max_attempts
+               AND d.attempts < d.max_attempts AND d.run_id IS NULL
+               AND NOT EXISTS(SELECT 1 FROM task_runs r WHERE r.source='delegation' AND r.request_key='bc_deliv_'||d.delivery_id)
              ORDER BY d.created_at_ms ASC
              LIMIT ?2",
         ) else {
@@ -2216,7 +2518,7 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
                     "UPDATE bot_deliveries
                  SET status = 'processing', lease_epoch = ?2, lease_until_ms = ?3,
                      attempts = ?4, updated_at_ms = ?5
-                 WHERE delivery_id = ?1",
+                 WHERE delivery_id = ?1 AND run_id IS NULL",
                     params![
                         item.delivery_id,
                         item.lease_epoch,
@@ -2280,6 +2582,16 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
             continue;
         }
 
+        if check_dispatch_tx(&state.departments.database(), &item.delivery_id).is_err() {
+            finish_delivery_status(
+                state,
+                &item.delivery_id,
+                item.lease_epoch,
+                "needs_human_review",
+                Some("authorization_changed"),
+            );
+            continue;
+        }
         let target_profile = match state.agent_store.get(&item.target_agent_id) {
             Ok(Some(profile)) => profile,
             _ => {
@@ -2321,17 +2633,18 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
             {
                 Ok(m) => m,
                 Err(err) => {
+                    tracing::warn!(%err, "Inbox session creation failed");
                     let next_status = if item.attempts >= item.max_attempts {
                         "dead_letter"
                     } else {
-                        "queued"
+                        "failed"
                     };
                     finish_delivery_status(
                         state,
                         &item.delivery_id,
                         item.lease_epoch,
                         next_status,
-                        Some(&err.to_string()),
+                        Some("transport_failed"),
                     );
                     continue;
                 }
@@ -2376,40 +2689,6 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
         }
 
         let client_turn_id = format!("bc_deliv_{}", item.delivery_id);
-        if let Some(run) = state.executions.lookup_by_source(
-            &worker_sid,
-            &item.caller_principal_id,
-            "delegation",
-            &client_turn_id,
-        ) {
-            match state.executions.run_state_by_id(&run).as_deref() {
-                Some("completed") => finish_delivery_status(
-                    state,
-                    &item.delivery_id,
-                    item.lease_epoch,
-                    "completed",
-                    None,
-                ),
-                Some("needs_review") => finish_delivery_status(
-                    state,
-                    &item.delivery_id,
-                    item.lease_epoch,
-                    "needs_human_review",
-                    Some("Review prior run"),
-                ),
-                Some("accepted" | "running" | "queued" | "verifying") => {
-                    release_busy_delivery(state, &item.delivery_id, item.lease_epoch)
-                }
-                _ => finish_delivery_status(
-                    state,
-                    &item.delivery_id,
-                    item.lease_epoch,
-                    "dead_letter",
-                    Some("Prior run failed"),
-                ),
-            }
-            continue;
-        }
         if state.is_draining() || target_handle.is_turn_active() {
             release_busy_delivery(state, &item.delivery_id, item.lease_epoch);
             continue;
@@ -2453,7 +2732,9 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
         );
 
         let rx = target_handle.subscribe();
-        let caller = state.agent_store.resolve_principal(&item.caller_principal_id);
+        let caller = state
+            .agent_store
+            .resolve_principal(&item.caller_principal_id);
         let submission = Submission {
             id: format!("bc_sub_{}", Uuid::new_v4().simple()),
             session_id: worker_sid.clone(),
@@ -2474,59 +2755,44 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
             },
         };
 
-        let submit_res = if target_profile.kind == AgentKind::TeamBot {
-            let child_run = ea_llm::Run::child(ea_llm::Purpose::Delegation);
-            child_run.enter(|| {
-                state.team_bot_queues.submit_inner(
-                    state,
-                    &target_profile,
-                    &target_handle,
-                    &caller,
-                    submission,
-                    None,
-                    None,
-                    None,
-                )
-            })
-        } else {
-            target_handle.submit(submission)
+        let admission = projection::InboxAdmission {
+            delivery_id: &item.delivery_id,
+            worker_session_id: &worker_sid,
+            lease_epoch: item.lease_epoch,
+            target_agent_id: &item.target_agent_id,
+            message_id: &item.message_id,
         };
-
+        let child_run = ea_llm::Run::child(ea_llm::Purpose::Delegation);
+        let submit_res = child_run.enter(|| {
+            state.team_bot_queues.submit_inner_with_ids(
+                state,
+                &target_profile,
+                &target_handle,
+                &caller,
+                submission,
+                None,
+                None,
+                None,
+                Some(&admission),
+                None,
+            )
+        });
         if let Err(err) = submit_res {
-            let next_status = if item.attempts >= item.max_attempts {
-                "dead_letter"
-            } else {
-                "queued"
-            };
+            tracing::warn!(%err,"Inbox admission rejected");
             finish_delivery_status(
                 state,
                 &item.delivery_id,
                 item.lease_epoch,
-                next_status,
-                Some(&err.to_string()),
+                "needs_human_review",
+                Some("admission_failed"),
             );
             continue;
         }
-
-        if let Some(run) = state.executions.lookup_by_source(
-            &worker_sid,
-            &caller.id,
-            "delegation",
-            &client_turn_id,
-        ) {
-            let _ = state.departments.database().execute(
-                "UPDATE bot_deliveries SET run_id=?1 WHERE delivery_id=?2 AND lease_epoch=?3 AND status='processing'",
-                params![run, item.delivery_id, item.lease_epoch],
-            );
-        }
         tokio::spawn(watch_delivery_turn(
             state.clone(),
-            item.delivery_id.clone(),
-            item.target_agent_id.clone(),
+            item.delivery_id,
+            item.target_agent_id,
             item.lease_epoch,
-            item.attempts,
-            item.max_attempts,
-            client_turn_id,
             rx,
         ));
         dispatched += 1;
@@ -2580,6 +2846,7 @@ struct HttpSendMessageReq {
     artifacts: Vec<SharedArtifactRef>,
     task_id: Option<String>,
     request_key: Option<String>,
+    request_version: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -2643,11 +2910,11 @@ fn map_bot_err(err: BotRouterError) -> HttpFailure {
             http_err(StatusCode::NOT_FOUND, err.to_string())
         }
         BotRouterError::AttachmentError(_) => http_err(StatusCode::BAD_REQUEST, err.to_string()),
-        BotRouterError::TargetBusy(_) => http_err(StatusCode::CONFLICT, err.to_string()),
-        BotRouterError::Timeout(_) => http_err(StatusCode::GATEWAY_TIMEOUT, err.to_string()),
-        BotRouterError::Internal(_) => {
-            http_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+        BotRouterError::Conflict { .. } | BotRouterError::TargetBusy(_) => {
+            http_err(StatusCode::CONFLICT, err.to_string())
         }
+        BotRouterError::Timeout(_) => http_err(StatusCode::GATEWAY_TIMEOUT, err.to_string()),
+        BotRouterError::Internal(_) => http_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
 
@@ -2769,11 +3036,28 @@ async fn post_conversation_message_handler(
     Json(req): Json<HttpSendMessageReq>,
 ) -> Result<Json<BotMessageSendResult>, HttpFailure> {
     let actor = signed(&state, &headers)?;
-    let target = req
-        .target
-        .or(req.target_agent_id)
-        .or(req.target_job_code)
-        .unwrap_or_default();
+    if let Some(cid) = req
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && ((id == "_new" && req.request_version == Some(2)) || (id != "_new" && cid != id))
+    {
+        return Err(http_err(
+            StatusCode::BAD_REQUEST,
+            "Conflicting conversation ID",
+        ));
+    }
+    let mut selectors = [req.target, req.target_agent_id, req.target_job_code]
+        .into_iter()
+        .flatten();
+    let target = selectors.next().unwrap_or_default();
+    if selectors.any(|s| s.trim() != target.trim()) {
+        return Err(http_err(
+            StatusCode::BAD_REQUEST,
+            "Conflicting target selectors",
+        ));
+    }
     let res = send_bot_message(
         &state,
         BotMessageSendRequest {
@@ -2792,6 +3076,7 @@ async fn post_conversation_message_handler(
             reply_to_message_id: req.reply_to_message_id,
             artifacts: req.artifacts,
             request_key: req.request_key,
+            request_version: req.request_version,
             root_run_id: None,
             task_id: req.task_id,
         },
@@ -2809,10 +3094,13 @@ async fn transition_conversation_status(
     target_status: &'static str,
 ) -> Result<Json<Value>, HttpFailure> {
     let actor = signed(&state, &headers)?;
-    let (_, _, project) = resolve_session_context(&state, &session_id, None, &actor.id, true)
-        .map_err(map_bot_err)?;
+    let (_, _, project) =
+        resolve_session_context(&state, &session_id, None, &actor.id, true).map_err(map_bot_err)?;
     let scope = resolve_caller_scope(&state, &actor.id, None).map_err(map_bot_err)?;
-    let conn = state.departments.database();
+    let mut db = state.departments.database();
+    let conn = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| map_bot_err(storage(e)))?;
     let (dept_id, creator): (String, String) = conn
         .query_row(
             "SELECT department_id, created_by_principal FROM bot_conversations WHERE conversation_id = ?1 AND NULLIF(project_id,'') IS ?2",
@@ -2836,7 +3124,17 @@ async fn transition_conversation_status(
         params![id, target_status, now_ms()],
     )
     .map_err(|e| http_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    drop(conn);
+    if target_status == "closed" {
+        conn.execute("UPDATE bot_deliveries SET status='cancelled',lease_epoch=lease_epoch+1,lease_until_ms=NULL,updated_at_ms=?2
+          WHERE conversation_id=?1 AND status IN ('queued','processing') AND run_id IS NULL
+          AND NOT EXISTS(SELECT 1 FROM task_runs r WHERE r.source='delegation' AND r.request_key='bc_deliv_'||bot_deliveries.delivery_id)",
+          params![id,now_ms()]).map_err(|e|map_bot_err(storage(e)))?;
+        conn.execute("UPDATE task_runs SET state='cancelled',revision=revision+1,updated_at_ms=?2
+          WHERE state='queued' AND run_id IN (SELECT run_id FROM bot_deliveries WHERE conversation_id=?1)",
+          params![id,now_ms()]).map_err(|e|map_bot_err(storage(e)))?;
+    }
+    conn.commit().map_err(|e| map_bot_err(storage(e)))?;
+    drop(db);
     let _ = state.audit_store.record(
         &id,
         &scope.actor_id,
@@ -2846,7 +3144,9 @@ async fn transition_conversation_status(
         &format!("conversation marked {target_status}"),
     );
     state.notify_agent_state_changed("*", &["bot_conversations"]);
-    Ok(Json(json!({ "conversation_id": id, "status": target_status })))
+    Ok(Json(
+        json!({ "conversation_id": id, "status": target_status }),
+    ))
 }
 
 async fn close_conversation_handler(
@@ -2878,39 +3178,44 @@ async fn retry_delivery_handler(
         .map_err(map_bot_err)?;
     let scope = resolve_caller_scope(&state, &actor.id, None).map_err(map_bot_err)?;
     let (dept_id, target_agent_id) = {
-        let conn = state.departments.database();
-        let row: (String, String, String) = conn
-            .query_row(
-                "SELECT c.department_id, d.target_agent_id, d.status
-                 FROM bot_deliveries d
-                 JOIN bot_conversations c ON c.conversation_id = d.conversation_id
-                 WHERE d.delivery_id = ?1 AND NULLIF(c.project_id,'') IS ?2",
-                params![delivery_id,project],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .map_err(|e| http_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .ok_or_else(hidden)?;
+        let mut db = state.departments.database();
+        let failure = |e| map_bot_err(storage(e));
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(failure)?;
+        let row:(String,String,String)=tx.query_row(
+            "SELECT c.department_id,d.target_agent_id,d.caller_principal_id FROM bot_deliveries d
+             JOIN bot_conversations c USING(conversation_id) WHERE d.delivery_id=? AND NULLIF(c.project_id,'') IS ?",
+            params![delivery_id,project],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(failure)?.ok_or_else(hidden)?;
         if !scope.allows_department(&row.0) {
             return Err(hidden());
         }
-        if !matches!(
-            row.2.as_str(),
-            "failed" | "dead_letter" | "needs_human_review" | "expired"
-        ) {
-            return Err(http_err(
-                StatusCode::CONFLICT,
-                format!("Delivery `{delivery_id}` is already `{}`", row.2),
-            ));
+        if row.2 != scope.actor_id && !scope.is_dept_admin(&row.0) {
+            return Err(http_err(StatusCode::FORBIDDEN, "Retry denied"));
         }
-        conn.execute(
-            "UPDATE bot_deliveries
-             SET status = 'queued', attempts = 0, lease_until_ms = NULL,
-                 last_error = NULL, updated_at_ms = ?2
-             WHERE delivery_id = ?1",
-            params![delivery_id, now_ms()],
-        )
-        .map_err(|e| http_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if !retry_allowed_tx(&tx, &delivery_id, &scope).map_err(map_bot_err)? {
+            return Err(http_err(StatusCode::CONFLICT, "delivery_not_retryable"));
+        }
+        tx.execute("INSERT INTO bot_conversation_members(conversation_id,agent_id,job_code,role,joined_at_ms,visible_from_seq)
+            SELECT d.conversation_id,d.target_agent_id,d.target_job_code,'participant',?2,m.seq
+            FROM bot_deliveries d JOIN bot_messages m USING(message_id) WHERE d.delivery_id=?1
+            ON CONFLICT(conversation_id,agent_id) DO NOTHING",params![delivery_id,now_ms()]).map_err(failure)?;
+        // Initially archived targets received no grants. Grant only the original,
+        // still authorized versions after reactivation, inside the retry transaction.
+        for (kind, subject) in [
+            ("agent", "d.target_agent_id"),
+            ("conversation", "d.conversation_id"),
+        ] {
+            tx.execute(&format!("INSERT INTO shared_grants(grant_id,entry_id,version,subject_kind,subject_id,permission,granted_by,created_at_ms)
+                SELECT 'sgr_'||hex(randomblob(12)),a.entry_id,a.version,?2,{subject},'read',d.caller_principal_id,?3
+                FROM bot_deliveries d JOIN message_artifacts a USING(message_id)
+                WHERE d.delivery_id=?1 AND d.last_error='target_bot_archived' AND d.attempts=0
+                AND NOT EXISTS(SELECT 1 FROM shared_grants g WHERE g.subject_kind=?2 AND g.subject_id={subject}
+                    AND g.entry_id=a.entry_id AND g.version=a.version)"),params![delivery_id,kind,now_ms()]).map_err(failure)?;
+        }
+        tx.execute("UPDATE bot_deliveries SET status='queued',lease_epoch=lease_epoch+1,lease_until_ms=NULL,last_error=NULL,updated_at_ms=?
+            WHERE delivery_id=? AND run_id IS NULL",params![now_ms(),delivery_id]).map_err(failure)?;
+        tx.commit().map_err(failure)?;
         (row.0, row.1)
     };
     let _ = state.audit_store.record(
@@ -2922,7 +3227,9 @@ async fn retry_delivery_handler(
         "requeued bot delivery for execution",
     );
     state.notify_agent_state_changed(&target_agent_id, &["bot_conversations"]);
-    Ok(Json(json!({ "delivery_id": delivery_id, "status": "queued" })))
+    Ok(Json(
+        json!({ "delivery_id": delivery_id, "status": "queued" }),
+    ))
 }
 
 async fn get_collab_policies_handler(
@@ -3244,7 +3551,10 @@ pub fn routes() -> Router<Arc<GatewayState>> {
             get(get_collab_policies_handler).put(put_collab_policies_handler),
         )
         .route("/api/shared-artifacts", get(list_shared_handler))
-        .route("/api/shared-artifacts/publish", post(publish_shared_handler))
+        .route(
+            "/api/shared-artifacts/publish",
+            post(publish_shared_handler),
+        )
         .route(
             "/api/shared-artifacts/{entry_id}/versions/{version}",
             get(read_shared_version_handler),

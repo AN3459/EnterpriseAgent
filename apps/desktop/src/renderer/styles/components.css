@@ -6697,7 +6697,16 @@ code,
   font-size: 12px;
 }
 
+.sand-collab-facts {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+
 .sand-collab-receipt {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   justify-content: space-between;

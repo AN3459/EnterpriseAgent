@@ -137,3 +137,5 @@ CREATE TABLE IF NOT EXISTS task_action_receipts(
  run_id TEXT NOT NULL, receipt_digest TEXT, updated_at_ms INTEGER NOT NULL,
  PRIMARY KEY(session_id,business_task_id,action_key)
 );
+
+CREATE INDEX IF NOT EXISTS inbox_source_key ON task_runs(request_key) WHERE source='delegation';

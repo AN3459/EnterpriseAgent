@@ -2964,6 +2964,16 @@ pub struct BotConversationMessageView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotDeliveryReceiptView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_state: Option<RunState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_retry: Option<bool>,
     pub delivery_id: String,
     pub message_id: String,
     pub conversation_id: String,

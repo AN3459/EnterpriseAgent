@@ -2042,6 +2042,11 @@ export interface BotConversationMessageView {
 }
 
 export interface BotDeliveryReceiptView {
+  run_state?: string;
+  run_revision?: number;
+  verification_status?: string;
+  reason_code?: string;
+  can_retry?: boolean;
   delivery_id: string;
   message_id: string;
   conversation_id: string;

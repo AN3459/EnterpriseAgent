@@ -4,6 +4,8 @@
 英文同步版：[en/LOCAL_MODEL_MULTI_AGENT_GOVERNANCE_DEV_GUIDE.md](en/LOCAL_MODEL_MULTI_AGENT_GOVERNANCE_DEV_GUIDE.md)。  
 状态：**待实施开发规范**。当前线上生效行为仍以 [系统关键设计](SYSTEM_DESIGN.md) 与基线代码为准；每个批次实际改变运行行为时，须在同一提交同步更新 `SYSTEM_DESIGN.md`、实现代码与回归测试。
 
+**第一批实施说明**（`1A-01..03`、`1B-01..04`、`1C-01..04`）。第 2.1 节替代早期协作指南 §7.2 中同键异内容一律冲突的描述。服务端通过 `bot_message_requests_v2` 与 `bot_delivery_projection_v1` 声明能力。历史员工来源 `human` 与 `principal` 均只回复原线程。已有线程的 v1 请求保留旧回执语义，首发及任一端为 v2 的请求严格比对摘要。未记录来源的历史首发不跨线程猜配。只有尚未启动且通过复核的队列行可恢复，不能重新创建已受理的收件任务。回归见 [bot_delivery_reconciliation](../../crates/ea-gateway/tests/bot_delivery_reconciliation.rs)。
+
 ---
 
 ## 0. 核心部署前提与架构约束

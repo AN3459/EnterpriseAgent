@@ -19,6 +19,7 @@
 | 模型与上下文 | [上下文规划](../../crates/ea-core/src/context_planner.rs)、[调度器](../../crates/ea-llm/src/scheduler.rs) | 根据可用窗口按需召回，保留输出空间。区分单次输出、整个任务预算和摘要开销。旧版工具和静态提示词有字节兼容约定，实时事实与策略放入动态上下文。 |
 | 人设、长期记忆与技能 | [文档接口](../../crates/ea-gateway/src/soul_memory_docs.rs)、[MemoryStore](../../crates/ea-extensions/src/memory.rs) | SOUL.md 表达人设与职责，MEMORY.md 表达长期偏好和受控事实，Skill 提供可复用流程。学到偏好不代表获准执行动作、修改权限或创建例程。 |
 | Bot 协作和共享文件 | [协作与沙盒指南](BOT_CONVERSATIONS_SHARED_ARTIFACTS_AND_SANDBOXED_GIT_DEV_GUIDE.md)、[GitRelay](../../crates/ea-sandbox/src/git_relay.rs)、[研发门禁指南](RD_PIPELINE_SHARED_SPECS_AND_GITEA_PR_GATES_DEV_GUIDE.md) | 显式交接任务和经授权的产物。文件路径、群聊和委派消息不授予其他 Bot 访问私人记录或宿主机任意路径的权限。受管 Git 代理无条件拦截向受保护引用（`main`、`master`、`release/*`、`hotfix/*`、`refs/tags/*`）的推送及远端引用删除，不受单次推送审批绕过。外部 Gitea Webhook 入口（`POST /api/webhooks/gitea/{department_id}`）强制校验常量时间 HMAC-SHA256 签名与投递 ID 幂等去重，受保护分支推送不触发可变研发门禁；合并放行（`ready_for_merge`）须同时具备独立 `@qa-verifier` 与 `@secops` 的账本工具执行实证，模型纯文本自证降级为 `needs_review`。 |
+| 协作消息与投递 | [消息事务](../../crates/ea-gateway/src/bot_conversations.rs)、[投递对账](../../crates/ea-gateway/src/bot_delivery_projection.rs)、[回归](../../crates/ea-gateway/tests/bot_delivery_reconciliation.rs) | 回复按同线程原投递核对调用人、收件人和成员可见起点，深度加一。只回原发送者，停用岗位转人工，员工来源仅在原线程持久化。Bot 读取消息、附件和回执均受 `visible_from_seq` 限制。带键首发原子登记 `_new` 与线程两种作用域，首发及 v2 异内容返回 409，已知线程 v1 保留原回执语义。受理时原子绑定投递、运行与队列。投递完成、运行状态与独立验证分别展示，监听超时不重派，只有确认未受理且仍有权重试的传输故障或已恢复的原目标可重投。旧记录仅按唯一可信来源补链，禁止猜配。 |
 | 客户端 | [桌面运行时](../../apps/desktop/src/renderer/app-runtime/index.ts)、[文档组件](../../apps/desktop/src/renderer/components/bot-brain-docs.tsx) | 缓存按账号、Bot 和会话隔离。状态变更广播只传失效信息，正文由客户端按权限重新获取。回执与重连回放都指向同一条事实。 |
 
 ## 3. Bot 类型与记忆权限
@@ -65,5 +66,7 @@
 - **回归入口**。[文档与群聊](../../crates/ea-gateway/tests/group_boro_and_brain_docs.rs) 覆盖角色、自动更新、版本冲突、忘记和禁止个人发布。[导入与审核](../../crates/ea-gateway/tests/soul_memory.rs) 覆盖导入、隔离和摘要。[桌面文档](../../apps/desktop/src/renderer/__tests__/settings-and-permission-layout.test.tsx) 覆盖刷新、保存和冲突时的草稿保护。
 
 ## 5. 已替代的历史约定
+
+[早期协作指南 §7.2](BOT_CONVERSATIONS_SHARED_ARTIFACTS_AND_SANDBOXED_GIT_DEV_GUIDE.md#72-可靠投递) 中对同键异内容一律冲突的描述由第 2 节的首发与线程分级规则替代。原先按最早加入者推断回复目标、按轮次广播判定投递成功及重启时重新排队全部在途投递的实现已废止。回归编号为 `1A-01..03`、`1B-01..04`、`1C-01..04`。
 
 [早期记忆指南](SOUL_AND_MEMORY_DEV_GUIDE.md) 中的个人 Bot 转团队 Bot、记忆迁移、压缩前自动沉淀和 [群聊指南](GROUP_BORO_AND_SOUL_MEMORY_CARDS_DEV_GUIDE.md) 中按单 Bot Owner 或 Manager 身份授予团队记忆写权限的约定已经废止。历史报告里要求特定口令的团队教学规则已由第 3.1 节替代；早期默认预置的两个示例 Team Bot（`@sec-fixer`、`@release-steward`）已由第 3.2 节五大标准研发岗位替代。开发和验收以本文的权限矩阵与当前测试为准。

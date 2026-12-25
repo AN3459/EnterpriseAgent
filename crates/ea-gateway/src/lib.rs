@@ -46,6 +46,7 @@ pub mod workspace_provisioner;
 mod knowledge;
 mod artifacts;
 pub mod bot_conversations;
+mod bot_delivery_projection;
 use workspace_resolver::WorkspaceResolver;
 mod authz;
 mod identities;
@@ -303,9 +304,6 @@ impl GatewayState {
     /// Starts the background Cron/Interval routine loop, connects enabled MCP servers,
     /// and watches `data_dir` via `xai-fsnotify` for `SOUL.md` / `MEMORY.md` / `SKILL.md` hot reloads.
     pub fn start_background_services(self: &Arc<Self>) {
-        let recovery=self.clone();
-        tokio::spawn(async move { if recovery.recover_runs().await.is_err() {tracing::error!("Run recovery unavailable");} });
-        let _ = crate::bot_conversations::recover_bot_deliveries_on_startup(self);
         let outbox_recovery = self.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -318,6 +316,10 @@ impl GatewayState {
         desktop_native::start_health_loop(self);
         let bot_inbox = self.clone();
         tokio::spawn(async move {
+            while let Err(error) = bot_inbox.recover_runs().await {
+                tracing::error!(%error, "Run recovery unavailable");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -3152,7 +3154,7 @@ async fn capabilities_handler(
         "protocol_version": 2, "minimum_client_version": minimum,
         "negotiated_version": version.min(2),
         "continuous_chat_v1": true,
-        "protocol_features": ["continuous_chat_v1", "desktop_v1", "task_progress_v1", "memory_isolation_v1"],
+        "protocol_features": ["continuous_chat_v1", "desktop_v1", "task_progress_v1", "memory_isolation_v1", "bot_message_requests_v2", "bot_delivery_projection_v1"],
         "capabilities": state.agent_store.compute_capabilities(&caller),
         "features": cfg.enterprise,
         "primary_leader_agent_id":primary_leader,

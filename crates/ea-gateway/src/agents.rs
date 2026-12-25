@@ -464,7 +464,7 @@ impl AgentStore {
         Ok(())
     }
 
-    fn row_to_principal(row: &rusqlite::Row<'_>) -> rusqlite::Result<PrincipalRecord> {
+    pub(crate) fn row_to_principal(row: &rusqlite::Row<'_>) -> rusqlite::Result<PrincipalRecord> {
         let role_str: String = row.get(8)?;
         Ok(PrincipalRecord {
             id: row.get(0)?,

@@ -18,6 +18,8 @@ import { setActiveLocale } from '../i18n/index.js';
 import { enUS } from '../../shared/i18n/locales/en-US.js';
 import { zhCN } from '../../shared/i18n/locales/zh-CN.js';
 import { jaJP } from '../../shared/i18n/locales/ja-JP.js';
+import { BotDeliveryReceipt, receiptLabel } from '../components/bot-delivery-receipt.js';
+import { t } from '../i18n/index.js';
 import { BotDetailsPane } from '../views/bot-details-pane.js';
 import { AdminConsolePanel } from '../views/modals/admin-console-panel.js';
 
@@ -167,6 +169,7 @@ const SAMPLE_DETAIL: BotConversationDetailView = {
       attempts: 1,
       max_attempts: 3,
       lease_epoch: 1,
+      can_retry: true,
       last_error: 'target_bot_archived',
       created_at_ms: 10,
       updated_at_ms: 20,
@@ -470,6 +473,18 @@ it('BotDetailsPane renders collab threads, delivery retry, shared preview, and r
   });
   expect(revokeSpy).toHaveBeenCalledWith('shr_spec_1', { reason: 'revoked in UI', session_id: 'sess_stage_e_1' });
 
+  // A late refresh cannot resurrect a receipt after a newer denial.
+  let finish!: (v: BotConversationDetailView) => void;
+  const delayed = new Promise<BotConversationDetailView>((resolve) => { finish = resolve; });
+  vi.spyOn(runtime, 'getBotConversation')
+    .mockImplementationOnce(() => delayed)
+    .mockRejectedValueOnce(new Error('403'));
+  const refresh = host.querySelector<HTMLButtonElement>('[data-testid="bot-collab-refresh-btn"]')!;
+  await act(async () => refresh.click());
+  await act(async () => refresh.click());
+  await act(async () => finish(SAMPLE_DETAIL));
+  expect(host.querySelector('[data-testid="bot-collab-detail-bconv_ea142"]')).toBeNull();
+
   await act(async () => root.unmount());
 });
 
@@ -491,4 +506,27 @@ it('compares versions without dropping blank lines or duplicating common context
   expect(lineChanges('a\n\nb','a\nx\nb')).toEqual(['- ', '+ x']);
   expect(lineChanges('a','a\n')).toEqual(['+ ']);
   expect(lineChanges('a','a')).toEqual([]);
+});
+
+it('keeps delivery, execution and verification distinct and requires affirmative retry authority', async () => {
+  stubDesktopGlobals();
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  for (const [locale, bundle] of [['en-US', enUS], ['ja-JP', jaJP], ['zh-CN', zhCN]] as const) {
+    for (const can_retry of [undefined, false]) {
+      await act(async () => {
+        setActiveLocale(locale);
+        root.render(<BotDeliveryReceipt busy={false} onRetry={vi.fn()} receipt={{
+          ...SAMPLE_DETAIL.deliveries[0], status: 'completed', run_state: 'needs_review',
+          verification_status: 'needs_review', reason_code: 'missing_verification', can_retry,
+        }} />);
+      });
+      expect(host.querySelector('button')).toBeNull();
+      expect(host.textContent).toContain(bundle.botCollab.receipt_completed);
+      expect(host.textContent).toContain(bundle.botCollab.receipt_missing_verification);
+      expect(receiptLabel(t, 'internal_only')).toBe(bundle.botCollab.receipt_unknown);
+    }
+  }
+  await act(async () => root.unmount());
+  setActiveLocale('en-US');
 });

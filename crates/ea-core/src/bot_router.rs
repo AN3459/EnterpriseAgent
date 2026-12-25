@@ -93,6 +93,8 @@ pub struct BotMessageSendRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_version: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
@@ -100,6 +102,8 @@ pub struct BotMessageSendRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotMessageSendResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_kind: Option<String>,
     pub conversation_id: String,
     pub message_id: String,
     pub seq: i64,
@@ -124,6 +128,8 @@ pub struct BotMessageReplyRequest {
     pub artifacts: Vec<SharedArtifactRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_version: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_run_id: Option<String>,
 }
@@ -228,6 +234,8 @@ pub struct BotTranscriptEntry {
 #[derive(Debug, Error, Clone, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "PascalCase")]
 pub enum BotRouterError {
+    #[error("{reason_code}")]
+    Conflict { reason_code: String },
     #[error("QuotaExceeded ({kind}): {detail} (current={current}, limit={limit})")]
     QuotaExceeded {
         kind: String,
@@ -252,6 +260,9 @@ pub enum BotRouterError {
 impl BotRouterError {
     pub fn to_tool_error_json(&self) -> String {
         match self {
+            Self::Conflict { reason_code } => serde_json::json!({
+                "error": "Conflict", "reason_code":reason_code
+            }).to_string(),
             Self::QuotaExceeded {
                 kind,
                 current,

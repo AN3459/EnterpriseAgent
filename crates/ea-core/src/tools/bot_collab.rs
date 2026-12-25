@@ -247,6 +247,7 @@ pub(crate) async fn execute_bot_tool(
                     .and_then(|v| v.as_str())
                     .map(ToString::to_string),
                 artifacts,
+                request_version: args.get("request_key").and_then(|v| v.as_str()).map(|_| 2),
                 request_key: args
                     .get("request_key")
                     .and_then(|v| v.as_str())
@@ -265,7 +266,7 @@ pub(crate) async fn execute_bot_tool(
                     serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string()),
                     false,
                 ),
-                Err(e) => (e.to_tool_error_json(), false),
+                Err(e) => (e.to_tool_error_json(), true),
             }
         }
         "bot_message_reply" => {
@@ -306,6 +307,7 @@ pub(crate) async fn execute_bot_tool(
                 kind,
                 body,
                 artifacts,
+                request_version: args.get("request_key").and_then(|v| v.as_str()).map(|_| 2),
                 request_key: args
                     .get("request_key")
                     .and_then(|v| v.as_str())
@@ -317,7 +319,7 @@ pub(crate) async fn execute_bot_tool(
                     serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string()),
                     false,
                 ),
-                Err(e) => (e.to_tool_error_json(), false),
+                Err(e) => (e.to_tool_error_json(), true),
             }
         }
         "bot_thread_read" => {

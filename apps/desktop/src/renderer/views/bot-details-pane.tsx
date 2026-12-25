@@ -39,6 +39,7 @@ import {
   useSidebarState,
 } from '../app-runtime/index.js';
 import { GitRequests, PublishShared, SharedDiff } from '../components/delivery-controls.js';
+import { BotDeliveryReceipt, receiptLabel } from '../components/bot-delivery-receipt.js';
 import { RdPipelineBoard } from '../components/rd-pipeline-board.js';
 import { canApproveAgentAction, canConfigureSystem, canManageTeamBot } from '../bot-config-navigation/index.js';
 import {
@@ -126,7 +127,30 @@ export const BotDetailsPane: React.FC = () => {
   const [dispatchPreview, setDispatchPreview] = useState<DepartmentDispatchPreview | null>(null);
   const [dispatchBusy, setDispatchBusy] = useState(false);
 
+  const panelVersion = React.useRef(0);
+  const detailVersion = React.useRef(0);
+  const scopeKey = JSON.stringify([
+    state.authSession?.principal.id, state.selectedAgentId, state.selectedSessionId,
+    state.sessions.find((s) => s.session_id === state.selectedSessionId)?.project_id,
+    state.departments.find((d) => d.bots.some((b) => b.agent_id === state.selectedAgentId))?.id,
+  ]);
+  const liveScope = React.useRef(scopeKey);
+  React.useLayoutEffect(() => {
+    liveScope.current = scopeKey;
+    panelVersion.current++;
+    detailVersion.current++;
+    setSelectedCollabId(null);
+    setSelectedCollabDetail(null);
+    setSharedPreview(null);
+    setCollabThreads([]);
+    setSharedDeliverables([]);
+    setCollabBusy(false);
+  }, [scopeKey]);
+
   const loadAgentPanels = async () => {
+    if (scopeKey !== liveScope.current) return;
+    const version = ++panelVersion.current;
+    const detail = detailVersion.current;
     const agentId = state.selectedAgentId;
     const sessionId = state.selectedSessionId;
     if (!agentId) {
@@ -202,6 +226,7 @@ export const BotDetailsPane: React.FC = () => {
         ? runtime.listSessionKnowledgeReviews?.(sessionId).catch(() => []) ?? Promise.resolve([])
         : Promise.resolve([]),
     ]);
+    if (version !== panelVersion.current) return;
     setTaskThreads(tasks);
     setPendingReviews(reviews);
     setSharedArtifacts(artifacts);
@@ -212,9 +237,14 @@ export const BotDetailsPane: React.FC = () => {
     setSharedDeliverables(sharedList ?? []);
     setKnowledgeEntries(foundKnowledge ?? []);
     setKnowledgeReviews(pendingKnowledge ?? []);
-    if (selectedCollabId) {
-      const detail = await runtime.getBotConversation?.(selectedCollabId, sessionId ?? undefined).catch(() => null);
-      if (detail) setSelectedCollabDetail(detail);
+    if (selectedCollabId && detail === detailVersion.current) {
+      const available = convs?.some((conv) => conv.conversation_id === selectedCollabId);
+      const refreshed = available
+        ? await runtime.getBotConversation?.(selectedCollabId, sessionId ?? undefined).catch(() => null)
+        : null;
+      if (version !== panelVersion.current || detail !== detailVersion.current) return;
+      setSelectedCollabDetail(refreshed ?? null);
+      if (!refreshed) setSharedPreview(null);
     }
     const matchingProjects = (deptProjs ?? EMPTY_PROJECTS).filter(
       (p) => p.allowed_bots.length === 0 || p.allowed_bots.includes(agentId),
@@ -251,7 +281,7 @@ export const BotDetailsPane: React.FC = () => {
     const timer = window.setInterval(() => void loadAgentPanels(), 10_000);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.selectedAgentId, state.selectedSessionId, state.authSession?.principal.id, state.stateRevisions.tasks, state.stateRevisions.reviews, state.stateRevisions.artifacts, state.stateRevisions.routines, state.stateRevisions.byAgent[state.selectedAgentId ?? '']]);
+  }, [scopeKey, selectedCollabId, state.stateRevisions.byAgent['*'], state.stateRevisions.tasks, state.stateRevisions.reviews, state.stateRevisions.artifacts, state.stateRevisions.routines, state.stateRevisions.byAgent[state.selectedAgentId ?? '']]);
 
   const selectedAgent = state.agents.find((agent) => agent.id === state.selectedAgentId)
     ?? resolvePrimaryBoroAgent(state.agents);
@@ -1642,12 +1672,11 @@ export const BotDetailsPane: React.FC = () => {
                     data-active={selectedCollabId === conv.conversation_id ? 'true' : 'false'}
                     data-testid={`bot-collab-thread-${conv.conversation_id}`}
                     onClick={() => {
-                      setSelectedCollabId(conv.conversation_id);
-                      setCollabBusy(true);
-                      void runtime
-                        .getBotConversation?.(conv.conversation_id, activeSession?.session_id)
-                        .then((d) => setSelectedCollabDetail(d ?? null))
-                        .finally(() => setCollabBusy(false));
+                      detailVersion.current++;
+                      setSelectedCollabDetail(null);
+                      setSharedPreview(null);
+                      if (selectedCollabId === conv.conversation_id) void loadAgentPanels();
+                      else setSelectedCollabId(conv.conversation_id);
                     }}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
@@ -1731,7 +1760,7 @@ export const BotDetailsPane: React.FC = () => {
                       <strong>
                         #{m.seq} {m.sender_job_code}
                       </strong>{' '}
-                      <span>({m.kind})</span>
+                      <span>({receiptLabel(t, m.kind)})</span>
                     </div>
                     <div>{m.body}</div>
                     {m.artifacts.length > 0 && (
@@ -1748,7 +1777,7 @@ export const BotDetailsPane: React.FC = () => {
                                   a.version,
                                   selectedCollabDetail.conversation.conversation_id, activeSession?.session_id,
                                 )
-                                .then((res) => setSharedPreview(res ?? null));
+                                .then((res) => { if (scopeKey === liveScope.current) setSharedPreview(res ?? null); });
                             }}
                           >
                             {a.path} (
@@ -1757,50 +1786,22 @@ export const BotDetailsPane: React.FC = () => {
                         ))}
                       </div>
                     )}
+                    {selectedCollabDetail.deliveries.filter((d) => d.message_id === m.message_id).map((d) => (
+                      <BotDeliveryReceipt
+                        key={d.delivery_id}
+                        receipt={d}
+                        busy={collabBusy}
+                        onRetry={(id) => {
+                          setCollabBusy(true);
+                          void runtime.retryBotDelivery(id, activeSession?.session_id)
+                            .catch(() => null)
+                            .then(() => loadAgentPanels())
+                            .finally(() => setCollabBusy(false));
+                        }}
+                      />
+                    ))}
                   </div>
                 ))}
-                {selectedCollabDetail.deliveries.length > 0 && (
-                  <>
-                    <strong>{t('botCollab.deliveriesHeading')}</strong>
-                    {selectedCollabDetail.deliveries.map((d) => (
-                      <div
-                        key={d.delivery_id}
-                        className="sand-collab-receipt"
-                        data-testid={`bot-collab-delivery-${d.delivery_id}`}
-                      >
-                        <span>
-                          {d.target_job_code} ·{' '}
-                          {t('botCollab.deliveryStatusLabel', { status: d.status })} ·{' '}
-                          {t('botCollab.attemptsLabel', {
-                            attempts: String(d.attempts),
-                            max: String(d.max_attempts),
-                          })}
-                        </span>
-                        {(d.status === 'failed' ||
-                          d.status === 'dead_letter' ||
-                          d.status === 'needs_human_review' ||
-                          d.status === 'expired') && (
-                          <button
-                            type="button"
-                            className="sand-btn"
-                            data-size="sm"
-                            data-testid={`bot-collab-retry-${d.delivery_id}`}
-                            disabled={collabBusy}
-                            onClick={() => {
-                              setCollabBusy(true);
-                              void runtime
-                                .retryBotDelivery?.(d.delivery_id, activeSession?.session_id)
-                                .then(() => loadAgentPanels())
-                                .finally(() => setCollabBusy(false));
-                            }}
-                          >
-                            {t('botCollab.retryDeliveryBtn')}
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                  </>
-                )}
               </div>
             )}
           </div>
@@ -1813,7 +1814,7 @@ export const BotDetailsPane: React.FC = () => {
             isSystemAdmin={isSysAdmin}
             canManageDepartment={Boolean(activeBotDepartment?.can_manage || canTuneTeamBot)}
             revisionTrigger={`${state.stateRevisions.artifacts}:${state.stateRevisions.workflows}:${state.stateRevisions.work}`}
-            onPreviewShared={(res) => setSharedPreview(res)}
+            onPreviewShared={(res) => { if (scopeKey === liveScope.current) setSharedPreview(res); }}
             onReloadPanels={loadAgentPanels}
           />
 
@@ -1852,7 +1853,7 @@ export const BotDetailsPane: React.FC = () => {
                           setCollabBusy(true);
                           void runtime
                             .readSharedArtifactVersion?.(entry.entry_id, entry.latest_version, undefined, activeSession?.session_id)
-                            .then((res) => setSharedPreview(res ?? null))
+                            .then((res) => { if (scopeKey === liveScope.current) setSharedPreview(res ?? null); })
                             .finally(() => setCollabBusy(false));
                         }}
                       >
