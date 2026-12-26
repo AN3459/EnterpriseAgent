@@ -9,6 +9,7 @@
  * - Floating Scroll-to-Bottom CTA (`sand-scroll-bottom-btn`)
  * - Unified Grok Bot `<ChatComposer />` with `+` picker, paste capture, staged tray, `@mention` popover
  */
+import { GroupActivity } from '../components/group-activity.js';
 import { DesktopHistory } from '../components/desktop-controls.js';
 import { formatRoutineFinishedBody, formatTeamBotDuplicateReply } from '../../shared/i18n/notification-copy.js';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -1601,16 +1602,7 @@ export const TranscriptStage: React.FC = () => {
 
       {isGroupRoom && (transcript?.groupActiveMembers.length ?? 0) > 0 && (
         <div className="sand-group-activity-dock">
-          <div className="sand-group-activity-bar" aria-live="polite">
-            <span className="sand-ephemeral-dot" />
-            <div className="sand-group-activity-list">
-              {transcript?.groupActiveMembers.map((act) => (
-                <span key={act.agent_id} className="sand-group-activity-chip">
-                  @{act.handle} · {act.detail || act.status}
-                </span>
-              ))}
-            </div>
-          </div>
+          <GroupActivity members={transcript?.groupActiveMembers ?? []} />
         </div>
       )}
 

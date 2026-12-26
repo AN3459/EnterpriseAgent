@@ -456,11 +456,12 @@ fn spawn_agent_call(ctx: &Rc<RefCell<Ctx>>, opts: AgentOpts) -> ScriptResult<Dyn
     if is_live {
         reserve_agent_calls(ctx, 1)?;
     }
+    let seq = ctx.borrow().seq;
     let value = match host_call(
         ctx,
         "spawn_agent",
         payload,
-        |reply| WorkflowHostRequest::SpawnAgent { opts, reply },
+        |reply| WorkflowHostRequest::SpawnAgent { seq, opts, reply },
         |result| serde_json::to_value(result).unwrap_or(serde_json::Value::Null),
     ) {
         Ok(value) => value,
@@ -565,6 +566,7 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
                         if c.borrow()
                             .host_tx
                             .send(WorkflowHostRequest::SpawnAgent {
+                                seq,
                                 opts,
                                 reply: reply_tx,
                             })
@@ -1566,7 +1568,7 @@ mod tests {
     fn parallel_preserves_order_and_nulls_failures() {
         let (tx, rx) = mpsc::unbounded_channel();
         let host = spawn_mock_host(rx, |req| {
-            if let WorkflowHostRequest::SpawnAgent { opts, reply } = req {
+            if let WorkflowHostRequest::SpawnAgent { opts, reply, .. } = req {
                 if opts.prompt.contains("fail") {
                     let _ = reply.send(Err(HostError::Failed("boom".into())));
                 } else {

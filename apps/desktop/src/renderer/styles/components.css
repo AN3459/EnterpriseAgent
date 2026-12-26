@@ -2634,6 +2634,18 @@ code,
   gap: 6px;
 }
 
+.sand-group-activity-chip[data-role] {
+  padding: 2px 8px;
+  border-radius: var(--sand-radius-lg);
+  border: 1px solid var(--sand-border-secondary-translucent);
+  overflow-wrap: anywhere;
+}
+
+.sand-group-activity-chip[data-role='primary'] {
+  background: var(--sand-bg-secondary-active);
+  font-weight: 600;
+}
+
 .sand-group-activity-chip {
   font-family: var(--sand-font-mono);
   font-size: 11px;

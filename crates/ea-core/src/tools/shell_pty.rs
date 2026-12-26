@@ -247,6 +247,18 @@ pub(crate) async fn execute_run_shell(
         }
     }
 
+    // Commands can wrap builds in arbitrary scripts. Bound all gate shells.
+    let _slot = if let Some(slots) =
+        ea_llm::Run::current().and_then(|run| run.heavy_test_runner_semaphore)
+    {
+        tokio::select! {
+            biased;
+            _=env.cancel.cancelled()=>return ("Tool execution failed: cancelled".into(),false),
+            slot=slots.acquire_owned()=>Some(slot.expect("host build slots stay open"))
+        }
+    } else {
+        None
+    };
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<(String, String)>();
     let emit_clone = env.emit.clone();
     let cid = call.id.clone();
@@ -278,6 +290,7 @@ pub(crate) async fn execute_run_shell(
     if let Err(reason) = super::begin_effect() {
         return (format!("BLOCKED: {reason}"), false);
     }
+    let started = std::time::Instant::now();
     let res = run_sandboxed_shell_with_git(
         req,
         env.egress.as_deref(),
@@ -286,6 +299,10 @@ pub(crate) async fn execute_run_shell(
         git,
     )
     .await;
+    if let Some(run) = ea_llm::Run::current() {
+        run.record_tool_time(started.elapsed());
+    }
+    drop(_slot);
     drop(_raw_guard);
     let _ = pump.await;
 

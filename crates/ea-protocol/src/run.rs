@@ -102,6 +102,10 @@ pub struct ToolEvidence {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunEvidence {
+    pub pool_wait_ms: u64,
+    pub llm_decode_ms: u64,
+    pub tool_io_ms: u64,
+    pub reasoning_tokens: u64,
     pub turn_finished: bool,
     pub verified: bool,
     pub truncated: bool,

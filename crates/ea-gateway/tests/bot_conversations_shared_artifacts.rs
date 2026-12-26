@@ -788,6 +788,8 @@ async fn stage_e_headless_service_trigger_and_no_alice_fallback() {
     let sent = state
         .bot_router
         .send_bot_message(ea_core::bot_router::BotMessageSendRequest {
+            dispute_kind: None,
+            payload_ref: None,
             sender_session_id: String::new(),
             sender_agent_id: Some(dev_id.clone()),
             sender_attempt_id: "att_svc_1".into(),
@@ -831,6 +833,8 @@ async fn stage_e_headless_service_trigger_and_no_alice_fallback() {
     let blocked = state
         .bot_router
         .send_bot_message(ea_core::bot_router::BotMessageSendRequest {
+            dispute_kind: None,
+            payload_ref: None,
             sender_session_id: String::new(),
             sender_agent_id: Some(dev_id),
             sender_attempt_id: "att_svc_2".into(),

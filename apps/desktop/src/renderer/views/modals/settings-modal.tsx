@@ -243,6 +243,7 @@ export const SettingsModal: React.FC<{ initialSection?: SettingsSectionId }> = (
         },
         inference: {
           max_in_flight: Math.max(1, Number(maxInFlight) || 2),
+          max_heavy_test_runners: cfg?.inference?.max_heavy_test_runners ?? 1,
           max_heavy_tasks_per_user: cfg?.inference?.max_heavy_tasks_per_user ?? 2,
           max_subagents_per_task: cfg?.inference?.max_subagents_per_task ?? 2,
           interactive_context_tokens: cfg?.inference?.interactive_context_tokens ?? 16384,

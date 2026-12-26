@@ -118,6 +118,7 @@ pub struct GatewayState {
     pub team_bot_queues: Arc<team_bot_queue::TeamBotWorkCoordinator>,
     pub(crate) session_hubs: DashMap<String, Arc<continuous_chat::ContinuousSessionHub>>,
     pub llm: Arc<dyn LlmClient>,
+    pub heavy_test_runner_semaphore: Arc<tokio::sync::Semaphore>,
     pub inference_scheduler: Arc<ea_llm::scheduler::ScheduledLlmClient>,
     pub bot_router: Arc<GatewayBotRouter>,
     /// Tracks active and unmerged sessions per Git repo + per-repo `RawDirWriteLock` mutexes.
@@ -218,6 +219,7 @@ impl GatewayState {
         let shell_sandbox = ea_sandbox::shell_sandbox_status();
         validate_policy(&config)?;
         validate_enterprise_runtime(&config, auth_token.as_deref(), shell_sandbox)?;
+        let heavy_test_runner_semaphore=Arc::new(tokio::sync::Semaphore::new(config.inference.max_heavy_test_runners.clamp(1,4) as usize));
         let inference_scheduler = Arc::new(ea_llm::scheduler::ScheduledLlmClient::new(llm,config.inference.clone()));
         let db_path = data_dir.join("enterprise_agent.db");
         let session_store = Arc::new(SessionStore::open(&db_path)?);
@@ -277,6 +279,7 @@ impl GatewayState {
             session_hubs: DashMap::new(),
             llm: inference_scheduler.clone(),
             inference_scheduler,
+            heavy_test_runner_semaphore,
             bot_router: Arc::new(GatewayBotRouter::new(weak.clone())),
             repo_ledger: Arc::new(RepoTaskLedger::new()),
             group_pending_approvals: DashMap::new(),
@@ -757,6 +760,7 @@ impl GatewayState {
                 "shared_list",
                 "run_shell",
                 "scan_oss_vulnerabilities",
+                "bot_message_send",
             ];
             let mut pins = resolved_tools
                 .pinned_tool_ids
@@ -1798,6 +1802,37 @@ impl GatewayState {
                         duplicate_event: None,
                     });
                 }
+            } else if request_id.starts_with("spec_cr_")
+                && !matches!(response,ea_protocol::UserQuestionResponse::Submitted{answers}
+                if answers.get("spec_ambiguity").is_some_and(|a| !a.selected_labels.iter().any(|s|s=="Keep paused")
+                && (a.selected_labels.iter().any(|s|s=="Clarify and revise") || a.custom_text.as_ref().is_some_and(|s|!s.trim().is_empty()))))
+            {
+                if handle
+                    .find_unresolved_question_from_rollout(request_id)
+                    .is_none()
+                {
+                    return Err(reject(
+                        StatusCode::CONFLICT,
+                        "question_already_resolved",
+                        "Question unavailable".into(),
+                    ));
+                }
+                handle.emit_event_msg(ea_protocol::EventMsg::UserQuestionResolved {
+                    request_id: request_id.clone(),
+                    response: response.clone(),
+                    answered_by: answered_by.clone(),
+                });
+                return Ok(SubmissionReceipt {
+                    accepted: true,
+                    client_turn_id: client_id_hint,
+                    session_id: meta.session_id,
+                    server_seq: None,
+                    state: None,
+                    run_id: None,
+                    reason_code: None,
+                    is_duplicate: false,
+                    duplicate_event: None,
+                });
             } else if handle.has_pending_question(request_id) {
                 handle.submit(sub).map_err(|e| {
                     reject(

@@ -142,6 +142,10 @@ impl ExecutionStore {
         AND q.lease_owner=?8 AND q.lease_until>?4 AND r.deadline>?4",
         params![notice.approval_id,digest,scope_digest,now,notice.session_id,agent.id,meta.caller_id,self.owner,category_str,redacted_summary,baseline,reconstructible_json])?;
         anyhow::ensure!(count == 1, "No live execution for approval");
+        if crate::collaboration::progress::approval(&tx, &notice.approval_id, now)? {
+            tx.commit()?;
+            anyhow::bail!("approval_storm_throttled")
+        }
         tx.execute("UPDATE task_runs SET state='waiting_approval',revision=revision+1,updated_at_ms=?
         WHERE state='running' AND run_id=(SELECT run_id FROM approval_requests WHERE approval_id=?)",params![now,notice.approval_id])?;
         tx.commit()?;

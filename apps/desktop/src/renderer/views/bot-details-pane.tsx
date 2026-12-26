@@ -1052,7 +1052,7 @@ export const BotDetailsPane: React.FC = () => {
                 <CardItem
                   key={member.agent_id}
                   title={`${member.name} (@${member.handle})`}
-                  description={`${member.status}${member.detail ? ` · ${member.detail}` : ''}`}
+                  description={member.role ? t(member.role === 'primary' ? 'details.primaryActor' : 'details.advisoryReadonly') : `${member.status}${member.detail ? ` · ${member.detail}` : ''}`}
                   trailing={
                     <button
                       type="button"

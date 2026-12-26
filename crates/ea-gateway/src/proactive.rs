@@ -1455,3 +1455,70 @@ pub fn routes() -> Router<Arc<GatewayState>> {
             post(respond_proactive_handler),
         )
 }
+
+/// Rotate only within the department job that the administrator bound.
+pub(crate) fn configure_duty(
+    tx: &Connection,
+    b: &crate::workflow_host::RoutineBindingRecord,
+) -> anyhow::Result<()> {
+    let ids = &b.rotation_agent_ids;
+    if ids.is_empty() {
+        tx.execute(
+            "DELETE FROM department_routines WHERE routine_id=?",
+            [&b.routine_id],
+        )?;
+        return Ok(());
+    }
+    let job: String = tx.query_row(
+        "SELECT job_code FROM department_bots WHERE department_id=? AND agent_id=?",
+        params![b.department_id, b.agent_id],
+        |r| r.get(0),
+    )?;
+    let mut unique = std::collections::HashSet::new();
+    for id in ids {
+        anyhow::ensure!(unique.insert(id) && tx.prepare("SELECT 1 FROM department_bots WHERE department_id=? AND agent_id=? AND job_code=?")?
+        .exists(params![b.department_id,id,job])?,"invalid_duty_roster");
+    }
+    tx.execute("INSERT INTO department_routines(routine_id,rotation_agent_ids,job_code) VALUES(?,?,?)
+        ON CONFLICT(routine_id) DO UPDATE SET rotation_agent_ids=excluded.rotation_agent_ids, job_code=excluded.job_code",
+        params![b.routine_id,json!(ids).to_string(),job])?;
+    Ok(())
+}
+
+/// Only the transaction that wins the schedule key can advance the index.
+pub(crate) fn assign_duty(tx: &Connection, routine: &str, key: &str) -> anyhow::Result<()> {
+    let Some((dept, job, roster, index)) = tx
+        .query_row(
+            "SELECT department_id,job_code,rotation_agent_ids,fire_index FROM department_routines
+        JOIN routine_bindings USING(routine_id) WHERE routine_id=?",
+            [routine],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, usize>(3)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let ids: Vec<String> = serde_json::from_str(&roster)?;
+    anyhow::ensure!(!tx.prepare("SELECT 1 FROM collab_operations o JOIN collab_work_items w USING(work_id)
+        JOIN collab_work_items top ON top.root_id=w.root_id JOIN collab_work_sources s ON s.work_id=top.work_id
+        WHERE s.source_kind='routine' AND s.source_key=json_array(?,?) AND o.state IN ('reserved','in_flight','unknown')")?
+        .exists(params![routine,key])?,"unconfirmed_routine_effect");
+    for offset in 0..ids.len() {
+        let id = &ids[(index + offset) % ids.len()];
+        if tx.prepare("SELECT 1 FROM department_bots b JOIN agents a ON a.id=b.agent_id JOIN departments d ON d.id=b.department_id
+            WHERE b.agent_id=? AND b.department_id=? AND b.job_code=? AND b.status='active' AND d.status='active'
+            AND json_extract(a.profile_json,'$.published') AND json_extract(a.profile_json,'$.allow_bot_collaboration')")?.exists(params![id,dept,job])?{
+            tx.execute("INSERT INTO routine_duty VALUES(?,?,?,?,?,?)",params![routine,key,dept,job,index,id])?;
+            tx.execute("UPDATE department_routines SET fire_index=fire_index+1 WHERE routine_id=?",[routine])?;
+            return Ok(())
+        }
+    }
+    anyhow::bail!("no_active_duty_specialist")
+}

@@ -23,6 +23,22 @@ pub(super) fn admit_child(
     limits: &Limits,
     branch: bool,
 ) -> Result<CollabBinding> {
+    admit_child_inner(
+        tx, parent, key, input, candidates, jobs, limits, branch, false,
+    )
+}
+
+pub(super) fn admit_child_inner(
+    tx: &Transaction<'_>,
+    parent: &CollabBinding,
+    key: &str,
+    input: &str,
+    candidates: &[&str],
+    jobs: (&str, &str),
+    limits: &Limits,
+    branch: bool,
+    mixed: bool,
+) -> Result<CollabBinding> {
     let mut policy = refresh(tx, &parent.root)?;
     let (dept,actor):(String,String)=tx.query_row("SELECT department_id,requester_id FROM collab_roots WHERE root_id=? AND state='active' AND revision=? AND deadline_ms>?",
         params![parent.root,parent.revision,now_ms()],|r|Ok((r.get(0)?,r.get(1)?)))?;
@@ -33,6 +49,13 @@ pub(super) fn admit_child(
         [&parent.root],
         |r| r.get(0),
     )?;
+    // The two trusted, detached verification jobs share one inference slot.
+    // The scheduler still limits model requests, and the configured fanout still applies.
+    let capacity = if mixed {
+        policy.active.max(2)
+    } else {
+        policy.active
+    };
     if policy.enabled {
         ensure!(turns < policy.turns, "collab_turn_limit");
         if branch {
@@ -47,7 +70,7 @@ pub(super) fn admit_child(
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             ensure!(
-                children < policy.fanout && all < i64::from(policy.active),
+                children < policy.fanout && all < i64::from(capacity),
                 "collab_fanout_limit"
             );
         }
@@ -75,8 +98,12 @@ pub(super) fn reopen(
     work: &str,
     input: &str,
     agent: &str,
+    mixed: bool,
 ) -> Result<CollabBinding> {
-    let limits = refresh(tx, &parent.root)?;
+    let mut limits = refresh(tx, &parent.root)?;
+    if mixed {
+        limits.active = limits.active.max(2);
+    }
     let (all, children): (i64, i64) = tx.query_row(
         "SELECT COALESCE(sum(delta),0),COALESCE(sum(delta) FILTER (WHERE parent_id=?),0)
         FROM collab_budget_events WHERE root_id=? AND metric IN ('branch','release')",
@@ -167,6 +194,11 @@ pub(crate) fn check_claim(tx: &Transaction<'_>, queue: &str) -> Result<()> {
         params![queue,now_ms()],|r|Ok((CollabBinding{root:r.get(0)?,work:r.get(1)?,revision:r.get(2)?},r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,bool>(5)?))).optional()?;
     if let Some((binding, role, agent, current)) = row {
         let limits = refresh(tx, &binding.root)?;
+        ensure!(
+            !tx.prepare("SELECT 1 FROM collab_escalations WHERE root_id=?")?
+                .exists([&binding.root])?,
+            "needs_human_review"
+        );
         if limits.enabled || limits.mode == BudgetMode::Enforce {
             ensure!(current, "stale_collaboration");
             if role == "executor" {

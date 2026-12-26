@@ -248,6 +248,14 @@ async fn start_phase2_mock_llm(mock: Arc<Phase2GateMockState>) -> String {
                             "run_shell",
                             json!({ "command": include!("common_workflow_check.inc") }),
                         )
+                    } else if step == 2 && prompt.contains("target shared-findings") {
+                        tool_call_delta(
+                            &format!("qa_finding_{idx}"),
+                            "bot_message_send",
+                            json!({"kind":"notice","target":"shared-findings","body":json!({
+                                "kind":"finding","file_path":"tests/slow.js","symptom":"Baseline clock drift"
+                            }).to_string()}),
+                        )
                     } else {
                         json!({
                             "content": json!({
@@ -304,7 +312,8 @@ async fn start_phase2_mock_llm(mock: Arc<Phase2GateMockState>) -> String {
 
                 let frame = json!({
                     "choices": [{ "delta": delta }],
-                    "usage": { "prompt_tokens": 30, "completion_tokens": 20, "total_tokens": 50 }
+                    "usage": { "prompt_tokens": 30, "completion_tokens": 20, "total_tokens": 50,
+                       "prompt_tokens_details":{"cached_tokens":15},"completion_tokens_details":{"reasoning_tokens":5} }
                 });
                 format!("data: {frame}\n\ndata: [DONE]\n\n")
             }
@@ -364,6 +373,12 @@ async fn rd_phase2_shared_specs_pinning_and_gitea_webhook_pr_gate_closed_loop() 
         max_output_tokens: 1024,
         ..ProviderConfig::mac_studio_qwen_template()
     };
+    state.config.write().inference.max_in_flight = 1;
+    state.config.write().collaboration.work_enabled = true;
+    state.config.write().collaboration.budget_mode = ea_protocol::BudgetMode::Enforce;
+    state
+        .inference_scheduler
+        .configure(state.config.read().inference.clone());
     let base = start_gateway(state.clone()).await;
 
     let alice = signed_client(&state, "usr_alice");
@@ -635,6 +650,51 @@ async fn rd_phase2_shared_specs_pinning_and_gitea_webhook_pr_gate_closed_loop() 
         serde_json::from_value(blocked_hook["pipeline"].clone()).unwrap();
     assert_eq!(blocked_run.verdict, "changes_requested", "{blocked_run:?}");
     assert_eq!(blocked_run.gitea_sync_status, "synced");
+    let telemetry = &blocked_run.telemetry;
+    assert!(
+        telemetry.tool_io_ms > 0 && telemetry.llm_decode_ms > 0,
+        "{telemetry:?}"
+    );
+    assert_eq!(telemetry.verification_token_share_pct, Some(100));
+    assert_eq!(telemetry.reasoning_token_share_pct, Some(25));
+    assert_eq!(telemetry.kv_cache_hit_pct, Some(50));
+    let department_status: RdDepartmentStatusView = alice
+        .get(format!(
+            "{base}/api/departments/{dept_id}/rd-pipeline/status"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        &department_status
+            .recent_runs
+            .iter()
+            .find(|r| r.pipeline_id == blocked_run.pipeline_id)
+            .unwrap()
+            .telemetry,
+        telemetry
+    );
+    let db = rusqlite::Connection::open(dir.path().join("enterprise_agent.db")).unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM shared_findings f JOIN rd_pipeline_runs p
+            ON p.target_commit_sha=f.target_commit_sha AND p.repo=f.repo AND f.department_id=p.department_id
+            WHERE p.workflow_run_id=? AND f.file_path='tests/slow.js' AND length(f.tool_digest)=64",
+            [&blocked_run.workflow_run_id],|r|r.get::<_,i64>(0)).unwrap(),1);
+    let slots = |id: &str| {
+        db.prepare("SELECT step_key FROM workflow_step_ledger WHERE workflow_run_id=? AND job_code IN ('qa','secops') ORDER BY job_code").unwrap()
+        .query_map([id],|r|r.get::<_,String>(0)).unwrap().collect::<Result<Vec<_>,_>>().unwrap()
+    };
+    assert_eq!(
+        slots(&blocked_run.workflow_run_id),
+        [
+            "qa_gate:qa:independent_qa_gate:0",
+            "secops_gate:secops:secops_audit_gate:1"
+        ]
+    );
     assert_eq!(
         blocked_run.gitea_review_event.as_deref(),
         Some("REQUEST_CHANGES")
@@ -760,6 +820,10 @@ async fn rd_phase2_shared_specs_pinning_and_gitea_webhook_pr_gate_closed_loop() 
 
     let passed_run: RdPipelineRunView =
         serde_json::from_value(passed_hook["pipeline"].clone()).unwrap();
+    assert_eq!(
+        slots(&passed_run.workflow_run_id),
+        slots(&blocked_run.workflow_run_id)
+    );
     assert_eq!(passed_run.verdict, "ready_for_merge", "{passed_run:?}");
     assert_eq!(passed_run.gitea_sync_status, "synced");
     assert_eq!(passed_run.gitea_review_event.as_deref(), Some("APPROVED"));

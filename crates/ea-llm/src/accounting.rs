@@ -309,6 +309,7 @@ pub struct Run {
     /// Headless webhooks yield between calls to interactive employees.
     pub headless: bool,
     /// Host-issued workflow ID, deterministic step key and input digest.
+    pub heavy_test_runner_semaphore: Option<Arc<tokio::sync::Semaphore>>,
     pub workflow_step: Option<(String,String,String)>,
     recovery_revision:Option<u64>,
     root: Arc<Root>,
@@ -399,6 +400,7 @@ impl Run {
             meter: None,
             effects: None,
             headless: false,
+            heavy_test_runner_semaphore: None,
             workflow_step: None,
             recovery_revision:None,
             depth: 0,
@@ -539,6 +541,9 @@ impl Run {
         };
     }
 
+    pub fn record_tool_time(&self, duration: std::time::Duration) {
+        self.local.lock().unwrap().evidence.tool_io_ms += duration.as_millis() as u64;
+    }
     pub fn record_tool(&self, evidence: ea_protocol::ToolEvidence) {
         self.local.lock().unwrap().evidence.tools.push(evidence);
     }
@@ -688,6 +693,21 @@ impl Guard {
             step
         };
         let cached = step.is_some() && (obs.attempts == 0 || obs.cached);
+        {
+            let mut local = self.run.local.lock().unwrap();
+            let e = &mut local.evidence;
+            e.pool_wait_ms += obs.queue_ms;
+            e.llm_decode_ms +=
+                (self.start.elapsed().as_millis() as u64).saturating_sub(obs.queue_ms);
+            e.reasoning_tokens += obs
+                .reasoning_tokens
+                .unwrap_or_else(|| {
+                    response
+                        .and_then(|r| r.reasoning_content.as_ref())
+                        .map_or(0, |s| s.len().div_ceil(4) as u64)
+                })
+                .min(step.as_ref().map_or(0, |s| s.completion_tokens));
+        }
         for ledger in [&self.run.root.ledger, self.run.local.as_ref()] {
             ledger
                 .lock()

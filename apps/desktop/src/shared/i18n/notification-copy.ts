@@ -57,6 +57,13 @@ export function formatLocalizedNotification(
   t: TranslateFn,
 ): { title: string; body: string } {
   const { kind, title, body } = notification;
+  if (kind === 'bot_collab_needs_review' && title === 'Collaboration paused for review') {
+    const reason = body.split(': ').at(-1);
+    if (reason === 'spec_ambiguity' || reason === 'policy_block' ||
+        reason === 'no_progress_ceremony_loop' || reason === 'approval_storm_throttled') {
+      return { title: t('botCollab.pauseTitle'), body: t(('botCollab.' + reason) as MessageKey) };
+    }
+  }
 
   if (kind === 'proactive_action_required') {
     return {

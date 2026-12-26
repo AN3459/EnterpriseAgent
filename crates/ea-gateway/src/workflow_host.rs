@@ -2,7 +2,6 @@
 
 use std::path::Path;
 use std::sync::{Arc, Weak};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use axum::extract::{Path as AxumPath, State};
@@ -49,6 +48,8 @@ pub struct RoutineBindingRecord {
     pub department_id: String,
     pub agent_id: String,
     pub authority_scope: String,
+    #[serde(default)]
+    pub rotation_agent_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,7 +238,14 @@ impl WorkflowStore {
             &binding.definition_id,
             Some(binding.definition_version),
         )?;
-        self.conn.lock().execute(
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            !tx.prepare("SELECT 1 FROM routine_bindings WHERE routine_id=? AND department_id<>?")?
+                .exists(params![binding.routine_id, binding.department_id])?,
+            "routine_department_mismatch"
+        );
+        tx.execute(
             "INSERT INTO routine_bindings(routine_id,definition_id,definition_version,department_id,agent_id,authority_scope,created_at_ms)
              VALUES(?1,?2,?3,?4,?5,?6,?7)
              ON CONFLICT(routine_id) DO UPDATE SET
@@ -256,6 +264,8 @@ impl WorkflowStore {
                 now_ms(),
             ],
         )?;
+        crate::proactive::configure_duty(&tx, binding)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -264,7 +274,7 @@ impl WorkflowStore {
             .conn
             .lock()
             .query_row(
-                "SELECT routine_id, definition_id, definition_version, department_id, agent_id, authority_scope
+                "SELECT routine_id, definition_id, definition_version, department_id, agent_id, authority_scope,COALESCE((SELECT rotation_agent_ids FROM department_routines d WHERE d.routine_id=routine_bindings.routine_id),'[]')
                  FROM routine_bindings WHERE routine_id=?1",
                 [routine_id],
                 |r| {
@@ -275,6 +285,7 @@ impl WorkflowStore {
                         department_id: r.get(3)?,
                         agent_id: r.get(4)?,
                         authority_scope: r.get(5)?,
+                        rotation_agent_ids:serde_json::from_str(&r.get::<_,String>(6)?).unwrap_or_default(),
                     })
                 },
             )
@@ -282,11 +293,17 @@ impl WorkflowStore {
     }
 
     pub fn claim_routine_trigger(&self, routine_id: &str, schedule_key: &str) -> anyhow::Result<bool> {
-        let inserted = self.conn.lock().execute(
+        let mut conn=self.conn.lock();
+        let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO routine_trigger_dedup(routine_id, schedule_key, status, triggered_at_ms)
              VALUES(?1, ?2, 'claimed', ?3)",
             params![routine_id, schedule_key, now_ms()],
         )?;
+        if inserted == 1 {
+            crate::proactive::assign_duty(&tx, routine_id, schedule_key)?;
+        }
+        tx.commit()?;
         Ok(inserted == 1)
     }
 
@@ -654,7 +671,6 @@ pub struct GatewayWorkflowHost {
     definition: WorkflowDefinitionRecord,
     requester_id: String,
     snapshot: Option<crate::rd_pipeline::snapshot::Snapshot>,
-    step_counter: AtomicU64,
     last_dev_agent_id: parking_lot::Mutex<Option<String>>,
     worker_sessions: DashMap<String, String>,
     pin: Option<(String, i64)>,
@@ -717,7 +733,22 @@ impl WorkflowHost for GatewayWorkflowHost {
         }
     }
 
-    async fn spawn_agent(&self, mut opts: AgentOpts) -> Result<AgentResult, HostError> {
+    fn parallelism(&self) -> usize {
+        let slots = self
+            .state
+            .upgrade()
+            .map_or(1, |s| s.config.read().inference.max_in_flight.clamp(1, 4))
+            as usize;
+        if self.snapshot.is_some()
+            && self.definition.version == 2
+            && self.definition.script_body == crate::rd_pipeline::standard_rd_gate_script()
+        {
+            slots.max(2)
+        } else {
+            slots
+        }
+    }
+    async fn spawn_agent(&self, seq: u64, mut opts: AgentOpts) -> Result<AgentResult, HostError> {
         if self.cancel.is_cancelled() {
             return Err(HostError::Cancelled);
         }
@@ -761,7 +792,6 @@ impl WorkflowHost for GatewayWorkflowHost {
             )));
         }
 
-        let seq = self.step_counter.fetch_add(1, Ordering::Relaxed);
         let phase_tag = opts.phase.as_deref().unwrap_or("step");
         let label_tag = opts.label.as_deref().unwrap_or("step");
         let step_key = format!("{phase_tag}:{job_code}:{label_tag}:{seq}");
@@ -814,7 +844,7 @@ impl WorkflowHost for GatewayWorkflowHost {
             .optional()
             .map_err(|e| HostError::Failed(e.to_string()))?
         {
-            if matches!(job_code.to_ascii_lowercase().as_str(), "dev" | "backend" | "eng" | "secops") {
+            if matches!(job_code.to_ascii_lowercase().as_str(), "dev" | "backend" | "eng") {
                 *self.last_dev_agent_id.lock() = Some(cached.agent_id.clone());
             }
             return Ok(cached);
@@ -823,7 +853,21 @@ impl WorkflowHost for GatewayWorkflowHost {
         let is_qa = job_code.eq_ignore_ascii_case("qa")
             || phase_tag.to_ascii_lowercase().contains("qa");
         let last_dev = self.last_dev_agent_id.lock().clone();
-        let target_agent = if is_qa {
+        let duty=state.workflows.conn.lock().query_row(
+            "SELECT d.agent_id FROM routine_duty d JOIN routine_trigger_dedup t USING(routine_id,schedule_key)
+             WHERE t.workflow_run_id=? AND d.department_id=? AND lower(d.job_code)=lower(?)",
+            params![self.workflow_run_id,self.definition.department_id,job_code],|r|r.get::<_,String>(0))
+            .optional().map_err(|e|HostError::Failed(e.to_string()))?;
+        let target_agent = if let Some(id) = duty {
+            if is_qa && last_dev.as_ref() == Some(&id) {
+                return Err(HostError::Failed("independent_qa_required".into()));
+            }
+            state
+                .agent_store
+                .get(&id)
+                .map_err(|e| HostError::Failed(e.to_string()))?
+                .ok_or_else(|| HostError::Failed("duty_agent_unavailable".into()))?
+        } else if is_qa {
             let exclude = last_dev.as_deref().unwrap_or("");
             crate::dispatch::resolve_independent_qa_job(
                 &state,
@@ -857,7 +901,7 @@ impl WorkflowHost for GatewayWorkflowHost {
 
         if matches!(
             job_code.to_ascii_lowercase().as_str(),
-            "dev" | "backend" | "eng" | "secops"
+            "dev" | "backend" | "eng"
         ) {
             *self.last_dev_agent_id.lock() = Some(target_agent.id.clone());
         }
@@ -912,6 +956,9 @@ impl WorkflowHost for GatewayWorkflowHost {
             step_key.clone(),
             input_digest.clone(),
         ));
+        if blind {
+            step_run.heavy_test_runner_semaphore = Some(state.heavy_test_runner_semaphore.clone());
+        }
         step_run.headless = self.snapshot.as_ref().is_some_and(|s| s.webhook);
         if self.cancel.is_cancelled() {
             return Err(HostError::Cancelled);
@@ -1415,7 +1462,6 @@ pub async fn execute_published_workflow_with_parent(
         definition: def.clone(),
         requester_id: requester_id.to_string(),
         snapshot,
-        step_counter: AtomicU64::new(0),
         last_dev_agent_id: parking_lot::Mutex::new(initial_dev_agent),
         worker_sessions: DashMap::new(),
         pin: args["spec_path"]
@@ -1734,6 +1780,8 @@ struct BindRoutineRequest {
     definition_id: String,
     definition_version: i64,
     agent_id: String,
+    #[serde(default)]
+    rotation_agent_ids: Vec<String>,
     #[serde(default = "default_scope")]
     authority_scope: String,
 }
@@ -1759,6 +1807,7 @@ async fn bind_routine_handler(
         department_id: req.department_id,
         agent_id: req.agent_id,
         authority_scope: req.authority_scope,
+        rotation_agent_ids: req.rotation_agent_ids,
     };
     state
         .workflows

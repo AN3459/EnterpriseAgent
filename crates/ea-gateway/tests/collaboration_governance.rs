@@ -254,3 +254,127 @@ async fn inbox_restores_root_and_charges_reasoning_once() {
     assert_eq!(f.count("collab_model_attempts"), 2);
     assert_eq!(f.count("pragma_foreign_key_check"), 0);
 }
+
+#[tokio::test]
+async fn shared_finding_requires_a_visible_host_receipt_and_deduplicates_across_commits() {
+    let f = Fixture::new().await;
+    let digest = "a".repeat(64);
+    let endpoint = f.url.replace("collab-policies", "shared-findings");
+    let client = f.client("usr_alice");
+    let send = |actor: &Client, sha: &str| {
+        actor
+            .post(&endpoint)
+            .json(&json!({"repo":"org/repo","file_path":"src/test.rs",
+        "symptom_digest":"b".repeat(64),"target_commit_sha":sha,"tool_digest":digest}))
+            .send()
+    };
+    let mut prev = None;
+    for n in 1..=2 {
+        let sha = n.to_string().repeat(40);
+        assert!(!send(&client, &sha).await.unwrap().status().is_success());
+        let evidence = json!({"verification":{"engineering":{"head_commit":sha}},"tools":[{"output_digest":digest}]});
+        f.db.execute("INSERT INTO task_runs(run_id,root_run_id,session_id,requester_id,agent_id,department_id,source,request_key,input_digest,
+            payload_json,state,deadline,created_at_ms,updated_at_ms,result_json) VALUES(?1,?1,?1,'usr_alice',?2,?3,'human',?1,'i','{}','completed',0,0,0,?4)",
+            rusqlite::params![sha,DEV,f.dept,evidence.to_string()]).unwrap();
+        assert!(
+            !send(&f.client("usr_bob"), &sha)
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        let (a, b) = tokio::join!(send(&client, &sha), send(&client, &sha));
+        for res in [a, b] {
+            let body = res
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            if let Some(id) = prev.as_ref() {
+                assert_eq!(id, &body["finding_id"]);
+            }
+            prev = Some(body["finding_id"].clone());
+        }
+    }
+    assert_eq!(f.count("shared_findings"), 1);
+    assert_eq!(f.count("bot_deliveries"), 0);
+}
+
+#[tokio::test]
+async fn rotation_claim_is_atomic_and_skips_archived_specialists() {
+    use ea_gateway::workflow_host::{RoutineBindingRecord, WorkflowStore};
+    let f = Fixture::new().await;
+    let host = &f.state.workflows;
+    let id = "routine-duty";
+    let def = ea_gateway::rd_pipeline::standard_rd_gate_definition_id(&f.dept);
+    f.db.execute(
+        "UPDATE department_bots SET job_code='dev' WHERE agent_id=?",
+        [QA],
+    )
+    .unwrap();
+    let binding = RoutineBindingRecord {
+        routine_id: id.into(),
+        definition_id: def,
+        definition_version: 2,
+        department_id: f.dept.clone(),
+        agent_id: DEV.into(),
+        authority_scope: "department_routine".into(),
+        rotation_agent_ids: vec![DEV.into(), QA.into()],
+    };
+    let mut invalid = binding.clone();
+    invalid.rotation_agent_ids.push("other-department".into());
+    assert!(host.bind_routine(&invalid).is_err());
+    host.bind_routine(&binding).unwrap();
+    let db = f.dir.path().join("enterprise_agent.db");
+    let other = WorkflowStore::open(&db).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let wins = std::thread::scope(|s| {
+        let threads = [host.as_ref(), &other].map(|h| {
+            let barrier = &barrier;
+            s.spawn(move || {
+                barrier.wait();
+                h.claim_routine_trigger(id, "week:0").unwrap()
+            })
+        });
+        threads
+            .into_iter()
+            .filter_map(|j| j.join().unwrap().then_some(()))
+            .count()
+    });
+    assert_eq!(wins, 1);
+    let agent = |n: i64| {
+        f.db.query_row(
+            "SELECT agent_id FROM routine_duty WHERE fire_index=?",
+            [n],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(agent(0), DEV);
+    assert!(other.claim_routine_trigger(id, "week:1").unwrap());
+    assert_eq!(agent(1), QA);
+    f.db.execute(
+        "UPDATE departments SET leader_agent_id='agt_team_secops' WHERE id=?",
+        [&f.dept],
+    )
+    .unwrap();
+    f.db.execute(
+        "UPDATE department_bots SET status='archived' WHERE agent_id=?",
+        [DEV],
+    )
+    .unwrap();
+    assert!(host.claim_routine_trigger(id, "week:2").unwrap());
+    assert_eq!(agent(2), QA);
+    f.db.execute(
+        "UPDATE department_bots SET status='archived' WHERE agent_id=?",
+        [QA],
+    )
+    .unwrap();
+    assert!(host.claim_routine_trigger(id, "week:3").is_err());
+    assert_eq!(
+        f.count("routine_trigger_dedup WHERE routine_id='routine-duty'"),
+        3
+    );
+}

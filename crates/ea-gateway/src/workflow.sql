@@ -80,3 +80,14 @@ CREATE TABLE IF NOT EXISTS maintenance_items(
  deferred_until_ms INTEGER,
  updated_at_ms INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS department_routines(
+ routine_id TEXT PRIMARY KEY REFERENCES routine_bindings(routine_id), rotation_agent_ids TEXT NOT NULL,
+ job_code TEXT NOT NULL, fire_index INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS routine_duty(
+ routine_id TEXT NOT NULL,schedule_key TEXT NOT NULL,department_id TEXT NOT NULL,job_code TEXT NOT NULL,
+ fire_index INTEGER NOT NULL,agent_id TEXT NOT NULL,
+ PRIMARY KEY(routine_id,schedule_key),
+ FOREIGN KEY(routine_id,schedule_key) REFERENCES routine_trigger_dedup(routine_id,schedule_key)
+);

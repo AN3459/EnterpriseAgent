@@ -419,3 +419,56 @@ async fn policy_tightens_existing_roots_without_minting_new_capacity() {
         .unwrap();
     assert_eq!(refresh(&db, "root").unwrap().turns, 3);
 }
+
+// 3C-02. A durable change to progress resets the hop window. Mere retries do not.
+#[tokio::test]
+async fn no_progress_or_approval_storm_fences_future_claims() {
+    let f = Fixture::new();
+    let b = f.claim();
+    let mut db = f.db();
+    for hop in 0..6 {
+        let tx = db.transaction_with_behavior(Immediate).unwrap();
+        if hop == 2 {
+            tx.execute(
+                "UPDATE task_runs SET result_json=? WHERE run_id='parent_run'",
+                [json!({"verification":{"engineering":{"head_commit":"new"}}}).to_string()],
+            )
+            .unwrap();
+        }
+        assert_eq!(progress::handoff(&tx, &b.root, &b.work).unwrap(), hop == 5);
+        tx.commit().unwrap();
+    }
+    drop(db);
+    let db = f.db();
+    assert!(db.prepare("SELECT 1 FROM collab_roots WHERE state='held' AND reason_code='no_progress_ceremony_loop'
+        AND handoff_hops_since_progress=3").unwrap().exists([]).unwrap());
+    assert!(
+        db.prepare("SELECT 1 FROM collab_work_items WHERE work_id=? AND state='review'")
+            .unwrap()
+            .exists([b.work])
+            .unwrap()
+    );
+
+    let f = Fixture::new();
+    f.claim();
+    let mut db = f.db();
+    let now = now_ms();
+    for i in 0..7 {
+        let tx = db.transaction_with_behavior(Immediate).unwrap();
+        let id = format!("req{i}");
+        tx.execute("INSERT INTO approval_requests(approval_id,run_id,lease_epoch,action_digest,scope_digest,deadline)
+          VALUES(?,'child',1,'d','s',?)",params![id,now+1000]).unwrap();
+        assert_eq!(
+            progress::approval(&tx, &id, if i == 0 { now - 600001 } else { now }).unwrap(),
+            i == 6
+        );
+        tx.commit().unwrap();
+    }
+    assert!(db.prepare("SELECT 1 FROM collab_roots WHERE state='held' AND reason_code='approval_storm_throttled'").unwrap().exists([]).unwrap());
+    assert!(
+        !db.prepare("SELECT 1 FROM approval_requests WHERE status='pending'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+}

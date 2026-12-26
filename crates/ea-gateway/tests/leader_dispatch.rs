@@ -404,11 +404,22 @@ async fn explicit_specialist_and_group_routing_zero_leader_calls() {
 
     // 5. Group routing: Primary (`agt_team_sre_ops`, distinct from department Leader `agt_team_secops`),
     // explicit `@mention`, reply-to override, and invalid explicit recipient rejection.
+    alice_signed
+        .put(format!(
+            "{base}/api/departments/{dept_id}/bots/agt_team_dev_engineer"
+        ))
+        .json(&json!({ "expected_revision": 5, "job_code": "eng" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    state.config.write().inference.max_in_flight = 1;
     let group: AgentProfile = alice_signed
         .post(format!("{base}/api/groups"))
         .json(&json!({
             "name": "Engineering Room",
-            "member_agent_ids": ["agt_team_secops", "agt_team_sre_ops"],
+            "member_agent_ids": ["agt_team_secops", "agt_team_sre_ops", "agt_team_dev_engineer"],
             "primary_agent_id": "agt_team_sre_ops",
             "human_member_ids": ["usr_alice"]
         }))
@@ -563,6 +574,46 @@ async fn explicit_specialist_and_group_routing_zero_leader_calls() {
     }
     assert!(err_seen, "invalid explicit recipient must emit room error");
     assert_eq!(llm.calls.load(Ordering::SeqCst), calls_before_invalid);
+
+    // 3C-02. The selected reply target takes priority inside the explicit set.
+    for (n, reply, primary) in [
+        (4, None, "agt_team_dev_engineer"),
+        (5, Some(sec_fixer_seq), "agt_team_secops"),
+    ] {
+        alice_signed.post(format!("{base}/api/sessions/{}/submit",room_sess.session_id))
+            .json(&json!({"id":format!("sub-g-{n}"),"session_id":room_sess.session_id,
+                "op":{"type":"user_turn","prompt":"Review the service rollout","mentioned_agent_ids":["agt_team_dev_engineer","agt_team_secops","agt_team_sre_ops"],"reply_to_seq":reply}}))
+            .send().await.unwrap().error_for_status().unwrap();
+        let events = wait_for_gturn(dir.path(), &room_sess.session_id, n).await;
+        let roles = events
+            .iter()
+            .rev()
+            .find_map(|e| match &e.msg {
+                EventMsg::GroupTurnStateChanged { active_members } if active_members.len() == 3 => {
+                    Some(active_members)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(roles[0].agent_id, primary);
+        assert_eq!(
+            roles[0].role,
+            Some(ea_protocol::GroupTurnRole::PrimaryActor)
+        );
+        assert!(
+            roles[1..]
+                .iter()
+                .all(|peer| peer.role == Some(ea_protocol::GroupTurnRole::Advisory))
+        );
+    }
+    let prompts = llm.prompts_by_system.lock();
+    for role in ["advisory_readonly", "primary_actor"] {
+        assert!(
+            prompts
+                .iter()
+                .any(|(_, text)| text.contains("group_turn_assignment") && text.contains(role))
+        );
+    }
 }
 
 #[tokio::test]

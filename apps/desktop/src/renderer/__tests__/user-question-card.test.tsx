@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Event, UserQuestionItem, UserQuestionResponse } from '../../shared/ea-types.js';
 import { translate } from '../../shared/i18n/index.js';
+import { GroupActivity } from '../components/group-activity.js';
 import { UserQuestionCard } from '../components/user-question-card.js';
 import { setActiveLocale } from '../i18n/index.js';
 import { resolveAssistantActivityLabel } from '../transcript-row-actions/index.js';
@@ -297,5 +298,39 @@ it('supports single-select, multi-select, custom input, skip, and read-only reso
     expect(text).toContain('Roll back entire batch');
     expect(text).toContain('Log transaction ID');
     expect(/\p{Extended_Pictographic}/u.test(text)).toBe(false);
+  }
+});
+
+it('localizes the group owner, advisory role and held specification decision', () => {
+  const entry: UserQuestionEntry = {
+    requestId: 'spec_cr_test',
+    callId: 'ask_user_question',
+    turnId: 'turn',
+    questions: [{
+      id: 'spec_ambiguity',
+      header: 'Specification decision',
+      question: 'Clarify the requirement.\nWhich limit applies?',
+      multi_select: false,
+      options: ['Clarify and revise', 'Keep paused'].map((label) => ({ label, description: '' })),
+    }],
+    resolvedResponse: null,
+  };
+  for (const locale of ['en-US', 'zh-CN', 'ja-JP'] as const) {
+    act(() => {
+      setActiveLocale(locale);
+      root.render(<>
+        <GroupActivity members={[
+          { agent_id: '1', handle: 'dev', name: 'Dev', role: 'primary', status: 'thinking' },
+          { agent_id: '2', handle: 'qa', name: 'QA', role: 'advisory', status: 'thinking' },
+        ]} />
+        <UserQuestionCard entry={entry} onRespond={vi.fn()} />
+      </>);
+    });
+    for (const key of ['details.primaryActor', 'details.advisoryReadonly', 'botCollab.specHeading',
+      'botCollab.specInstruction', 'botCollab.specClarify', 'botCollab.specHold'] as const) {
+      expect(container.textContent).toContain(translate(locale, key));
+    }
+    expect(container.textContent).toContain('Which limit applies?');
+    expect(container.textContent).not.toMatch(/\p{Emoji_Presentation}/u);
   }
 });

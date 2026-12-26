@@ -172,6 +172,7 @@ impl GatewayBotRouter {
                     target,
                     &members,
                     caller_principal_id,
+                    false,
                 )
                 .await
                 .map_err(|e| BotRouterError::Internal(e.to_string()));
@@ -579,7 +580,7 @@ impl BotRouter for GatewayBotRouter {
             };
             if let Some(rh) = &room_handle_opt {
                 rh.emit_event_msg(EventMsg::GroupTurnStateChanged {
-                    active_members: vec![GroupMemberActivity {
+                    active_members: vec![GroupMemberActivity { role:None,
                         agent_id: target_id_c.clone(),
                         handle: target_handle_name.clone(),
                         name: target_display_name.clone(),
@@ -647,7 +648,7 @@ impl BotRouter for GatewayBotRouter {
                                         {
                                             if let EventMsg::ToolCallStarted { ref tool_name, .. } = other {
                                                 rh.emit_event_msg(EventMsg::GroupTurnStateChanged {
-                                                    active_members: vec![GroupMemberActivity {
+                                                    active_members: vec![GroupMemberActivity { role:None,
                                                         agent_id: target_id_c.clone(),
                                                         handle: target_handle_name.clone(),
                                                         name: target_display_name.clone(),
@@ -687,7 +688,7 @@ impl BotRouter for GatewayBotRouter {
 
             if let Some(rh) = &room_handle_opt {
                 rh.emit_event_msg(EventMsg::GroupTurnStateChanged {
-                    active_members: vec![GroupMemberActivity {
+                    active_members: vec![GroupMemberActivity { role:None,
                         agent_id: target_id_c.clone(),
                         handle: target_handle_name.clone(),
                         name: target_display_name,

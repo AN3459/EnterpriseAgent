@@ -12,6 +12,8 @@
 
 **第四批实施说明**（`3B-01`、`3B-02`）。每次验收均新建会话，由主机构造包含已授权锁定需求、本地检出和离线预检回执的提示。[EvidenceEnvelope](../../crates/ea-gateway/src/evidence.rs) 将原始工具信号与最多 1024 字节的点评分开，同一工具、输入、输出和提交元组只计一次。[规则生命周期](../../crates/ea-extensions/src/memory/lifecycle.rs) 限制教学和群聊档案各最多 12 条有效规则、3200 个 UTF-8 字节。升级时优先保留最新规则，超出部分归档至 `memory_rule_archive`。临时教学必须有人类原文期限标记，仅可选择 7 或 14 天。过期行立即退出召回，访问时转入 `memory_expired` 并确定性重建摘要。空闲整理仅可追加 `[bot_hypothesis]` 日志（10 条，7 天）。参见[工作流测试](../../crates/ea-gateway/tests/workflow_gateway_host.rs)及[规则测试](../../crates/ea-gateway/tests/rule_lifecycle.rs)。
 
+**第五批实施说明**（`3C-01`、`3C-02`）。[工作流调度](../../crates/ea-core/src/workflow.rs) 使用引擎日志序号，保留已存 v1 脚本供回放。标准 v2 并发检查两份分离头工作树，推理由调度器限流，全部验收命令共享 `inference.max_heavy_test_runners`（启动前设置为 1–4，默认 1）。[群聊路由](../../crates/ea-gateway/src/dispatch.rs) 隔离只读顾问与主执行人。例程绑定可配置同岗位有序名单 `rotation_agent_ids`。[共享缺陷](../../crates/ea-gateway/src/bot_conversations/findings.rs) 通过 `POST /api/departments/{id}/shared-findings` 或门禁 `bot_message_send.payload_ref`（`kind=finding`）提交 `repo`、`file_path`、`symptom_digest`、`target_commit_sha` 和 `tool_digest`。门禁也可通过 JSON `body` 提交 `kind=finding`、`file_path` 和 `symptom`，由宿主计算症状摘要并绑定当前仓库、SHA 和最近的本地证据回执。[升级处理](../../crates/ea-gateway/src/collaboration/progress.rs) 在规格歧义时暂停，等待员工裁决并锁定新版本。策略阻断交部门负责人。连续三次无进展交接或十分钟内六次审批请求会停止自动执行。`GET /api/departments/{id}/rd-pipeline/status` 返回每次运行的指标。准备时间从流水线创建开始，解码时间包括排队后的服务开销，无分母时占比为空。通过 `python3 scripts/rust-test.py --scope case -p ea-gateway --test workflow_gateway_host --test collaboration_governance` 执行[交叠与回放测试](../../crates/ea-gateway/tests/workflow_gateway_host.rs)和[治理测试](../../crates/ea-gateway/tests/collaboration_governance.rs)。
+
 ---
 
 ## 0. 核心部署前提与架构约束

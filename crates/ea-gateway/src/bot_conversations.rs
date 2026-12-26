@@ -1235,6 +1235,7 @@ fn kind_from_db(raw: &str) -> BotMessageKind {
 }
 
 mod requests;
+mod findings;
 
 fn storage(error: rusqlite::Error) -> BotRouterError {
     BotRouterError::Internal(error.to_string())
@@ -1426,6 +1427,10 @@ pub async fn send_bot_message(
         .clone()
         .unwrap_or_else(|| scope.actor_id.clone());
 
+    if req.dispute_kind==Some(ea_protocol::DisputeKind::EvidenceMismatch) && (req.kind!=BotMessageKind::Reply ||
+        ea_llm::Run::current().is_none_or(|r|!r.evidence().tools.iter().any(|t|!t.output_digest.is_empty()))){
+        return Err(BotRouterError::AttachmentError("machine_evidence_required".into()));
+    }
     let deployment_config = state.config.read().clone();
     let mut escalated_to_owner: Option<(String, String, String)> = None;
     let outcome = {
@@ -1538,6 +1543,14 @@ pub async fn send_bot_message(
                     ));
                 }
             }
+        }
+        if let Some(payload)=req.payload_ref.clone(){
+            let receipt=findings::from_tool(&tx,&req,&dept_id,&scope.actor_id,payload,&state.executions.owner)?;
+            tx.commit().map_err(storage)?;
+            return Ok(receipt)
+        }
+        if req.sender_session_id.starts_with("wfs_rd_") && tx.prepare("SELECT 1 FROM rd_gate_sessions WHERE session_id=? AND job_code IN ('qa','secops')").map_err(storage)?.exists([&req.sender_session_id]).map_err(storage)?{
+            return Err(BotRouterError::Unauthorized("finding_only".into()))
         }
         let identity =
             requests::Identity::new(&req, &scope, &dept_id, &sender_id, project.as_deref())?;
@@ -1813,7 +1826,7 @@ pub async fn send_bot_message(
         }
 
         let message_id = format!("bmsg_{}", &Uuid::new_v4().simple().to_string()[..14]);
-        let envelope = if req.kind == BotMessageKind::Result {
+        let envelope = if req.kind == BotMessageKind::Result || req.dispute_kind==Some(ea_protocol::DisputeKind::EvidenceMismatch) {
             let evidence = ea_llm::Run::current()
                 .map(|run| json!(run.evidence()))
                 .unwrap_or(Value::Null);
@@ -1973,6 +1986,9 @@ pub async fn send_bot_message(
         .map_err(|e| BotRouterError::Conflict {
             reason_code: e.to_string(),
         })?;
+        let held=crate::collaboration::progress::message(&tx,&root,&work,&req,&message_id,&target_agent_id,target_is_active && !thread_only)
+            .map_err(|e|BotRouterError::Conflict{reason_code:e.to_string()})?;
+        let delivery_status=if held{"needs_human_review"}else{delivery_status};
         tx.commit().map_err(storage)?;
 
         BotMessageSendResult {
@@ -1994,6 +2010,9 @@ pub async fn send_bot_message(
         }
     };
 
+    if outcome.status=="needs_human_review" && let Some(root)=&outcome.collab_root_id{
+        crate::collaboration::progress::notify(state,root).await;
+    }
     if let Some((owner, cid, archived_bot)) = escalated_to_owner {
         let _ = state.notifications.insert(
             &owner,
@@ -2042,6 +2061,8 @@ pub async fn reply_bot_message(
     send_bot_message(
         state,
         BotMessageSendRequest {
+            dispute_kind:req.dispute_kind,
+            payload_ref:None,
             sender_session_id: req.sender_session_id,
             sender_agent_id: req.sender_agent_id,
             sender_attempt_id: req.sender_attempt_id,
@@ -2066,6 +2087,9 @@ pub async fn reply_bot_message(
 /// Callers doing admission or retry hold their own immediate transaction.
 pub(crate) fn check_dispatch_tx(tx: &Connection, did: &str) -> Result<(), BotRouterError> {
     let denied = || BotRouterError::Unauthorized("Delivery authorization expired".into());
+    if tx.prepare("SELECT 1 FROM bot_deliveries d JOIN bot_messages m USING(message_id) JOIN collab_escalations e ON e.root_id=m.collab_root_id WHERE delivery_id=?").map_err(storage)?.exists([did]).map_err(storage)?{
+        return Err(denied())
+    }
     let (dept,project,target,caller,src,dst,sender,kind,depth):(String,Option<String>,String,String,String,String,String,String,i64)=tx.query_row(
         "SELECT c.department_id,NULLIF(c.project_id,''),d.target_agent_id,d.caller_principal_id,
                 m.sender_job_code,d.target_job_code,m.sender_id,m.sender_type,d.depth
@@ -2289,7 +2313,7 @@ pub async fn read_bot_thread(
     let mut messages = conn
         .prepare(
             "SELECT message_id, conversation_id, seq, sender_type, sender_id, sender_job_code,
-                    reply_to_message_id, kind, body, request_key, status, created_at_ms, expires_at_ms
+                    reply_to_message_id, kind, body, request_key, status, created_at_ms, expires_at_ms, dispute_kind
              FROM bot_messages
              WHERE conversation_id = ?1 AND seq > ?2
              ORDER BY seq ASC LIMIT ?3",
@@ -2299,6 +2323,7 @@ pub async fn read_bot_thread(
             let mid: String = r.get(0)?;
             let kind_str: String = r.get(7)?;
             Ok(BotConversationMessageView {
+                dispute_kind:r.get::<_,Option<String>>(13)?.and_then(|v|serde_json::from_value(json!(v)).ok()),
                 artifacts: Vec::new(),
                 message_id: mid,
                 conversation_id: r.get(1)?,
@@ -2344,7 +2369,7 @@ pub async fn read_bot_thread(
             let error:Option<String>=r.get(10)?;
             let visible=scope.actor_id==caller && viewer.is_none();
             let projected=projection::project(r.get::<_,Option<String>>(14)?.as_deref(),r.get::<_,Option<String>>(16)?.as_deref(),run_id.is_some());
-            let reason=error.as_deref().filter(|s|matches!(*s,"target_bot_archived"|"transport_failed"|"binding_conflict"|"target_bot_missing"));
+            let reason=error.as_deref().filter(|s|matches!(*s,"target_bot_archived"|"transport_failed"|"binding_conflict"|"target_bot_missing"|"policy_block"|"spec_ambiguity"|"no_progress_ceremony_loop"|"approval_storm_throttled"));
             let verification=if run_id.is_none() && status=="completed" && r.get::<_,bool>(17)? {"not_required"}
                 else if run_id.is_none() && !matches!(status.as_str(),"queued"|"processing") {"unknown"}else{projected.verification};
             Ok(BotDeliveryReceiptView{
@@ -2900,6 +2925,8 @@ struct SharedReadQuery {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HttpSendMessageReq {
+    dispute_kind:Option<ea_protocol::DisputeKind>,
+    payload_ref:Option<Value>,
     #[serde(default)]
     session_id: String,
     conversation_id: Option<String>,
@@ -3131,6 +3158,8 @@ async fn post_conversation_message_handler(
         BotMessageSendRequest {
             sender_session_id: req.session_id,
             sender_agent_id: None,
+            dispute_kind:req.dispute_kind,
+            payload_ref:req.payload_ref,
             sender_attempt_id: format!("http_{}", Uuid::new_v4().simple()),
             caller_principal_id: actor.id,
             target,
@@ -3682,6 +3711,7 @@ async fn revoke_shared_handler(
 
 pub fn routes() -> Router<Arc<GatewayState>> {
     Router::new()
+        .route("/api/departments/{id}/shared-findings",post(findings::report))
         .route("/api/bot-conversations", get(list_conversations_handler))
         .route("/api/bot-conversations/{id}", get(get_conversation_handler))
         .route(

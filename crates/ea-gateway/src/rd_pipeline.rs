@@ -172,23 +172,12 @@ if !skip_dev {
     dev_out = dev_res.output;
 }
 
-phase("qa_gate");
-let qa_res = agent(
-    "[RD_GATE_QA] " + spec_clause + "Independently verify isolated branch `" + branch + "` (target SHA `" + target_sha + "`, repo `" + repo + "`) against every Given/When/Then acceptance criterion and exception matrix case. Execute verification tests via `run_shell` and never trust developer self-attestation. Return JSON {\"approved\": true, \"summary\": \"...\", \"checks\": [], \"blocking_defects\": []}.",
-    #{
-        agent_type: "qa",
-        label: "independent_qa_gate"
-    }
-);
-
-phase("secops_gate");
-let sec_res = agent(
-    "[RD_GATE_SECOPS] " + spec_clause + "Audit isolated branch `" + branch + "` (target SHA `" + target_sha + "`, repo `" + repo + "`) for dependency vulnerability reachability (`scan_oss_vulnerabilities`) and incremental hardcoded secrets or RBAC/authz regressions. Return JSON {\"approved\": true, \"summary\": \"...\", \"reachable_vulns\": [], \"secret_or_auth_findings\": []}.",
-    #{
-        agent_type: "secops",
-        label: "secops_audit_gate"
-    }
-);
+phase("verification");
+let qa_gate = #{agent_type:"qa", phase:"qa_gate", label:"independent_qa_gate", prompt:"[RD_GATE_QA] Verify pinned requirements"};
+let secops_gate = #{agent_type:"secops", phase:"secops_gate", label:"secops_audit_gate", prompt:"[RD_GATE_SECOPS] Verify local snapshot"};
+let checks = parallel([qa_gate, secops_gate]);
+let qa_res = checks[0];
+let sec_res = checks[1];
 
 phase("verdict");
 let qa_map = qa_res.output;
@@ -222,14 +211,14 @@ pub fn ensure_standard_rd_workflow(
     let def_id = standard_rd_gate_definition_id(department_id);
     if state
         .workflows
-        .get_published_definition(department_id, &def_id, Some(1))
+        .get_published_definition(department_id, &def_id, Some(2))
         .is_ok()
     {
         return Ok(def_id);
     }
     let rec = WorkflowDefinitionRecord {
         definition_id: def_id.clone(),
-        version: 1,
+        version: 2,
         department_id: department_id.to_string(),
         name: "R&D Delivery Gate (Dev -> Independent QA -> SecOps)".to_string(),
         script_body: standard_rd_gate_script().to_string(),
@@ -247,8 +236,7 @@ pub fn ensure_standard_rd_workflow(
         }),
         phases: vec![
             "dev_delivery".to_string(),
-            "qa_gate".to_string(),
-            "secops_gate".to_string(),
+            "verification".to_string(),
             "verdict".to_string(),
         ],
         allowed_jobs: vec!["dev".to_string(), "qa".to_string(), "secops".to_string()],
@@ -799,6 +787,55 @@ fn inspect_ledger_step(
     })
 }
 
+fn telemetry(
+    state: &GatewayState,
+    row: &RawPipelineRow,
+) -> rusqlite::Result<ea_protocol::PipelineTelemetry> {
+    let conn = state.workflows.conn.lock();
+    let mut stmt=conn.prepare("SELECT job_code,duration_ms,recorded_at_ms,evidence_json FROM workflow_step_ledger WHERE workflow_run_id=?")?;
+    let mut rows = stmt.query([&row.workflow_run_id])?;
+    let mut t = ea_protocol::PipelineTelemetry::default();
+    let (mut completion, mut prompt, mut cached, mut reasoning, mut verification) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut missing_cache = false;
+    let mut missing_usage = false;
+    while let Some(r) = rows.next()? {
+        let job: String = r.get(0)?;
+        let duration: u64 = r.get(1)?;
+        if job == "pregate" {
+            t.setup_ms = (r.get::<_, i64>(2)? - row.created_at_ms).max(0) as u64;
+            t.setup_ms = t.setup_ms.saturating_sub(duration);
+            t.tool_io_ms += duration;
+            continue;
+        }
+        let e: Value = serde_json::from_str(&r.get::<_, Option<String>>(3)?.unwrap_or_default())
+            .unwrap_or_default();
+        let n = |key: &str| e[key].as_u64().unwrap_or_default();
+        let u = |key: &str| e["usage"][key].as_u64().unwrap_or_default();
+        t.pool_wait_ms += n("pool_wait_ms");
+        t.llm_decode_ms += n("llm_decode_ms");
+        t.tool_io_ms += n("tool_io_ms");
+        completion += u("completion_tokens");
+        prompt += u("prompt_tokens");
+        cached += u("cached_tokens");
+        reasoning += n("reasoning_tokens");
+        missing_cache |= u("missing_cache_calls") > 0;
+        missing_usage |= u("missing_usage_calls") > 0;
+        if matches!(job.as_str(), "qa" | "secops") {
+            verification += u("completion_tokens");
+        }
+    }
+    let pct = |n: u64, d: u64| n.saturating_mul(100).checked_div(d).map(|p| p.min(100));
+    if !missing_usage {
+        t.verification_token_share_pct = pct(verification, completion);
+        t.reasoning_token_share_pct = pct(reasoning, completion);
+        if !missing_cache {
+            t.kv_cache_hit_pct = pct(cached, prompt);
+        }
+    }
+    Ok(t)
+}
+
 fn hydrate_pipeline_run_view(
     state: &GatewayState,
     row: &RawPipelineRow,
@@ -960,7 +997,9 @@ fn hydrate_pipeline_run_view(
         None => RdPipelineGateStageView {
             stage_id: "qa_gate".to_string(),
             job_code: "qa".to_string(),
-            status: if wf_state == "running" && current_phase == "qa_gate" {
+            status: if wf_state == "running"
+                && (current_phase == "qa_gate" || current_phase == "verification")
+            {
                 "running".to_string()
             } else if wf_state == "running" {
                 "pending".to_string()
@@ -1003,7 +1042,9 @@ fn hydrate_pipeline_run_view(
         None => RdPipelineGateStageView {
             stage_id: "secops_gate".to_string(),
             job_code: "secops".to_string(),
-            status: if wf_state == "running" && current_phase == "secops_gate" {
+            status: if wf_state == "running"
+                && (current_phase == "secops_gate" || current_phase == "verification")
+            {
                 "running".to_string()
             } else if wf_state == "running" {
                 "pending".to_string()
@@ -1118,6 +1159,7 @@ fn hydrate_pipeline_run_view(
     };
 
     RdPipelineRunView {
+        telemetry: telemetry(state, row).unwrap_or_default(),
         pipeline_id: row.pipeline_id.clone(),
         workflow_run_id: row.workflow_run_id.clone(),
         department_id: row.department_id.clone(),
@@ -1531,7 +1573,7 @@ async fn launch_rd_pipeline_execution(
         &state,
         &department_id,
         &def_id,
-        Some(1),
+        Some(2),
         &requester_id,
         args,
         Some(workflow_run_id.clone()),
@@ -1579,6 +1621,26 @@ struct StatusQuery {
     session_id: Option<String>,
 }
 
+async fn department_status(
+    state: State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<RdDepartmentStatusView>, ApiErr> {
+    let status = get_rd_status_handler(
+        state,
+        headers,
+        Query(StatusQuery {
+            department_id: Some(id.clone()),
+            session_id: None,
+        }),
+    )
+    .await?;
+    if status.department_id.as_ref() != Some(&id) {
+        return Err(api_err(StatusCode::NOT_FOUND, "Department unavailable"));
+    }
+    Ok(status)
+}
+
 async fn get_rd_status_handler(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -1607,7 +1669,7 @@ async fn get_rd_status_handler(
     let def_id = standard_rd_gate_definition_id(&dept_id);
     let wf_registered = state
         .workflows
-        .get_published_definition(&dept_id, &def_id, Some(1))
+        .get_published_definition(&dept_id, &def_id, Some(2))
         .is_ok();
     let webhook_configured: bool = state
         .workflows
@@ -2664,6 +2726,10 @@ async fn gitea_webhook_handler(
 
 pub fn routes() -> Router<Arc<GatewayState>> {
     Router::new()
+        .route(
+            "/api/departments/{department_id}/rd-pipeline/status",
+            get(department_status),
+        )
         .route("/api/rd-pipeline/status", get(get_rd_status_handler))
         .route(
             "/api/rd-pipeline/bootstrap",

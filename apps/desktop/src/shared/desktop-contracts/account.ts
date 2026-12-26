@@ -261,6 +261,7 @@ export function createAccountMethods() {
       })),
       inference: rpcOptional(rpcObject({
         max_in_flight: rpcNumber(),
+        max_heavy_test_runners: rpcOptional(rpcNumber()),
         max_heavy_tasks_per_user: rpcNumber(),
         max_subagents_per_task: rpcNumber(),
         interactive_context_tokens: rpcNumber(),

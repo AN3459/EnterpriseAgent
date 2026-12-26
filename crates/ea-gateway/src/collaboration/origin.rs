@@ -120,6 +120,16 @@ pub(crate) fn admit_message(
         // An employee entering an existing thread does not inherit another employee's authority.
         ctx.bind(tx, TrustedOrigin::Message(mid), &input)?
     };
+    if parent_id.is_none()
+        && req.sender_agent_id.is_none()
+        && !req.sender_session_id.is_empty()
+        && !ctx.actor.starts_with("service:")
+    {
+        tx.execute(
+            "INSERT OR IGNORE INTO collab_employee_sessions VALUES(?,?,?)",
+            params![parent.root, req.sender_session_id, ctx.actor],
+        )?;
+    }
     let branch = dispatchable
         && req.kind == ea_protocol::BotMessageKind::Delegation
         && req.reply_to_message_id.is_none();
@@ -292,6 +302,10 @@ pub(crate) fn admit_run(
         ensure!(meta.session_id.starts_with("wfs_") && tx.prepare("SELECT 1 FROM workflow_runs WHERE workflow_run_id=? AND state='running' AND root_run_id=?")?
             .exists(params![wf,run.context.root_run_id.to_string()])?,"stale_workflow");
         let jobs = job(tx, agent)?;
+        let mixed=tx.prepare("SELECT 1 FROM rd_gate_sessions s JOIN workflow_runs w USING(workflow_run_id)
+            JOIN workflow_definitions d ON d.definition_id=w.definition_id AND d.version=w.definition_version AND d.department_id=w.department_id
+            WHERE s.session_id=? AND s.workflow_run_id=? AND s.job_code IN ('qa','secops') AND w.definition_version=2 AND d.script_body=?")?
+            .exists(params![meta.session_id,wf,crate::rd_pipeline::standard_rd_gate_script()])?;
         let stable=tx.query_row("SELECT source_key FROM collab_work_sources WHERE source_kind='workflow' AND work_id=? ORDER BY rowid LIMIT 1",[&parent.work],|r|r.get::<_,String>(0))?;
         let intent = digest(&json!(["step", stable, step, step_digest]));
         let previous: Option<(String, String)> = tx
@@ -307,9 +321,9 @@ pub(crate) fn admit_run(
                     && !effects::unresolved(tx, &work)?,
                 "workflow_step_already_claimed"
             );
-            work::reopen(tx, &parent, &work, step_digest, agent)?
+            work::reopen(tx, &parent, &work, step_digest, agent, mixed)?
         } else {
-            work::admit_child(
+            work::admit_child_inner(
                 tx,
                 &parent,
                 &intent,
@@ -318,6 +332,7 @@ pub(crate) fn admit_run(
                 ("workflow", &jobs),
                 &ctx.limits,
                 true,
+                mixed,
             )?
         };
         source(
@@ -345,5 +360,8 @@ pub(crate) fn admit_run(
     };
     source(tx, "run", &id, &b, input, Some(&meta.session_id), None)?;
     work::try_assign_tx(tx, &b, &id, agent, role)?;
+    if link.is_some() {
+        progress::handoff(tx, &b.root, &b.work)?;
+    }
     Ok(())
 }

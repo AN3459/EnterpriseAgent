@@ -415,6 +415,26 @@ async fn execute_single_tool_with_images(
     };
     let args = normalize_lenient_args(&call.name, &raw_args);
 
+    // This internal worker namespace is chosen by group dispatch, even on queue replay.
+    // Deny unknown adapters before approvals, hooks, delegation or effect preparation.
+    if env.session_id.starts_with("gw_advisory_")
+        && !matches!(
+            call.name.as_str(),
+            "read_file"
+                | "list_dir"
+                | "search_files"
+                | "code_graph_search"
+                | "shared_read"
+                | "shared_list"
+                | "bot_thread_read"
+                | "memory_search"
+                | "memory_get"
+                | "office_inspect"
+        )
+    {
+        return ("BLOCKED: advisory_readonly".into(), false);
+    }
+
     if let Some(allowed) = &env.allowed_tool_names
         && !allowed.contains(call.name.as_str())
     {
@@ -959,6 +979,64 @@ pub(crate) mod tests {
         assert!(blocked.starts_with("BLOCKED"));
         let items=execute_tool_batch(env,vec![calls[0].clone()]).await;
         assert!(items[0].output.contains("denied"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verification_shell_waits_for_the_host_slot_and_releases_it() {
+        let data = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let env = make_test_env(data.path(), ws.path(), None, McpInheritance::None);
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = slots.acquire().await.unwrap();
+        let mut run = ea_llm::Run::new(ea_llm::Purpose::Main);
+        run.heavy_test_runner_semaphore = Some(slots.clone());
+        let call = ToolCallSpec {
+            id: "gate".into(),
+            name: "run_shell".into(),
+            arguments: json!({"command":"echo gate_done"}).to_string(),
+        };
+        let mut task = std::pin::pin!(run.scope(execute_single_tool(&env, &call)));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut task)
+                .await
+                .is_err()
+        );
+        drop(held);
+        let (output, _) = task.await;
+        assert!(output.contains("gate_done"), "{output}");
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn advisory_rejects_shell_delegation_unknown_adapters_and_shared_writes() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut env = make_test_env(data.path(), workspace.path(), None, McpInheritance::None);
+        env.session_id = "gw_advisory_replay".into();
+        env.mode = AgentMode::Execute;
+        for name in [
+            "run_shell",
+            "bot_message_send",
+            "bot_send_prompt",
+            "memory_save",
+            "shared_publish",
+            "spawn_subagent",
+            "computer",
+            "edit_file",
+            "new_adapter",
+        ] {
+            let call = ToolCallSpec {
+                id: "test".into(),
+                name: name.into(),
+                arguments: "{}".into(),
+            };
+            let (msg, changed) = execute_single_tool(&env, &call).await;
+            assert!(
+                !changed && msg.contains("advisory_readonly"),
+                "{name}: {msg}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -15,7 +15,8 @@ pub use xai_workflow::{
 /// Asynchronous gateway host bridge injected into `run_enterprise_workflow_with_host`.
 #[async_trait::async_trait]
 pub trait WorkflowHost: Send + Sync {
-    async fn spawn_agent(&self, opts: AgentOpts) -> Result<AgentResult, HostError>;
+    fn parallelism(&self) -> usize { 1 }
+    async fn spawn_agent(&self, seq:u64, opts: AgentOpts) -> Result<AgentResult, HostError>;
     async fn render_template(&self, name: &str, _vars: serde_json::Value) -> Result<String, HostError> {
         Err(HostError::Unsupported(format!("template `{name}` not registered")))
     }
@@ -88,7 +89,11 @@ pub async fn run_enterprise_workflow_with_host(
 
     let (host_tx, mut host_rx) = mpsc::unbounded_channel::<WorkflowHostRequest>();
     let scratch_for_host = scratch_dir.clone();
+    let stop = cancel.clone();
     let host_handle = tokio::spawn(async move {
+        let limit = host.as_ref().map_or(1, |h| h.parallelism().clamp(1, 4));
+        let workflow_parallel_semaphore = Arc::new(tokio::sync::Semaphore::new(limit));
+        let mut workers = tokio::task::JoinSet::new();
         let mut reserved: u64 = 0;
         let mut spent: u64 = 0;
         let mut phases = Vec::new();
@@ -160,7 +165,7 @@ pub async fn run_enterprise_workflow_with_host(
                         }
                     }
                 }
-                WorkflowHostRequest::SpawnAgent { opts, reply } => {
+                WorkflowHostRequest::SpawnAgent { seq, opts, reply } => {
                     if spent >= max_agent_calls {
                         reserved = reserved.saturating_sub(1);
                         let _ = reply.send(Err(HostError::BudgetExceeded));
@@ -169,8 +174,18 @@ pub async fn run_enterprise_workflow_with_host(
                     spent = spent.saturating_add(1);
                     reserved = reserved.saturating_sub(1);
                     if let Some(h) = &host {
-                        let res = h.spawn_agent(opts).await;
-                        let _ = reply.send(res);
+                        let host = h.clone();
+                        // Reserve in submission order. Only independent journal slots can overlap.
+                        let permit = tokio::select! {
+                            biased;
+                            _=stop.cancelled()=>{let _=reply.send(Err(HostError::Cancelled));continue},
+                            permit=workflow_parallel_semaphore.clone().acquire_owned()=>permit.expect("workflow semaphore stays open"),
+                        };
+                        while workers.try_join_next().is_some() {}
+                        workers.spawn(async move {
+                            let _permit = permit;
+                            let _ = reply.send(host.spawn_agent(seq, opts).await);
+                        });
                     } else {
                         let _ = reply.send(Err(HostError::Unsupported(format!(
                             "inline subagent spawn `{}` requires gateway session host",
@@ -200,6 +215,7 @@ pub async fn run_enterprise_workflow_with_host(
                 }
             }
         }
+        while workers.join_next().await.is_some() {}
         (phases, logs)
     });
 

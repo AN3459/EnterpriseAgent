@@ -34,6 +34,16 @@ pub(crate) fn resolve_group_dispatch(
     members: &[AgentProfile],
     max_targets: usize,
 ) -> Result<GroupDispatchPlan, String> {
+    let direct = |mut targets: Vec<AgentProfile>| {
+        if let Some(index) = reply_target
+            .as_ref()
+            .and_then(|reply| targets.iter().position(|m| m.id == reply.id))
+        {
+            let primary = targets.remove(index);
+            targets.insert(0, primary);
+        }
+        GroupDispatchPlan::DirectMentions { targets }
+    };
     if !mentioned_agent_ids.is_empty() {
         let mut targets = Vec::new();
         for raw_id in mentioned_agent_ids {
@@ -52,7 +62,7 @@ pub(crate) fn resolve_group_dispatch(
                 targets.len()
             ));
         }
-        return Ok(GroupDispatchPlan::DirectMentions { targets });
+        return Ok(direct(targets));
     }
 
     let prompt_mentions = crate::group_room::extract_explicit_mentions(prompt, &[], members);
@@ -63,9 +73,7 @@ pub(crate) fn resolve_group_dispatch(
                 prompt_mentions.len()
             ));
         }
-        return Ok(GroupDispatchPlan::DirectMentions {
-            targets: prompt_mentions,
-        });
+        return Ok(direct(prompt_mentions));
     }
 
     if let Some(target) = reply_target {

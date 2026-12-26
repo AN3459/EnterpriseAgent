@@ -11,6 +11,7 @@ pub(crate) mod effects;
 mod origin;
 pub(crate) mod projection;
 mod work;
+pub(crate) mod progress;
 pub(crate) use origin::{admit_message, admit_run, admit_workflow};
 pub(crate) use work::{check_claim, hold_input};
 #[cfg(test)]
@@ -37,6 +38,12 @@ pub(crate) fn reconcile(state: &GatewayState) -> Result<()> {
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(include_str!("schema.sql"))?;
+    for (table,field) in [("bot_messages","dispute_kind TEXT"),("collab_roots","reason_code TEXT"),
+        ("collab_roots","handoff_hops_since_progress INTEGER NOT NULL DEFAULT 0"),("collab_roots","last_progress_fingerprint TEXT")]{
+        if !tx.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name=?")?.exists(params![table,field.split_whitespace().next()])?{
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {field}"))?;
+        }
+    }
     for table in ["bot_messages", "workflow_runs"] {
         for field in [
             "collab_root_id TEXT REFERENCES collab_roots(root_id)",

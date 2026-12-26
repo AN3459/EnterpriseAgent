@@ -681,3 +681,80 @@ async fn informational_messages_never_enter_the_inference_queue() {
     .await
     .unwrap();
 }
+
+// 3C-02. Stop before fanout, including after restart or a replayed request.
+#[tokio::test]
+async fn typed_disputes_stop_automatic_forwarding_on_first_turn() {
+    let f = Fixture::new().await;
+    for kind in [
+        ea_protocol::DisputeKind::SpecAmbiguity,
+        ea_protocol::DisputeKind::PolicyBlock,
+    ] {
+        let mut req = request(DEV, QA, None);
+        req.dispute_kind = Some(kind);
+        req.request_version = Some(2);
+        req.request_key = Some(format!("dispute-{kind:?}"));
+        let first = f.send(req.clone()).await;
+        assert_eq!(first.status, "needs_human_review");
+        let again = f.send(req.clone()).await;
+        assert!(again.deduplicated);
+        req.dispute_kind = None;
+        assert!(f.state.bot_router.send_bot_message(req).await.is_err());
+    }
+    let mut req = request(DEV, QA, None);
+    req.dispute_kind = Some(ea_protocol::DisputeKind::EvidenceMismatch);
+    assert!(f.state.bot_router.send_bot_message(req).await.is_err());
+    assert_eq!(f.count("collab_roots WHERE state='held'"), 2);
+    assert_eq!(f.count("collab_escalations"), 2);
+    assert_eq!(
+        f.count("bot_messages WHERE dispute_kind='spec_ambiguity'"),
+        1
+    );
+    let again = Fixture::open(f._dir).await;
+    assert_eq!(drain_bot_deliveries_once(&again.state).await, 0);
+    assert_eq!(
+        again.count("bot_deliveries WHERE status='needs_human_review'"),
+        2
+    );
+    assert_eq!(again.count("task_runs"), 0);
+}
+
+#[tokio::test]
+async fn ambiguity_asks_only_the_originating_employee_and_pausing_costs_no_turn() {
+    let f = Fixture::new().await;
+    let session: ea_protocol::SessionMeta = f
+        .client
+        .post(format!("{}/agents/{DEV}/sessions", f.base))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sent:BotMessageSendResult=f.post("_new",&json!({"session_id":session.session_id,"target":QA,
+        "body":"Which rollback behavior applies?","kind":"question","dispute_kind":"spec_ambiguity"}))
+        .await.error_for_status().unwrap().json().await.unwrap();
+    let id = format!("spec_{}", sent.collab_root_id.unwrap());
+    let host = f.state.sessions.get(&session.session_id).unwrap().clone();
+    let pending = host.find_unresolved_question_from_rollout(&id).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, "spec_ambiguity");
+    assert_eq!(pending[0].options.len(), 2);
+    let reply = json!({"id":"pause","session_id":session.session_id,
+        "op":{"type":"answer_user_question","request_id":id,"response":{"outcome":"submitted",
+        "answers":{"spec_ambiguity":{"selected_labels":["Keep paused"]}}}}});
+    f.client
+        .post(format!("{}/sessions/{}/submit", f.base, session.session_id))
+        .json(&reply)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(host.find_unresolved_question_from_rollout(&id).is_none());
+    assert_eq!(f.count("task_runs"), 0);
+    assert_eq!(f.count("collab_roots WHERE state='held'"), 1);
+}

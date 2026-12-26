@@ -32,6 +32,12 @@ impl<'a> Identity<'a> {
         if key.is_empty() {
             return Ok(None);
         }
+        // A typed escalation must never be mistaken for an ordinary v1 retry.
+        let version = if req.dispute_kind.is_some() {
+            2
+        } else {
+            version
+        };
         let origin = json!([
             1,
             dept,
@@ -69,6 +75,10 @@ impl<'a> Identity<'a> {
             .to_string()
             .as_bytes(),
         );
+        let digest = match req.dispute_kind {
+            None => digest,
+            Some(kind) => sha256_hex(json!([digest, kind]).to_string().as_bytes()),
+        };
         Ok(Some(Self {
             key,
             version,

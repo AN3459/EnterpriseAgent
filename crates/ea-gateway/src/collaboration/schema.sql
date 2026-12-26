@@ -164,3 +164,20 @@ BEGIN
 END;
 CREATE TRIGGER IF NOT EXISTS collab_fixed_dependency BEFORE UPDATE ON collab_dependencies
 BEGIN SELECT RAISE(ABORT,'immutable_dependency'); END;
+
+CREATE TABLE IF NOT EXISTS collab_approval_events(
+ approval_id TEXT PRIMARY KEY, work_id TEXT NOT NULL REFERENCES collab_work_items(work_id),created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS collab_approval_window ON collab_approval_events(work_id,created_at_ms);
+CREATE TABLE IF NOT EXISTS collab_employee_sessions(
+ root_id TEXT PRIMARY KEY REFERENCES collab_roots(root_id),session_id TEXT NOT NULL,principal_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS collab_escalations(
+ root_id TEXT PRIMARY KEY REFERENCES collab_roots(root_id),work_id TEXT NOT NULL REFERENCES collab_work_items(work_id),
+ reason_code TEXT NOT NULL, session_id TEXT, principal_id TEXT NOT NULL, question TEXT, created_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shared_findings(
+ finding_id TEXT PRIMARY KEY,department_id TEXT NOT NULL REFERENCES departments(id),repo TEXT NOT NULL,file_path TEXT NOT NULL,
+ symptom_digest TEXT NOT NULL,target_commit_sha TEXT NOT NULL,tool_digest TEXT NOT NULL,reported_by TEXT NOT NULL,created_at_ms INTEGER NOT NULL,
+ UNIQUE(department_id,repo,file_path,symptom_digest)
+);

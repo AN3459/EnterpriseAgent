@@ -140,7 +140,11 @@ struct BareHost;
 
 #[async_trait]
 impl WorkflowHost for BareHost {
-    async fn spawn_agent(&self, _: AgentOpts) -> Result<ea_core::workflow::AgentResult, HostError> {
+    async fn spawn_agent(
+        &self,
+        _: u64,
+        _: AgentOpts,
+    ) -> Result<ea_core::workflow::AgentResult, HostError> {
         Ok(ea_core::workflow::AgentResult {
             agent_id: "stub".to_string(),
             success: true,
@@ -815,4 +819,124 @@ async fn flow_a_bulk_employee_import_requirement_to_pr_with_qa_retry() {
         );
         assert!(step["output"].is_object(), "missing output object on step {step}");
     }
+}
+
+// 3C-01. Drive the published script through the real journal bridge and single-slot scheduler.
+struct OverlapHost {
+    state: Arc<GatewayState>,
+    qa_started: Notify,
+    order: Mutex<Vec<(String, u64)>>,
+    reverse: bool,
+}
+#[async_trait]
+impl WorkflowHost for OverlapHost {
+    fn parallelism(&self) -> usize {
+        2
+    }
+    async fn spawn_agent(
+        &self,
+        seq: u64,
+        opts: AgentOpts,
+    ) -> Result<ea_core::workflow::AgentResult, HostError> {
+        let job = opts.agent_type.unwrap();
+        if job == "qa" {
+            let _permit = self
+                .state
+                .heavy_test_runner_semaphore
+                .acquire()
+                .await
+                .unwrap();
+            self.qa_started.notify_one();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        } else {
+            assert_eq!(job, "secops");
+            self.qa_started.notified().await;
+            let (tx, _rx) = mpsc::unbounded_channel();
+            self.state
+                .llm
+                .metered(
+                    ea_llm::Purpose::Delegation,
+                    &ProviderConfig::mock_default(),
+                    &[LlmMessage::user(opts.prompt)],
+                    &[],
+                    tx,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            // QA still owns the build slot throughout this inference call.
+            assert!(
+                self.state
+                    .heavy_test_runner_semaphore
+                    .try_acquire()
+                    .is_err()
+            );
+            if self.reverse {
+                let _permit = self
+                    .state
+                    .heavy_test_runner_semaphore
+                    .acquire()
+                    .await
+                    .unwrap();
+            }
+        }
+        self.order.lock().push((job.clone(), seq));
+        Ok(ea_core::workflow::AgentResult {
+            agent_id: job,
+            success: true,
+            output: json!({"approved":true}),
+            cancelled: false,
+            tokens_used: 1,
+            duration_ms: 1,
+        })
+    }
+}
+
+#[tokio::test]
+async fn mixed_gate_overlaps_one_slot_and_replays_stable_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Arc::new(WorkflowMockLlm::default());
+    let state = GatewayState::initialize_with_llm(dir.path().into(), None, mock.clone()).unwrap();
+    state
+        .inference_scheduler
+        .configure(ea_protocol::InferenceConfig {
+            max_in_flight: 1,
+            ..Default::default()
+        });
+    for reverse in [false, true] {
+        let host = Arc::new(OverlapHost {
+            state: state.clone(),
+            qa_started: Notify::new(),
+            order: Mutex::default(),
+            reverse,
+        });
+        let log = dir.path().join(format!("journal-{reverse}.jsonl"));
+        for _ in 0..2 {
+            let out = tokio::time::timeout(
+                Duration::from_secs(10),
+                run_enterprise_workflow_with_host(
+                    ea_gateway::rd_pipeline::standard_rd_gate_script(),
+                    json!({}),
+                    dir.path().into(),
+                    Some(log.clone()),
+                    2,
+                    CancellationToken::new(),
+                    Some(host.clone()),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(
+                format!("{:?}", out.outcome).contains("ready_for_merge"),
+                "{out:?}"
+            );
+        }
+        let mut events = host.order.lock().clone();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, if reverse { "qa" } else { "secops" });
+        events.sort_by_key(|e| e.1);
+        assert_eq!(events, vec![("qa".to_owned(), 0), ("secops".to_owned(), 1)]);
+    }
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 2);
 }

@@ -35,7 +35,11 @@ pub async fn cancel_group_member_turn(
         return Err((StatusCode::FORBIDDEN, "access denied to group room".to_string()));
     }
     let key = (format!("room_worker:{room_session_id}"), agent_id.clone());
-    let Some(worker_sid) = state.bot_router.worker_session_id(&key) else {
+    let Some(worker_sid) = state
+        .bot_router
+        .worker_session_id(&(format!("room_active:{room_session_id}"), agent_id.clone()))
+        .or_else(|| state.bot_router.worker_session_id(&key))
+    else {
         return Err((
             StatusCode::NOT_FOUND,
             "member has no active worker session in this room".to_string(),

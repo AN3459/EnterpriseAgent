@@ -43,6 +43,12 @@ export const UserQuestionCard: React.FC<UserQuestionCardProps> = ({
   onRespond,
 }) => {
   const { t } = useI18n();
+  const spec = entry.requestId.startsWith('spec_cr_');
+  const optionText = (label: string) => {
+    if (spec && label === 'Clarify and revise') return t('botCollab.specClarify');
+    if (spec && label === 'Keep paused') return t('botCollab.specHold');
+    return label;
+  };
   const [selectedByQ, setSelectedByQ] = useState<Record<string, string[]>>(() => {
     const init: Record<string, string[]> = {};
     for (const q of entry.questions) {
@@ -139,11 +145,11 @@ export const UserQuestionCard: React.FC<UserQuestionCardProps> = ({
               if (chosen.length === 0 && !custom) return null;
               return (
                 <div key={q.id} className="sand-user-question-card__resolved-item">
-                  <span className="sand-user-question-card__chip">{q.header || q.id}</span>
+                  <span className="sand-user-question-card__chip">{spec ? t('botCollab.specHeading') : q.header || q.id}</span>
                   <div className="sand-user-question-card__resolved-values">
                     {chosen.map((lbl) => (
                       <span key={lbl} className="sand-user-question-card__answer-pill">
-                        {splitRecommendedBadge(lbl).cleanLabel}
+                        {optionText(splitRecommendedBadge(lbl).cleanLabel)}
                       </span>
                     ))}
                     {custom && (
@@ -189,6 +195,7 @@ export const UserQuestionCard: React.FC<UserQuestionCardProps> = ({
 
       <div className="sand-user-question-card__questions">
         {entry.questions.map((q, qIdx) => {
+          const question = spec ? [t('botCollab.specInstruction'), ...q.question.split('\n').slice(1)].join('\n') : q.question;
           const selected = selectedByQ[q.id] ?? [];
           const customValue = customByQ[q.id] ?? '';
           return (
@@ -198,7 +205,7 @@ export const UserQuestionCard: React.FC<UserQuestionCardProps> = ({
               data-testid={`user-question-section-${q.id}`}
             >
               <div className="sand-user-question-card__q-meta">
-                {q.header && <span className="sand-user-question-card__chip">{q.header}</span>}
+                {q.header && <span className="sand-user-question-card__chip">{spec ? t('botCollab.specHeading') : q.header}</span>}
                 <span className="sand-user-question-card__mode-tag">
                   {q.multi_select
                     ? t('chat.userQuestion.multiSelect')
@@ -206,14 +213,14 @@ export const UserQuestionCard: React.FC<UserQuestionCardProps> = ({
                 </span>
               </div>
               <div className="sand-user-question-card__prompt">
-                {entry.questions.length > 1 ? `${qIdx + 1}. ${q.question}` : q.question}
+                {entry.questions.length > 1 ? `${qIdx + 1}. ${q.question}` : question}
               </div>
 
               {q.options.length > 0 && (
                 <div
                   className="sand-user-question-card__options"
                   role={q.multi_select ? 'group' : 'radiogroup'}
-                  aria-label={q.question}
+                  aria-label={question}
                 >
                   {q.options.map((opt, optIdx) => {
                     const isChecked = selected.includes(opt.label);
@@ -242,7 +249,7 @@ export const UserQuestionCard: React.FC<UserQuestionCardProps> = ({
                         <span className="sand-user-question-card__option-body">
                           <span className="sand-user-question-card__option-top">
                             <span className="sand-user-question-card__option-label">
-                              {cleanLabel}
+                              {optionText(cleanLabel)}
                             </span>
                             {showRec && (
                               <span className="sand-user-question-card__rec-badge">

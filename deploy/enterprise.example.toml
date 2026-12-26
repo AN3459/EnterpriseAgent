@@ -20,6 +20,8 @@ cloud_fallback_enabled = false
 
 [inference]
 max_in_flight = 1
+# Host-wide shell slots for workflow verification, 1 to 4. Set before startup.
+max_heavy_test_runners = 1
 max_heavy_tasks_per_user = 1
 max_subagents_per_task = 1
 interactive_context_tokens = 16384

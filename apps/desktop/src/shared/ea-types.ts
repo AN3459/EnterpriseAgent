@@ -29,6 +29,7 @@ export interface EnterpriseConfig {
 
 export interface InferenceConfig {
   max_in_flight: number;
+  max_heavy_test_runners?: number;
   max_heavy_tasks_per_user: number;
   max_subagents_per_task: number;
   interactive_context_tokens: number;
@@ -198,6 +199,7 @@ export type MessageAuthor =
   | { kind: 'agent'; agent_id: string; handle: string; name: string };
 
 export interface GroupMemberActivity {
+  role?: 'primary' | 'advisory' | null;
   agent_id: string;
   handle: string;
   name: string;

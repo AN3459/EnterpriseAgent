@@ -72,6 +72,8 @@ pub enum WorkflowHostRequest {
         reply: oneshot::Sender<Result<(), HostError>>,
     },
     SpawnAgent {
+        /// Host-only journal slot, never supplied by a script or hashed into its input.
+        seq: u64,
         opts: AgentOpts,
         reply: oneshot::Sender<Result<AgentResult, HostError>>,
     },

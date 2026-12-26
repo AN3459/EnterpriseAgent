@@ -595,6 +595,7 @@ pub async fn ensure_group_worker_session(
     member: &AgentProfile,
     all_members: &[AgentProfile],
     caller_id: &str,
+    advisory: bool,
 ) -> anyhow::Result<SessionHandle> {
     let department = state.departments.department_of(&member.id)?;
     if let Some(id) = &department {
@@ -603,7 +604,15 @@ pub async fn ensure_group_worker_session(
     }
     let room_meta = room_handle.meta.lock().clone();
     let cache_key = (
-        format!("room_worker:{}", room_meta.session_id),
+        format!(
+            "{}:{}",
+            if advisory {
+                "room_advisory"
+            } else {
+                "room_worker"
+            },
+            room_meta.session_id
+        ),
         member.id.clone(),
     );
     if let Some(existing_sid) = state
@@ -659,11 +668,15 @@ pub async fn ensure_group_worker_session(
             ea_protocol::MemoryWritePolicy::LockedReadOnly,
         )
     };
-    let worker_sid = format!("gw_{}", &Uuid::new_v4().to_string()[..10]);
+    let worker_sid = format!(
+        "gw_{}{}",
+        if advisory { "advisory_" } else { "" },
+        Uuid::new_v4().simple()
+    );
     let mut worker_meta = room_meta.clone();
     worker_meta.session_id = worker_sid.clone();
     worker_meta.title = format!("[Group Worker] @{} in {}", member.handle, group_profile.name);
-    worker_meta.mode = member.default_mode;
+    worker_meta.mode = if advisory{ea_protocol::AgentMode::Plan}else{member.default_mode};
     worker_meta.security = member.default_security;
     worker_meta.department_id = department.clone();
     worker_meta.agent_id = Some(worker_profile.id.clone());
@@ -1035,9 +1048,20 @@ pub fn spawn_group_user_turn(
         } else {
             "Primary lead triaging"
         };
+        use ea_protocol::GroupTurnRole::{Advisory, PrimaryActor};
+        let role = |m: &AgentProfile| {
+            (targets.len() > 1).then(|| {
+                if targets[0].id == m.id {
+                    PrimaryActor
+                } else {
+                    Advisory
+                }
+            })
+        };
         let active_init: Vec<GroupMemberActivity> = targets
             .iter()
             .map(|m| GroupMemberActivity {
+                role: role(m),
                 agent_id: m.id.clone(),
                 handle: m.handle.clone(),
                 name: m.name.clone(),
@@ -1087,6 +1111,10 @@ pub fn spawn_group_user_turn(
         };
         let context_cursor = latest_room_message_seq(&state, &room_sid);
 
+        // Admit the primary first. Pure group turns do not have the two-gate
+        // exception for overlapping detached test and security checks.
+        let capacity = state.config.read().inference.max_in_flight.clamp(1, 4) as usize;
+        let slots = Arc::new(tokio::sync::Semaphore::new(capacity));
         let mut futs = Vec::with_capacity(targets.len());
         for target in &targets {
             let st = state.clone();
@@ -1120,10 +1148,32 @@ pub fn spawn_group_user_turn(
             } else {
                 format!("{speaker_block}\n{shared_context}\n{living_memory}\n{author_tag}{room_note}\n{prompt}")
             };
+            let advisory = role(target) == Some(Advisory);
+            let p_str = if targets.len() > 1 {
+                format!(
+                    r#"<group_turn_assignment primary_actor="@{}" your_role="{}" />
+{}"#,
+                    xml_escape(&targets[0].handle),
+                    if advisory {
+                        "advisory_readonly"
+                    } else {
+                        "primary_actor"
+                    },
+                    p_str
+                )
+            } else {
+                p_str
+            };
             let summary_prompt = prompt.clone();
+            let slot = slots
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("group slots stay open");
             futs.push((
                 target.id.clone(),
                 tokio::spawn(run.scope(async move {
+                    let _slot = slot;
                     run_single_group_member_turn(
                         st,
                         rh,
@@ -1135,6 +1185,7 @@ pub fn spawn_group_user_turn(
                         summary_prompt,
                         atts_c,
                         context_cursor,
+                        advisory,
                     )
                     .await
                 })),
@@ -1214,6 +1265,7 @@ async fn run_single_group_member_turn(
     summary_prompt: String,
     attachments: Vec<AttachmentRef>,
     context_cursor: u64,
+    advisory: bool,
 ) -> anyhow::Result<(TurnUsage, String)> {
     let worker_h = ensure_group_worker_session(
         &state,
@@ -1222,9 +1274,17 @@ async fn run_single_group_member_turn(
         &member,
         &all_members,
         &caller_id,
+        advisory,
     )
     .await?;
     let worker_sid = worker_h.meta.lock().session_id.clone();
+    state.bot_router.register_worker_session(
+        (
+            format!("room_active:{}", room_handle.meta.lock().session_id),
+            member.id.clone(),
+        ),
+        worker_sid.clone(),
+    );
     let speaker = group_member_speaker(&member);
     let baseline_seq = worker_h.meta.lock().last_seq;
     let mut rx = worker_h.subscribe();

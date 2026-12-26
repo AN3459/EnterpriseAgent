@@ -230,7 +230,17 @@ pub(crate) async fn execute_bot_tool(
                 .cloned()
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
+            let dispute_kind = match serde_json::from_value(args["dispute_kind"].clone()) {
+                Ok(v) => v,
+                Err(_) => return ("Invalid dispute_kind".into(), true),
+            };
             let req = BotMessageSendRequest {
+                dispute_kind,
+                payload_ref: args.get("payload_ref").cloned().or_else(|| {
+                    serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .filter(|v| v["kind"] == "finding")
+                }),
                 action_required: None,
                 sender_session_id: env.session_id.clone(),
                 sender_agent_id: env.agent_id.clone(),
@@ -298,7 +308,12 @@ pub(crate) async fn execute_bot_tool(
                 .cloned()
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
+            let dispute_kind = match serde_json::from_value(args["dispute_kind"].clone()) {
+                Ok(v) => v,
+                Err(_) => return ("Invalid dispute_kind".into(), true),
+            };
             let req = BotMessageReplyRequest {
+                dispute_kind,
                 sender_session_id: env.session_id.clone(),
                 sender_agent_id: env.agent_id.clone(),
                 sender_attempt_id: env.turn_id.clone(),

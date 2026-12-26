@@ -175,6 +175,8 @@ pub struct InferenceConfig {
     pub automatic_personal_memory: bool,
     pub max_task_segments:u32,
     pub max_in_flight: u32,
+    /// Host build slots shared by verification worktrees.
+    pub max_heavy_test_runners: u32,
     pub max_heavy_tasks_per_user: u32,
     pub max_subagents_per_task: u32,
     pub interactive_context_tokens: u32,
@@ -196,6 +198,7 @@ impl Default for InferenceConfig {
             automatic_personal_memory: true,
             max_task_segments:1,
             max_in_flight: 1,
+            max_heavy_test_runners: 1,
             max_heavy_tasks_per_user: 1,
             max_subagents_per_task: 1,
             interactive_context_tokens: 16384,
@@ -458,9 +461,19 @@ impl MessageAuthor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GroupTurnRole {
+    #[serde(rename = "primary")]
+    PrimaryActor,
+    #[serde(rename = "advisory")]
+    Advisory,
+}
+
 /// Real-time per-member activity status broadcasted in group chat rooms.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupMemberActivity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<GroupTurnRole>,
     pub agent_id: String,
     pub handle: String,
     pub name: String,
@@ -2924,6 +2937,14 @@ pub enum BotMessageKind {
     Result,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DisputeKind {
+    EvidenceMismatch,
+    SpecAmbiguity,
+    PolicyBlock,
+}
+
 impl BotMessageKind {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -2947,7 +2968,7 @@ impl BotMessageKind {
     }
 
     pub fn triggers_turn(&self) -> bool {
-        matches!(self, Self::Question | Self::Reply | Self::Delegation | Self::Result)
+        matches!(self, Self::Question | Self::Reply | Self::Delegation)
     }
 }
 
@@ -2975,6 +2996,8 @@ pub struct BotConversationMemberView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotConversationMessageView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispute_kind: Option<DisputeKind>,
     pub message_id: String,
     pub conversation_id: String,
     pub seq: i64,
@@ -3161,7 +3184,21 @@ pub struct RdPipelineGateStageView {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PipelineTelemetry {
+    pub setup_ms: u64,
+    pub pool_wait_ms: u64,
+    pub tool_io_ms: u64,
+    pub llm_decode_ms: u64,
+    pub verification_token_share_pct: Option<u64>,
+    pub kv_cache_hit_pct: Option<u64>,
+    pub reasoning_token_share_pct: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RdPipelineRunView {
+    #[serde(default)]
+    pub telemetry: PipelineTelemetry,
     pub pipeline_id: String,
     pub workflow_run_id: String,
     pub department_id: String,

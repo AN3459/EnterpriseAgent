@@ -29,6 +29,18 @@ pub(super) fn prepare_tx(
     // Opaque shell commands and multi-file patches share a conservative workspace lock.
     let resource = if tool == "shared_publish" {
         digest(&json!([dept, project, "shared", args["logical_path"]]))
+    } else if tool == "run_shell"
+        && let Some(sid) = tx
+            .query_row(
+                "SELECT s.session_id FROM rd_gate_sessions s JOIN task_runs t USING(session_id)
+         WHERE t.run_id=? AND s.job_code IN ('qa','secops')",
+                [run],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+    {
+        // Detached worktrees do not share files. The host shell semaphore still applies.
+        digest(&json!(["detached", dept, project, sid]))
     } else {
         digest(&json!(["workspace", dept, project]))
     };

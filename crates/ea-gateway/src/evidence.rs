@@ -84,6 +84,8 @@ pub(crate) fn gate_prompt(job: &str, pre: &Value, pin: Option<(&str, i64)>) -> S
     }
     if !pre.is_null() {
         prompt.push_str(&format!("\nHost offline pre-check: {pre}"));
+        prompt.push_str(r#"
+For a separate baseline defect, immediately after the local evidence tool, you may call bot_message_send with target shared-findings, kind notice, and body containing JSON {"kind":"finding","file_path":"relative/path","symptom":"brief stable symptom"}. The host binds checkout and tool digests. Do not send any other messages."#);
     }
     prompt
 }

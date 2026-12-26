@@ -77,6 +77,10 @@ pub struct BotSendPromptRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotMessageSendRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispute_kind: Option<ea_protocol::DisputeKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_ref: Option<serde_json::Value>,
     pub sender_session_id: String,
     pub sender_agent_id: Option<String>,
     pub sender_attempt_id: String,
@@ -123,6 +127,8 @@ pub struct BotMessageSendResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotMessageReplyRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispute_kind: Option<ea_protocol::DisputeKind>,
     pub sender_session_id: String,
     pub sender_agent_id: Option<String>,
     pub sender_attempt_id: String,
