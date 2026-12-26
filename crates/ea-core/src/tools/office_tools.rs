@@ -106,6 +106,7 @@ pub(crate) async fn edit_office(
         .filter(|id| templates::is_builtin(id))
         .map(str::to_owned);
     let args = args.clone();
+    super::begin_effect().map_err(anyhow::Error::msg)?;
     let result = tokio::task::spawn_blocking(move || {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;

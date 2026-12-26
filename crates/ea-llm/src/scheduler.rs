@@ -338,6 +338,7 @@ impl LlmClient for ScheduledLlmClient {
                 let messages=fit(&provider,messages,tools)?;
                 let _permit=self.acquire(&run,class).await?;
                 let mut reservation=run.reserve(&mut provider.max_output_tokens,limits.max_subagents_per_task)?;
+                reservation.reserve_attempt(self.inner.marks_attempts())?;
                 let result=self.inner.complete_streaming(&provider,&messages,tools,tx,stream_cancel).await;
                 if let Ok(response)=&result{
                     reservation.complete(response);

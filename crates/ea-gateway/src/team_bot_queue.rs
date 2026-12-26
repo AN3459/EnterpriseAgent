@@ -613,7 +613,7 @@ impl TeamBotWorkCoordinator {
                 run.context.principal_id=Some(caller.id.clone());
                 run.context.department_id=meta.department_id.clone();
                 run.context.session_id=Some(meta.session_id.clone());
-                if let crate::execution_store::Acceptance::Existing(_) = state.executions.accept(&meta,&caller.id,&input,&steer_id,&run,"human",Some(&active_queue_id),None,None)? {
+                if let crate::execution_store::Acceptance::Existing(_) = state.executions.accept(&meta,&caller.id,&input,&steer_id,&run,"human",Some(&active_queue_id),None,None,crate::collaboration::Limits::deployment(&state.config.read(),meta.department_id.as_deref().unwrap_or_default()))? {
                     return Ok(true);
                 }
                 Some((steer_id.clone(),run,input))
@@ -834,7 +834,21 @@ impl TeamBotWorkCoordinator {
             anyhow::ensure!(state.agent_store.get(&agent.id)?.is_some(), "This Team Bot was deleted");
             if task.durable && replay.is_none() {
                 use crate::execution_store::Acceptance;
-                match state.executions.accept(&meta,&caller.id,&task.submission,&task.view.queue_id,&task.run,source,None,delegation,inbox)? {
+                match state.executions.accept(
+                    &meta,
+                    &caller.id,
+                    &task.submission,
+                    &task.view.queue_id,
+                    &task.run,
+                    source,
+                    None,
+                    delegation,
+                    inbox,
+                    crate::collaboration::Limits::deployment(
+                        &state.config.read(),
+                        meta.department_id.as_deref().unwrap_or_default(),
+                    ),
+                )? {
                     Acceptance::Existing(id) => {
                         tracing::debug!(run_id=%id, "Reused durable queue admission");
                         return Ok(());
@@ -948,7 +962,16 @@ impl TeamBotWorkCoordinator {
 
     async fn run(state: Arc<GatewayState>, agent: AgentProfile, queue: Arc<Mutex<BotQueue>>) {
         loop {
-            let (run, handle, submission, client_turn_id, active_queue_id, active_epoch, durable, principal) = {
+            let (
+                mut run,
+                handle,
+                submission,
+                client_turn_id,
+                active_queue_id,
+                active_epoch,
+                durable,
+                principal,
+            ) = {
                 let bot = queue.lock();
                 let Some(active) = &bot.active else { return };
                 active.run.stage("bot_queue", (now_ms() - active.view.enqueued_at_ms).max(0) as u64, "admitted");
@@ -966,7 +989,9 @@ impl TeamBotWorkCoordinator {
                 let authorized=state.sessions.contains_key(&meta.session_id)
                     && state.department_access(&meta,&principal) && crate::WorkspaceResolver(&state).check(&meta)
                     && state.agent_store.get(&agent.id).ok().flatten().is_some_and(|a|a.is_visible_to_principal(&state.agent_store.resolve_principal(&principal)));
-                if authorized {state.executions.claim(&active_queue_id).ok().flatten()} else {None}
+                if authorized && crate::collaboration::attach(&state,meta.department_id.as_deref().unwrap_or_default(),&mut run).is_ok(){
+                    state.executions.claim(&active_queue_id).ok().flatten()
+                } else {None}
             } else {None};
             let mut events = handle.subscribe();
             let end = if durable && lease.is_none(){

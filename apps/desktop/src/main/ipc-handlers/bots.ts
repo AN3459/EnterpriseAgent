@@ -732,19 +732,26 @@ export function createBotHandlers(host: MainHandlerHost) {
         {},
       ),
 
-    listCollabPolicies: async ({ departmentId }: MainArguments<'listCollabPolicies'>) =>
-      http.get<BotCollabPolicyView[]>(
+    listCollabPolicies: async ({ departmentId }: MainArguments<'listCollabPolicies'>) => {
+      const features = await http.get<{ protocol_features?: string[] }>('/api/capabilities');
+      const { body, headers } = await http.requestWithHeaders<BotCollabPolicyView[]>(
         `/api/departments/${encodeURIComponent(departmentId)}/collab-policies`,
-      ),
+        { method: 'GET' },
+      );
+      return {
+        policies: body,
+        etag: features.protocol_features?.includes('collab_policy_revision_v1') ? headers.get('etag') : null,
+        mode: headers.get('x-ea-budget-mode'),
+      };
+    },
 
-    updateCollabPolicies: async ({
-      departmentId,
-      policies,
-    }: MainArguments<'updateCollabPolicies'>) =>
-      http.put<BotCollabPolicyView[]>(
+    updateCollabPolicies: async ({ departmentId, policies, etag }: MainArguments<'updateCollabPolicies'>) => {
+      const { body, headers } = await http.requestWithHeaders<BotCollabPolicyView[]>(
         `/api/departments/${encodeURIComponent(departmentId)}/collab-policies`,
-        { policies },
-      ),
+        { method: 'PUT', body: JSON.stringify({ policies }), headers: { 'If-Match': etag } },
+      );
+      return { policies: body, etag: headers.get('etag'), mode: headers.get('x-ea-budget-mode') };
+    },
 
     publishSharedArtifact: async (body: MainArguments<'publishSharedArtifact'>) =>
       http.post<SharedArtifactRef>('/api/shared-artifacts/publish', body),

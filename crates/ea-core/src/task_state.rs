@@ -692,6 +692,8 @@ impl TaskSession {
                 "deliver_file"
                     | "bot_send_prompt"
                     | "bot_await_turn"
+                    | "bot_message_send"
+                    | "bot_message_reply"
                     | "office_edit"
                     | "shared_publish"
                     | "shared_read"
@@ -702,6 +704,25 @@ impl TaskSession {
             };
             let args = serde_json::from_str::<Value>(&c.arguments).unwrap_or_default();
             match c.name.as_str() {
+                "bot_message_send" | "bot_message_reply"
+                    if result["message_id"].is_string()
+                        && result["conversation_id"].is_string() =>
+                {
+                    for field in [
+                        "message_id",
+                        "conversation_id",
+                        "delivery_id",
+                        "work_id",
+                        "collab_root_id",
+                    ] {
+                        if let Some(id) = result[field]
+                            .as_str()
+                            .filter(|s| !s.is_empty() && s.len() <= 128)
+                        {
+                            receipt[field] = json!(id);
+                        }
+                    }
+                }
                 "shared_publish"
                     if result["entry_id"].is_string()
                         && result["path"].is_string()

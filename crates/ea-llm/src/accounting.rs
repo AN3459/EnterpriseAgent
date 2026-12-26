@@ -90,6 +90,69 @@ struct Budget {
     retries: u32,
     children: HashSet<Uuid>,
 }
+/// One physical provider attempt. A retry never reuses a previous reservation.
+#[derive(Debug, Clone, Copy)]
+pub struct ModelAttempt {
+    pub call_id: Uuid,
+    pub attempt_no: u32,
+    pub purpose: Purpose,
+    pub limit: u64,
+    pub pool_wait_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MeterUsage {
+    pub generated: u64,
+    pub reasoning: u64,
+    pub prompt: u64,
+    pub cached: u64,
+}
+
+/// Implemented by the host. A permit cannot outlive the owning run and epoch.
+pub trait EffectGuard: Send + Sync {
+    fn prepare(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+        call: &str,
+    ) -> Result<Option<Arc<dyn EffectPermit>>, String>;
+}
+pub trait EffectPermit: Send + Sync {
+    fn begin(&self, approval: Option<&str>) -> Result<(), String>;
+    fn finish(&self, confirmed: bool, receipt: &str);
+}
+
+pub trait CollabMeter: Send + Sync {
+    fn reserve(&self, attempt: ModelAttempt) -> Result<(), LlmError>;
+    fn send(&self, attempt: ModelAttempt) -> Result<(), LlmError>;
+    fn finish(&self, attempt: ModelAttempt, usage: Option<MeterUsage>);
+}
+
+struct Pending {
+    meter: Arc<dyn CollabMeter>,
+    attempt: ModelAttempt,
+    active: bool,
+}
+
+impl Pending {
+    fn send(&mut self, retry: bool) -> Result<(), LlmError> {
+        if retry {
+            self.finish(None);
+            self.attempt.attempt_no += 1;
+            self.attempt.pool_wait_ms = 0;
+            self.meter.reserve(self.attempt)?;
+            self.active = true;
+        }
+        self.meter.send(self.attempt)
+    }
+    fn finish(&mut self, usage: Option<MeterUsage>) {
+        if self.active {
+            self.active = false;
+            self.meter.finish(self.attempt, usage);
+        }
+    }
+}
+
 pub(crate) struct Reservation {
     run: Run,
     amount: u64,
@@ -98,20 +161,79 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
+    pub fn reserve_attempt(&mut self, provider_sends: bool) -> Result<(), LlmError> {
+        let Some(meter) = self.run.meter.clone() else {
+            return Ok(());
+        };
+        let cell = self
+            .observation
+            .as_ref()
+            .ok_or(LlmError::Budget("missing_meter_context"))?;
+        let mut o = cell.lock().unwrap();
+        let attempt = ModelAttempt {
+            call_id: self.run.context.call_id,
+            attempt_no: 1,
+            purpose: self.run.context.purpose,
+            limit: self.amount,
+            pool_wait_ms: o.queue_ms,
+        };
+        meter.reserve(attempt)?;
+        o.pending = Some(Pending {
+            meter,
+            attempt,
+            active: true,
+        });
+        if !provider_sends {
+            o.pending.as_mut().unwrap().send(false)?;
+        }
+        Ok(())
+    }
+
     pub fn complete(&mut self, response: &LlmResponse) {
+        if let Some(cell) = &self.observation {
+            let mut o = cell.lock().unwrap();
+            let generated = if o.attempts == 0 {
+                Some(response.usage.completion_tokens)
+            } else {
+                o.actual
+            };
+            let usage = generated.map(|generated| MeterUsage {
+                generated,
+                reasoning: o
+                    .reasoning_tokens
+                    .unwrap_or_else(|| {
+                        response
+                            .reasoning_content
+                            .as_deref()
+                            .map_or(0, |s| s.len().div_ceil(4) as u64)
+                    })
+                    .min(generated),
+                prompt: response.usage.prompt_tokens.max(o.prompt),
+                cached: response.usage.cached_tokens,
+            });
+            if let Some(mut pending) = o.pending.take() {
+                drop(o);
+                pending.finish(usage);
+            }
+        }
         self.simulated = Some(response.usage.completion_tokens);
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        let obs = self
+        let mut obs = self
             .observation
             .as_ref()
             .map(|o| o.lock().unwrap_or_else(|e| e.into_inner()));
+        let pending_attempt = obs.as_mut().and_then(|o| o.pending.take());
         let sent = obs.as_ref().map_or(0, |o| o.attempts);
         let measured = obs.as_ref().and_then(|o| o.actual);
         let bytes = obs.as_ref().map_or(0, |o| o.bytes);
+        drop(obs);
+        if let Some(mut pending) = pending_attempt {
+            pending.finish(None);
+        }
         let unreported = sent > 0 && measured.is_none();
         let charge = if sent == 0 {
             self.simulated.unwrap_or(0)
@@ -182,8 +304,12 @@ impl Drop for Root {
 
 #[derive(Clone)]
 pub struct Run {
+    pub meter: Option<Arc<dyn CollabMeter>>,
+    pub effects: Option<Arc<dyn EffectGuard>>,
     /// Headless webhooks yield between calls to interactive employees.
     pub headless: bool,
+    /// Host-issued workflow ID, deterministic step key and input digest.
+    pub workflow_step: Option<(String,String,String)>,
     recovery_revision:Option<u64>,
     root: Arc<Root>,
     resume: Arc<std::sync::atomic::AtomicBool>,
@@ -270,7 +396,10 @@ impl Run {
     pub fn new(purpose: Purpose) -> Self {
         let id = Uuid::new_v4();
         Self {
+            meter: None,
+            effects: None,
             headless: false,
+            workflow_step: None,
             recovery_revision:None,
             depth: 0,
             compression_source: None,
@@ -308,6 +437,7 @@ impl Run {
             return Self::new(purpose);
         };
         run.recovery_revision=None;
+        run.workflow_step=None;
         run.local = Arc::default();
         run.resume = Arc::default();
         if matches!(purpose, Purpose::Subagent | Purpose::Delegation) {
@@ -445,6 +575,8 @@ impl Run {
 
 #[derive(Default)]
 pub(crate) struct Observation {
+    pending: Option<Pending>,
+    reasoning_tokens: Option<u64>,
     queue_ms: u64,
     attempts: u32,
     sent: Option<i64>,
@@ -472,6 +604,16 @@ pub(crate) fn sent() -> Result<(), LlmError> {
                 Ok(())
             })?;
         }
+        let retry=obs.attempts>0;
+        if let Some(p)=obs.pending.as_mut(){p.send(retry)?;}
+        if retry {
+            obs.reasoning_tokens=None;
+            obs.actual=None;
+            obs.prompt=0;
+            obs.reported=false;
+            obs.cached=false;
+            obs.bytes=0;
+        }
         obs.attempts += 1;
         let at = now_ms();
         obs.sent.get_or_insert(at);
@@ -485,6 +627,12 @@ pub(crate) fn reported(usage: &serde_json::Value) {
         let mut obs = cell.lock().unwrap();
         if let Some(actual) = usage["completion_tokens"].as_u64() {
             obs.actual = Some(actual.max(obs.actual.unwrap_or(0)));
+        }
+        if let Some(n) = usage["completion_tokens_details"]["reasoning_tokens"]
+            .as_u64()
+            .or_else(|| usage["reasoning_tokens"].as_u64())
+        {
+            obs.reasoning_tokens = Some(n.max(obs.reasoning_tokens.unwrap_or(0)));
         }
         obs.prompt = obs.prompt.max(usage["prompt_tokens"].as_u64().unwrap_or(0));
         obs.reported |= usage["prompt_tokens"].is_u64() && usage["completion_tokens"].is_u64();
@@ -727,5 +875,101 @@ mod reservation_tests {
         assert!(result.is_err());
         assert_eq!(r.total().completion_tokens, 12);
         assert_eq!(r.root.budget.lock().unwrap().generated, 12);
+    }
+}
+
+#[cfg(test)]
+mod collaboration_meter_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Tracker(Mutex<Vec<(ModelAttempt, Option<MeterUsage>)>>);
+    impl CollabMeter for Tracker {
+        fn reserve(&self, _: ModelAttempt) -> Result<(), LlmError> {
+            Ok(())
+        }
+        fn send(&self, _: ModelAttempt) -> Result<(), LlmError> {
+            Ok(())
+        }
+        fn finish(&self, a: ModelAttempt, u: Option<MeterUsage>) {
+            self.0.lock().unwrap().push((a, u));
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_separate_usage_and_do_not_add_streaming_totals() {
+        let tracker = Arc::new(Tracker::default());
+        let mut run = Run::new(Purpose::Main);
+        run.meter = Some(tracker.clone());
+        let child = run.enter(|| Run::child(Purpose::Subagent));
+        let _ = child
+            .scope(measure(Purpose::Compression, &[], async {
+                queued(std::time::Duration::from_millis(55));
+                let mut hold = Run::current().unwrap().reserve(&mut 256, 4)?;
+                hold.reserve_attempt(true)?;
+                sent()?;
+                sent()?;
+                for _ in 0..2 {
+                    reported(
+                        &serde_json::json!({"completion_tokens":16,"prompt_tokens":25,
+                    "completion_tokens_details":{"reasoning_tokens":10}}),
+                    );
+                }
+                let result = LlmResponse {
+                    content: "ok".into(),
+                    reasoning_content: Some("test".into()),
+                    tool_calls: vec![],
+                    usage: crate::LlmUsage {
+                        prompt_tokens: 25,
+                        completion_tokens: 16,
+                        cached_tokens: 10,
+                    },
+                };
+                hold.complete(&result);
+                Ok(result)
+            }))
+            .await
+            .unwrap();
+        let rows = tracker.0.lock().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0.pool_wait_ms, 55);
+        assert_eq!(rows[0].0.call_id, rows[1].0.call_id);
+        assert_eq!(rows[0].0.purpose, Purpose::Compression);
+        assert!(rows[0].1.is_none());
+        let u = rows[1].1.unwrap();
+        assert_eq!(
+            (rows[1].0.attempt_no, u.generated, u.reasoning, u.cached),
+            (2, 16, 10, 10)
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_and_missing_usage_never_release_sent_attempts() {
+        let tracker = Arc::new(Tracker::default());
+        let mut run = Run::new(Purpose::Main);
+        run.meter = Some(tracker.clone());
+        for cancelled in [true, false] {
+            let _ = run
+                .scope(measure(Purpose::Main, &[], async {
+                    let mut hold = Run::current().unwrap().reserve(&mut 256, 4)?;
+                    hold.reserve_attempt(true)?;
+                    sent()?;
+                    if cancelled {
+                        return Err(LlmError::Cancelled);
+                    }
+                    let result = LlmResponse {
+                        content: "ok".into(),
+                        reasoning_content: None,
+                        tool_calls: vec![],
+                        usage: Default::default(),
+                    };
+                    hold.complete(&result);
+                    Ok(result)
+                }))
+                .await;
+        }
+        let rows = tracker.0.lock().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|(_, u)| u.is_none()));
     }
 }

@@ -471,8 +471,8 @@ async fn run_user_turn_to_completion(
 ) {
     let handle = state.ensure_session_loaded(session_id).await.unwrap();
     let mut rx = handle.subscribe();
-    handle
-        .submit(Submission {
+    // Use the authenticated durable queue so tools have a live, verifiable parent.
+    state.submit_with_rbac(&handle, "usr_bob", Submission {
             id: format!("sub_{client_turn_id}"),
             session_id: session_id.to_string(),
             op: Op::UserTurn {

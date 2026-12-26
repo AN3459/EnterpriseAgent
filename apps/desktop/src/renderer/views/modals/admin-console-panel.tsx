@@ -1,4 +1,5 @@
 import React from 'react';
+import { PolicyEditor } from './policy-editor.js';
 import { DesktopPanel, RestrictedRules } from '../../components/desktop-controls.js';
 import type {
   AdminOpsOverview,
@@ -21,7 +22,6 @@ import type {
   SystemRole,
   ToolEnvMigrationPreview,
   ToolProfileRevision,
-  BotCollabPolicyView,
   WorkflowDefinitionRecord,
   WorkflowRunRecord,
   MaintenanceItemRecord,
@@ -198,16 +198,6 @@ export const AdminConsolePanel: React.FC = () => {
   const [legacyResults, setLegacyResults] = React.useState<
     Record<string, LegacyWorkspaceMigrationResult>
   >({});
-  const [deptCollabPolicies, setDeptCollabPolicies] = React.useState<BotCollabPolicyView[]>([]);
-  const [collabSrcJob, setCollabSrcJob] = React.useState('dev');
-  const [collabDstJob, setCollabDstJob] = React.useState('qa');
-  const [collabAllowed, setCollabAllowed] = React.useState(true);
-  const [collabServiceTrigger, setCollabServiceTrigger] = React.useState(true);
-  const [collabMaxTurns, setCollabMaxTurns] = React.useState(16);
-  const [collabMaxDepth, setCollabMaxDepth] = React.useState(6);
-  const collabMaxFanout = 4;
-  const collabMaxTokens = 200000;
-  const [collabSavedDept, setCollabSavedDept] = React.useState<string | null>(null);
   const [deptWorkflows, setDeptWorkflows] = React.useState<WorkflowDefinitionRecord[]>([]);
   const [deptWorkflowRuns, setDeptWorkflowRuns] = React.useState<WorkflowRunRecord[]>([]);
   const [deptMaintenanceItems, setDeptMaintenanceItems] = React.useState<MaintenanceItemRecord[]>([]);
@@ -606,7 +596,7 @@ export const AdminConsolePanel: React.FC = () => {
   const loadDeptGovernance = async (deptId: string) => {
     setExpandedGovDeptId(deptId);
     try {
-      const [ids, conns, dels, profilesView, rootsView, projectsView, collabView, wfView, runsView, maintView] =
+      const [ids, conns, dels, profilesView, rootsView, projectsView, wfView, runsView, maintView] =
         await Promise.all([
           runtime.mainRpc.listDepartmentIdentities?.({ departmentId: deptId }).catch(() => []) ?? [],
           runtime.mainRpc.listDepartmentConnectors?.({ departmentId: deptId }).catch(() => []) ?? [],
@@ -614,7 +604,6 @@ export const AdminConsolePanel: React.FC = () => {
           runtime.listDepartmentToolProfiles?.(deptId).catch(() => null) ?? Promise.resolve(null),
           systemAdmin ? runtime.listProjectRoots?.().catch(() => []) ?? [] : Promise.resolve([]),
           runtime.listDepartmentProjects?.(deptId).catch(() => []) ?? [],
-          runtime.listCollabPolicies?.(deptId).catch(() => []) ?? [],
           runtime.listDepartmentWorkflows?.(deptId).catch(() => []) ?? [],
           runtime.listDepartmentWorkflowRuns?.(deptId).catch(() => []) ?? [],
           runtime.listDepartmentMaintenanceItems?.(deptId).catch(() => []) ?? [],
@@ -629,7 +618,6 @@ export const AdminConsolePanel: React.FC = () => {
         setProjRootPick(nextRoots[0].resource_id);
       }
       setDeptProjects(projectsView ?? []);
-      setDeptCollabPolicies(collabView ?? []);
       setDeptWorkflows(wfView ?? []);
       setDeptWorkflowRuns(runsView ?? []);
       setDeptMaintenanceItems(maintView ?? []);
@@ -2302,150 +2290,11 @@ export const AdminConsolePanel: React.FC = () => {
                       )}
 
                       {dept.can_manage && (
-                        <div
-                          className="sand-dept-projects-section"
-                          data-testid={`dept-collab-matrix-${dept.id}`}
-                        >
-                          <h4>{t('botCollab.matrixSectionTitle')}</h4>
-                          {deptCollabPolicies.filter((p) => p.department_id === dept.id).length === 0 ? (
-                            <p className="sand-hint">{t('botCollab.matrixEmpty')}</p>
-                          ) : (
-                            <div className="sand-collab-list">
-                              {deptCollabPolicies
-                                .filter((p) => p.department_id === dept.id)
-                                .map((rule) => (
-                                  <div
-                                    key={`${rule.source_job_code}->${rule.target_job_code}`}
-                                    className="sand-collab-thread-row"
-                                    data-testid={`collab-policy-row-${rule.source_job_code}-${rule.target_job_code}`}
-                                  >
-                                    <div>
-                                      <strong>
-                                        {rule.source_job_code} → {rule.target_job_code}
-                                      </strong>
-                                      <small>
-                                        {t('botCollab.maxTurnsLabel')}: {rule.max_turns_per_task} ·{' '}
-                                        {t('botCollab.maxDepthLabel')}: {rule.max_depth} ·{' '}
-                                        {t('botCollab.maxFanoutLabel')}: {rule.max_fanout}
-                                      </small>
-                                    </div>
-                                    <div className="sand-workspace-meta-row">
-                                      <span className="sand-tool-pill">
-                                        {rule.allowed ? t('botCollab.allowedLabel') : 'Blocked'}
-                                      </span>
-                                      {rule.allow_service_trigger && (
-                                        <span className="sand-tool-pill">
-                                          {t('botCollab.serviceTriggerLabel')}
-                                        </span>
-                                      )}
-                                    </div>
-                                  </div>
-                                ))}
-                            </div>
-                          )}
-
-                          <div className="sand-collab-matrix-grid">
-                            <CardField label={t('botCollab.sourceJobLabel')}>
-                              <input
-                                data-testid={`collab-src-input-${dept.id}`}
-                                value={collabSrcJob}
-                                onChange={(e) => setCollabSrcJob(e.target.value)}
-                              />
-                            </CardField>
-                            <CardField label={t('botCollab.targetJobLabel')}>
-                              <input
-                                data-testid={`collab-dst-input-${dept.id}`}
-                                value={collabDstJob}
-                                onChange={(e) => setCollabDstJob(e.target.value)}
-                              />
-                            </CardField>
-                            <CardField label={t('botCollab.maxTurnsLabel')}>
-                              <input
-                                type="number"
-                                min={1}
-                                max={64}
-                                data-testid={`collab-turns-input-${dept.id}`}
-                                value={collabMaxTurns}
-                                onChange={(e) => setCollabMaxTurns(Number(e.target.value) || 1)}
-                              />
-                            </CardField>
-                            <CardField label={t('botCollab.maxDepthLabel')}>
-                              <input
-                                type="number"
-                                min={0}
-                                max={16}
-                                data-testid={`collab-depth-input-${dept.id}`}
-                                value={collabMaxDepth}
-                                onChange={(e) => setCollabMaxDepth(Number(e.target.value) || 0)}
-                              />
-                            </CardField>
-                          </div>
-
-                          <div className="sand-admin-card__actions">
-                            <label className="sand-collab-check">
-                              <input
-                                type="checkbox"
-                                data-testid={`collab-allowed-check-${dept.id}`}
-                                checked={collabAllowed}
-                                onChange={(e) => setCollabAllowed(e.target.checked)}
-                              />
-                              <span>{t('botCollab.allowedLabel')}</span>
-                            </label>
-                            <label className="sand-collab-check">
-                              <input
-                                type="checkbox"
-                                data-testid={`collab-service-check-${dept.id}`}
-                                checked={collabServiceTrigger}
-                                onChange={(e) => setCollabServiceTrigger(e.target.checked)}
-                              />
-                              <span>{t('botCollab.serviceTriggerLabel')}</span>
-                            </label>
-                            <button
-                              type="button"
-                              className="sand-btn"
-                              data-size="sm"
-                              data-variant="primary"
-                              data-testid={`collab-policy-save-btn-${dept.id}`}
-                              disabled={saving || !collabSrcJob.trim() || !collabDstJob.trim()}
-                              onClick={() => {
-                                setSaving(true);
-                                setError(null);
-                                setCollabSavedDept(null);
-                                void runtime
-                                  .updateCollabPolicies?.(dept.id, [
-                                    {
-                                      source_job_code: collabSrcJob.trim(),
-                                      target_job_code: collabDstJob.trim(),
-                                      allowed: collabAllowed,
-                                      allow_service_trigger: collabServiceTrigger,
-                                      max_turns_per_task: collabMaxTurns,
-                                      max_depth: collabMaxDepth,
-                                      max_fanout: collabMaxFanout,
-                                      max_tokens_per_task: collabMaxTokens,
-                                    },
-                                  ])
-                                  .then((updated) => {
-                                    setDeptCollabPolicies(updated ?? []);
-                                    setCollabSavedDept(dept.id);
-                                  })
-                                  .catch((err) =>
-                                    setError(err instanceof Error ? err.message : String(err)),
-                                  )
-                                  .finally(() => setSaving(false));
-                              }}
-                            >
-                              {saving ? t('botCollab.savingPolicy') : t('botCollab.savePolicyBtn')}
-                            </button>
-                            {collabSavedDept === dept.id && (
-                              <span
-                                className="sand-tool-status"
-                                data-testid={`collab-policy-saved-${dept.id}`}
-                              >
-                                {t('botCollab.policySaved')}
-                              </span>
-                            )}
-                          </div>
-                        </div>
+                        <PolicyEditor
+                          key={JSON.stringify([dept.id, state.authSession?.principal.id, state.authSession?.issued_at_ms])}
+                          departmentId={dept.id}
+                          runtime={runtime}
+                        />
                       )}
                     </div>
 

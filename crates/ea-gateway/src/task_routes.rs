@@ -83,9 +83,17 @@ fn visible_task(state: &GatewayState, caller: &ea_protocol::PrincipalRecord, tas
         .is_some_and(|meta| state.can_read_session(caller,&meta))
 }
 
-fn task_view(state: &GatewayState, rec: &crate::tasks::AgentTaskRecord) -> AgentTaskView {
+fn task_view(
+    state: &GatewayState,
+    viewer: &str,
+    rec: &crate::tasks::AgentTaskRecord,
+) -> AgentTaskView {
     let (runtime, unread) = runtime_state(state, rec);
-    rec.to_view(&runtime, unread)
+    let mut view = rec.to_view(&runtime, unread);
+    view.collaboration = crate::collaboration::projection::for_task(state, viewer, rec)
+        .ok()
+        .flatten();
+    view
 }
 
 fn quote_from_parent(data_dir: &Path, parent: &SessionMeta, seq: u64) -> Option<String> {
@@ -321,7 +329,7 @@ pub async fn create_task_thread(
         }
     }
 
-    Ok(Json(task_view(&state, &task)))
+    Ok(Json(task_view(&state, &caller.id, &task)))
 }
 
 pub async fn list_task_threads(
@@ -348,7 +356,10 @@ pub async fn list_task_threads(
         .list_for_owner(&agent_id, &caller.id, q.include_recently_done)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(
-        rows.iter().filter(|r| visible_task(&state,&caller,r)).map(|r| task_view(&state, r)).collect(),
+        rows.iter()
+            .filter(|r| visible_task(&state, &caller, r))
+            .map(|r| task_view(&state, &caller.id, r))
+            .collect(),
     ))
 }
 
@@ -385,7 +396,7 @@ pub async fn patch_task_thread(
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "task not found".to_string()))?;
-    Ok(Json(task_view(&state, &updated)))
+    Ok(Json(task_view(&state, &caller.id, &updated)))
 }
 
 pub async fn get_agent_work(
@@ -412,7 +423,7 @@ pub async fn get_agent_work(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .iter()
         .filter(|r| visible_task(&state,&caller,r))
-        .map(|r| task_view(&state, r))
+        .map(|r| task_view(&state, &caller.id, r))
         .collect();
 
     let mut subagents: Vec<SubagentRecord> = Vec::new();

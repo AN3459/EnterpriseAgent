@@ -309,7 +309,7 @@ it('AdminConsolePanel manages department workflows/runs/maintenance and Ops fail
   runtime.startDepartmentWorkflowRun = runSpy;
   runtime.resumeWorkflowRun = resumeSpy;
   runtime.listDepartmentMaintenanceItems = async () => maint;
-  runtime.listCollabPolicies = async () => [];
+  runtime.listCollabPolicies = async () => ({ policies: [], etag: null, mode: null });
   runtime.listProjectRoots = async () => [];
   runtime.listDepartmentProjects = async () => [];
   runtime.mainRpc.getAdminOpsOverview = async () => ops;

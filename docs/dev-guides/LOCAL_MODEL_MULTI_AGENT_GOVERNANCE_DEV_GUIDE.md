@@ -8,6 +8,8 @@
 
 **第二批实施说明**（`3A-01..04`）。仅已有 v1 线程支持显式 `action_required=true`，需要执行的消息使用 `question` 或 `delegation`。Git 隔离失败在推理前拒绝子任务，含新文件的非空差异归档到 `subagent_patches/<sub_id>.patch`。手动门禁可指定有权读取且未绑定项目的部门受管会话。其他情况由运维在 `<data_dir>/rd_mirrors/<BLAKE3(department_id)>/<BLAKE3(repo)>` 准备部门镜像，对原始 UTF-8 标识计算小写十六进制摘要。仅此运维受控仓库可在本地缺失时从配置的 `origin` 抓取。目标缺失转人工。各审核岗位获得独立分离头检出与离线回执。Webhook 配置通过 `pregate_short_circuit`（默认 true）控制新增行泄密拦截。离线公告确认严重漏洞且版本精确的直接 npm 运行依赖自动阻断，版本不确定项与开发依赖保留给审核。新提交在 Webhook 去重受理事务内取代同分支或同一 PR 的旧运行，取消令牌按流水线唯一工作流 ID 索引。普通读取每主机共享三个并发槽，门禁回写每部门每主机保留两个并发槽，429 与 5xx 最多尝试三次。见[网关测试](../../crates/ea-gateway/tests/rd_pipeline_shared_specs_and_gitea_gates.rs)。
 
+**第三批实施说明**（`2A-01..02`、`2B-01..04`、`2C-01..04`、`U-01..02`）。[网关工作归属](../../crates/ea-gateway/src/collaboration/mod.rs) 将业务根与执行链分开记录。通过 `[collaboration]` 选择 `department_ids`，空列表表示全部部门。`work_enabled` 默认关闭，`budget_mode` 默认为 `off`，可先启用 `observe`。`max_active_work_items_per_root` 为零时从本地推理池推导上限。开启后每代只允许一名指定执行人操作。已登记的文件、补丁、Office、Shell 和共享发布适配器在写入前复核归属，未登记的写入需人工复核。结果不明时保留资源锁。每次实际发送分别预留生成额度。思考量属于生成总量，缺少明细时按每个 Token 四个 UTF-8 字节估算。桌面策略编辑要求 `collab_policy_revision_v1` 和强 ETag。参见[认证入口和推理测试](../../crates/ea-gateway/tests/collaboration_governance.rs)及[事务测试](../../crates/ea-gateway/src/collaboration/tests.rs)。
+
 ---
 
 ## 0. 核心部署前提与架构约束

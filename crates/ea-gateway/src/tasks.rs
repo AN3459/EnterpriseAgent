@@ -32,6 +32,7 @@ pub struct AgentTaskRecord {
 impl AgentTaskRecord {
     pub fn to_view(&self, runtime_state: &str, unread_count: u64) -> AgentTaskView {
         AgentTaskView {
+            collaboration: None,
             task_id: self.task_id.clone(),
             agent_id: self.agent_id.clone(),
             owner_principal_id: self.owner_principal_id.clone(),

@@ -317,9 +317,12 @@ impl WorkflowStore {
         args: &Value,
         state: &str,
         result: &Value,
+        config: &ea_protocol::DaemonConfig,
     ) -> anyhow::Result<()> {
         let now = now_ms();
-        self.conn.lock().execute(
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT INTO workflow_runs(
                 workflow_run_id, root_run_id, definition_id, definition_version,
                 department_id, requester_id, current_phase, journal_path,
@@ -340,6 +343,13 @@ impl WorkflowStore {
                 now,
             ],
         )?;
+        crate::collaboration::admit_workflow(
+            &tx,
+            crate::collaboration::Limits::deployment(config, &def.department_id),
+            workflow_run_id,
+            None,
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -850,6 +860,11 @@ impl WorkflowHost for GatewayWorkflowHost {
         let mut rx = handle.subscribe();
         let mut step_run = ea_llm::Run::new(ea_llm::Purpose::Delegation);
         step_run.context.root_run_id = self.root_run_id;
+        step_run.workflow_step = Some((
+            self.workflow_run_id.clone(),
+            step_key.clone(),
+            input_digest.clone(),
+        ));
         step_run.headless = self.snapshot.as_ref().is_some_and(|s| s.webhook);
         if self.cancel.is_cancelled() {
             return Err(HostError::Cancelled);
@@ -1205,6 +1220,7 @@ pub async fn execute_published_workflow_with_parent(
     let journal_path = wf_dir.join("journal.jsonl");
     std::fs::create_dir_all(&scratch_dir)?;
 
+    let limits = crate::collaboration::Limits::deployment(&state.config.read(), department_id);
     let now = now_ms();
     {
         let mut conn = state.workflows.conn.lock();
@@ -1246,6 +1262,12 @@ pub async fn execute_published_workflow_with_parent(
         )?;
 
         anyhow::ensure!(changed == 1, "workflow run conflict");
+        crate::collaboration::admit_workflow(
+            &tx,
+            limits,
+            &workflow_run_id,
+            parent_workflow_run_id,
+        )?;
         if let Some(parent) = parent_workflow_run_id {
             tx.execute(
                 "INSERT INTO workflow_step_ledger(

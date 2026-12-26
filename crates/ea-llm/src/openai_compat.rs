@@ -423,6 +423,10 @@ struct PartialToolCall {
 
 #[async_trait]
 impl LlmClient for OpenAiCompatClient {
+    fn marks_attempts(&self) -> bool {
+        true
+    }
+
     async fn complete_streaming(
         &self,
         config: &ProviderConfig,

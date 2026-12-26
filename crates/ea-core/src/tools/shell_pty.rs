@@ -194,6 +194,7 @@ pub(crate) async fn execute_run_shell(
         }
         PolicyVerdict::Ask { reason } => {
             let approval_id = format!("apr_{}", Uuid::new_v4());
+            super::record_approval(&approval_id);
             let rx = (env.request_approval)(
                 approval_id.clone(),
                 ApprovalCategory::ShellCommand,
@@ -274,6 +275,9 @@ pub(crate) async fn execute_run_shell(
         sandbox_exec_override: None,
     };
     let git = git_relay_config(env);
+    if let Err(reason) = super::begin_effect() {
+        return (format!("BLOCKED: {reason}"), false);
+    }
     let res = run_sandboxed_shell_with_git(
         req,
         env.egress.as_deref(),

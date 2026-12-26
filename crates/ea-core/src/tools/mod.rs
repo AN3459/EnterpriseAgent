@@ -287,12 +287,28 @@ impl ToolExecOutcome{
     }
 }
 
+tokio::task_local! {
+    static EFFECT: (Arc<dyn ea_llm::accounting::EffectPermit>,std::cell::RefCell<Option<String>>);
+}
+
+fn record_approval(id: &str) {
+    let _ = EFFECT.try_with(|(_, slot)| slot.replace(Some(id.to_owned())));
+}
+
+fn begin_effect() -> Result<(), String> {
+    EFFECT
+        .try_with(|(permit, approval)| permit.begin(approval.borrow().as_deref()))
+        .unwrap_or(Ok(()))
+}
+
 pub async fn execute_tool_batch(
     env: Arc<ToolExecEnv>,
     calls: Vec<ToolCallSpec>,
 ) -> Vec<ToolExecOutcome> {
     if calls.iter().any(|c|crate::context::requires_explicit_capability(&c.name)) {
-        let reply = if calls.len()==1 { computer::execute(&env,&calls[0]).await }
+        let reply = if ea_llm::Run::current().is_some_and(|r|r.effects.is_some()){
+            json!({"status":"denied","reason_code":"needs_human_review"})
+        } else if calls.len()==1 { computer::execute(&env,&calls[0]).await }
                     else { json!({"status":"denied","reason_code":"split_batch"}) };
         return computer::safe_calls(&calls).into_iter().map(|call|ToolExecOutcome{
             deferred: false,
@@ -535,7 +551,30 @@ async fn execute_single_tool_with_images(
             Err(error) => (format!("Office preview failed: {error}"), false),
         }
     } else {
-        dispatch_with_receipt(env, call, &args, confirmed_failure).await
+        let guard = ea_llm::Run::current().and_then(|run| run.effects);
+        let permit = match guard
+            .map(|g| g.prepare(&call.name, &args, &call.id))
+            .transpose()
+        {
+            Err(reason) => return (format!("BLOCKED: {reason}"), false),
+            Ok(permit) => permit.flatten(),
+        };
+        let dispatch = dispatch_with_receipt(env, call, &args, confirmed_failure);
+        if let Some(permit) = permit {
+            let (text, modified) = EFFECT
+                .scope((permit.clone(), Default::default()), dispatch)
+                .await;
+            let confirmed = if call.name == "shared_publish" {
+                serde_json::from_str::<Value>(&text)
+                    .is_ok_and(|v| v["entry_id"].is_string() && v["version"].is_number())
+            } else {
+                modified
+            };
+            permit.finish(confirmed, &text);
+            (text, modified)
+        } else {
+            dispatch.await
+        }
     };
 
     if let Some(hooks) = &env.hooks {

@@ -277,22 +277,21 @@ it('AdminConsolePanel loads and saves Cross-Bot Collaboration Matrix policies', 
       allow_service_trigger: true,
       max_turns_per_task: 16,
       max_depth: 6,
-      max_fanout: 4,
-      max_tokens_per_task: 200000,
+      max_fanout: 1,
+      max_tokens_per_task: 5000,
       updated_at_ms: 100,
       updated_by: 'usr_alice',
     },
   ];
-  const updateSpy = vi.fn(async (_deptId, next) => [
+  const updateSpy = vi.fn(async (_deptId, next, _etag) => ({ etag: '"2"', mode: 'observe', policies: [
     {
       department_id: 'dept_eng',
       ...next[0],
       updated_at_ms: 200,
       updated_by: 'usr_alice',
     },
-  ]);
-  (runtime as unknown as { listCollabPolicies: () => Promise<BotCollabPolicyView[]> }).listCollabPolicies =
-    async () => policies;
+  ] }));
+  runtime.listCollabPolicies = async () => ({ policies, etag: '"1"', mode: 'observe' });
   (runtime as unknown as { updateCollabPolicies: typeof updateSpy }).updateCollabPolicies = updateSpy;
   (runtime as unknown as { listProjectRoots: () => Promise<never[]> }).listProjectRoots = async () => [];
   (runtime as unknown as { listDepartmentProjects: () => Promise<never[]> }).listDepartmentProjects =
@@ -366,8 +365,23 @@ it('AdminConsolePanel loads and saves Cross-Bot Collaboration Matrix policies', 
 
   expect(updateSpy).toHaveBeenCalledTimes(1);
   expect(updateSpy.mock.calls[0]?.[0]).toBe('dept_eng');
+  expect(updateSpy.mock.calls[0]?.[2]).toBe('"1"');
+  expect(updateSpy.mock.calls[0]?.[1]?.[0]).toMatchObject({ max_fanout: 1, max_tokens_per_task: 5000 });
   expect(updateSpy.mock.calls[0]?.[1]?.[0]?.max_turns_per_task).toBe(24);
   expect(host.querySelector('[data-testid="collab-policy-saved-dept_eng"]')).not.toBeNull();
+  updateSpy.mockRejectedValueOnce(new Error('HTTP 412'));
+  runtime.listCollabPolicies = async () => ({
+    policies: [{ ...policies[0]!, max_turns_per_task: 7 }], etag: '"3"', mode: 'enforce',
+  });
+  await act(async () => saveBtn.click());
+  expect(host.querySelector('[data-testid="dept-collab-matrix-dept_eng"] [role="alert"]')?.textContent).toContain('policy changed');
+  expect((host.querySelector('[data-testid="collab-turns-input-dept_eng"]') as HTMLInputElement).value).toBe('24');
+  await act(async () => saveBtn.click());
+  expect(updateSpy.mock.calls[2]?.[2]).toBe('"3"');
+  runtime.listCollabPolicies = async () => ({ policies, etag: null, mode: null });
+  await act(async () => { window.dispatchEvent(new Event('online')); });
+  expect(host.querySelector('[data-testid="collab-policy-save-btn-dept_eng"]')).toBeNull();
+  expect(host.querySelector('[data-testid="collab-policy-row-dev-qa"]')).not.toBeNull();
 
   await act(async () => root.unmount());
 });

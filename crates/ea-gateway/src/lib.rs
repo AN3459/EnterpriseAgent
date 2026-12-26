@@ -46,6 +46,7 @@ pub mod workspace_provisioner;
 mod knowledge;
 mod artifacts;
 pub mod bot_conversations;
+pub(crate) mod collaboration;
 mod bot_delivery_projection;
 use workspace_resolver::WorkspaceResolver;
 mod authz;
@@ -242,6 +243,7 @@ impl GatewayState {
         let tool_profiles = Arc::new(tool_profiles::ToolProfileStore::open(&db_path)?);
 
         let executions=execution_store::ExecutionStore::open(&db_path)?;
+        collaboration::migrate(&mut executions.db.lock())?;
         Self::purge_legacy_routine_sessions(&session_store, &data_dir,&executions);
         let state = Arc::new_cyclic(|weak| Self {
             data_dir,
@@ -2321,7 +2323,17 @@ impl RoutineExecutor for GatewayState {
             let requester_id = routine
                 .created_by
                 .clone()
-                .unwrap_or_else(|| "usr_alice".to_string());
+                .ok_or_else(|| anyhow::anyhow!("missing routine owner"))?;
+            let workflow_id = format!("wfr_{}", Uuid::new_v4().simple());
+            if let Some(key) = &schedule_key {
+                self.workflows.update_routine_trigger(
+                    &routine.id,
+                    key,
+                    Some(&workflow_id),
+                    None,
+                    "claimed",
+                );
+            }
 
             let source_unavailable = args
                 .get("source_unavailable")
@@ -2339,7 +2351,7 @@ impl RoutineExecutor for GatewayState {
                     &binding.definition_id,
                     Some(binding.definition_version),
                 )?;
-                let wf_run_id = format!("wfr_{}", Uuid::new_v4().simple());
+                let wf_run_id = workflow_id;
                 let (wf_state, result_payload) = if source_unavailable {
                     (
                         "needs_review",
@@ -2365,6 +2377,7 @@ impl RoutineExecutor for GatewayState {
                     &args,
                     wf_state,
                     &result_payload,
+                    &self.config.read(),
                 )?;
                 if let Some(ref key) = schedule_key {
                     self.workflows.update_routine_trigger(
@@ -2390,7 +2403,7 @@ impl RoutineExecutor for GatewayState {
                 Some(binding.definition_version),
                 &requester_id,
                 args,
-                None,
+                Some(workflow_id),
             )
             .await?;
             let wf_run_id = run_obj["workflow_run_id"]
@@ -2445,6 +2458,15 @@ impl RoutineExecutor for GatewayState {
             .await?;
 
         let prompt = prompt_override.unwrap_or_else(|| routine.prompt.clone());
+        if let Some(key) = &schedule_key {
+            self.workflows.update_routine_trigger(
+                &routine.id,
+                key,
+                None,
+                Some(&meta.session_id),
+                "claimed",
+            );
+        }
         let routine_request_key = format!("rtn_{}_{}", routine.id, Uuid::new_v4().simple());
         if let Some(handle) = self.sessions.get(&meta.session_id).map(|h| h.clone()) {
             // Subscribe before submitting so a fast mock/real turn cannot finish before we watch.
@@ -3223,7 +3245,7 @@ async fn capabilities_handler(
         "protocol_version": 2, "minimum_client_version": minimum,
         "negotiated_version": version.min(2),
         "continuous_chat_v1": true,
-        "protocol_features": ["continuous_chat_v1", "desktop_v1", "task_progress_v1", "memory_isolation_v1", "bot_message_requests_v2", "bot_delivery_projection_v1"],
+        "protocol_features": ["continuous_chat_v1", "desktop_v1", "task_progress_v1", "memory_isolation_v1", "bot_message_requests_v2", "bot_delivery_projection_v1", "collab_work_v1", "collab_policy_revision_v1"],
         "capabilities": state.agent_store.compute_capabilities(&caller),
         "features": cfg.enterprise,
         "primary_leader_agent_id":primary_leader,

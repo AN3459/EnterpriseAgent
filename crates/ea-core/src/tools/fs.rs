@@ -284,6 +284,9 @@ pub(crate) async fn execute_edit_file(
         .ok()
         .and_then(|p| std::fs::read_to_string(&p).ok());
 
+    if let Err(reason) = super::begin_effect() {
+        return (format!("BLOCKED: {reason}"), false);
+    }
     match ea_workspace::fs_tools::edit_file_exact(&env.workspace_cwd, path, old_str, new_str) {
         Ok((rel, diff)) => {
             refresh_hash_for_rel(env, &rel);
@@ -341,6 +344,9 @@ pub(crate) async fn execute_apply_patch(
         }
     }
 
+    if let Err(reason) = super::begin_effect() {
+        return (format!("BLOCKED: {reason}"), false);
+    }
     match ea_workspace::patch::apply_patch(&env.workspace_cwd, patch) {
         Ok(diffs) => {
             let mut summary = Vec::new();
@@ -626,6 +632,7 @@ pub(crate) async fn ensure_write_permitted(
         PolicyVerdict::Deny { reason } => Some(format!("DENIED by Sentinel Policy: {reason}")),
         PolicyVerdict::Ask { reason } => {
             let approval_id = format!("apr_{}", Uuid::new_v4());
+            super::record_approval(&approval_id);
             let rx = (env.request_approval)(
                 approval_id,
                 ApprovalCategory::FileWrite,

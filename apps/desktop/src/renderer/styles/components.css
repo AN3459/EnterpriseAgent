@@ -6718,10 +6718,31 @@ code,
   border: 1px solid var(--sand-border-tertiary-translucent);
 }
 
+.sand-collab-policy {
+  container-type: inline-size;
+}
+
+.sand-collab-policy .sand-collab-thread-row {
+  text-align: start;
+  color: var(--sand-text-primary);
+}
+
+.sand-collab-policy > h4,
+.sand-collab-policy > p {
+  margin: 0;
+}
+
 .sand-collab-matrix-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: end;
   gap: 8px;
+}
+
+@container (width < 540px) {
+  .sand-collab-matrix-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .sand-collab-check {

@@ -106,6 +106,10 @@ pub struct BotMessageSendRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotMessageSendResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collab_root_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_kind: Option<String>,
     pub conversation_id: String,
     pub message_id: String,

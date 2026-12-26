@@ -62,7 +62,7 @@ import type {
   GitRemoteApprovalView,
   BotConversationView,
   BotConversationDetailView,
-  BotCollabPolicyView,
+  PolicySnapshot,
   SharedEntryView,
   SharedArtifactRef,
   SharedReadResponse,
@@ -738,10 +738,11 @@ export function createBotMethods() {
       session_id: rpcOptional(nonBlankString),
       deliveryId: nonBlankString,
     }),
-    listCollabPolicies: rpcMethod<BotCollabPolicyView[]>().args({
+    listCollabPolicies: rpcMethod<PolicySnapshot>().args({
       departmentId: nonBlankString,
     }),
-    updateCollabPolicies: rpcMethod<BotCollabPolicyView[]>().args({
+    updateCollabPolicies: rpcMethod<PolicySnapshot>().args({
+      etag: nonBlankString,
       departmentId: nonBlankString,
       policies: rpcArray(
         rpcObject({

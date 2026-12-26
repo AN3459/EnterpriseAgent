@@ -36,3 +36,10 @@ host_pool = ""
 [browser]
 enabled = false
 slots = 2
+
+[collaboration]
+work_enabled = false
+budget_mode = "off"
+# Zero uses min(4, inference.max_in_flight). Empty selects all departments.
+max_active_work_items_per_root = 0
+department_ids = []

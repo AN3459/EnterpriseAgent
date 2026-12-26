@@ -640,6 +640,13 @@ export interface SessionMeta {
 }
 
 export interface AgentTaskView {
+  collaboration?: {
+    work_id: string;
+    owner: string | null;
+    input_revision: number;
+    state: string;
+    reason: string | null;
+  } | null;
   task_id: string;
   agent_id: string;
   owner_principal_id: string;
@@ -2083,6 +2090,12 @@ export interface BotConversationDetailView {
   conversation: BotConversationView;
   messages: BotConversationMessageView[];
   deliveries: BotDeliveryReceiptView[];
+}
+
+export interface PolicySnapshot {
+  policies: BotCollabPolicyView[];
+  etag: string | null;
+  mode: string | null;
 }
 
 export interface BotCollabPolicyView {

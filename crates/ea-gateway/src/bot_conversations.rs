@@ -411,15 +411,13 @@ fn check_conversation(
 }
 
 #[derive(Debug, Clone)]
-struct EffectiveCollabPolicy {
-    allowed: bool,
-    allow_service_trigger: bool,
-    max_turns_per_task: i64,
-    max_depth: i64,
-    #[allow(dead_code)]
-    max_fanout: i64,
-    #[allow(dead_code)]
-    max_tokens_per_task: i64,
+pub(crate) struct EffectiveCollabPolicy {
+    pub(crate) allowed: bool,
+    pub(crate) allow_service_trigger: bool,
+    pub(crate) max_turns_per_task: i64,
+    pub(crate) max_depth: i64,
+    pub(crate) max_fanout: i64,
+    pub(crate) max_tokens_per_task: i64,
 }
 
 impl Default for EffectiveCollabPolicy {
@@ -435,7 +433,7 @@ impl Default for EffectiveCollabPolicy {
     }
 }
 
-fn resolve_collab_policy(
+pub(crate) fn resolve_collab_policy(
     conn: &Connection,
     dept_id: &str,
     source_job: &str,
@@ -1244,7 +1242,7 @@ fn storage(error: rusqlite::Error) -> BotRouterError {
 
 /// Use the same connection as the mutation. In particular, a previously resolved
 /// principal or a loaded worker handle does not prove a grant is still current.
-fn authorize_bot_tx(
+pub(crate) fn authorize_bot_tx(
     tx: &Connection,
     dept: &str,
     project: Option<&str>,
@@ -1428,6 +1426,7 @@ pub async fn send_bot_message(
         .clone()
         .unwrap_or_else(|| scope.actor_id.clone());
 
+    let deployment_config = state.config.read().clone();
     let mut escalated_to_owner: Option<(String, String, String)> = None;
     let outcome = {
         let mut conn = state.departments.database();
@@ -1942,9 +1941,27 @@ pub async fn send_bot_message(
                     Some((owner, conversation_id.clone(), target_agent_id.clone()));
             }
         }
+        let (root, work) = crate::collaboration::admit_message(
+            &tx,
+            &deployment_config,
+            &req,
+            &dept_id,
+            project.as_deref(),
+            &sender_id,
+            &sender_job,
+            &target_agent_id,
+            &target_job_code,
+            &message_id,
+            target_is_active,
+        )
+        .map_err(|e| BotRouterError::Conflict {
+            reason_code: e.to_string(),
+        })?;
         tx.commit().map_err(storage)?;
 
         BotMessageSendResult {
+            collab_root_id: Some(root),
+            work_id: Some(work),
             destination_kind: Some(if thread_only { "thread" } else { "bot" }.into()),
             conversation_id,
             message_id,
@@ -2458,6 +2475,10 @@ async fn watch_delivery_turn(
 /// Claims due queued Bot inbox deliveries and dispatches them to isolated worker sessions.
 pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
     if state.is_draining() {
+        return 0;
+    }
+    if let Err(error) = crate::collaboration::reconcile(state) {
+        tracing::warn!(%error,"Collaboration reconciliation failed");
         return 0;
     }
     if let Err(error) = projection::reconcile_pending(state) {
@@ -3264,17 +3285,70 @@ async fn retry_delivery_handler(
     ))
 }
 
+type PolicySnapshot = (HeaderMap, Json<Vec<BotCollabPolicyView>>);
+
+fn policy_error(err: rusqlite::Error) -> HttpFailure {
+    http_err(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+}
+
+fn policy_etag(conn: &Connection, dept: &str) -> Result<String, HttpFailure> {
+    let revision = conn
+        .query_row(
+            "SELECT revision FROM collab_policy_revisions WHERE department_id=?",
+            [dept],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(policy_error)?
+        .unwrap_or(0);
+    Ok(format!(
+        "\"collab-{}-{revision}\"",
+        blake3::hash(dept.as_bytes()).to_hex()
+    ))
+}
+
 async fn get_collab_policies_handler(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
     AxumPath(dept): AxumPath<String>,
-) -> Result<Json<Vec<BotCollabPolicyView>>, HttpFailure> {
+) -> Result<PolicySnapshot, HttpFailure> {
     let actor = signed(&state, &headers)?;
     let scope = resolve_caller_scope(&state, &actor.id, None).map_err(map_bot_err)?;
     if !scope.allows_department(&dept) {
         return Err(hidden());
     }
-    let conn = state.departments.database();
+    let mode = crate::collaboration::Limits::deployment(&state.config.read(), &dept).mode;
+    let mut conn = state.departments.database();
+    let tx = conn.transaction().map_err(policy_error)?;
+    let snapshot = policy_snapshot(&tx, &dept, mode)?;
+    tx.commit().map_err(policy_error)?;
+    Ok(snapshot)
+}
+
+fn policy_snapshot(
+    conn: &Connection,
+    dept: &str,
+    mode: ea_protocol::BudgetMode,
+) -> Result<PolicySnapshot, HttpFailure> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-ea-budget-mode",
+        axum::http::HeaderValue::from_static(match mode {
+            ea_protocol::BudgetMode::Off => "off",
+            ea_protocol::BudgetMode::Observe => "observe",
+            ea_protocol::BudgetMode::Enforce => "enforce",
+        }),
+    );
+    headers.insert(
+        axum::http::header::ETAG,
+        policy_etag(conn, dept)?
+            .parse()
+            .expect("ASCII policy version"),
+    );
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
     let list = conn
         .prepare(
             "SELECT department_id, source_job_code, target_job_code, allowed,
@@ -3303,7 +3377,7 @@ async fn get_collab_policies_handler(
         .map_err(|e| http_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|e| http_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(list))
+    Ok((headers, Json(list)))
 }
 
 async fn put_collab_policies_handler(
@@ -3311,7 +3385,7 @@ async fn put_collab_policies_handler(
     headers: HeaderMap,
     AxumPath(dept): AxumPath<String>,
     Json(req): Json<HttpPutCollabPoliciesReq>,
-) -> Result<Json<Vec<BotCollabPolicyView>>, HttpFailure> {
+) -> Result<PolicySnapshot, HttpFailure> {
     let actor = signed(&state, &headers)?;
     let scope = resolve_caller_scope(&state, &actor.id, None).map_err(map_bot_err)?;
     if !scope.is_dept_admin(&dept) {
@@ -3321,24 +3395,49 @@ async fn put_collab_policies_handler(
         ));
     }
     let now = now_ms();
-    {
+    let mode = crate::collaboration::Limits::deployment(&state.config.read(), &dept).mode;
+    let snapshot = {
         let mut conn = state.departments.database();
-        let exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM departments WHERE id = ?1 AND status != 'disabled')",
-                [&dept],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        if !exists {
-            return Err(hidden());
-        }
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| http_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            .map_err(policy_error)?;
+        if !tx.prepare("SELECT 1 FROM departments d JOIN principals p ON p.id=?1 WHERE d.id=?2 AND d.status='active'
+           AND (p.system_role='system_admin' OR EXISTS(SELECT 1 FROM department_members m WHERE m.department_id=d.id
+           AND m.principal_id=p.id AND m.status='active' AND m.role='admin'))").map_err(policy_error)?
+           .exists(params![actor.id,dept]).map_err(policy_error)?{return Err(hidden())}
+        let version = policy_etag(&tx, &dept)?;
+        let provided = headers.get(axum::http::header::IF_MATCH);
+        if provided.is_some_and(|h| h.as_bytes() != version.as_bytes())
+            || headers.get_all(axum::http::header::IF_MATCH).iter().count() > 1
+        {
+            return Err(http_err(
+                StatusCode::PRECONDITION_FAILED,
+                "stale_policy_revision",
+            ));
+        }
+        let mut pairs = HashSet::new();
+        if req.policies.is_empty() {
+            return Err(http_err(StatusCode::BAD_REQUEST, "empty_policy_batch"));
+        }
         for item in &req.policies {
-            let src = item.source_job_code.trim();
-            let dst = item.target_job_code.trim();
+            let src = item.source_job_code.trim().to_ascii_lowercase();
+            let dst = item.target_job_code.trim().to_ascii_lowercase();
+            if !pairs.insert((src.clone(), dst.clone()))
+                || [
+                    item.max_tokens_per_task,
+                    item.max_depth,
+                    item.max_turns_per_task,
+                    item.max_fanout,
+                ]
+                .iter()
+                .any(|n| *n > 9_007_199_254_740_991)
+            {
+                return Err(http_err(StatusCode::BAD_REQUEST, "invalid_policy_batch"));
+            }
+            if provided.is_none() && tx.prepare("SELECT 1 FROM bot_collab_policies WHERE department_id=? AND source_job_code=? AND target_job_code=?
+                AND (max_fanout<>? OR max_tokens_per_task<>?)").map_err(policy_error)?.exists(params![dept,src,dst,item.max_fanout,item.max_tokens_per_task]).map_err(policy_error)?{
+                return Err(http_err(StatusCode::CONFLICT,"policy_revision_required"));
+            }
             if src.is_empty()
                 || dst.is_empty()
                 || item.max_turns_per_task < 1
@@ -3382,9 +3481,16 @@ async fn put_collab_policies_handler(
             )
             .map_err(|e| http_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         }
-        tx.commit()
-            .map_err(|e| http_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    }
+        tx.execute(
+            "INSERT INTO collab_policy_revisions VALUES(?,1) ON CONFLICT(department_id)
+            DO UPDATE SET revision=revision+1",
+            [&dept],
+        )
+        .map_err(policy_error)?;
+        let saved = policy_snapshot(&tx, &dept, mode)?;
+        tx.commit().map_err(policy_error)?;
+        saved
+    };
     let _ = state.audit_store.record(
         &dept,
         &scope.actor_id,
@@ -3394,7 +3500,7 @@ async fn put_collab_policies_handler(
         &format!("updated {} collaboration policies", req.policies.len()),
     );
     state.notify_agent_state_changed("*", &["bot_conversations"]);
-    get_collab_policies_handler(State(state), headers, AxumPath(dept)).await
+    Ok(snapshot)
 }
 
 async fn list_shared_handler(

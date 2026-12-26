@@ -225,6 +225,25 @@ impl Default for BrowserConfig {
     fn default() -> Self { Self { enabled:false, slots:2 } }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetMode {
+    #[default]
+    Off,
+    Observe,
+    Enforce,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CollaborationConfig {
+    pub work_enabled: bool,
+    pub budget_mode: BudgetMode,
+    /// Zero selects the local pool default. Higher settings never widen physical capacity.
+    pub max_active_work_items_per_root: u32,
+    pub department_ids: Vec<String>,
+}
+
 /// Global daemon configuration persisted to `<data_dir>/config.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonConfig {
@@ -236,6 +255,8 @@ pub struct DaemonConfig {
     pub enterprise: EnterpriseConfig,
     #[serde(default)]
     pub inference: InferenceConfig,
+    #[serde(default)]
+    pub collaboration: CollaborationConfig,
     pub provider: ProviderConfig,
     pub security: SecurityPreset,
     #[serde(default)]
@@ -256,6 +277,7 @@ impl Default for DaemonConfig {
             browser: BrowserConfig::default(),
             enterprise: EnterpriseConfig::default(),
             inference: InferenceConfig::default(),
+            collaboration: CollaborationConfig::default(),
             provider: ProviderConfig::deepseek_default(),
             security: SecurityPreset::AutoSafe,
             allowed_egress_hosts: vec![
@@ -1909,9 +1931,20 @@ pub struct BotAccessGrant {
     pub role: BotAccessRole,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollaborationProgress {
+    pub work_id: String,
+    pub owner: Option<String>,
+    pub input_revision: i64,
+    pub state: String,
+    pub reason: Option<String>,
+}
+
 /// Projected task-thread view returned by `/api/agents/{id}/tasks`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTaskView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collaboration: Option<CollaborationProgress>,
     pub task_id: String,
     pub agent_id: String,
     pub owner_principal_id: String,

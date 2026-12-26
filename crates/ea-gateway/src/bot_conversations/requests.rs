@@ -132,7 +132,7 @@ impl<'a> Identity<'a> {
             return Ok(None);
         };
         let result=tx.query_row(
-            "SELECT m.conversation_id,m.seq,d.delivery_id,d.target_agent_id,d.target_job_code,COALESCE(d.status,m.status)
+            "SELECT m.conversation_id,m.seq,d.delivery_id,d.target_agent_id,d.target_job_code,COALESCE(d.status,m.status),m.collab_root_id,m.work_id
              FROM bot_messages m JOIN bot_conversations c USING(conversation_id)
              LEFT JOIN bot_deliveries d ON d.message_id=m.message_id
              WHERE m.message_id=?1 AND m.sender_id=?2 AND c.department_id=?3 AND NULLIF(c.project_id,'') IS ?4
@@ -148,6 +148,7 @@ impl<'a> Identity<'a> {
             params![id,sender,dept,project,scope.actor_id,now_ms()],|r|{
                 let did:Option<String>=r.get(2)?;
                 Ok(BotMessageSendResult{
+                    collab_root_id:r.get(6)?,work_id:r.get(7)?,
                     destination_kind:Some(if did.is_some(){"bot"}else{"thread"}.into()),
                     conversation_id:r.get(0)?, message_id:id.clone(), seq:r.get(1)?,
                     delivery_id:did.unwrap_or_default(),target_agent_id:r.get::<_,Option<String>>(3)?.unwrap_or_default(),

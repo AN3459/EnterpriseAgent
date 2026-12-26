@@ -24,6 +24,10 @@ export class GatewayHttpClient {
   }
 
   async request<T>(path: string, init: RequestInit = {}, signal?: AbortSignal): Promise<T> {
+    return (await this.requestWithHeaders<T>(path, init, signal)).body;
+  }
+
+  async requestWithHeaders<T>(path: string, init: RequestInit, signal?: AbortSignal) {
     const base = this.#ctx.getBaseUrl().replace(/\/+$/, '');
     const sessionToken = this.#ctx.getSessionToken?.().trim() ?? '';
     const headers: Record<string, string> = {
@@ -46,7 +50,7 @@ export class GatewayHttpClient {
       const text = await res.text().catch(() => res.statusText);
       throw new GatewayHttpError(res.status, text);
     }
-    return (await res.json()) as T;
+    return { body: (await res.json()) as T, headers: res.headers };
   }
 
   get<T>(path: string, signal?: AbortSignal): Promise<T> {

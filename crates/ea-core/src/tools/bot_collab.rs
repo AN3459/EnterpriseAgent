@@ -431,6 +431,9 @@ pub(crate) async fn execute_bot_tool(
                     .and_then(|v| v.as_str())
                     .map(ToString::to_string),
             };
+            if let Err(reason) = super::begin_effect() {
+                return (format!("BLOCKED: {reason}"), false);
+            }
             match router.shared_publish(req).await {
                 Ok(res) => (
                     serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string()),

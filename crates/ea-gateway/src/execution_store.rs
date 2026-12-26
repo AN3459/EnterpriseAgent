@@ -273,6 +273,7 @@ impl ExecutionStore {
         parent: Option<&str>,
         delegation: Option<&crate::run_deliveries::Delegation<'_>>,
         inbox: Option<&crate::bot_delivery_projection::InboxAdmission<'_>>,
+        limits: crate::collaboration::Limits,
     ) -> anyhow::Result<Acceptance> {
         let key = request_key(sub).ok_or_else(|| anyhow::anyhow!("Missing request key"))?;
         anyhow::ensure!(
@@ -322,6 +323,18 @@ impl ExecutionStore {
                 params![id,parent,meta.session_id,caller,self.owner,now])?;
             anyhow::ensure!(linked == 1, "Steer target is no longer active");
         }
+        crate::collaboration::admit_run(
+            &tx,
+            limits,
+            run,
+            caller,
+            meta,
+            source,
+            &key,
+            &digest,
+            delegation,
+            inbox.map(|i| i.message_id),
+        )?;
         tx.commit()?;
         Ok(Acceptance::Created(id))
     }
@@ -334,6 +347,9 @@ impl ExecutionStore {
             "SELECT d.delivery_id FROM queue_entries q JOIN bot_deliveries d USING(run_id)
              WHERE q.queue_id=?", [queue],|r| r.get::<_,String>(0)).optional()?
             && crate::bot_conversations::check_dispatch_tx(&tx,&id).is_err() {
+            return Ok(None);
+        }
+        if crate::collaboration::check_claim(&tx, queue).is_err() {
             return Ok(None);
         }
         if !crate::run_deliveries::claim_callback(&tx, queue)? {
@@ -693,6 +709,18 @@ impl ExecutionStore {
                     spec.expected_digest,
                     now,
                 ],
+            )?;
+        }
+        if !matches!(
+            initial_state,
+            SessionInputState::Rejected | SessionInputState::Cancelled
+        ) {
+            crate::collaboration::hold_input(
+                &tx,
+                principal_id,
+                session_id,
+                run_id,
+                client_message_id,
             )?;
         }
         tx.commit()?;

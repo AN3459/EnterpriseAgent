@@ -89,7 +89,7 @@ import type {
   GitRemoteApprovalView,
   BotConversationView,
   BotConversationDetailView,
-  BotCollabPolicyView,
+  PolicySnapshot,
   SharedEntryView,
   SharedReadResponse,
   WorkflowDefinitionRecord,
@@ -2677,15 +2677,16 @@ export class AppRuntime {
     return res;
   }
 
-  async listCollabPolicies(departmentId: string): Promise<BotCollabPolicyView[]> {
+  async listCollabPolicies(departmentId: string): Promise<PolicySnapshot> {
     return this.mainRpc.listCollabPolicies({ departmentId });
   }
 
   async updateCollabPolicies(
     departmentId: string,
     policies: MainArguments<'updateCollabPolicies'>['policies'],
-  ): Promise<BotCollabPolicyView[]> {
-    const res = await this.mainRpc.updateCollabPolicies({ departmentId, policies });
+    etag: string,
+  ): Promise<PolicySnapshot> {
+    const res = await this.mainRpc.updateCollabPolicies({ departmentId, policies, etag });
     this.handleAgentStateChanged('*', ['bot_conversations']);
     return res;
   }

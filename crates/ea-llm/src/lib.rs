@@ -21,6 +21,8 @@ pub use types::{
 /// Provider-agnostic streaming completion interface.
 #[async_trait]
 pub trait LlmClient: Send + Sync {
+    /// Network adapters must mark every physical attempt, including retries.
+    fn marks_attempts(&self)->bool{false}
     fn automatic_compaction(&self) -> bool { true }
     fn automatic_personal_memory(&self) -> bool { true }
     fn conversation_memory_writes(&self) -> bool { true }
@@ -77,6 +79,9 @@ impl RouterLlmClient {
 
 #[async_trait]
 impl LlmClient for RouterLlmClient {
+    fn marks_attempts(&self) -> bool {
+        true
+    }
     async fn complete_streaming(
         &self,
         config: &ProviderConfig,
@@ -87,9 +92,13 @@ impl LlmClient for RouterLlmClient {
     ) -> Result<LlmResponse, LlmError> {
         match config.kind {
             ProviderKind::Mock => {
+                accounting::sent()?;
                 self.mock
                     .complete_streaming(config, messages, tools, chunk_tx, cancel)
-                    .await
+                    .await.map(|result|{
+                        accounting::reported(&serde_json::json!({"prompt_tokens":result.usage.prompt_tokens,"completion_tokens":result.usage.completion_tokens}));
+                        result
+                    })
             }
             ProviderKind::DeepSeek | ProviderKind::OpenAiCompat => {
                 self.http
