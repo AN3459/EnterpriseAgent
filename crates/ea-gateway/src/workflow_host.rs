@@ -657,6 +657,7 @@ pub struct GatewayWorkflowHost {
     step_counter: AtomicU64,
     last_dev_agent_id: parking_lot::Mutex<Option<String>>,
     worker_sessions: DashMap<String, String>,
+    pin: Option<(String, i64)>,
     cancel: CancellationToken,
 }
 
@@ -667,10 +668,12 @@ impl GatewayWorkflowHost {
         target_agent_id: &str,
         readonly: bool,
         job: &str,
+        blind: bool,
     ) -> Result<ea_core::SessionHandle, HostError> {
         let gate = self.snapshot.as_ref().map(|s| (s, job));
         let key = format!("{target_agent_id}:{}", if readonly { "ro" } else { "rw" });
-        if let Some(sid) = self.worker_sessions.get(&key).map(|s| s.clone())
+        if !blind
+            && let Some(sid) = self.worker_sessions.get(&key).map(|s| s.clone())
             && let Some(handle) = state.ensure_session_loaded(&sid).await
         {
             return Ok(handle);
@@ -696,7 +699,9 @@ impl GatewayWorkflowHost {
             .ensure_session_loaded(&meta.session_id)
             .await
             .ok_or_else(|| HostError::Failed("workflow session failed to load".to_string()))?;
-        self.worker_sessions.insert(key, meta.session_id);
+        if !blind {
+            self.worker_sessions.insert(key, meta.session_id);
+        }
         Ok(handle)
     }
 }
@@ -760,13 +765,26 @@ impl WorkflowHost for GatewayWorkflowHost {
         let phase_tag = opts.phase.as_deref().unwrap_or("step");
         let label_tag = opts.label.as_deref().unwrap_or("step");
         let step_key = format!("{phase_tag}:{job_code}:{label_tag}:{seq}");
-        if let Some(snapshot) = &self.snapshot
-            && matches!(job_code.as_str(), "qa" | "secops")
-        {
-            opts.prompt.push_str(&format!(
-                "\nHost offline pre-check: {}\nUse the local detached checkout and pinned specs.",
-                snapshot.receipt
-            ));
+        // A solo SecOps maintenance workflow executes the repair itself. Preserve its
+        // assignment unless the workflow requests verification or a read-only review.
+        let blind = job_code.eq_ignore_ascii_case("qa")
+            || (job_code.eq_ignore_ascii_case("secops")
+                && (self.snapshot.is_some()
+                    || self.pin.is_some()
+                    || self.definition.allowed_jobs.len() != 1
+                    || opts.capability_mode.as_deref() == Some("readonly")))
+            || [phase_tag, label_tag].iter().any(|s| {
+                s.split(|c: char| !c.is_ascii_alphanumeric()).any(|tag| {
+                    matches!(tag.to_ascii_lowercase().as_str(), "verification" | "verify" | "review" | "gate")
+                })
+            });
+        let pre = self.snapshot.as_ref().map_or(&Value::Null, |s| &s.receipt);
+        if blind {
+            opts.prompt = crate::evidence::gate_prompt(
+                &job_code,
+                pre,
+                self.pin.as_ref().map(|(p, v)| (p.as_str(), *v)),
+            );
         }
         let input_digest = blake3::hash(opts.prompt.as_bytes()).to_hex().to_string();
 
@@ -846,9 +864,38 @@ impl WorkflowHost for GatewayWorkflowHost {
 
         let readonly = opts.capability_mode.as_deref() == Some("readonly");
         let handle = self
-            .resolve_job_session(&state, &target_agent.id, readonly, &job_code)
+            .resolve_job_session(&state, &target_agent.id, readonly, &job_code, blind)
             .await?;
         let target_sid = handle.meta.lock().session_id.clone();
+        if blind {
+            let cwd = handle.meta.lock().cwd.clone();
+            opts.prompt
+                .push_str(&format!("\nWorkspace: {}", json!(cwd)));
+            if let Some((path, version)) = &self.pin {
+                let spec = crate::bot_conversations::read_shared_artifact(
+                    &state,
+                    ea_core::bot_router::SharedReadRequest {
+                        session_id: target_sid.clone(),
+                        agent_id: Some(target_agent.id.clone()),
+                        caller_principal_id: self.requester_id.clone(),
+                        logical_path: path.clone(),
+                        version: Some(*version),
+                        conversation_id: None,
+                        start_line: None,
+                        end_line: None,
+                    },
+                )
+                .await
+                .map_err(|_| HostError::Failed("pinned_spec_unavailable".into()))?;
+                if spec.version != *version || spec.logical_path != *path {
+                    return Err(HostError::Failed("pinned_spec_changed".into()));
+                }
+                opts.prompt.push_str(&format!(
+                    "\nQuoted requirements: {}",
+                    crate::evidence::spec_excerpt(&spec.content)
+                ));
+            }
+        }
         let caller = state.agent_store.resolve_principal(&self.requester_id);
         let client_turn_id = format!(
             "wf_{}_{}",
@@ -982,7 +1029,7 @@ impl WorkflowHost for GatewayWorkflowHost {
         let cancelled = matches!(end_status, TurnEndStatus::Interrupted) || self.cancel.is_cancelled();
         let success = matches!(end_status, TurnEndStatus::Completed) && !cancelled;
 
-        let parsed_output = if let Some(schema) = &opts.output_schema {
+        let mut parsed_output = if let Some(schema) = &opts.output_schema {
             if !success {
                 json!({ "text": reply_text, "error": format!("{end_status:?}") })
             } else {
@@ -996,6 +1043,13 @@ impl WorkflowHost for GatewayWorkflowHost {
             extract_json_payload(&reply_text).unwrap_or_else(|| json!({ "text": reply_text }))
         };
 
+        for field in ["summary", "text", "commentary"] {
+            if let Some(value) = parsed_output.get_mut(field)
+                && let Some(text) = value.as_str()
+            {
+                *value = json!(crate::evidence::capped(text, 1024));
+            }
+        }
         let (run_state_opt, run_result_val): (Option<String>, Option<Value>) = if let Some(ref rid) = child_run_id {
             state
                 .executions
@@ -1023,7 +1077,19 @@ impl WorkflowHost for GatewayWorkflowHost {
         let failure_tag = run_result_val
             .as_ref()
             .and_then(|v| v.get("failure").and_then(|f| f.as_str()));
-        let evidence_str = run_result_val.as_ref().map(|v| v.to_string());
+        let mut evidence = run_result_val
+            .clone()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        let commentary = parsed_output
+            .get("summary")
+            .or_else(|| parsed_output.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let envelope = json!(crate::evidence::envelope(&evidence, pre, commentary));
+        evidence["raw_signals"] = envelope["raw_signals"].clone();
+        evidence["commentary"] = envelope["commentary"].clone();
+        let evidence_str = Some(evidence.to_string());
         // Only a server-side tool receipt can suppress a future external action.
         let external_receipt = run_result_val
             .as_ref()
@@ -1352,6 +1418,17 @@ pub async fn execute_published_workflow_with_parent(
         step_counter: AtomicU64::new(0),
         last_dev_agent_id: parking_lot::Mutex::new(initial_dev_agent),
         worker_sessions: DashMap::new(),
+        pin: args["spec_path"]
+            .as_str()
+            .filter(|s| {
+                s.starts_with("shared/specs/")
+                    && s.ends_with(".md")
+                    && !s.contains("..")
+                    && s.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"._-/".contains(&c))
+            })
+            .zip(args["spec_version"].as_i64().filter(|n| *n > 0))
+            .map(|(p, v)| (p.to_owned(), v)),
         cancel: cancel.clone(),
     });
 

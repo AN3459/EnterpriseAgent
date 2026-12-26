@@ -2130,7 +2130,7 @@ async fn run_session_actor(
                             if feed.has_pending() { continue; }
                             match decision {
                                 Ok(call) => coaching = call,
-                                Err(()) => learning = Learning::Unavailable,
+                                Err(status) => learning = status,
                             }
                         }
                     }
@@ -2571,7 +2571,16 @@ async fn run_session_actor(
                         workspace_touched |= result.modified_files;
                         let is_err=result.failed();
                         if coaching_call {
-                            learning = if is_err { Learning::Failed } else { Learning::Saved };
+                            learning = if result
+                                .output
+                                .starts_with("MEMORY_LOCKED: coaching_cap_reached")
+                            {
+                                Learning::CapReached
+                            } else if is_err {
+                                Learning::Failed
+                            } else {
+                                Learning::Saved
+                            };
                         }
                         if confirming && !is_err {
                             confirmation_saved = true;

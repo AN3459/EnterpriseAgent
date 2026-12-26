@@ -10,6 +10,8 @@
 
 **第三批实施说明**（`2A-01..02`、`2B-01..04`、`2C-01..04`、`U-01..02`）。[网关工作归属](../../crates/ea-gateway/src/collaboration/mod.rs) 将业务根与执行链分开记录。通过 `[collaboration]` 选择 `department_ids`，空列表表示全部部门。`work_enabled` 默认关闭，`budget_mode` 默认为 `off`，可先启用 `observe`。`max_active_work_items_per_root` 为零时从本地推理池推导上限。开启后每代只允许一名指定执行人操作。已登记的文件、补丁、Office、Shell 和共享发布适配器在写入前复核归属，未登记的写入需人工复核。结果不明时保留资源锁。每次实际发送分别预留生成额度。思考量属于生成总量，缺少明细时按每个 Token 四个 UTF-8 字节估算。桌面策略编辑要求 `collab_policy_revision_v1` 和强 ETag。参见[认证入口和推理测试](../../crates/ea-gateway/tests/collaboration_governance.rs)及[事务测试](../../crates/ea-gateway/src/collaboration/tests.rs)。
 
+**第四批实施说明**（`3B-01`、`3B-02`）。每次验收均新建会话，由主机构造包含已授权锁定需求、本地检出和离线预检回执的提示。[EvidenceEnvelope](../../crates/ea-gateway/src/evidence.rs) 将原始工具信号与最多 1024 字节的点评分开，同一工具、输入、输出和提交元组只计一次。[规则生命周期](../../crates/ea-extensions/src/memory/lifecycle.rs) 限制教学和群聊档案各最多 12 条有效规则、3200 个 UTF-8 字节。升级时优先保留最新规则，超出部分归档至 `memory_rule_archive`。临时教学必须有人类原文期限标记，仅可选择 7 或 14 天。过期行立即退出召回，访问时转入 `memory_expired` 并确定性重建摘要。空闲整理仅可追加 `[bot_hypothesis]` 日志（10 条，7 天）。参见[工作流测试](../../crates/ea-gateway/tests/workflow_gateway_host.rs)及[规则测试](../../crates/ea-gateway/tests/rule_lifecycle.rs)。
+
 ---
 
 ## 0. 核心部署前提与架构约束

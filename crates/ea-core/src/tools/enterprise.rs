@@ -323,7 +323,16 @@ fn execute_memory_save(env: &ToolExecEnv, args: &Value, receipt: &mut MemoryRece
                 return ("MEMORY_LOCKED: missing team coaching decision.".into(), false);
             };
             let scope = MemoryScope::Agent;
-            *receipt = match mem.commit_coaching(agent_id, actor, version, key, content, revise) {
+            let ttl_days = args["ttl_days"]
+                .as_u64()
+                .and_then(|days| u16::try_from(days).ok());
+            *receipt = match mem
+                .commit_coaching_with_ttl(agent_id, actor, version, key, content, revise, ttl_days)
+            {
+                Err(e) if e.to_string().contains("coaching_cap_reached") => {
+                    *receipt = MemoryReceipt::Denied;
+                    return ("MEMORY_LOCKED: coaching_cap_reached".into(), false);
+                }
                 Ok(PreferenceResult::Created(id)) => MemoryReceipt::Saved { id, scope },
                 Ok(PreferenceResult::Updated(id)) => MemoryReceipt::Updated { id, scope },
                 Ok(PreferenceResult::Unchanged(id)) => MemoryReceipt::Unchanged { id, scope },

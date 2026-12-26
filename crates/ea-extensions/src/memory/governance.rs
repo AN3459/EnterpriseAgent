@@ -82,7 +82,7 @@ impl MemoryStore {
         anyhow::ensure!((restore || suspect(&row)) && digest(&row)? == revision);
         tx.execute(
             &format!(
-                "INSERT INTO {to} ({MEMORY_COLUMNS}) SELECT {MEMORY_COLUMNS} FROM {from} WHERE id=?"
+                "INSERT INTO {to} ({MEMORY_COLUMNS},expires_at_ms) SELECT {MEMORY_COLUMNS},expires_at_ms FROM {from} WHERE id=?"
             ),
             [id],
         )?;
@@ -148,7 +148,7 @@ fn quarantine_revision_and_no_churn() {
 fn revision(c: &Connection, agent: &str) -> anyhow::Result<String> {
     let mut hash = blake3::Hasher::new();
     let mut stmt = c.prepare(&format!(
-        "SELECT {MEMORY_COLUMNS} FROM memories WHERE scope='agent' AND agent_id=? ORDER BY id"
+        "SELECT {MEMORY_COLUMNS} FROM memories WHERE scope='agent' AND agent_id=? AND (expires_at_ms IS NULL OR expires_at_ms>unixepoch('subsec')*1000) ORDER BY id"
     ))?;
     for rec in stmt.query_map([agent], map_mem_row)? {
         hash.update(digest(&rec?)?.as_bytes());
@@ -166,6 +166,7 @@ fn revision(c: &Connection, agent: &str) -> anyhow::Result<String> {
 }
 impl MemoryStore {
     pub fn fact_revision(&self, agent: &str) -> anyhow::Result<String> {
+        self.expire_rules(agent)?;
         revision(&self.conn.lock(), agent)
     }
     pub fn commit_dream(
@@ -178,6 +179,13 @@ impl MemoryStore {
         anyhow::ensure!(!contains_credential_pattern(prose));
         let mut c = self.conn.lock();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        anyhow::ensure!(
+            !tx.prepare(
+                "SELECT 1 FROM memories WHERE scope='agent' AND agent_id=? AND expires_at_ms<=?"
+            )?
+            .exists(params![agent, now_ms()])?,
+            "memory_expired"
+        );
         anyhow::ensure!(revision(&tx, agent)? == expected);
         Self::write_team_context_summary(&tx, agent, prose, model, now_ms())?;
         let changed = revision(&tx, agent)? != expected;

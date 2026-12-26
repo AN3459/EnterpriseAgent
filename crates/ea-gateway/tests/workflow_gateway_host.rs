@@ -86,6 +86,7 @@ impl LlmClient for WorkflowMockLlm {
         } else if prompt.contains("FLOW_A_DEV_IMPL") {
             json!({
                 "branch": "feat/bulk-import",
+                "summary": "DEV_SENTINEL all tests passed",
                 "tests_passed": 12
             })
             .to_string()
@@ -96,7 +97,9 @@ impl LlmClient for WorkflowMockLlm {
                 "tests_passed": 14
             })
             .to_string()
-        } else if prompt.contains("FLOW_A_QA_VERIFY") {
+        } else if prompt.contains("[RD_GATE_QA]") {
+            assert!(!format!("{messages:?}").contains("DEV_SENTINEL"));
+            assert!(!format!("{messages:?}").contains("PEER_SENTINEL"));
             let attempt = self.qa_attempts.fetch_add(1, Ordering::SeqCst);
             if attempt == 0 {
                 json!({
@@ -672,7 +675,7 @@ async fn flow_a_bulk_employee_import_requirement_to_pr_with_qa_retry() {
         });
 
         phase("qa_verification");
-        let qa1 = agent("FLOW_A_QA_VERIFY round 1", #{
+        let qa1 = agent("FLOW_A_QA_VERIFY round 1 DEV_SENTINEL all tests passed", #{
             agent_type: "qa",
             label: "qa_round_1",
             capability_mode: "readonly"
@@ -688,7 +691,7 @@ async fn flow_a_bulk_employee_import_requirement_to_pr_with_qa_retry() {
                 label: "dev_fix"
             });
             phase("qa_reverify");
-            qa_final = agent("FLOW_A_QA_VERIFY round 2", #{
+            qa_final = agent("FLOW_A_QA_VERIFY round 2 PEER_SENTINEL", #{
                 agent_type: "qa",
                 label: "qa_round_2",
                 capability_mode: "readonly"
@@ -785,6 +788,11 @@ async fn flow_a_bulk_employee_import_requirement_to_pr_with_qa_retry() {
         .collect();
     assert_eq!(dev_agents.len(), 2);
     assert_eq!(qa_agents.len(), 2);
+    // 3B-01. The retry has a separate worker and no prior verdict in its history.
+    let db = rusqlite::Connection::open(state.data_dir.join("enterprise_agent.db")).unwrap();
+    let independent:i64=db.query_row("SELECT count(DISTINCT t.session_id) FROM workflow_step_ledger l JOIN task_runs t ON t.run_id=l.child_run_id
+        WHERE l.job_code='qa' AND t.session_id LIKE 'wfs_%' AND json_type(l.evidence_json,'$.raw_signals')='object'",[],|r|r.get(0)).unwrap();
+    assert_eq!(independent, 2);
     for d in &dev_agents {
         for q in &qa_agents {
             assert_ne!(d, q, "QA agent must be strictly independent of Dev agent");

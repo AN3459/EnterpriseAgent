@@ -109,6 +109,8 @@ use rusqlite::OptionalExtension;
 mod document;
 pub use document::{DocumentEdit, MemoryDocument};
 mod governance;
+mod lifecycle;
+pub use lifecycle::{temporary_rule,MAX_ACTIVE_COACHING_RULES,MAX_ACTIVE_COACHING_BYTES};
 pub use governance::{language_preference, PreferenceResult, PreferenceSource};
 pub struct MemoryStore {
     conn: Mutex<Connection>,
@@ -119,7 +121,7 @@ impl MemoryStore {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = xai_sqlite_journal::JournalMode::for_db_path(db_path).open(db_path)?;
+        let mut conn = xai_sqlite_journal::JournalMode::for_db_path(db_path).open(db_path)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS memories (
                  id TEXT PRIMARY KEY,
@@ -151,6 +153,7 @@ impl MemoryStore {
         let _ = conn.execute("ALTER TABLE memories ADD COLUMN learned_at_ms INTEGER NOT NULL DEFAULT 0", []);
         governance::migrate(&conn)?;
         document::migrate(&conn)?;
+        lifecycle::migrate(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -246,6 +249,17 @@ impl MemoryStore {
         let now = now_ms();
         let learned = if learned_at_ms > 0 { learned_at_ms } else { now };
         let tags_json = serde_json::to_string(&tags)?;
+        if scope == MemoryScope::Agent {
+            self.expire_rules(&agent_id_str)?;
+        }
+        let expires = if agent_id_str.starts_with("group_boro:")
+            && tier == MemoryTier::Profile
+            && temporary_rule(content)
+        {
+            Some(now + 7 * 86_400_000i64)
+        } else {
+            None
+        };
 
         let conn = self.conn.lock();
         if let Some(existing) = conn.query_row(
@@ -255,8 +269,8 @@ impl MemoryStore {
             return Ok(existing)
         }
         conn.execute(
-            "INSERT INTO memories (id, scope, workspace_cwd, agent_id, author_id, key, content, tags_json, updated_at_ms, tier, learned_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO memories (id, scope, workspace_cwd, agent_id, author_id, key, content, tags_json, updated_at_ms, tier, learned_at_ms,expires_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,?12)
              ON CONFLICT(scope, workspace_cwd, key) DO UPDATE SET
                content = excluded.content,
                tags_json = excluded.tags_json,
@@ -264,7 +278,7 @@ impl MemoryStore {
                author_id = excluded.author_id,
                updated_at_ms = excluded.updated_at_ms,
                tier = excluded.tier,
-               learned_at_ms = excluded.learned_at_ms",
+               learned_at_ms = excluded.learned_at_ms, expires_at_ms=excluded.expires_at_ms",
             params![
                 id,
                 scope_str(scope),
@@ -277,6 +291,7 @@ impl MemoryStore {
                 now,
                 tier_str(tier),
                 learned,
+                expires,
             ],
         )?;
 
@@ -346,6 +361,9 @@ impl MemoryStore {
         viewer_principal_id: Option<&str>,
         limit: usize,
     ) -> anyhow::Result<Vec<MemoryRecord>> {
+        if let Some(agent) = agent_id {
+            self.expire_rules(agent)?;
+        }
         Self::list_for_context_on(
             &self.conn.lock(),
             workspace_cwd,
@@ -394,7 +412,7 @@ impl MemoryStore {
         let mut stmt = conn.prepare(&format!(
             "SELECT {MEMORY_COLUMNS}
              FROM memories
-             WHERE (?8 IS NULL OR id = ?8 OR key = ?8)
+             WHERE (expires_at_ms IS NULL OR expires_at_ms>unixepoch('subsec')*1000) AND (?8 IS NULL OR id = ?8 OR key = ?8)
                AND ((scope = 'global' AND ?7=0)
                 OR (scope = 'workspace' AND workspace_cwd = ?1 AND ?1<>'')
                 OR (scope = 'agent' AND agent_id = ?2)
@@ -415,7 +433,7 @@ impl MemoryStore {
     pub fn get(&self, memory_id: &str) -> anyhow::Result<Option<MemoryRecord>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = ?1"
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE id = ?1 AND (expires_at_ms IS NULL OR expires_at_ms>unixepoch('subsec')*1000)"
         ))?;
         let mut rows = stmt.query_map(params![memory_id], map_mem_row)?;
         Ok(rows.next().transpose()?)
@@ -532,8 +550,22 @@ impl MemoryStore {
     }
 
     pub fn delete(&self, id: &str) -> anyhow::Result<bool> {
-        let conn = self.conn.lock();
+        let mut db = self.conn.lock();
+        let conn = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let agent=conn.query_row("SELECT agent_id FROM memories WHERE id=? AND scope='agent' AND (agent_id GLOB 'group_boro:*'
+            OR EXISTS(SELECT 1 FROM json_each(tags_json) WHERE value='admin_coaching'))",[id],|r|r.get::<_,String>(0)).optional()?;
         let n = conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+        if let Some(agent) = agent {
+            let summary = Self::render_deterministic_summary_on(&conn, &agent)?;
+            Self::write_team_context_summary(
+                &conn,
+                &agent,
+                &summary,
+                "deterministic-v1",
+                now_ms(),
+            )?;
+        }
+        conn.commit()?;
         Ok(n > 0)
     }
 
@@ -556,12 +588,13 @@ impl MemoryStore {
         if aid.is_empty() {
             return Ok(Vec::new());
         }
+        self.expire_rules(aid)?;
         let conn = self.conn.lock();
         let limit_i64 = i64::try_from(limit.min(1000)).unwrap_or(200);
         let mut stmt = conn.prepare(&format!(
             "SELECT {MEMORY_COLUMNS}
              FROM memories
-             WHERE scope = 'agent' AND agent_id = ?1
+             WHERE (expires_at_ms IS NULL OR expires_at_ms>unixepoch('subsec')*1000) AND scope = 'agent' AND agent_id = ?1
              ORDER BY CASE tier WHEN 'profile' THEN 0 WHEN 'log' THEN 1 ELSE 2 END,
                       updated_at_ms DESC
              LIMIT ?2"
@@ -653,6 +686,7 @@ impl MemoryStore {
         agent_id: &str,
         pending_review_count: usize,
     ) -> anyhow::Result<TeamContextSummaryView> {
+        self.expire_rules(agent_id)?;
         let existing = {
             let conn = self.conn.lock();
             conn.query_row(
@@ -712,6 +746,9 @@ impl MemoryStore {
         prose: &str,
         summary_model: &str,
     ) -> anyhow::Result<TeamContextSummaryView> {
+        if self.expire_rules(agent_id)? > 0 {
+            return self.get_team_context_summary(agent_id, 0);
+        }
         let next_version = Self::write_team_context_summary(
             &self.conn.lock(),
             agent_id,
@@ -784,6 +821,7 @@ impl MemoryStore {
     }
 
     pub fn render_deterministic_summary(&self, agent_id: &str) -> anyhow::Result<String> {
+        self.expire_rules(agent_id)?;
         Self::render_deterministic_summary_on(&self.conn.lock(), agent_id)
     }
 
@@ -840,7 +878,7 @@ impl MemoryStore {
     pub fn approved_fact_count(&self, agent_id: &str) -> anyhow::Result<usize> {
         let conn = self.conn.lock();
         let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM memories WHERE scope = 'agent' AND agent_id = ?1",
+            "SELECT COUNT(*) FROM memories WHERE (expires_at_ms IS NULL OR expires_at_ms>unixepoch('subsec')*1000) AND scope = 'agent' AND agent_id = ?1",
             params![agent_id],
             |row| row.get(0),
         )?;

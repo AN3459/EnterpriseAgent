@@ -362,17 +362,28 @@ async fn team_bot_memory_is_locked_for_members_and_admin_coaching_is_captured_e2
         max_output_tokens: 4096,
         ..ProviderConfig::mac_studio_qwen_template()
     };
+    const THIRTEENTH: &str = "Every deployment must include checksums.";
+    const REPLACEMENT: &str = "Every change needs a regression test.";
+    let cap = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cap_observed = cap.clone();
     let decisions = Arc::new(std::sync::Mutex::new(Vec::new()));
     let observed = decisions.clone();
     let app = axum::Router::new().route("/v1/chat/completions", axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
         let messages = body["messages"].as_array().unwrap();
         let last = messages.last().unwrap();
+        if last["content"].as_str().is_some_and(|text|text.contains("12/12 rules")) {
+            cap_observed.store(true,std::sync::atomic::Ordering::SeqCst);
+        }
         let mut finish = "stop";
         let delta = if messages[0]["content"].as_str().unwrap().contains("Classify a Team Bot") {
             assert!(body["tools"].as_array().is_none_or(Vec::is_empty));
             assert_eq!(messages.len(),2);
             let input:Value=serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
             let choice = match input["message"].as_str().unwrap() {
+                THIRTEENTH|REPLACEMENT => {
+                    assert_eq!(input["rules"].as_array().unwrap().len(),12);
+                    if input["message"]==THIRTEENTH {json!({"action":"add"})} else {json!({"action":"revise","index":0})}
+                }
                 DIRECT|NATURAL => json!({"action":"add"}),
                 CHANGE => {
                     assert_eq!(input["rules"],json!([DIRECT]));
@@ -504,14 +515,43 @@ async fn team_bot_memory_is_locked_for_members_and_admin_coaching_is_captured_e2
     assert!(
         !markdown.contains(DIRECT) && !markdown.contains(PRIVATE) && !markdown.contains("made up")
     );
-    let decisions = decisions.lock().unwrap();
     assert_eq!(
         decisions
+            .lock()
+            .unwrap()
             .iter()
             .map(|v| v["message"].as_str().unwrap())
             .collect::<Vec<_>>(),
         [DIRECT, CHANGE, NATURAL, ONCE, INVALID]
     );
+    state
+        .inference_scheduler
+        .configure(ea_protocol::InferenceConfig {
+            conversation_memory_writes: true,
+            ..Default::default()
+        });
+    for n in 2..12 {
+        state
+            .memory_store
+            .commit_coaching(
+                bot,
+                ALICE.1,
+                doc().version,
+                &format!("key{n}"),
+                &format!("Rule {n}"),
+                false,
+            )
+            .unwrap();
+    }
+    let before = doc().version;
+    let receipts = turn(ALICE.1, &alice, 4, THIRTEENTH).await;
+    assert!(cap.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(before, doc().version);
+    assert_eq!(receipts.len(), 1);
+    let receipts = turn(ALICE.1, &alice, 5, REPLACEMENT).await;
+    assert_eq!(receipts.last().unwrap()["status"], "updated");
+    assert_eq!(doc().records.len(), 12);
+    assert!(doc().records.iter().any(|r| r.content == REPLACEMENT));
 }
 
 #[tokio::test]

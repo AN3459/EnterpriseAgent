@@ -47,6 +47,7 @@ mod knowledge;
 mod artifacts;
 pub mod bot_conversations;
 pub(crate) mod collaboration;
+mod evidence;
 mod bot_delivery_projection;
 use workspace_resolver::WorkspaceResolver;
 mod authz;

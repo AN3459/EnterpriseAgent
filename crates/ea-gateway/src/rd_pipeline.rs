@@ -682,6 +682,7 @@ struct StepInspection {
     agent_id: Option<String>,
     status: String,
     has_clean_tool_evidence: bool,
+    receipts: std::collections::HashSet<(String, String, String, String)>,
     head: Option<String>,
     verified: bool,
     approved: Option<bool>,
@@ -774,9 +775,10 @@ fn inspect_ledger_step(
         agent_id: Some(agent_id),
         status,
         has_clean_tool_evidence,
+        receipts: crate::evidence::receipt_keys(&evidence),
         head: evidence
-            .pointer("/raw_signals/head_commit")
-            .or_else(|| evidence.pointer("/verification/engineering/head_commit"))
+            .pointer("/verification/engineering/head_commit")
+            .or_else(|| evidence.pointer("/raw_signals/head_commit"))
             .or_else(|| evidence.pointer("/evidence/verification/engineering/head_commit"))
             .and_then(Value::as_str)
             .map(str::to_owned),
@@ -1054,6 +1056,20 @@ fn hydrate_pipeline_run_view(
                 stage.status = "needs_review".into();
             }
         }
+    }
+    if let (Some(qa), Some(sec)) = (&qa_inspect, &sec_inspect)
+        && qa_stage.status == "passed"
+        && sec_stage.status == "passed"
+        && (qa.agent_id == sec.agent_id
+            || qa.receipts.is_empty()
+            || sec.receipts.is_empty()
+            || qa.receipts == sec.receipts)
+    {
+        sec_stage.status = "needs_review".into();
+        sec_stage.verified_evidence = false;
+        sec_stage
+            .findings
+            .push("duplicate_or_missing_evidence".into());
     }
     let computed_verdict = match wf_state.as_str() {
         _ if row.verdict == "superseded" => "superseded",

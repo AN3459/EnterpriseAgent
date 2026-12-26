@@ -1813,7 +1813,23 @@ pub async fn send_bot_message(
         }
 
         let message_id = format!("bmsg_{}", &Uuid::new_v4().simple().to_string()[..14]);
-        let payload_hash = sha256_hex(req.body.as_bytes());
+        let envelope = if req.kind == BotMessageKind::Result {
+            let evidence = ea_llm::Run::current()
+                .map(|run| json!(run.evidence()))
+                .unwrap_or(Value::Null);
+            Some(
+                json!(crate::evidence::envelope(
+                    &evidence,
+                    &Value::Null,
+                    &req.body
+                ))
+                .to_string(),
+            )
+        } else {
+            None
+        };
+        let body = envelope.as_deref().unwrap_or(&req.body);
+        let payload_hash = sha256_hex(body.as_bytes());
         let delivery_id = format!("bdel_{}", &Uuid::new_v4().simple().to_string()[..14]);
         let delivery_status = if thread_only {
             "persisted"
@@ -1839,7 +1855,7 @@ pub async fn send_bot_message(
                 sender_job,
                 req.reply_to_message_id,
                 kind_to_db(req.kind),
-                req.body,
+                body,
                 req.request_key
                     .as_deref()
                     .map(str::trim)

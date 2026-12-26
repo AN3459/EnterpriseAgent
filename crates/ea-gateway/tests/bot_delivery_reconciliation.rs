@@ -626,7 +626,18 @@ async fn informational_messages_never_enter_the_inference_queue() {
     let first = f.send(req).await;
     let mut req = request(QA, DEV, Some(&first));
     req.kind = ea_protocol::BotMessageKind::Result;
-    f.send(req).await;
+    req.body = "é".repeat(800);
+    let result = f.send(req).await;
+    let raw: String =
+        f.db.query_row(
+            "SELECT body FROM bot_messages WHERE message_id=?",
+            [&result.message_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let envelope: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(envelope["commentary"].as_str().unwrap().len(), 1024);
+    assert_eq!(envelope["raw_signals"]["tool_executions"], json!([]));
     f.db.execute(
         "UPDATE bot_deliveries SET status='processing',lease_until_ms=0 WHERE delivery_id=?",
         [&first.delivery_id],

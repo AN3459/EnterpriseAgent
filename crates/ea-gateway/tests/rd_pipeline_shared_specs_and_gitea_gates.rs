@@ -828,6 +828,30 @@ async fn rd_phase2_shared_specs_pinning_and_gitea_webhook_pr_gate_closed_loop() 
             .iter()
             .any(|r| r["messages"].to_string().contains("secret_findings"))
     );
+    // 3B-01. Duplicate citations cannot supply a second independent sign-off.
+    let saved:String=db.query_row("SELECT evidence_json FROM workflow_step_ledger WHERE workflow_run_id=? AND job_code='secops'",
+        [&passed_run.workflow_run_id],|r|r.get(0)).unwrap();
+    db.execute("UPDATE workflow_step_ledger SET evidence_json=(SELECT evidence_json FROM workflow_step_ledger WHERE workflow_run_id=?1 AND job_code='qa')
+        WHERE workflow_run_id=?1 AND job_code='secops'",[&passed_run.workflow_run_id]).unwrap();
+    let duplicate: RdDepartmentStatusView = alice
+        .get(format!("{base}/api/rd-pipeline/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        duplicate
+            .recent_runs
+            .iter()
+            .find(|v| v.pipeline_id == passed_run.pipeline_id)
+            .unwrap()
+            .verdict,
+        "needs_review"
+    );
+    db.execute("UPDATE workflow_step_ledger SET evidence_json=? WHERE workflow_run_id=? AND job_code='secops'",
+        rusqlite::params![saved,passed_run.workflow_run_id]).unwrap();
     assert_eq!(db.execute("UPDATE workflow_step_ledger SET evidence_json=json_set(evidence_json,'$.verification.engineering.head_commit',?) WHERE workflow_run_id=? AND job_code='qa'",
         rusqlite::params![sha1,passed_run.workflow_run_id]).unwrap(),1);
     let refreshed: RdDepartmentStatusView = alice

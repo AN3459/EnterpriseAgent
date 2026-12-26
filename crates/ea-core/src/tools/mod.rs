@@ -551,7 +551,15 @@ async fn execute_single_tool_with_images(
             Err(error) => (format!("Office preview failed: {error}"), false),
         }
     } else {
-        let guard = ea_llm::Run::current().and_then(|run| run.effects);
+        // The host-issued lesson has its own authenticated document CAS transaction.
+        let coaching = call.name == "memory_save"
+            && matches!(
+                &env.memory_write_policy,
+                ea_protocol::MemoryWritePolicy::TeamBotAdminCoaching { .. }
+            );
+        let guard = ea_llm::Run::current()
+            .filter(|_| !coaching)
+            .and_then(|run| run.effects);
         let permit = match guard
             .map(|g| g.prepare(&call.name, &args, &call.id))
             .transpose()
