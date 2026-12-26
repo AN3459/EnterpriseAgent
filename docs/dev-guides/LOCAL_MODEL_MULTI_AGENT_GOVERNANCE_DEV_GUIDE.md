@@ -6,6 +6,8 @@
 
 **第一批实施说明**（`1A-01..03`、`1B-01..04`、`1C-01..04`）。第 2.1 节替代早期协作指南 §7.2 中同键异内容一律冲突的描述。服务端通过 `bot_message_requests_v2` 与 `bot_delivery_projection_v1` 声明能力。历史员工来源 `human` 与 `principal` 均只回复原线程。已有线程的 v1 请求保留旧回执语义，首发及任一端为 v2 的请求严格比对摘要。未记录来源的历史首发不跨线程猜配。只有尚未启动且通过复核的队列行可恢复，不能重新创建已受理的收件任务。回归见 [bot_delivery_reconciliation](../../crates/ea-gateway/tests/bot_delivery_reconciliation.rs)。
 
+**第二批实施说明**（`3A-01..04`）。仅已有 v1 线程支持显式 `action_required=true`，需要执行的消息使用 `question` 或 `delegation`。Git 隔离失败在推理前拒绝子任务，含新文件的非空差异归档到 `subagent_patches/<sub_id>.patch`。手动门禁可指定有权读取且未绑定项目的部门受管会话。其他情况由运维在 `<data_dir>/rd_mirrors/<BLAKE3(department_id)>/<BLAKE3(repo)>` 准备部门镜像，对原始 UTF-8 标识计算小写十六进制摘要。仅此运维受控仓库可在本地缺失时从配置的 `origin` 抓取。目标缺失转人工。各审核岗位获得独立分离头检出与离线回执。Webhook 配置通过 `pregate_short_circuit`（默认 true）控制新增行泄密拦截。离线公告确认严重漏洞且版本精确的直接 npm 运行依赖自动阻断，版本不确定项与开发依赖保留给审核。新提交在 Webhook 去重受理事务内取代同分支或同一 PR 的旧运行，取消令牌按流水线唯一工作流 ID 索引。普通读取每主机共享三个并发槽，门禁回写每部门每主机保留两个并发槽，429 与 5xx 最多尝试三次。见[网关测试](../../crates/ea-gateway/tests/rd_pipeline_shared_specs_and_gitea_gates.rs)。
+
 ---
 
 ## 0. 核心部署前提与架构约束

@@ -73,6 +73,14 @@ impl Departments {
         tx.execute_batch(include_str!("knowledge.sql"))?;
         tx.execute_batch(include_str!("workspace_provisioner.sql"))?;
         tx.execute_batch(include_str!("bot_conversations.sql"))?;
+        if !tx
+            .prepare(
+                "SELECT 1 FROM pragma_table_info('bot_messages') WHERE name='action_required'",
+            )?
+            .exists([])?
+        {
+            tx.execute_batch("ALTER TABLE bot_messages ADD COLUMN action_required INTEGER NOT NULL DEFAULT 0 CHECK(action_required IN (0,1));")?;
+        }
         tx.commit()?;
         Ok(Self(Mutex::new(conn)))
     }

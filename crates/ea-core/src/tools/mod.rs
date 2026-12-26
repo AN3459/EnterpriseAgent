@@ -775,6 +775,89 @@ pub(crate) mod tests {
         }
     }
 
+    // 3A-02. Force a real worktree failure after creating a valid parent.
+    #[tokio::test]
+    async fn failed_subagent_isolation_never_calls_the_model_or_writes_parent() {
+        struct NoCalls;
+        #[async_trait::async_trait]
+        impl LlmClient for NoCalls {
+            async fn complete_streaming(
+                &self,
+                _: &ProviderConfig,
+                _: &[LlmMessage],
+                _: &[ea_llm::ToolDefinition],
+                _: mpsc::UnboundedSender<ea_llm::StreamChunk>,
+                _: CancellationToken,
+            ) -> Result<ea_llm::LlmResponse, ea_llm::LlmError> {
+                panic!("unisolated inference")
+            }
+        }
+        let data = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(ws.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            out.stdout
+        };
+        git(&["init"]);
+        git(&[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.test",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ]);
+        std::fs::write(ws.path().join("parent"), "original").unwrap();
+        let before = git(&["status", "--porcelain"]);
+        std::fs::write(data.path().join("worktrees"), "blocked").unwrap();
+        let mut env = make_test_env(data.path(), ws.path(), None, McpInheritance::None);
+        env.llm = Arc::new(NoCalls);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        env.emit = Arc::new(move |e| {
+            tx.send(e).unwrap();
+        });
+        let (message, error) = enterprise::execute_spawn_subagent(
+            &env,
+            &serde_json::json!({"isolation":"worktree","prompt":"write"}),
+        )
+        .await;
+        assert!(error && message.contains("refusing unisolated write access"));
+        assert!(
+            matches!(rx.try_recv().unwrap(),EventMsg::SubagentUpdate{status,..} if status=="running")
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap(),EventMsg::SubagentUpdate{status,..} if status=="failed")
+        );
+        assert_eq!(before, git(&["status", "--porcelain"]));
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("parent")).unwrap(),
+            "original"
+        );
+
+        std::fs::remove_file(data.path().join("worktrees")).unwrap();
+        let patch = data.path().join("subagent_patches/candidate.patch");
+        {
+            let guard =
+                ea_workspace::checkpoint::WorktreeGuard::create(ws.path(), data.path()).unwrap();
+            assert!(!guard.archive_patch(&patch).unwrap());
+            std::fs::write(guard.path.join("new.txt"), "candidate").unwrap();
+            assert!(guard.archive_patch(&patch).unwrap());
+        }
+        assert!(
+            std::fs::read_to_string(patch)
+                .unwrap()
+                .contains("+candidate")
+        );
+        assert_eq!(before, git(&["status", "--porcelain"]));
+    }
+
     #[tokio::test]
     async fn missing_file_can_be_recreated_but_a_concurrent_replacement_is_protected() {
         let data = tempfile::tempdir().unwrap();

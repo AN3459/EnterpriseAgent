@@ -93,6 +93,7 @@ impl WorkflowStore {
         tx.execute_batch(include_str!("workflow.sql"))?;
         tx.execute_batch(include_str!("rd_pipeline.sql"))?;
         for alter in [
+            "ALTER TABLE rd_webhook_configs ADD COLUMN pregate_short_circuit INTEGER NOT NULL DEFAULT 1",
             "ALTER TABLE workflow_runs ADD COLUMN parent_workflow_run_id TEXT",
             "ALTER TABLE workflow_step_ledger ADD COLUMN model_turn_status TEXT",
             "ALTER TABLE workflow_step_ledger ADD COLUMN run_state TEXT",
@@ -642,6 +643,7 @@ pub struct GatewayWorkflowHost {
     root_run_id: uuid::Uuid,
     definition: WorkflowDefinitionRecord,
     requester_id: String,
+    snapshot: Option<crate::rd_pipeline::snapshot::Snapshot>,
     step_counter: AtomicU64,
     last_dev_agent_id: parking_lot::Mutex<Option<String>>,
     worker_sessions: DashMap<String, String>,
@@ -654,7 +656,9 @@ impl GatewayWorkflowHost {
         state: &Arc<GatewayState>,
         target_agent_id: &str,
         readonly: bool,
+        job: &str,
     ) -> Result<ea_core::SessionHandle, HostError> {
+        let gate = self.snapshot.as_ref().map(|s| (s, job));
         let key = format!("{target_agent_id}:{}", if readonly { "ro" } else { "rw" });
         if let Some(sid) = self.worker_sessions.get(&key).map(|s| s.clone())
             && let Some(handle) = state.ensure_session_loaded(&sid).await
@@ -662,7 +666,7 @@ impl GatewayWorkflowHost {
             return Ok(handle);
         }
         let meta = state
-            .create_session_for_agent_with_prefix(
+            .create_scoped_session(
                 Some(format!("Workflow · {}", self.definition.name)),
                 None,
                 readonly.then_some(AgentMode::Plan),
@@ -671,9 +675,10 @@ impl GatewayWorkflowHost {
                 Some(target_agent_id.to_string()),
                 Some(self.requester_id.clone()),
                 None,
-                Some("wfs_"),
-                if readonly || self.definition.approved_by.is_none() { None }
+                Some(if gate.is_some(){"wfs_rd_"}else{"wfs_"}),
+                if gate.is_some() || readonly || self.definition.approved_by.is_none() { None }
                 else { crate::desktop_origin::project(&self.definition.budget,&self.definition.allowed_tools) },
+                gate,
             )
             .await
             .map_err(|e| HostError::Failed(e.to_string()))?;
@@ -697,7 +702,7 @@ impl WorkflowHost for GatewayWorkflowHost {
         }
     }
 
-    async fn spawn_agent(&self, opts: AgentOpts) -> Result<AgentResult, HostError> {
+    async fn spawn_agent(&self, mut opts: AgentOpts) -> Result<AgentResult, HostError> {
         if self.cancel.is_cancelled() {
             return Err(HostError::Cancelled);
         }
@@ -745,6 +750,14 @@ impl WorkflowHost for GatewayWorkflowHost {
         let phase_tag = opts.phase.as_deref().unwrap_or("step");
         let label_tag = opts.label.as_deref().unwrap_or("step");
         let step_key = format!("{phase_tag}:{job_code}:{label_tag}:{seq}");
+        if let Some(snapshot) = &self.snapshot
+            && matches!(job_code.as_str(), "qa" | "secops")
+        {
+            opts.prompt.push_str(&format!(
+                "\nHost offline pre-check: {}\nUse the local detached checkout and pinned specs.",
+                snapshot.receipt
+            ));
+        }
         let input_digest = blake3::hash(opts.prompt.as_bytes()).to_hex().to_string();
 
         if let Some(cached) = state
@@ -823,7 +836,7 @@ impl WorkflowHost for GatewayWorkflowHost {
 
         let readonly = opts.capability_mode.as_deref() == Some("readonly");
         let handle = self
-            .resolve_job_session(&state, &target_agent.id, readonly)
+            .resolve_job_session(&state, &target_agent.id, readonly, &job_code)
             .await?;
         let target_sid = handle.meta.lock().session_id.clone();
         let caller = state.agent_store.resolve_principal(&self.requester_id);
@@ -837,6 +850,10 @@ impl WorkflowHost for GatewayWorkflowHost {
         let mut rx = handle.subscribe();
         let mut step_run = ea_llm::Run::new(ea_llm::Purpose::Delegation);
         step_run.context.root_run_id = self.root_run_id;
+        step_run.headless = self.snapshot.as_ref().is_some_and(|s| s.webhook);
+        if self.cancel.is_cancelled() {
+            return Err(HostError::Cancelled);
+        }
         step_run.context.department_id = Some(self.definition.department_id.clone());
         step_run.context.principal_id = Some(caller.id.clone());
         step_run.context.agent_id = Some(target_agent.id.clone());
@@ -1192,6 +1209,11 @@ pub async fn execute_published_workflow_with_parent(
     {
         let mut conn = state.workflows.conn.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if definition_id == crate::rd_pipeline::standard_rd_gate_definition_id(department_id) {
+            let allowed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM rd_pipeline_runs WHERE workflow_run_id=? AND verdict='running' AND department_id=? AND requester_id=?)",
+                params![workflow_run_id,department_id,requester_id], |r|r.get(0))?;
+            anyhow::ensure!(allowed, "R&D runs require server-side pipeline admission");
+        }
         if let Some(parent) = parent_workflow_run_id {
             let valid: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE workflow_run_id=? AND department_id=?
@@ -1252,6 +1274,34 @@ pub async fn execute_published_workflow_with_parent(
         .active_cancels
         .insert(workflow_run_id.clone(), cancel.clone());
 
+    let snapshot = if definition_id
+        == crate::rd_pipeline::standard_rd_gate_definition_id(department_id)
+    {
+        let prepared = crate::rd_pipeline::snapshot::preflight(
+            state,
+            &workflow_run_id,
+            department_id,
+            requester_id,
+            &args,
+            &cancel,
+        )
+        .await;
+        match prepared {
+            Ok(Some(snapshot)) => Some(snapshot),
+            other => {
+                state.workflows.active_cancels.remove(&workflow_run_id);
+                if other.is_err() {
+                    state.workflows.conn.lock().execute("UPDATE workflow_runs SET state='needs_review',updated_at_ms=? WHERE workflow_run_id=? AND state='running'",params![now_ms(),workflow_run_id])?;
+                }
+                return state
+                    .workflows
+                    .get_workflow_run(&workflow_run_id)?
+                    .ok_or_else(|| anyhow::anyhow!("missing workflow"));
+            }
+        }
+    } else {
+        None
+    };
     let initial_dev_agent = args
         .get("dev_agent_id")
         .and_then(|v| v.as_str())
@@ -1276,6 +1326,7 @@ pub async fn execute_published_workflow_with_parent(
         root_run_id,
         definition: def.clone(),
         requester_id: requester_id.to_string(),
+        snapshot,
         step_counter: AtomicU64::new(0),
         last_dev_agent_id: parking_lot::Mutex::new(initial_dev_agent),
         worker_sessions: DashMap::new(),
@@ -1399,7 +1450,7 @@ pub async fn execute_published_workflow_with_parent(
     }
 
     state.workflows.conn.lock().execute(
-        "UPDATE workflow_runs SET state=?1, result_json=?2, updated_at_ms=?3 WHERE workflow_run_id=?4",
+        "UPDATE workflow_runs SET state=?1, result_json=?2, updated_at_ms=?3 WHERE workflow_run_id=?4 AND state='running'",
         params![
             final_state,
             result_json.as_ref().map(|v| v.to_string()),

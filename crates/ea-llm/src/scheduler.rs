@@ -257,6 +257,7 @@ fn resolve_limits(config:&ProviderConfig,limits:&InferenceConfig,run:&Run,resume
             run.context.purpose
         };
         let class = match source {
+            _ if run.headless => 3,
             Purpose::Main
                 if run.context.purpose == Purpose::Main
                     && (resume

@@ -200,6 +200,45 @@ pub struct WorktreeGuard {
 }
 
 impl WorktreeGuard {
+    /// Preserve the candidate, including new files, without touching the parent index.
+    pub fn archive_patch(&self, destination: &Path) -> Result<bool, WorkspaceError> {
+        if !self.is_git_worktree {
+            return Ok(false);
+        }
+        let git = |args: &[&str]| -> Result<Vec<u8>, WorkspaceError> {
+            let out = detached_git()
+                .current_dir(&self.path)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .args(args)
+                .output()?;
+            if !out.status.success() {
+                return Err(WorkspaceError::Checkpoint("candidate diff failed".into()));
+            }
+            Ok(out.stdout)
+        };
+        git(&["add", "--intent-to-add", "--", "."])?;
+        let diff = git(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--binary",
+            "HEAD",
+            "--",
+        ])?;
+        if diff.is_empty() {
+            return Ok(false);
+        }
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        use std::io::Write;
+        let mut file = std::fs::File::create_new(destination)?;
+        file.write_all(&diff)?;
+        Ok(true)
+    }
+
     pub fn create(workspace_cwd: &Path, data_dir: &Path) -> Result<Self, WorkspaceError> {
         let canonical = dunce::canonicalize(workspace_cwd)?;
         let id = Uuid::new_v4().to_string();
@@ -233,6 +272,10 @@ impl WorktreeGuard {
                     parent_repo: canonical,
                 });
             }
+            let _ = std::fs::remove_dir_all(&wt_path);
+            return Err(WorkspaceError::Checkpoint(
+                "detached worktree creation failed".into(),
+            ));
         }
 
         // Fallback for non-git workspaces: APFS CoW reflink clone (falls back to byte copy on other filesystems)

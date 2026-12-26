@@ -390,7 +390,9 @@ fn collect_dependencies_recursive(
 
     let items: Vec<_> = entries.flatten().collect();
     for entry in &items {
-        if entry.path().file_name().and_then(|s| s.to_str()) == Some("package-lock.json") {
+        if !entry.path().is_symlink()
+            && entry.path().file_name().and_then(|s| s.to_str()) == Some("package-lock.json")
+        {
             has_package_lock = true;
             break;
         }
@@ -398,6 +400,7 @@ fn collect_dependencies_recursive(
 
     for entry in items {
         let p = entry.path();
+        if p.is_symlink() { continue; }
         let name = p
             .file_name()
             .and_then(|s| s.to_str())

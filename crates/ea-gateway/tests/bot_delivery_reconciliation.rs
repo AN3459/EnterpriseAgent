@@ -322,17 +322,21 @@ async fn replay_uses_original_version_even_after_close() {
     assert_eq!(f.count("bot_messages"), 1);
 }
 
-async fn mock_ack(f: &Fixture) {
+async fn mock_ack(f: &Fixture) -> Arc<std::sync::atomic::AtomicUsize> {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = calls.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     f.state.config.write().provider = ea_protocol::ProviderConfig {
         base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
         ..ea_protocol::ProviderConfig::mac_studio_qwen_template()
     };
-    let app=axum::Router::new().route("/v1/chat/completions",axum::routing::post(||async{
+    let app=axum::Router::new().route("/v1/chat/completions",axum::routing::post(move || { let n=counter.clone(); async move{
+        n.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
         let chunk=json!({"choices":[{"delta":{"content":"received"}}],"usage":{"prompt_tokens":80,"completion_tokens":1,"total_tokens":81}});
         format!("data: {chunk}\n\ndata: [DONE]\n\n")
-    }));
+    }}));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    calls
 }
 
 // 1C-01. Use the actual queue and verifier. No test-written run result.
@@ -604,4 +608,65 @@ async fn malformed_requests_and_failed_first_send_are_atomic() {
         .unwrap();
     assert_eq!(f.post("_new", &body).await.status(), StatusCode::OK);
     assert_eq!(f.count("bot_message_requests"), 2);
+}
+
+// 3A-01. Lost receipt, simultaneous drainers and an explicit v1 upgrade.
+#[tokio::test]
+async fn informational_messages_never_enter_the_inference_queue() {
+    let f = Fixture::new().await;
+    f.state
+        .inference_scheduler
+        .configure(ea_protocol::InferenceConfig {
+            max_in_flight: 1,
+            ..Default::default()
+        });
+    let calls = mock_ack(&f).await;
+    let mut req = request(DEV, QA, None);
+    req.kind = ea_protocol::BotMessageKind::Notice;
+    let first = f.send(req).await;
+    let mut req = request(QA, DEV, Some(&first));
+    req.kind = ea_protocol::BotMessageKind::Result;
+    f.send(req).await;
+    f.db.execute(
+        "UPDATE bot_deliveries SET status='processing',lease_until_ms=0 WHERE delivery_id=?",
+        [&first.delivery_id],
+    )
+    .unwrap();
+    let (a, b) = tokio::join!(
+        drain_bot_deliveries_once(&f.state),
+        drain_bot_deliveries_once(&f.state)
+    );
+    assert_eq!(a + b, 0);
+    assert_eq!(f.count("bot_deliveries WHERE status='completed' AND worker_session_id IS NULL AND run_id IS NULL"),2);
+    recover_bot_deliveries_on_startup(&f.state).unwrap();
+    assert_eq!(drain_bot_deliveries_once(&f.state).await, 0);
+    assert_eq!(f.count("task_runs"), 0);
+    assert_eq!(f.count("queue_entries"), 0);
+    for row in f.detail(&first.conversation_id).await["deliveries"]
+        .as_array()
+        .unwrap()
+    {
+        assert_eq!(row["verification_status"], "not_required");
+        assert_eq!(row["can_retry"], false);
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let mut opt = json!({"target":QA,"kind":"notice","body":"check","action_required":true,"request_key":"check","request_version":2});
+    assert_eq!(
+        f.post(&first.conversation_id, &opt).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    opt["request_version"] = json!(1);
+    assert_eq!(f.post("_new", &opt).await.status(), StatusCode::BAD_REQUEST);
+    f.post(&first.conversation_id, &opt)
+        .await
+        .error_for_status()
+        .unwrap();
+    assert_eq!(drain_bot_deliveries_once(&f.state).await, 1);
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
 }

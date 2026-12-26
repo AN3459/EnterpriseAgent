@@ -920,7 +920,7 @@ async fn run_subagent(
     prompt: &str,
     isolation: &str,
 ) -> (String, bool) {
-    let sub_id = format!("sub_{}", &Uuid::new_v4().to_string()[..8]);
+    let sub_id = format!("sub_{}", Uuid::new_v4().simple());
     (env.emit)(EventMsg::SubagentUpdate {
         subagent_id: sub_id.clone(),
         role: role.to_string(),
@@ -928,9 +928,28 @@ async fn run_subagent(
         summary: None,
     });
 
+    let failed = |message: String| {
+        (env.emit)(EventMsg::SubagentUpdate {
+            subagent_id: sub_id.clone(),
+            role: role.to_string(),
+            status: "failed".to_string(),
+            summary: Some(message.chars().take(240).collect()),
+        });
+        (message, true)
+    };
     let use_worktree = isolation == "worktree" && env.mode == AgentMode::Execute;
     let guard_opt = if use_worktree {
-        WorktreeGuard::create(&env.workspace_cwd, &env.data_dir).ok()
+        if !env.workspace_cwd.join(".git").exists() {
+            return failed("subagent worktree isolation failed: no Git checkout; refusing unisolated write access".into());
+        }
+        match WorktreeGuard::create(&env.workspace_cwd, &env.data_dir) {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                return failed(format!(
+                    "subagent worktree isolation failed: {err}; refusing unisolated write access"
+                ));
+            }
+        }
     } else {
         None
     };
@@ -963,6 +982,7 @@ async fn run_subagent(
     ];
 
     let mut final_text = String::new();
+    let mut inference_failed = false;
     for _step in 0..8 {
         let (tx, _rx) = mpsc::unbounded_channel();
         let resp = match env
@@ -970,7 +990,7 @@ async fn run_subagent(
             .metered(ea_llm::Purpose::Subagent, &env.provider, &msgs, &tools, tx, env.cancel.clone())
             .await {
                 Ok(resp)=>resp,
-                Err(error)=>return (error.to_string(),false),
+                Err(error) => { final_text = error.to_string(); inference_failed = true; break; }
             };
         let calls = resp.tool_calls.clone();
         msgs.push(LlmMessage::Assistant {
@@ -996,6 +1016,17 @@ async fn run_subagent(
         final_text = "Subagent finished without a final text summary.".to_string();
     }
 
+    if let Some(guard) = guard_opt {
+        let patch = format!("subagent_patches/{sub_id}.patch");
+        match guard.archive_patch(&env.data_dir.join(&patch)) {
+            Ok(true) => final_text.push_str(&format!("\nCandidate patch: {patch}")),
+            Ok(false) => {}
+            Err(err) => return failed(format!("Cannot archive candidate patch: {err}")),
+        }
+    }
+    if inference_failed {
+        return failed(final_text);
+    }
     (env.emit)(EventMsg::SubagentUpdate {
         subagent_id: sub_id,
         role: role.to_string(),

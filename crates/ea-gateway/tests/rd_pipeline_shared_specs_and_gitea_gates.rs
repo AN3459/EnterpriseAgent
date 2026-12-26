@@ -54,6 +54,11 @@ fn signed_client(state: &GatewayState, principal_id: &str) -> Client {
 
 #[derive(Default)]
 struct MockGiteaRecorder {
+    burst: std::sync::atomic::AtomicBool,
+    reads: AtomicUsize,
+    status_attempts: AtomicUsize,
+    review_attempts: AtomicUsize,
+    release_reads: tokio::sync::Notify,
     commit_statuses: Mutex<Vec<(String, String, String, Value)>>,
     pr_reviews: Mutex<Vec<(String, String, i64, String, Value)>>,
 }
@@ -62,6 +67,17 @@ async fn start_mock_gitea_server(recorder: Arc<MockGiteaRecorder>) -> String {
     let rec_status = recorder.clone();
     let rec_review = recorder.clone();
     let app = Router::new()
+        .route(
+            "/api/v1/user",
+            axum::routing::get(move || {
+                let rec = recorder.clone();
+                async move {
+                    rec.reads.fetch_add(1, Ordering::SeqCst);
+                    rec.release_reads.notified().await;
+                    StatusCode::TOO_MANY_REQUESTS
+                }
+            }),
+        )
         .route(
             "/api/v1/repos/{owner}/{repo}/statuses/{sha}",
             post(
@@ -76,6 +92,17 @@ async fn start_mock_gitea_server(recorder: Arc<MockGiteaRecorder>) -> String {
                             .unwrap_or("")
                             .to_string();
                         assert_eq!(auth, "token gitea_test_bot_token");
+                        let n = rec.status_attempts.fetch_add(1, Ordering::SeqCst);
+                        if rec.burst.load(Ordering::SeqCst) && n < 2 {
+                            return (
+                                if n == 0 {
+                                    StatusCode::TOO_MANY_REQUESTS
+                                } else {
+                                    StatusCode::BAD_GATEWAY
+                                },
+                                Json(json!({})),
+                            );
+                        }
                         rec.commit_statuses.lock().push((owner, repo, sha, body));
                         (StatusCode::CREATED, Json(json!({ "id": 101 })))
                     }
@@ -96,6 +123,11 @@ async fn start_mock_gitea_server(recorder: Arc<MockGiteaRecorder>) -> String {
                             .unwrap_or("")
                             .to_string();
                         assert_eq!(auth, "token gitea_test_bot_token");
+                        if rec.review_attempts.fetch_add(1, Ordering::SeqCst) == 0
+                            && rec.burst.load(Ordering::SeqCst)
+                        {
+                            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+                        }
                         rec.pr_reviews.lock().push((owner, repo, pr, auth, body));
                         (StatusCode::OK, Json(json!({ "id": 202 })))
                     }
@@ -115,6 +147,10 @@ struct Phase2GateMockState {
     secops_block_next: std::sync::atomic::AtomicBool,
     qa_skip_tools_next: std::sync::atomic::AtomicBool,
     llm_calls: AtomicUsize,
+    hold: std::sync::atomic::AtomicBool,
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    requests: Mutex<Vec<Value>>,
 }
 
 fn tool_call_delta(call_id: &str, name: &str, args: Value) -> Value {
@@ -152,6 +188,11 @@ async fn start_phase2_mock_llm(mock: Arc<Phase2GateMockState>) -> String {
             let mock = mock.clone();
             async move {
                 let idx = mock.llm_calls.fetch_add(1, Ordering::SeqCst);
+                mock.requests.lock().push(body.clone());
+                if mock.hold.load(Ordering::SeqCst) {
+                    mock.started.notify_one();
+                    mock.release.notified().await;
+                }
                 let messages = body["messages"].as_array().cloned().unwrap_or_default();
                 let last_user_idx = messages
                     .iter()
@@ -275,6 +316,38 @@ async fn start_phase2_mock_llm(mock: Arc<Phase2GateMockState>) -> String {
     format!("http://{addr}/v1")
 }
 
+fn commit(dir: &std::path::Path, content: &str) -> String {
+    std::fs::create_dir_all(dir).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.test",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    if !dir.join(".git").exists() {
+        git(&["init", "-b", "main"]);
+    }
+    std::fs::write(dir.join("fixture.txt"), content).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "fixture"]);
+    git(&["rev-parse", "HEAD"])
+}
+
 #[tokio::test]
 async fn rd_phase2_shared_specs_pinning_and_gitea_webhook_pr_gate_closed_loop() {
     let dir = tempfile::tempdir().unwrap();
@@ -334,6 +407,10 @@ async fn rd_phase2_shared_specs_pinning_and_gitea_webhook_pr_gate_closed_loop() 
     assert!(booted.ready);
     assert!(booted.workflow_registered);
     let dept_id = booted.department_id.clone().expect("department_id");
+    let mirror = ea_gateway::rd_pipeline::mirror_path(dir.path(), &dept_id, "enterprise/core");
+    let sha1 = commit(&mirror, "first");
+    let sha2 = commit(&mirror, "unverified");
+    let sha3 = commit(&mirror, "fixed");
     for job in ["ba", "dev", "qa", "secops", "sre"] {
         assert!(
             booted.active_jobs.iter().any(|j| j == job),
@@ -479,7 +556,7 @@ async fn rd_phase2_shared_specs_pinning_and_gitea_webhook_pr_gate_closed_loop() 
             "body": "Implements shared/specs/bulk-employee-transfer.md@v1 on isolated bot branch.",
             "head": {
                 "ref": "bot/dev-engineer/bulk-transfer",
-                "sha": "1111111122222222333333334444444455555555"
+                "sha": sha1
             },
             "base": { "ref": "main" }
         }
@@ -528,7 +605,7 @@ async fn rd_phase2_shared_specs_pinning_and_gitea_webhook_pr_gate_closed_loop() 
         .json(&json!({
             "repo": "enterprise/core",
             "branch": "main",
-            "target_commit_sha": "1111111122222222333333334444444455555555"
+            "target_commit_sha": sha1
         }))
         .send()
         .await
@@ -556,7 +633,7 @@ async fn rd_phase2_shared_specs_pinning_and_gitea_webhook_pr_gate_closed_loop() 
 
     let blocked_run: RdPipelineRunView =
         serde_json::from_value(blocked_hook["pipeline"].clone()).unwrap();
-    assert_eq!(blocked_run.verdict, "changes_requested");
+    assert_eq!(blocked_run.verdict, "changes_requested", "{blocked_run:?}");
     assert_eq!(blocked_run.gitea_sync_status, "synced");
     assert_eq!(
         blocked_run.gitea_review_event.as_deref(),
@@ -629,7 +706,7 @@ async fn rd_phase2_shared_specs_pinning_and_gitea_webhook_pr_gate_closed_loop() 
         .json(&json!({
             "repo": "enterprise/core",
             "branch": "bot/dev-engineer/bulk-transfer",
-            "target_commit_sha": "aaaaaaaabbbbbbbbccccccccddddddddeeeeeeee",
+            "target_commit_sha": sha2,
             "spec_path": "shared/specs/bulk-employee-transfer.md",
             "spec_version": 1
         }))
@@ -658,7 +735,7 @@ async fn rd_phase2_shared_specs_pinning_and_gitea_webhook_pr_gate_closed_loop() 
             "body": "Added SystemAdmin RBAC check per shared/specs/bulk-employee-transfer.md@v1.",
             "head": {
                 "ref": "bot/dev-engineer/bulk-transfer",
-                "sha": "fedcba9876543210fedcba9876543210fedcba98"
+                "sha": sha3
             },
             "base": { "ref": "main" }
         }
@@ -683,7 +760,7 @@ async fn rd_phase2_shared_specs_pinning_and_gitea_webhook_pr_gate_closed_loop() 
 
     let passed_run: RdPipelineRunView =
         serde_json::from_value(passed_hook["pipeline"].clone()).unwrap();
-    assert_eq!(passed_run.verdict, "ready_for_merge");
+    assert_eq!(passed_run.verdict, "ready_for_merge", "{passed_run:?}");
     assert_eq!(passed_run.gitea_sync_status, "synced");
     assert_eq!(passed_run.gitea_review_event.as_deref(), Some("APPROVED"));
     assert!(
@@ -698,7 +775,7 @@ async fn rd_phase2_shared_specs_pinning_and_gitea_webhook_pr_gate_closed_loop() 
     // Verify Mock Gitea recorded passing commit status (`success`) and `APPROVED` PR #42 review!
     let statuses = gitea_rec.commit_statuses.lock();
     let latest_status = statuses.last().unwrap();
-    assert_eq!(latest_status.2, "fedcba9876543210fedcba9876543210fedcba98");
+    assert_eq!(latest_status.2, sha3);
     assert_eq!(latest_status.3["state"], "success");
 
     let reviews = gitea_rec.pr_reviews.lock();
@@ -708,4 +785,254 @@ async fn rd_phase2_shared_specs_pinning_and_gitea_webhook_pr_gate_closed_loop() 
     let review_md = latest_review.4["body"].as_str().unwrap_or("");
     assert!(review_md.contains("READY FOR MERGE"));
     assert!(review_md.contains("shared/specs/bulk-employee-transfer.md"));
+    drop(reviews);
+    drop(statuses);
+
+    // 3A-03. Prove the server checked detached trees and rechecks persisted evidence on reload.
+    let db = rusqlite::Connection::open(dir.path().join("enterprise_agent.db")).unwrap();
+    let rows = db
+        .prepare("SELECT session_id,target_sha FROM rd_gate_sessions WHERE workflow_run_id=?")
+        .unwrap()
+        .query_map([&passed_run.workflow_run_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for (id, sha) in rows {
+        let meta = state.session_store.get(&id).unwrap().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(meta.cwd.join(".git/HEAD"))
+                .unwrap()
+                .trim(),
+            sha
+        );
+        assert_eq!(sha, sha3);
+        assert_eq!(
+            std::fs::read_to_string(meta.cwd.join("fixture.txt")).unwrap(),
+            "fixed"
+        );
+    }
+    assert!(
+        mock_llm
+            .requests
+            .lock()
+            .iter()
+            .all(|r| !r["tools"].to_string().to_lowercase().contains("gitea"))
+    );
+    assert!(
+        mock_llm
+            .requests
+            .lock()
+            .iter()
+            .any(|r| r["messages"].to_string().contains("secret_findings"))
+    );
+    assert_eq!(db.execute("UPDATE workflow_step_ledger SET evidence_json=json_set(evidence_json,'$.verification.engineering.head_commit',?) WHERE workflow_run_id=? AND job_code='qa'",
+        rusqlite::params![sha1,passed_run.workflow_run_id]).unwrap(),1);
+    let refreshed: RdDepartmentStatusView = alice
+        .get(format!("{base}/api/rd-pipeline/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let drifted = refreshed
+        .recent_runs
+        .iter()
+        .find(|r| r.pipeline_id == passed_run.pipeline_id)
+        .unwrap();
+    assert_eq!(drifted.verdict, "needs_review");
+    assert!(drifted.stages.iter().any(|s| s.job_code == "qa"
+        && s.status == "needs_review"
+        && s.findings.iter().any(|v| v == "commit_sha_mismatch")));
+}
+
+struct LocalGate {
+    _data: tempfile::TempDir,
+    state: Arc<GatewayState>,
+    db: rusqlite::Connection,
+    llm: Arc<Phase2GateMockState>,
+    remote: Arc<MockGiteaRecorder>,
+    endpoint: String,
+    hook: String,
+    mirror: std::path::PathBuf,
+}
+
+impl LocalGate {
+    const KEY: &'static str = "test_fixture_credential_for_local_signed_events";
+    async fn new() -> Self {
+        let data = tempfile::tempdir().unwrap();
+        let llm = Arc::new(Phase2GateMockState::default());
+        let remote = Arc::new(MockGiteaRecorder::default());
+        let endpoint = start_mock_gitea_server(remote.clone()).await;
+        let state = GatewayState::initialize(data.path().into(), None).unwrap();
+        state.config.write().provider = ProviderConfig {
+            base_url: start_phase2_mock_llm(llm.clone()).await,
+            ..ProviderConfig::mac_studio_qwen_template()
+        };
+        state
+            .inference_scheduler
+            .configure(ea_protocol::InferenceConfig {
+                max_in_flight: 1,
+                ..Default::default()
+            });
+        let base = start_gateway(state.clone()).await;
+        let actor = state.agent_store.resolve_principal("usr_alice");
+        let dept = ea_gateway::rd_pipeline::bootstrap_standard_rd_department(&state, &actor, None)
+            .unwrap();
+        signed_client(&state,"usr_alice").put(format!("{base}/api/departments/{dept}/rd-pipeline/webhook-config"))
+            .json(&json!({"hmac_secret":Self::KEY,"gitea_base_url":endpoint,"gitea_access_token":"gitea_test_bot_token"}))
+            .send().await.unwrap().error_for_status().unwrap();
+        let mirror = ea_gateway::rd_pipeline::mirror_path(data.path(), &dept, "example/local");
+        let db = rusqlite::Connection::open(data.path().join("enterprise_agent.db")).unwrap();
+        Self {
+            _data: data,
+            state,
+            db,
+            llm,
+            remote,
+            endpoint,
+            hook: format!("{base}/api/webhooks/gitea/{dept}"),
+            mirror,
+        }
+    }
+
+    async fn post(&self, id: &str, sha: &str, wait: bool) -> Value {
+        let body = serde_json::to_vec(
+            &json!({"action":"synchronized","number":123,"repository":{"full_name":"example/local"},
+            "pull_request":{"head":{"ref":"bot/test","sha":sha}}}),
+        )
+        .unwrap();
+        Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("{}?wait={wait}", self.hook))
+            .header("content-type", "application/json")
+            .header("x-gitea-event", "pull_request")
+            .header("x-gitea-delivery", id)
+            .header(
+                "x-gitea-signature",
+                compute_hmac_sha256_hex(Self::KEY.as_bytes(), &body),
+            )
+            .body(body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+}
+
+// 3A-03. The first webhook has a real inference slot when its successor arrives.
+#[tokio::test]
+async fn supersede_active_pr_before_the_second_snapshot_enters_inference() {
+    let f = LocalGate::new().await;
+    let sha1 = commit(&f.mirror, "baseline");
+    let sha2 = commit(&f.mirror, "-----BEGIN PRIVATE KEY-----");
+    f.llm.hold.store(true, Ordering::SeqCst);
+    let first = f.post("first", &sha1, false).await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), f.llm.started.notified())
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let (next, retry) = tokio::join!(f.post("next", &sha2, true), f.post("next", &sha2, true));
+    let (next, retry) = if next["deduplicated"] == true {
+        (retry, next)
+    } else {
+        (next, retry)
+    };
+    assert_eq!(retry["deduplicated"], true);
+    assert_eq!(next["pipeline"]["verdict"], "changes_requested", "{next}");
+    assert_eq!(f.llm.llm_calls.load(Ordering::SeqCst), 1);
+    let (verdict,workflow,run):(String,String,String)=f.db.query_row(
+        "SELECT p.verdict,w.state,r.state FROM rd_pipeline_runs p JOIN workflow_runs w USING(workflow_run_id)
+         JOIN rd_gate_sessions s USING(workflow_run_id) JOIN task_runs r USING(session_id) WHERE p.pipeline_id=?",
+        [first["pipeline_id"].as_str().unwrap()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(
+        (verdict.as_str(), workflow.as_str(), run.as_str()),
+        ("superseded", "cancelled", "cancelled")
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while f.state.inference_scheduler.snapshot().running > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    f.llm.release.notify_waiters();
+    assert_eq!(f.remote.commit_statuses.lock().len(), 1);
+    assert_eq!(f.remote.commit_statuses.lock()[0].2, sha2);
+    assert_eq!(f.remote.pr_reviews.lock().len(), 1);
+}
+
+// 3A-03/04. Occupy all general connector permits with real slow reads.
+// The deterministic rejection must still publish both receipts and survive restart.
+#[tokio::test]
+async fn offline_precheck_and_reserved_gitea_lane_survive_rate_limits_and_reopen() {
+    let f = LocalGate::new().await;
+    f.remote.burst.store(true, Ordering::SeqCst);
+    let leak = commit(&f.mirror, "-----BEGIN PRIVATE KEY-----");
+    let mut readers = vec![];
+    for _ in 0..3 {
+        let client =
+            ea_mcp::builtins::gitea::GiteaConnectorClient::new(&f.endpoint, "fixture", "example")
+                .unwrap();
+        readers.push(tokio::spawn(async move { client.profile().await }));
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while f.remote.reads.load(Ordering::SeqCst) < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        f.post("leak", &leak, true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["pipeline"]["verdict"], "changes_requested", "{out}");
+    assert_eq!(out["pipeline"]["gitea_sync_status"], "synced");
+    assert_eq!(f.remote.status_attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(f.remote.review_attempts.load(Ordering::SeqCst), 2);
+    f.remote.release_reads.notify_waiters();
+    for reader in readers {
+        assert!(reader.await.unwrap().is_err());
+    }
+    let missing = f
+        .post("missing", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true)
+        .await;
+    assert_eq!(missing["pipeline"]["verdict"], "needs_review");
+    assert!(
+        missing["pipeline"]["stages"]
+            .to_string()
+            .contains("missing_target_commit")
+    );
+    std::fs::write(
+        f.mirror.join("package.json"),
+        r#"{"dependencies":{"minimist":"1.2.0"}}"#,
+    )
+    .unwrap();
+    let vuln = commit(&f.mirror, "updated");
+    let critical = f.post("critical", &vuln, true).await;
+    assert_eq!(
+        critical["pipeline"]["verdict"], "changes_requested",
+        "{critical}"
+    );
+    assert_eq!(f.llm.llm_calls.load(Ordering::SeqCst), 0);
+    let db = rusqlite::Connection::open(f._data.path().join("enterprise_agent.db")).unwrap();
+    let rows:i64=db.query_row("SELECT count(*) FROM workflow_step_ledger WHERE job_code='pregate' AND tokens_used=0 AND status='needs_review'",[],|r|r.get(0)).unwrap();
+    assert_eq!(rows, 3);
+    let reopened = GatewayState::initialize(f._data.path().into(), None).unwrap();
+    let id = out["pipeline"]["workflow_run_id"].as_str().unwrap();
+    let wf = reopened.workflows.get_workflow_run(id).unwrap().unwrap();
+    assert_eq!(wf["state"], "needs_review");
+    assert!(!wf.to_string().contains("BEGIN PRIVATE KEY"));
 }

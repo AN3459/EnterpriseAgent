@@ -60,6 +60,27 @@ pub struct GiteaConnectorClient {
     default_owner: String,
 }
 
+/// A saturated connector cannot borrow permits from the gate writer. Legacy
+/// connectors without a department all share one bounded read lane per host.
+pub fn outbound_lane(
+    url: &Url,
+    verdict_department: Option<&str>,
+) -> std::sync::Arc<tokio::sync::Semaphore> {
+    type Lanes = dashmap::DashMap<(String, Option<String>), std::sync::Arc<tokio::sync::Semaphore>>;
+    static LANES: std::sync::LazyLock<Lanes> = std::sync::LazyLock::new(Lanes::new);
+    LANES
+        .entry((
+            url.origin().ascii_serialization(),
+            verdict_department.map(str::to_owned),
+        ))
+        .or_insert_with(|| {
+            std::sync::Arc::new(tokio::sync::Semaphore::new(
+                if verdict_department.is_some() { 2 } else { 3 },
+            ))
+        })
+        .clone()
+}
+
 impl GiteaConnectorClient {
     pub fn new(base: &str, token: &str, default_owner: &str) -> anyhow::Result<Self> {
         ensure!(!token.trim().is_empty(), "Gitea access token is required");
@@ -84,6 +105,7 @@ impl GiteaConnectorClient {
     }
 
     pub async fn profile(&self) -> anyhow::Result<Value> {
+        let _slot = outbound_lane(&self.api, None).acquire_owned().await?;
         let response = self
             .request(Method::GET, &["user"])?
             .send()
@@ -108,8 +130,11 @@ impl GiteaConnectorClient {
     }
 
     pub async fn call(&self, name: &str, args: Value) -> anyhow::Result<Value> {
+        if name == "whoami" {
+            return self.profile().await;
+        }
+        let _slot = outbound_lane(&self.api, None).acquire_owned().await?;
         match name {
-            "whoami" => return self.profile().await,
             "list_repos" => {
                 let owner = optional(&args, "owner");
                 let query = optional(&args, "query");

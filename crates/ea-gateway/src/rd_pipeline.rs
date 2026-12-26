@@ -41,6 +41,9 @@ use crate::{
     workspace_provisioner::run_host_git,
 };
 
+pub(crate) mod snapshot;
+pub use snapshot::mirror_path;
+
 type ApiErr = (StatusCode, String);
 
 fn api_err(status: StatusCode, msg: impl Into<String>) -> ApiErr {
@@ -679,6 +682,8 @@ struct StepInspection {
     agent_id: Option<String>,
     status: String,
     has_clean_tool_evidence: bool,
+    head: Option<String>,
+    verified: bool,
     approved: Option<bool>,
     summary: String,
     findings: Vec<String>,
@@ -769,8 +774,23 @@ fn inspect_ledger_step(
         agent_id: Some(agent_id),
         status,
         has_clean_tool_evidence,
+        head: evidence
+            .pointer("/raw_signals/head_commit")
+            .or_else(|| evidence.pointer("/verification/engineering/head_commit"))
+            .or_else(|| evidence.pointer("/evidence/verification/engineering/head_commit"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        verified: evidence["verified"] == true
+            && evidence
+                .pointer("/verification/independent_evidence")
+                .and_then(Value::as_bool)
+                == Some(true),
         approved,
-        summary,
+        summary: if target_job == "pregate" {
+            evidence["reason"].as_str().unwrap_or_default().into()
+        } else {
+            summary
+        },
         findings,
         tokens_used: tokens.max(0) as u64,
         duration_ms: duration.max(0) as u64,
@@ -789,7 +809,11 @@ fn hydrate_pipeline_run_view(
     let wf_state = wf_run
         .as_ref()
         .and_then(|v| v.get("state").and_then(|s| s.as_str()))
-        .unwrap_or(&row.verdict)
+        .unwrap_or(if row.verdict == "superseded" {
+            "cancelled"
+        } else {
+            &row.verdict
+        })
         .to_string();
     let current_phase = wf_run
         .as_ref()
@@ -867,7 +891,11 @@ fn hydrate_pipeline_run_view(
             agent_id: dev.agent_id.clone().or(dev_agent_fallback.clone()),
             verified_evidence: dev.has_clean_tool_evidence,
             summary: if dev.summary.is_empty() {
-                format!("{} @ {}", row.branch, &row.target_commit_sha[..row.target_commit_sha.len().min(8)])
+                format!(
+                    "{} @ {}",
+                    row.branch,
+                    row.target_commit_sha.chars().take(8).collect::<String>()
+                )
             } else {
                 dev.summary.clone()
             },
@@ -989,7 +1017,55 @@ fn hydrate_pipeline_run_view(
         },
     };
 
+    let mut qa_stage = qa_stage;
+    let mut sec_stage = sec_stage;
+    let pre = inspect_ledger_step(state, &row.workflow_run_id, "pregate");
+    let mut drift = false;
+    for (stage, inspection) in [(&mut qa_stage, &qa_inspect), (&mut sec_stage, &sec_inspect)] {
+        if let Some(inspected) = inspection {
+            if !crate::run_verifiers::head_matches(
+                &row.target_commit_sha,
+                inspected.head.as_deref(),
+            ) || pre
+                .as_ref()
+                .and_then(|p| p.head.as_deref())
+                .is_some_and(|sha| {
+                    !crate::run_verifiers::head_matches(sha, inspected.head.as_deref())
+                })
+            {
+                stage.status = "needs_review".into();
+                stage.verified_evidence = false;
+                stage.findings.push("commit_sha_mismatch".into());
+                drift = true;
+            } else if !inspected.verified {
+                stage.verified_evidence = false;
+                if inspected.approved != Some(false) {
+                    stage.status = "needs_review".into();
+                }
+            }
+        }
+        if let Some(reason) = pre
+            .as_ref()
+            .map(|p| p.summary.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            stage.findings.push(reason.to_string());
+            if reason == "missing_target_commit" {
+                stage.status = "needs_review".into();
+            }
+        }
+    }
     let computed_verdict = match wf_state.as_str() {
+        _ if row.verdict == "superseded" => "superseded",
+        _ if row.verdict == "needs_review" => "needs_review",
+        _ if pre.as_ref().is_some_and(|s| s.status != "completed") => {
+            if row.verdict == "changes_requested" {
+                "changes_requested"
+            } else {
+                "needs_review"
+            }
+        }
+        _ if drift => "needs_review",
         "running" | "queued" => "running",
         "cancelled" => "cancelled",
         "failed" | "budget_exceeded" => "failed",
@@ -1288,6 +1364,53 @@ fn format_gitea_gate_markdown(view: &RdPipelineRunView) -> String {
     lines.join("\n")
 }
 
+async fn post_verdict(
+    state: &GatewayState,
+    view: &RdPipelineRunView,
+    http: &Client,
+    url: Url,
+    auth: &str,
+    body: Value,
+) -> bool {
+    let lane = ea_mcp::builtins::gitea::outbound_lane(&url, Some(&view.department_id));
+    for attempt in 0..3 {
+        let Ok(slot) = lane.acquire().await else {
+            return false;
+        };
+        if !load_pipeline_row(state, &view.pipeline_id)
+            .is_some_and(|row| row.verdict != "superseded")
+        {
+            return false;
+        }
+        let result = http
+            .post(url.clone())
+            .header("Authorization", auth)
+            .json(&body)
+            .send()
+            .await;
+        drop(slot);
+        // An ambiguous disconnect may have committed the review. Never replay it.
+        let Ok(response) = result else { return false };
+        let status = response.status();
+        if status.is_success() {
+            return true;
+        }
+        if !(status.as_u16() == 429 || status.is_server_error()) || attempt == 2 {
+            return false;
+        }
+        let delay = response
+            .headers()
+            .get("Retry-After")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or_default()
+            .min(10)
+            * 1000;
+        tokio::time::sleep(Duration::from_millis(delay.max(100 << attempt))).await;
+    }
+    false
+}
+
 async fn sync_verdict_to_gitea(
     state: &GatewayState,
     view: &RdPipelineRunView,
@@ -1307,6 +1430,7 @@ async fn sync_verdict_to_gitea(
 
     let Ok(http) = Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()
     else {
@@ -1325,18 +1449,19 @@ async fn sync_verdict_to_gitea(
             &endpoint.base_url,
             &["repos", &owner, &repo_name, "statuses", &view.target_commit_sha],
         )
-        && let Ok(resp) = http
-            .post(status_url)
-            .header("Authorization", &auth_header)
-            .json(&json!({
-                "context": "enterprise-agent/rd-gate",
-                "state": gitea_state,
-                "description": format!("R&D Gate verdict: {}", view.verdict),
-            }))
-            .send()
-            .await
     {
-        status_ok = resp.status().is_success();
+        status_ok = post_verdict(
+            state,
+            view,
+            &http,
+            status_url,
+            &auth_header,
+            json!({
+                "context":"enterprise-agent/rd-gate","state":gitea_state,
+                "description":format!("R&D Gate verdict: {}",view.verdict),
+            }),
+        )
+        .await;
     }
 
     let mut review_event_recorded = None;
@@ -1354,30 +1479,21 @@ async fn sync_verdict_to_gitea(
             &endpoint.base_url,
             &["repos", &owner, &repo_name, "pulls", &pr_str, "reviews"],
         ) {
-            match http
-                .post(review_url)
-                .header("Authorization", &auth_header)
-                .json(&json!({
-                    "event": review_event,
-                    "body": format_gitea_gate_markdown(view),
-                    "commit_id": view.target_commit_sha,
-                }))
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => {
-                    review_event_recorded = Some(review_event.to_string());
-                }
-                _ => {
-                    review_ok = false;
-                }
+            review_ok=post_verdict(state,view,&http,review_url,&auth_header,json!({
+                "event":review_event,"body":format_gitea_gate_markdown(view),"commit_id":view.target_commit_sha
+            })).await;
+            if review_ok {
+                review_event_recorded = Some(review_event.into());
             }
         } else {
             review_ok = false;
         }
     }
 
-    let sync_status = if review_event_recorded.is_some() || (status_ok && review_ok) {
+    let sync_status = if (status_ok
+        || view.target_commit_sha == "HEAD" && review_event_recorded.is_some())
+        && review_ok
+    {
         "synced"
     } else {
         "failed"
@@ -1395,7 +1511,7 @@ async fn launch_rd_pipeline_execution(
     requester_id: String,
     args: Value,
 ) -> anyhow::Result<RdPipelineRunView> {
-    let _ = execute_published_workflow(
+    let execution = execute_published_workflow(
         &state,
         &department_id,
         &def_id,
@@ -1406,9 +1522,15 @@ async fn launch_rd_pipeline_execution(
     )
     .await;
 
+    if execution.is_err() {
+        state.workflows.conn.lock().execute("UPDATE rd_pipeline_runs SET verdict='needs_review',updated_at_ms=? WHERE pipeline_id=? AND verdict='running'",params![now_ms(),pipeline_id])?;
+    }
     let raw = load_pipeline_row(&state, &pipeline_id)
         .ok_or_else(|| anyhow::anyhow!("pipeline record `{pipeline_id}` missing"))?;
     let mut hydrated = hydrate_pipeline_run_view(&state, &raw);
+    if raw.verdict == "superseded" {
+        return Ok(hydrated);
+    }
     let (gitea_sync, review_ev) = sync_verdict_to_gitea(&state, &hydrated).await;
     hydrated.gitea_sync_status = gitea_sync.clone();
     hydrated.gitea_review_event = review_ev.clone();
@@ -1417,7 +1539,7 @@ async fn launch_rd_pipeline_execution(
     state.workflows.conn.lock().execute(
         "UPDATE rd_pipeline_runs
          SET verdict = ?2, gitea_sync_status = ?3, gitea_review_event = ?4, updated_at_ms = ?5
-         WHERE pipeline_id = ?1",
+         WHERE pipeline_id = ?1 AND verdict<>'superseded'",
         params![
             pipeline_id,
             hydrated.verdict,
@@ -1427,6 +1549,11 @@ async fn launch_rd_pipeline_execution(
         ],
     )?;
     state.notify_agent_state_changed("*", &["workflows", "rd_pipeline"]);
+    if let Some(current) = load_pipeline_row(&state, &pipeline_id)
+        && current.verdict == "superseded"
+    {
+        return Ok(hydrate_pipeline_run_view(&state, &current));
+    }
     Ok(hydrated)
 }
 
@@ -1803,6 +1930,7 @@ struct PutWebhookConfigRequest {
     default_owner: Option<String>,
     #[serde(default = "default_true")]
     auto_post_pr_review: bool,
+    pregate_short_circuit: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -1885,14 +2013,15 @@ async fn put_webhook_config_handler(
         .execute(
             "INSERT INTO rd_webhook_configs (
                 department_id, hmac_secret, gitea_base_url, gitea_access_token,
-                default_owner, auto_post_pr_review, updated_by, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                default_owner, auto_post_pr_review, updated_by, updated_at_ms, pregate_short_circuit
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, COALESCE(?9,1))
              ON CONFLICT(department_id) DO UPDATE SET
                 hmac_secret = excluded.hmac_secret,
                 gitea_base_url = excluded.gitea_base_url,
                 gitea_access_token = excluded.gitea_access_token,
                 default_owner = excluded.default_owner,
                 auto_post_pr_review = excluded.auto_post_pr_review,
+                pregate_short_circuit=COALESCE(?9,rd_webhook_configs.pregate_short_circuit),
                 updated_by = excluded.updated_by,
                 updated_at_ms = excluded.updated_at_ms",
             params![
@@ -1904,6 +2033,7 @@ async fn put_webhook_config_handler(
                 i64::from(req.auto_post_pr_review),
                 caller.id,
                 now,
+                req.pregate_short_circuit,
             ],
         )
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -1947,11 +2077,66 @@ fn create_pipeline_record(
     pr_url: Option<&str>,
     spec: Option<&PinnedSharedSpecView>,
     requester_id: &str,
-) -> anyhow::Result<(String, String)> {
+    webhook: Option<(&str, &str, &str, &str)>,
+) -> anyhow::Result<(String, String, bool)> {
+    anyhow::ensure!(
+        target_commit_sha == "HEAD"
+            || ((7..=40).contains(&target_commit_sha.len())
+                && target_commit_sha.bytes().all(|c| c.is_ascii_hexdigit())),
+        "Invalid target SHA"
+    );
     let pipeline_id = format!("rdp_{}", &Uuid::new_v4().simple().to_string()[..16]);
     let workflow_run_id = format!("wfr_rd_{}", &Uuid::new_v4().simple().to_string()[..16]);
     let now = now_ms();
-    state.workflows.conn.lock().execute(
+    let mut conn = state.workflows.conn.lock();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let authorized:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM departments d JOIN principals p ON p.id=?2
+        LEFT JOIN department_members m ON m.department_id=d.id AND m.principal_id=p.id
+        WHERE d.id=?1 AND d.status='active' AND (m.status='active' OR p.system_role='system_admin'))",
+        params![department_id,requester_id],|r|r.get(0))?;
+    anyhow::ensure!(authorized, "Department access expired");
+    if let Some((delivery, event, digest, secret)) = webhook {
+        let live:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM rd_webhook_configs c JOIN departments d ON d.id=c.department_id
+            WHERE c.department_id=? AND c.hmac_secret=? AND d.owner_principal_id=?)",
+            params![department_id,secret,requester_id],|r|r.get(0))?;
+        anyhow::ensure!(live, "Webhook configuration changed");
+        if let Some(pair)=tx.query_row("SELECT p.pipeline_id,p.workflow_run_id FROM rd_webhook_deliveries d JOIN rd_pipeline_runs p USING(pipeline_id)
+            WHERE d.department_id=? AND d.delivery_id=?",params![department_id,delivery],|r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()? {
+            return Ok((pair.0,pair.1,true));
+        }
+        tx.execute("INSERT INTO rd_webhook_deliveries(department_id,delivery_id,event_type,payload_digest,pipeline_id,status,received_at_ms)
+            VALUES (?,?,?,?,?,'accepted',?)",params![department_id,delivery,event,digest,pipeline_id,now])?;
+    }
+    let stale = tx
+        .prepare(
+            "SELECT workflow_run_id FROM rd_pipeline_runs
+        WHERE department_id=? AND lower(repo)=lower(?) AND (branch=? OR pr_number=?)
+        AND lower(target_commit_sha)<>lower(?) AND verdict IN ('queued','running')",
+        )?
+        .query_map(
+            params![department_id, repo, branch, pr_number, target_commit_sha],
+            |r| r.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut queues = Vec::new();
+    for wf in &stale {
+        tx.execute("UPDATE rd_pipeline_runs SET verdict='superseded',updated_at_ms=? WHERE workflow_run_id=?",params![now,wf])?;
+        tx.execute("UPDATE workflow_runs SET state='cancelled',result_json='{\"reason\":\"superseded\"}',updated_at_ms=? WHERE workflow_run_id=? AND state IN ('running','queued','waiting_approval')",params![now,wf])?;
+        queues.extend(
+            tx.prepare(
+                "SELECT r.agent_id,q.queue_id FROM task_runs r JOIN queue_entries q USING(run_id)
+            JOIN rd_gate_sessions s USING(session_id) WHERE s.workflow_run_id=?",
+            )?
+            .query_map([wf], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+        tx.execute("UPDATE task_runs SET state='cancelled',revision=revision+1,updated_at_ms=?
+            WHERE session_id IN (SELECT session_id FROM rd_gate_sessions WHERE workflow_run_id=?)
+            AND state IN ('accepted','queued','running','waiting_input','waiting_child','waiting_approval','verifying')",params![now,wf])?;
+    }
+    tx.execute(
         "INSERT INTO rd_pipeline_runs (
             pipeline_id, workflow_run_id, department_id, trigger_source, repo, branch,
             target_commit_sha, pr_number, pr_url, spec_entry_id, spec_path, spec_version,
@@ -1976,7 +2161,16 @@ fn create_pipeline_record(
             now,
         ],
     )?;
-    Ok((pipeline_id, workflow_run_id))
+    tx.commit()?;
+    drop(conn);
+    for wf in stale {
+        state.workflows.cancel_workflow_run(&wf);
+    }
+    for (agent, id) in queues {
+        state.team_bot_queues.cancel_run(&agent, &id);
+    }
+    state.notify_agent_state_changed("*", &["workflows", "rd_pipeline"]);
+    Ok((pipeline_id, workflow_run_id, false))
 }
 
 async fn start_rd_pipeline_handler(
@@ -2012,10 +2206,18 @@ async fn start_rd_pipeline_handler(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    if let Some(sid) = req.session_id.as_deref().filter(|s| !s.trim().is_empty())
-        && let Some(meta) = state.session_store.get(sid).ok().flatten()
-        && state.can_read_session(&caller, &meta)
-    {
+    if let Some(sid) = req.session_id.as_deref() {
+        let meta = state
+            .session_store
+            .get(sid)
+            .ok()
+            .flatten()
+            .filter(|meta| {
+                meta.department_id.as_deref() == Some(&department_id)
+                    && meta.project_id.is_none()
+                    && state.can_read_session(&caller, meta)
+            })
+            .ok_or_else(|| api_err(StatusCode::FORBIDDEN, "Managed department session required"))?;
         if branch.is_none() {
             branch = meta
                 .task_branch
@@ -2066,7 +2268,7 @@ async fn start_rd_pipeline_handler(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("branch_commit");
 
-    let (pipeline_id, wf_run_id) = create_pipeline_record(
+    let (pipeline_id, wf_run_id, _) = create_pipeline_record(
         &state,
         &department_id,
         trigger_source,
@@ -2077,6 +2279,7 @@ async fn start_rd_pipeline_handler(
         req.pr_url.as_deref(),
         pinned_spec.as_ref(),
         &caller.id,
+        None,
     )
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -2094,6 +2297,7 @@ async fn start_rd_pipeline_handler(
         "spec_path": pinned_spec.as_ref().map(|s| s.path.clone()).unwrap_or_default(),
         "spec_version": pinned_spec.as_ref().map(|s| s.version).unwrap_or(0),
         "skip_dev": !req.run_dev_stage,
+        "source_session":req.session_id,
         "dev_agent_id": dev_agent_id,
     });
 
@@ -2348,7 +2552,7 @@ async fn gitea_webhook_handler(
     let def_id = ensure_standard_rd_workflow(&state, &department_id, &dept_owner)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
 
-    let (pipeline_id, wf_run_id) = create_pipeline_record(
+    let (pipeline_id, wf_run_id, duplicate) = create_pipeline_record(
         &state,
         &department_id,
         trigger_source,
@@ -2359,27 +2563,18 @@ async fn gitea_webhook_handler(
         pr_url.as_deref(),
         pinned_spec.as_ref(),
         &dept_owner,
+        Some((&delivery_id, &event_type, &payload_digest, &hmac_secret)),
     )
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    state
-        .workflows
-        .conn
-        .lock()
-        .execute(
-            "INSERT INTO rd_webhook_deliveries
-             (department_id, delivery_id, event_type, payload_digest, pipeline_id, status, received_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'accepted', ?6)",
-            params![
-                department_id,
-                delivery_id,
-                event_type,
-                payload_digest,
-                pipeline_id,
-                now_ms(),
-            ],
-        )
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if duplicate {
+        return Ok((
+            StatusCode::OK,
+            Json(
+                json!({"deduplicated":true,"delivery_id":delivery_id,"pipeline_id":pipeline_id,"status":"accepted"}),
+            ),
+        ));
+    }
 
     let dev_agent_id = state
         .departments
@@ -2395,6 +2590,7 @@ async fn gitea_webhook_handler(
         "spec_path": pinned_spec.as_ref().map(|s| s.path.clone()).unwrap_or_default(),
         "spec_version": pinned_spec.as_ref().map(|s| s.version).unwrap_or(0),
         "skip_dev": true,
+        "base_sha":payload.pointer("/pull_request/base/sha").or_else(||payload.get("before")),
         "dev_agent_id": dev_agent_id,
     });
 

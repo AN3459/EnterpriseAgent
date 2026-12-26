@@ -452,6 +452,37 @@ impl GatewayState {
         session_id_prefix: Option<&str>,
         project_id: Option<String>,
     ) -> anyhow::Result<SessionMeta> {
+        self.create_scoped_session(
+            title,
+            cwd,
+            mode_override,
+            provider_override,
+            security_override,
+            agent_id,
+            caller_id,
+            use_worktree_override,
+            session_id_prefix,
+            project_id,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_scoped_session(
+        &self,
+        title: Option<String>,
+        cwd: Option<PathBuf>,
+        mode_override: Option<AgentMode>,
+        provider_override: Option<ProviderConfig>,
+        security_override: Option<SecurityPreset>,
+        agent_id: Option<String>,
+        caller_id: Option<String>,
+        use_worktree_override: Option<bool>,
+        session_id_prefix: Option<&str>,
+        project_id: Option<String>,
+        rd_gate: Option<(&rd_pipeline::snapshot::Snapshot, &str)>,
+    ) -> anyhow::Result<SessionMeta> {
         let agent_profile: Option<AgentProfile> = match &agent_id {
             Some(aid) => Some(
                 self.agent_store
@@ -676,7 +707,27 @@ impl GatewayState {
 
         anyhow::ensure!(self.project_access(&meta,&caller.id,false),"Project access denied");
         if meta.department_id.is_some() || meta.agent_kind == Some(AgentKind::TeamBot) {
+            if rd_gate.is_some() {
+                let dept = meta
+                    .department_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("missing gate department"))?;
+                let agent = meta
+                    .agent_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("missing gate agent"))?;
+                anyhow::ensure!(
+                    self.departments.workspace_policy(dept, agent)? == "isolated"
+                        && meta.project_id.is_none()
+                        && self.resolve_bot_workspace_config(agent)?.workspace_kind
+                            == ea_protocol::WorkspaceKind::ManagedGitRepo,
+                    "gate requires an isolated managed workspace"
+                );
+            }
             self.provision_session_workspace(&mut meta).await?;
+            if let Some((snapshot, job)) = rd_gate {
+                snapshot.mount(self, &mut meta, job).await?;
+            }
         }
         self.session_store.upsert(&meta)?;
 
@@ -694,6 +745,24 @@ impl GatewayState {
             meta.department_id.as_deref(),
             None,
         );
+        if rd_gate.is_some_and(|(_, job)| matches!(job, "qa" | "secops")) {
+            let local = [
+                "read_file",
+                "list_dir",
+                "search_files",
+                "shared_read",
+                "shared_list",
+                "run_shell",
+                "scan_oss_vulnerabilities",
+            ];
+            let mut pins = resolved_tools
+                .pinned_tool_ids
+                .take()
+                .unwrap_or_else(|| local.iter().map(|s| s.to_string()).collect());
+            pins.retain(|name| local.contains(&name.as_str()));
+            resolved_tools.pinned_tool_ids = Some(pins);
+            resolved_tools.system_prompt_variant = Some("scoped_v1".into());
+        }
         let computer = desktop_tools::bind(self, &meta, &mut resolved_tools, true);
         let tool_authz_check = self.self_weak.upgrade().map(|gw| {
             tool_profiles::build_session_tool_authz(

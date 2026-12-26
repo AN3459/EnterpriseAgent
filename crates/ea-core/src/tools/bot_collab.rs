@@ -231,6 +231,7 @@ pub(crate) async fn execute_bot_tool(
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
             let req = BotMessageSendRequest {
+                action_required: None,
                 sender_session_id: env.session_id.clone(),
                 sender_agent_id: env.agent_id.clone(),
                 sender_attempt_id: env.turn_id.clone(),

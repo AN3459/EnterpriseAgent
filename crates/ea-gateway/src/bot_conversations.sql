@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS bot_messages (
     kind TEXT NOT NULL CHECK(kind IN ('notice', 'question', 'reply', 'delegation', 'result')),
     body TEXT NOT NULL,
     payload_ref TEXT,
+    action_required INTEGER NOT NULL DEFAULT 0 CHECK(action_required IN (0,1)),
     request_key TEXT,
     payload_hash TEXT,
     status TEXT NOT NULL DEFAULT 'persisted',

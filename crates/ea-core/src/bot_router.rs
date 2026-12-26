@@ -94,6 +94,9 @@ pub struct BotMessageSendRequest {
     pub request_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_version: Option<u8>,
+    /// Explicit legacy thread opt-in. Static model tools cannot set this flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_required: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

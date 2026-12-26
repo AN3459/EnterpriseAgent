@@ -294,6 +294,12 @@ impl ExecutionStore {
             tx.commit()?;
             return Ok(Acceptance::Existing(id));
         }
+        if meta.session_id.starts_with("wfs_rd_") {
+            let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM rd_gate_sessions s JOIN rd_pipeline_runs p USING(workflow_run_id)
+                JOIN workflow_runs w USING(workflow_run_id) WHERE s.session_id=? AND p.verdict='running' AND w.state='running'
+                AND p.department_id=? AND p.requester_id=?)",params![meta.session_id,meta.department_id,caller],|r|r.get(0))?;
+            anyhow::ensure!(active, "stale pipeline gate");
+        }
         let id = run.context.run_id.to_string();
         let now = now_ms();
         tx.execute("INSERT INTO task_runs(run_id,root_run_id,task_id,session_id,requester_id,agent_id,department_id,project_id,source,request_key,input_digest,payload_json,state,deadline,created_at_ms,updated_at_ms)
@@ -420,6 +426,21 @@ impl ExecutionStore {
             return;
         }
         use ea_protocol::{RunFailure, RunState};
+        let target = run
+            .context
+            .session_id
+            .as_deref()
+            .filter(|sid| sid.starts_with("wfs_rd_"))
+            .map(|sid| {
+                self.db
+                    .lock()
+                    .query_row(
+                        "SELECT target_sha FROM rd_gate_sessions WHERE session_id=?",
+                        [sid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .unwrap_or_default()
+            });
         let mut evidence = run.evidence();
         let (status, reason) = match end {
             TurnEndStatus::Interrupted => (RunState::Interrupted, Some(RunFailure::Interrupted)),
@@ -427,7 +448,7 @@ impl ExecutionStore {
                 (RunState::BudgetExceeded, Some(RunFailure::BudgetExceeded))
             }
             TurnEndStatus::Failed { error } if matches!(error.as_str(),"tool_verification_failed"|"duplicate_effect_needs_review"|"task_needs_review") || evidence.truncated => {
-                evidence.verification=crate::run_verifiers::evaluate_run_verification(&evidence,cwd,artifact_version,audience_scope);
+                evidence.verification=crate::run_verifiers::evaluate_run_verification(&evidence,cwd,artifact_version,audience_scope,target.as_deref());
                 evidence.verified=false;
                 (RunState::NeedsReview,Some(if evidence.truncated {RunFailure::OutputTruncated}else{RunFailure::ToolError}))
             }
@@ -443,7 +464,7 @@ impl ExecutionStore {
                 } else if evidence.tools.iter().any(|t| t.reported_error) {
                     // Keep missing domain checks visible even when policy blocked the tool.
                     evidence.verification = crate::run_verifiers::evaluate_run_verification(
-                        &evidence, cwd, artifact_version, audience_scope,
+                        &evidence, cwd, artifact_version, audience_scope, target.as_deref(),
                     );
                     evidence.verified = false;
                     (RunState::NeedsReview, Some(RunFailure::ToolError))
@@ -453,6 +474,7 @@ impl ExecutionStore {
                         cwd,
                         artifact_version,
                         audience_scope,
+                        target.as_deref(),
                     );
                     let verified_ok = report
                         .as_ref()

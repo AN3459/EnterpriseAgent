@@ -63,3 +63,15 @@ CREATE TABLE IF NOT EXISTS rd_pipeline_runs (
 
 CREATE INDEX IF NOT EXISTS idx_rd_pipeline_runs_dept
     ON rd_pipeline_runs(department_id, updated_at_ms DESC);
+
+CREATE INDEX IF NOT EXISTS idx_rd_pipeline_active
+    ON rd_pipeline_runs(department_id,repo,branch,pr_number)
+    WHERE verdict IN ('queued','running');
+
+CREATE TABLE IF NOT EXISTS rd_gate_sessions(
+    session_id TEXT PRIMARY KEY,
+    workflow_run_id TEXT NOT NULL REFERENCES workflow_runs(workflow_run_id),
+    target_sha TEXT NOT NULL,
+    job_code TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rd_gate_workflow ON rd_gate_sessions(workflow_run_id);

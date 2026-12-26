@@ -51,9 +51,14 @@ impl<'a> Identity<'a> {
             .iter()
             .map(|a| json!([a.path.trim(), a.version, a.entry_id, a.digest, a.commit_sha]))
             .collect::<Vec<_>>();
+        // Preserve existing v1/v2 digests when the legacy override is absent.
         let digest = sha256_hex(
             json!([
-                1,
+                if req.action_required == Some(true) {
+                    2
+                } else {
+                    1
+                },
                 req.target.trim(),
                 req.kind,
                 req.body,

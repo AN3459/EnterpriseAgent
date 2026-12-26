@@ -143,7 +143,7 @@ async fn serve_stage_e_llm(trace: Arc<StageETestTrace>, call_counter: Arc<Atomic
                                 "bot_message_send",
                                 json!({
                                     "target": "qa",
-                                    "kind": "notice",
+                                    "kind": "delegation",
                                     "body": "我已经将验收条件放到 shared/EA-142/spec/acceptance.md，请 QA Bot 核对。",
                                     "artifacts": [art],
                                     "request_key": "ea142_dev_msg1"
@@ -799,6 +799,7 @@ async fn stage_e_headless_service_trigger_and_no_alice_fallback() {
             reply_to_message_id: None,
             artifacts: vec![published],
             request_version: None,
+            action_required: None,
             request_key: Some("svc_req_1".into()),
             root_run_id: None,
             task_id: None,
@@ -841,6 +842,7 @@ async fn stage_e_headless_service_trigger_and_no_alice_fallback() {
             reply_to_message_id: None,
             artifacts: Vec::new(),
             request_version: None,
+            action_required: None,
             request_key: Some("svc_req_2".into()),
             root_run_id: None,
             task_id: None,
@@ -1251,7 +1253,7 @@ async fn project_scoped_shared_paths_conversations_and_drain() {
         );
     }
     let msg: Value = sys.post(format!("{base}/api/bot-conversations/_new/messages"))
-        .json(&json!({"session_id":a,"target":qa,"kind":"notice","body":"FYI_SCOPE","request_key":"m1"}))
+        .json(&json!({"session_id":a,"target":qa,"kind":"question","body":"FYI_SCOPE","request_key":"m1"}))
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     let cid = msg["conversation_id"].as_str().unwrap();
     let url = format!("{base}/api/bot-conversations/{cid}");
@@ -1298,7 +1300,7 @@ async fn project_scoped_shared_paths_conversations_and_drain() {
         trace
             .notice_text
             .lock()
-            .contains("Do not call bot_message_reply")
+            .contains("reply in this same conversation")
     );
     let db = rusqlite::Connection::open(data.path().join("enterprise_agent.db")).unwrap();
     let did = msg["delivery_id"].as_str().unwrap();

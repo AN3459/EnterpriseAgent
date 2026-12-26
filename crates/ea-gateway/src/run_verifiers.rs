@@ -61,7 +61,28 @@ fn short_digest(hex: &str, len: usize) -> &str {
     &hex[..hex.len().min(len)]
 }
 
-fn verify_engineering_delivery(evidence: &RunEvidence, cwd: &Path) -> VerificationReport {
+pub(crate) fn head_matches(target: &str, head: Option<&str>) -> bool {
+    if target == "HEAD" {
+        return true;
+    }
+    let valid = |s: &str| (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit());
+    valid(target)
+        && head.is_some_and(|h| {
+            valid(h)
+                && (h
+                    .to_ascii_lowercase()
+                    .starts_with(&target.to_ascii_lowercase())
+                    || target
+                        .to_ascii_lowercase()
+                        .starts_with(&h.to_ascii_lowercase()))
+        })
+}
+
+fn verify_engineering_delivery(
+    evidence: &RunEvidence,
+    cwd: &Path,
+    target: Option<&str>,
+) -> VerificationReport {
     let head_commit = read_git_head_commit(cwd);
     let mut tests_executed = Vec::new();
     let mut has_test_pass = false;
@@ -119,7 +140,12 @@ fn verify_engineering_delivery(evidence: &RunEvidence, cwd: &Path) -> Verificati
         unexecuted_checks.push("commit_or_checkpoint".to_string());
     }
 
-    let independent_evidence = has_test_pass
+    let matches = target.is_none_or(|sha| head_matches(sha, head_commit.as_deref()));
+    if !matches {
+        unexecuted_checks.push("commit_sha_mismatch".into());
+    }
+    let independent_evidence = matches
+        && has_test_pass
         && !has_test_fail
         && !any_tool_err
         && !evidence.truncated
@@ -211,6 +237,7 @@ pub(crate) fn evaluate_run_verification(
     cwd: &Path,
     artifact_version: Option<String>,
     audience_scope: Option<String>,
+    target: Option<&str>,
 ) -> Option<VerificationReport> {
     let is_office = evidence.tools.iter().any(|t| {
         t.tool.starts_with("excel_")
@@ -222,7 +249,7 @@ pub(crate) fn evaluate_run_verification(
                 Some("office_write") | Some("office_verify")
             )
     });
-    if is_office {
+    if is_office && target.is_none() {
         return Some(verify_office_delivery(
             evidence,
             artifact_version,
@@ -240,9 +267,48 @@ pub(crate) fn evaluate_run_verification(
                     | Some("security_scan_pass")
             )
     });
-    if is_engineering {
-        return Some(verify_engineering_delivery(evidence, cwd));
+    if is_engineering || target.is_some() {
+        return Some(verify_engineering_delivery(evidence, cwd, target));
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn gate_drift_cannot_be_covered_by_passing_tests_or_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = dir.path().join(".git");
+        std::fs::create_dir(&git).unwrap();
+        std::fs::write(git.join("HEAD"), "1212121212121212121212121212121212121212").unwrap();
+        let mut evidence = RunEvidence {
+            result_checkpoint: Some("receipt".into()),
+            ..Default::default()
+        };
+        evidence.tools.push(ea_protocol::ToolEvidence {
+            tool: "run_shell".into(),
+            input_digest: "digest".into(),
+            output_digest: "ok".into(),
+            reported_error: false,
+            modified_files: false,
+            category_hint: Some("test_pass".into()),
+        });
+        let check = |sha| verify_engineering_delivery(&evidence, dir.path(), Some(sha));
+        assert!(check("12121212").passed);
+        assert!(check("HEAD").passed);
+        for bad in ["12121", "1212121z", "13131313", ""] {
+            let report = check(bad);
+            assert!(!report.passed && !report.independent_evidence);
+            assert!(
+                report
+                    .unexecuted_checks
+                    .iter()
+                    .any(|s| s == "commit_sha_mismatch")
+            );
+        }
+        std::fs::remove_file(git.join("HEAD")).unwrap();
+        assert!(!check("12121212").passed);
+    }
 }

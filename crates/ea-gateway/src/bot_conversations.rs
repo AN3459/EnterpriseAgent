@@ -1506,6 +1506,13 @@ pub async fn send_bot_message(
         {
             return Err(BotRouterError::Unauthorized("Department mismatch".into()));
         }
+        if req.action_required == Some(true)
+            && (existing_conv_id.is_none() || req.request_version.unwrap_or(1) != 1)
+        {
+            return Err(BotRouterError::AttachmentError(
+                "Use a question or delegation to request action".into(),
+            ));
+        }
         check_conversation(&tx, existing_conv_id, &dept_id, project.as_deref())?;
         if let Some(agent) = &session_agent_id {
             if req.sender_session_id.is_empty()
@@ -1822,8 +1829,8 @@ pub async fn send_bot_message(
             "INSERT INTO bot_messages (
                 message_id, conversation_id, seq, sender_type, sender_id, sender_job_code,
                 reply_to_message_id, kind, body, payload_ref, request_key, payload_hash, status,
-                created_at_ms, expires_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11, 'persisted', ?12, NULL)",
+                created_at_ms, expires_at_ms, action_required
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11, 'persisted', ?12, NULL, ?13)",
             params![
                 message_id,
                 conversation_id,
@@ -1840,6 +1847,7 @@ pub async fn send_bot_message(
                     .filter(|s| !s.is_empty()),
                 payload_hash,
                 now,
+                req.action_required.unwrap_or(false),
             ],
         )
         .map_err(|e| BotRouterError::Internal(e.to_string()))?;
@@ -2013,6 +2021,7 @@ pub async fn reply_bot_message(
             artifacts: req.artifacts,
             request_key: req.request_key,
             request_version: req.request_version,
+            action_required: None,
             root_run_id: req.root_run_id,
             task_id: None,
         },
@@ -2286,7 +2295,8 @@ pub async fn read_bot_thread(
     let mut deliveries=conn.prepare(
         "SELECT d.delivery_id,d.message_id,d.conversation_id,d.target_agent_id,d.target_job_code,
             d.status,d.attempts,d.max_attempts,d.lease_epoch,d.run_id,d.last_error,d.created_at_ms,d.updated_at_ms,
-            d.caller_principal_id,r.state,r.revision,r.result_json
+            d.caller_principal_id,r.state,r.revision,r.result_json,
+            (m.kind IN ('notice','result') AND NOT m.action_required)
          FROM bot_deliveries d JOIN bot_messages m USING(message_id,conversation_id)
          JOIN bot_conversations c USING(conversation_id)
          LEFT JOIN task_runs r ON r.run_id=d.run_id AND r.requester_id=d.caller_principal_id
@@ -2302,7 +2312,8 @@ pub async fn read_bot_thread(
             let visible=scope.actor_id==caller && viewer.is_none();
             let projected=projection::project(r.get::<_,Option<String>>(14)?.as_deref(),r.get::<_,Option<String>>(16)?.as_deref(),run_id.is_some());
             let reason=error.as_deref().filter(|s|matches!(*s,"target_bot_archived"|"transport_failed"|"binding_conflict"|"target_bot_missing"));
-            let verification=if run_id.is_none() && !matches!(status.as_str(),"queued"|"processing") {"unknown"}else{projected.verification};
+            let verification=if run_id.is_none() && status=="completed" && r.get::<_,bool>(17)? {"not_required"}
+                else if run_id.is_none() && !matches!(status.as_str(),"queued"|"processing") {"unknown"}else{projected.verification};
             Ok(BotDeliveryReceiptView{
                 delivery_id:r.get(0)?, message_id:r.get(1)?,conversation_id:r.get(2)?,target_agent_id:r.get(3)?,target_job_code:r.get(4)?,
                 status,attempts:r.get(6)?,max_attempts:r.get(7)?,lease_epoch:r.get(8)?,
@@ -2362,6 +2373,7 @@ struct ClaimedDelivery {
     sender_id: String,
     sender_job_code: String,
     kind: String,
+    informational: bool,
     body: String,
     reply_to_message_id: Option<String>,
     project_id: Option<String>,
@@ -2472,7 +2484,7 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
             "SELECT d.delivery_id, d.message_id, d.conversation_id, c.department_id,
                     d.target_agent_id, d.caller_principal_id, d.lease_epoch, d.attempts,
                     d.max_attempts, m.sender_id, m.sender_job_code, m.kind, m.body,
-                    m.reply_to_message_id, NULLIF(c.project_id,'')
+                    m.reply_to_message_id, NULLIF(c.project_id,''), (m.kind IN ('notice','result') AND NOT m.action_required)
              FROM bot_deliveries d
              JOIN bot_messages m ON m.message_id = d.message_id
              JOIN bot_conversations c ON c.conversation_id = d.conversation_id
@@ -2503,6 +2515,7 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
                 body: r.get(12)?,
                 reply_to_message_id: r.get(13)?,
                 project_id: r.get(14)?,
+                informational: r.get(15)?,
                 existing_worker_session_id: None,
                 artifacts: Vec::new(),
             })
@@ -2529,6 +2542,20 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
                 ) != Ok(1)
             {
                 return 0;
+            }
+            if item.informational {
+                let (status, reason) = if check_dispatch_tx(&tx, &item.delivery_id).is_ok() {
+                    ("completed", None)
+                } else {
+                    ("needs_human_review", Some("authorization_changed"))
+                };
+                // The delivery itself is the durable structured receipt for the conversation.
+                if tx.execute("UPDATE bot_deliveries SET status=?,last_error=?,lease_until_ms=NULL
+                    WHERE delivery_id=? AND lease_epoch=? AND status='processing' AND run_id IS NULL",
+                    params![status,reason,item.delivery_id,item.lease_epoch]) != Ok(1) {
+                    return 0;
+                }
+                continue;
             }
             item.existing_worker_session_id = tx
                 .query_row(
@@ -2558,6 +2585,13 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
 
     let mut dispatched = 0usize;
     for item in claimed {
+        if item.informational {
+            state.notify_agent_state_changed(&item.target_agent_id, &["bot_conversations"]);
+            if item.sender_id != item.caller_principal_id {
+                state.notify_agent_state_changed(&item.sender_id, &["bot_conversations"]);
+            }
+            continue;
+        }
         let target_still_active = {
             let conn = state.departments.database();
             conn.query_row(
@@ -2708,14 +2742,10 @@ pub async fn drain_bot_deliveries_once(state: &Arc<GatewayState>) -> usize {
             )
         };
 
-        let instruction = if matches!(item.kind.as_str(), "notice" | "result") {
-            "This is informational. Do not call bot_message_reply or send another message in response.".to_string()
-        } else {
-            format!(
-                "When finished, reply in this same conversation using `bot_message_reply` with conversation_id `{}` and reply_to_message_id `{}`.",
-                item.conversation_id, item.message_id
-            )
-        };
+        let instruction = format!(
+            "When finished, reply in this same conversation using `bot_message_reply` with conversation_id `{}` and reply_to_message_id `{}`.",
+            item.conversation_id, item.message_id
+        );
         let inbox_prompt = format!(
             "[Bot Inbox Message]\nconversation_id: {}\nmessage_id: {}\nsender: {} (job: {})\nkind: {}\n{}\n\nMessage:\n{}{}\n\n{instruction}",
             item.conversation_id,
@@ -2847,6 +2877,7 @@ struct HttpSendMessageReq {
     task_id: Option<String>,
     request_key: Option<String>,
     request_version: Option<u8>,
+    action_required: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -3077,6 +3108,7 @@ async fn post_conversation_message_handler(
             artifacts: req.artifacts,
             request_key: req.request_key,
             request_version: req.request_version,
+            action_required: req.action_required,
             root_run_id: None,
             task_id: req.task_id,
         },

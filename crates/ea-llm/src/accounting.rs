@@ -182,6 +182,8 @@ impl Drop for Root {
 
 #[derive(Clone)]
 pub struct Run {
+    /// Headless webhooks yield between calls to interactive employees.
+    pub headless: bool,
     recovery_revision:Option<u64>,
     root: Arc<Root>,
     resume: Arc<std::sync::atomic::AtomicBool>,
@@ -268,6 +270,7 @@ impl Run {
     pub fn new(purpose: Purpose) -> Self {
         let id = Uuid::new_v4();
         Self {
+            headless: false,
             recovery_revision:None,
             depth: 0,
             compression_source: None,
