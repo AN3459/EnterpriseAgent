@@ -10,6 +10,7 @@ import type {
   SessionMeta,
 } from '../../shared/ea-types.js';
 import { createBotMethods } from '../../shared/desktop-contracts/bots.js';
+import { GatewayHttpError } from '../../coordinator/transport/gateway-http.js';
 import { createBotHandlers } from '../../main/ipc-handlers/bots.js';
 import { enUS } from '../../shared/i18n/locales/en-US.js';
 import { jaJP } from '../../shared/i18n/locales/ja-JP.js';
@@ -275,6 +276,111 @@ it('wires main IPC contracts and HTTP handlers for R&D spec pinning, webhook con
   expect(calls[1]?.path).toBe('/api/sessions/sess_req_01/rd-specs/publish');
   expect(calls[2]?.path).toBe('/api/departments/dept_rd_engineering/rd-pipeline/webhook-config');
   expect(calls[3]?.path).toBe('/api/departments/dept_rd_engineering/rd-pipeline/runs');
+});
+
+const inactive: RdDepartmentStatusView = {
+  ready: false,
+  department_id: null,
+  workflow_definition_id: '',
+  workflow_registered: false,
+  webhook_configured: false,
+  active_jobs: [],
+  pinned_specs: [],
+  recent_runs: [],
+};
+
+async function showPipeline(
+  runtime: Partial<AppRuntime>,
+  revisionTrigger = '1',
+  departmentId: string | null = null,
+  isSystemAdmin = true,
+) {
+  await act(async () => {
+    root.render(
+      <AppRuntimeProvider runtime={{ boot: vi.fn(), dispose: vi.fn(), ...runtime } as AppRuntime}>
+        <RdPipelineBoard
+          activeAgent={REQ_ANALYST}
+          activeSession={ACTIVE_SESSION}
+          departmentId={departmentId}
+          isSystemAdmin={isSystemAdmin}
+          canManageDepartment={false}
+          revisionTrigger={revisionTrigger}
+        />
+      </AppRuntimeProvider>,
+    );
+  });
+}
+
+it.each([
+  [404, 'unsupported'],
+  [405, 'unsupported'],
+  [401, 'sign_in'],
+  [403, 'forbidden'],
+  [503, 'unavailable'],
+] as const)('does not offer setup after HTTP %i and only retries the status read', async (code, error) => {
+  const get = vi.fn().mockRejectedValueOnce(new GatewayHttpError(code, 'internal detail'))
+    .mockResolvedValueOnce(inactive);
+  const post = vi.fn();
+  const handlers = createBotHandlers({ coordinator: { http: { get, post } } } as never);
+  await showPipeline({ getRdPipelineStatus: () => handlers.getRdPipelineStatus({}) });
+  expect(container.textContent).toContain(enUS.rdPipeline[error]);
+  expect(container.textContent).not.toContain('internal detail');
+  expect(container.textContent).not.toContain(enUS.rdPipeline.pipelineUnconfiguredBadge);
+  expect(container.querySelector('[data-testid="rd-bootstrap-btn"]')).toBeNull();
+  expect(container.querySelector('[data-testid="rd-specs-section"]')).toBeNull();
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-testid="rd-status-retry"]')!.click();
+  });
+  expect(get).toHaveBeenCalledTimes(2);
+  expect(post).not.toHaveBeenCalled();
+  expect(container.querySelector('[data-testid="rd-bootstrap-btn"]')).not.toBeNull();
+});
+
+it('never grants initialization from a malformed status or an old reply', async () => {
+  let complete!: (result: RdDepartmentStatusView) => void;
+  const slow = new Promise<RdDepartmentStatusView>((resolve) => { complete = resolve; });
+  const get = vi.fn().mockReturnValueOnce(slow).mockResolvedValueOnce({ ready: false });
+  const handlers = createBotHandlers({ coordinator: { http: { get } } } as never);
+  const runtime = { getRdPipelineStatus: () => handlers.getRdPipelineStatus({}) };
+  await showPipeline(runtime);
+  expect(container.textContent).toContain(enUS.rdPipeline.checking);
+  expect(container.querySelector('[data-testid="rd-bootstrap-btn"]')).toBeNull();
+  await showPipeline(runtime, '2');
+  await act(async () => { complete(inactive); });
+  expect(container.textContent).toContain(enUS.rdPipeline.unavailable);
+  expect(container.querySelector('[data-testid="rd-bootstrap-btn"]')).toBeNull();
+});
+
+it('surfaces a missing bootstrap route and avoids a second mutation when checking again', async () => {
+  const get = vi.fn().mockResolvedValue(inactive);
+  const post = vi.fn().mockRejectedValue(new GatewayHttpError(404, ''));
+  const handlers = createBotHandlers({ coordinator: { http: { get, post } } } as never);
+  await showPipeline({
+    getRdPipelineStatus: () => handlers.getRdPipelineStatus({}),
+    bootstrapRdPipeline: () => handlers.bootstrapRdPipeline({}),
+  });
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-testid="rd-bootstrap-btn"]')!.click();
+  });
+  expect(container.textContent).toContain(enUS.rdPipeline.unsupported);
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('[data-testid="rd-status-retry"]')!.click();
+  });
+  expect(post).toHaveBeenCalledTimes(1);
+  expect(get).toHaveBeenCalledTimes(2);
+});
+
+it('distinguishes missing role bindings from missing workflow registration', async () => {
+  const scope = { ...inactive, department_id: 'existing' };
+  const getRdPipelineStatus = vi.fn().mockResolvedValue(scope);
+  await showPipeline({ getRdPipelineStatus }, '1', 'existing', false);
+  expect(container.querySelector('[data-testid="rd-bootstrap-btn"]')).toBeNull();
+  await showPipeline({ getRdPipelineStatus }, '2', 'existing');
+  expect(container.textContent).toContain(enUS.rdPipeline.registerHint);
+  getRdPipelineStatus.mockResolvedValue({ ...scope, workflow_registered: true, active_jobs: ['dev'] });
+  await showPipeline({ getRdPipelineStatus }, '3', 'existing');
+  expect(container.textContent).toContain(enUS.rdPipeline.jobsMissingHint);
+  expect(container.querySelector('[data-testid="rd-bootstrap-btn"]')).toBeNull();
 });
 
 it('renders uninitialized bootstrap state, pins shared/specs/* version, triggers gate run, and switches 3 locales cleanly', async () => {

@@ -1807,12 +1807,13 @@ export const BotDetailsPane: React.FC = () => {
           </div>
 
           <RdPipelineBoard
+            key={scopeKey}
             activeAgent={activeAgent}
             activeSession={activeSession}
             latestAssistantText={lastAssistantText}
             departmentId={activeBotDepartment?.id ?? null}
             isSystemAdmin={isSysAdmin}
-            canManageDepartment={Boolean(activeBotDepartment?.can_manage || canTuneTeamBot)}
+            canManageDepartment={Boolean(activeBotDepartment?.can_manage)}
             revisionTrigger={`${state.stateRevisions.artifacts}:${state.stateRevisions.workflows}:${state.stateRevisions.work}`}
             onPreviewShared={(res) => { if (scopeKey === liveScope.current) setSharedPreview(res); }}
             onReloadPanels={loadAgentPanels}

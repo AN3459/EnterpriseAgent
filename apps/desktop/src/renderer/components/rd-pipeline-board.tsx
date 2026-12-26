@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import type {
   AgentProfile,
   PinnedSharedSpecView,
-  RdDepartmentStatusView,
+  RdPipelineResult,
   RdPipelineRunView,
   SessionMeta,
   SharedReadResponse,
@@ -35,7 +35,9 @@ export function RdPipelineBoard({
 }: RdPipelineBoardProps) {
   const runtime = useAppRuntime();
   const { t } = useI18n();
-  const [status, setStatus] = useState<RdDepartmentStatusView | null>(null);
+  const [result, setResult] = useState<RdPipelineResult | null>(null);
+  const requestId = React.useRef(0);
+  const status = result && !('error' in result) ? result : null;
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -61,24 +63,26 @@ export function RdPipelineBoard({
   }, [activeSession?.task_branch]);
 
   const refreshStatus = async () => {
-    if (!runtime.getRdPipelineStatus) return;
+    const id = ++requestId.current;
     try {
       const next = await runtime.getRdPipelineStatus({
         departmentId: departmentId ?? undefined,
         sessionId: activeSession?.session_id,
       });
-      setStatus(next);
-      if (next.pinned_specs.length > 0 && !selectedSpecKey) {
+      if (id !== requestId.current) return;
+      setResult(next);
+      if (!('error' in next) && next.pinned_specs.length > 0 && !selectedSpecKey) {
         const latest = next.pinned_specs[0];
         setSelectedSpecKey(`${latest.entry_id}@${latest.version}`);
       }
     } catch {
-      // Non-fatal in disconnected / mock views
+      if (id === requestId.current) setResult({ error: 'unavailable' });
     }
   };
 
   useEffect(() => {
     void refreshStatus();
+    return () => { requestId.current++; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [departmentId, activeSession?.session_id, revisionTrigger]);
 
@@ -153,15 +157,17 @@ export function RdPipelineBoard({
   };
 
   const handleBootstrap = async () => {
-    if (!runtime.bootstrapRdPipeline) return;
+    if (busy || !status || status.ready || !canBootstrap) return;
+    const id = ++requestId.current;
     setBusy(true);
     setNotice(null);
     try {
       const next = await runtime.bootstrapRdPipeline(departmentId ?? undefined);
-      setStatus(next);
-      await onReloadPanels?.();
-    } catch (err) {
-      runtime.setError?.(err instanceof Error ? err.message : String(err));
+      if (id !== requestId.current) return;
+      setResult(next);
+      if (!('error' in next)) await onReloadPanels?.();
+    } catch {
+      if (id === requestId.current) setResult({ error: 'initialization_failed' });
     } finally {
       setBusy(false);
     }
@@ -249,6 +255,29 @@ export function RdPipelineBoard({
   };
 
   const canBootstrap = isSystemAdmin || (Boolean(departmentId) && canManageDepartment);
+  if (!status) {
+    const error = result && 'error' in result ? result.error : null;
+    return (
+      <section className="sand-collab-card sand-rd-board" data-testid="rd-pipeline-board">
+        <strong>{t('rdPipeline.boardTitle')}</strong>
+        <small role="status" className="sand-hint">
+          {error ? t(`rdPipeline.${error}`) : t('rdPipeline.checking')}
+        </small>
+        {error && (
+          <button
+            type="button"
+            className="sand-btn"
+            data-size="sm"
+            data-testid="rd-status-retry"
+            onClick={() => { setResult(null); void refreshStatus(); }}
+          >
+            {t('rdPipeline.retryStatus')}
+          </button>
+        )}
+      </section>
+    );
+  }
+  const needsJobs = !status.ready && status.workflow_registered;
   const canAdminWebhook =
     isSystemAdmin || (Boolean(status?.department_id ?? departmentId) && canManageDepartment);
   const canPinFromSession =
@@ -266,13 +295,16 @@ export function RdPipelineBoard({
         >
           {status?.ready
             ? t('rdPipeline.pipelineReadyBadge')
-            : t('rdPipeline.pipelineUnconfiguredBadge')}
+            : needsJobs
+              ? t('rdPipeline.jobsMissingBadge')
+              : t('rdPipeline.pipelineUnconfiguredBadge')}
         </span>
       </div>
 
-      {!status?.ready && canBootstrap && (
+      {needsJobs && <small className="sand-hint">{t('rdPipeline.jobsMissingHint')}</small>}
+      {!status.ready && !needsJobs && canBootstrap && (
         <div className="sand-rd-bootstrap" data-testid="rd-bootstrap-box">
-          <small className="sand-hint">{t('rdPipeline.bootstrapHint')}</small>
+          <small className="sand-hint">{t(departmentId ? 'rdPipeline.registerHint' : 'rdPipeline.bootstrapHint')}</small>
           <button
             type="button"
             className="sand-btn"

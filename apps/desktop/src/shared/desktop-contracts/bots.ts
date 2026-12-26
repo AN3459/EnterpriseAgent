@@ -74,7 +74,7 @@ import type {
   KnowledgeEntryView,
   KnowledgeProposalReceipt,
   PinnedSharedSpecView,
-  RdDepartmentStatusView,
+  RdPipelineResult,
   RdPipelineRunView,
   RdWebhookConfigReceipt,
 } from '../ea-types.js';
@@ -850,11 +850,11 @@ export function createBotMethods() {
       action: rpcEnum('knowledge_decision_action', ['publish', 'revoke'] as const),
       digest: nonBlankString,
     }),
-    getRdPipelineStatus: rpcMethod<RdDepartmentStatusView>().args({
+    getRdPipelineStatus: rpcMethod<RdPipelineResult>().args({
       departmentId: rpcOptional(rpcString()),
       sessionId: rpcOptional(rpcString()),
     }),
-    bootstrapRdPipeline: rpcMethod<RdDepartmentStatusView>().args({
+    bootstrapRdPipeline: rpcMethod<RdPipelineResult>().args({
       departmentId: rpcOptional(rpcString()),
     }),
     publishSessionRdSpec: rpcMethod<PinnedSharedSpecView>().args({

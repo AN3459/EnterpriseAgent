@@ -70,10 +70,37 @@ import type {
   KnowledgeProposalReceipt,
   PinnedSharedSpecView,
   RdDepartmentStatusView,
+  RdPipelineResult,
   RdPipelineRunView,
   RdWebhookConfigReceipt,
 } from '../../shared/ea-types.js';
 import type { MainHandlerHost } from './types.js';
+
+// Electron IPC does not preserve GatewayHttpError fields. Only a valid
+// status response may tell the renderer that initialization is available.
+async function readPipelineResult(
+  request: Promise<RdDepartmentStatusView>,
+  fallback: 'unavailable' | 'initialization_failed',
+): Promise<RdPipelineResult> {
+  try {
+    const result = await request;
+    if (
+      typeof result?.ready !== 'boolean' ||
+      typeof result.workflow_registered !== 'boolean' ||
+      !Array.isArray(result.active_jobs) ||
+      !Array.isArray(result.pinned_specs) ||
+      !Array.isArray(result.recent_runs)
+    ) return { error: 'unavailable' };
+    return result;
+  } catch (error) {
+    if (error instanceof GatewayHttpError) {
+      if (error.httpStatus === 404 || error.httpStatus === 405) return { error: 'unsupported' };
+      if (error.httpStatus === 401) return { error: 'sign_in' };
+      if (error.httpStatus === 403) return { error: 'forbidden' };
+    }
+    return { error: fallback };
+  }
+}
 
 export function createBotHandlers(host: MainHandlerHost) {
   const { http } = host.coordinator;
@@ -909,15 +936,21 @@ export function createBotHandlers(host: MainHandlerHost) {
       if (departmentId?.trim()) qs.set('department_id', departmentId.trim());
       if (sessionId?.trim()) qs.set('session_id', sessionId.trim());
       const suffix = qs.size > 0 ? `?${qs.toString()}` : '';
-      return http.get<RdDepartmentStatusView>(`/api/rd-pipeline/status${suffix}`);
+      return readPipelineResult(
+        http.get<RdDepartmentStatusView>(`/api/rd-pipeline/status${suffix}`),
+        'unavailable',
+      );
     },
 
     bootstrapRdPipeline: async ({
       departmentId,
     }: MainArguments<'bootstrapRdPipeline'>) =>
-      http.post<RdDepartmentStatusView>('/api/rd-pipeline/bootstrap', {
-        department_id: departmentId,
-      }),
+      readPipelineResult(
+        http.post<RdDepartmentStatusView>('/api/rd-pipeline/bootstrap', {
+          department_id: departmentId,
+        }),
+        'initialization_failed',
+      ),
 
     publishSessionRdSpec: async ({
       sessionId,

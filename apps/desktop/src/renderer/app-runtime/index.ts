@@ -94,7 +94,7 @@ import type {
   SharedReadResponse,
   WorkflowDefinitionRecord,
   PinnedSharedSpecView,
-  RdDepartmentStatusView,
+  RdPipelineResult,
   RdPipelineRunView,
   RdWebhookConfigReceipt,
   WorkflowRunRecord,
@@ -2790,16 +2790,16 @@ export class AppRuntime {
   async getRdPipelineStatus(payload?: {
     departmentId?: string;
     sessionId?: string;
-  }): Promise<RdDepartmentStatusView> {
+  }): Promise<RdPipelineResult> {
     return this.mainRpc.getRdPipelineStatus({
       departmentId: payload?.departmentId,
       sessionId: payload?.sessionId,
     });
   }
 
-  async bootstrapRdPipeline(departmentId?: string): Promise<RdDepartmentStatusView> {
+  async bootstrapRdPipeline(departmentId?: string): Promise<RdPipelineResult> {
     const res = await this.mainRpc.bootstrapRdPipeline({ departmentId });
-    this.handleAgentStateChanged('*', ['departments', 'workflows', 'rd_pipeline']);
+    if (!('error' in res)) this.handleAgentStateChanged('*', ['departments', 'workflows', 'rd_pipeline']);
     return res;
   }
 

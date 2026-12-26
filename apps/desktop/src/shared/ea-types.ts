@@ -2271,6 +2271,10 @@ export interface RdPipelineRunView {
   updated_at_ms: number;
 }
 
+export type RdPipelineResult =
+  | RdDepartmentStatusView
+  | { error: 'unsupported' | 'sign_in' | 'forbidden' | 'unavailable' | 'initialization_failed' };
+
 export interface RdDepartmentStatusView {
   ready: boolean;
   department_id?: string | null;
